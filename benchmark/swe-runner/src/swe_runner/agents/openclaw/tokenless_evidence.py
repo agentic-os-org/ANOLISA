@@ -40,6 +40,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     string_bool,
     write_evidence_json,
 )
+from swe_runner.common.path_validation import resolve_io_path
 from swe_runner.run.io.artifacts import RunArtifacts
 
 logger = logging.getLogger(__name__)
@@ -819,12 +820,13 @@ def _raw_output_tokenless_summary(raw_output: str | None) -> dict[str, object]:
 
 def write_tokenless_evidence(
     *,
-    output_dir: Path,
+    output_dir: Path | str,
     instance_id: str,
     metadata: dict[str, str],
     raw_output: str,
 ) -> dict[str, str]:
     """Write tokenless activation evidence and return OpenClaw metadata updates."""
+    resolved_output_dir = resolve_io_path(output_dir, label="output_dir")
     run_artifacts = RunArtifacts.from_metadata(metadata)
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
     config_path = openclaw_artifacts.config_file_path
@@ -883,7 +885,7 @@ def write_tokenless_evidence(
         "trajectory": trajectory,
     }
 
-    evidence_path = write_evidence_json(output_dir, "openclaw-tokenless-evidence", instance_id, evidence)
+    evidence_path = write_evidence_json(resolved_output_dir, "openclaw-tokenless-evidence", instance_id, evidence)
 
     logger.info(
         "OPENCLAW_TOKENLESS_EVIDENCE instance=%s strong=%s plugin_loaded=%s hook_seen=%s exec_calls=%s file=%s",

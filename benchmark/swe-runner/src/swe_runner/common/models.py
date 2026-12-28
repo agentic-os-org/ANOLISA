@@ -27,34 +27,47 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path
-
-
-def _has_control_chars(value: str) -> bool:
-    return any(unicodedata.category(ch) == "Cc" for ch in value)
+from swe_runner.common.path_validation import has_control_chars
 
 
 def _path_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
+def _is_directory_syntax(raw: str) -> bool:
+    seps = _path_separators()
+    return (
+        raw in {"~", ".", ".."}
+        or raw.endswith(seps)
+        or any(raw.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+    )
+
+
 def _validate_nonblank_text(value: str) -> str:
-    if not value.strip() or "\x00" in value:
+    if "\x00" in value:
         raise ValueError("must be a non-empty string without NUL bytes")
-    if _has_control_chars(value):
+    if has_control_chars(value):
         raise ValueError("must not contain control characters")
+    if not value.strip():
+        raise ValueError("must be a non-empty string without NUL bytes")
     return value
 
 
-def _validate_path_field(value: Any, *, allow_none: bool, reject_trailing_sep: bool = False) -> Any:
+def _validate_path_field(value: Any, *, allow_none: bool, reject_dir_syntax: bool = False) -> Any:
     if value is None and allow_none:
         return None
     if isinstance(value, (str, os.PathLike)):
         raw = os.fspath(value)
         if isinstance(raw, str):
-            expanded = expand_home_path(raw)
-            if reject_trailing_sep and raw.endswith(_path_separators()):
+            if "\x00" in raw:
+                raise ValueError("must be a non-empty path without NUL bytes")
+            if has_control_chars(raw):
+                raise ValueError(f"must not contain control characters: {raw!r}")
+            if not raw.strip():
+                raise ValueError("must be a non-empty path without NUL bytes")
+            if reject_dir_syntax and _is_directory_syntax(raw):
                 raise ValueError(f"must be a file path, not a directory path: {raw!r}")
-            return expanded
+            return expand_home_path(raw)
     return value
 
 
@@ -291,7 +304,7 @@ class AgentConfig(BaseModel):
     @field_validator("base_config", mode="before")
     @classmethod
     def expand_base_config_home(cls, value: Any) -> Any:
-        return _validate_path_field(value, allow_none=True, reject_trailing_sep=True)
+        return _validate_path_field(value, allow_none=True, reject_dir_syntax=True)
 
 
 class DatasetConfig(BaseModel):
@@ -383,7 +396,7 @@ class EvaluationConfig(BaseModel):
         invalid = (
             not value
             or value != value.strip()
-            or _has_control_chars(value)
+            or has_control_chars(value)
             or value in (".", "..")
             or "/" in value
             or "\\" in value

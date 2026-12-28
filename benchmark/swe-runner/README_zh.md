@@ -519,8 +519,10 @@ Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完�
 以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
 
 直接调用 OpenClaw 辅助接口与 `RunReport` 时，也会在磁盘写入、子进程启动或结果汇总前
-校验路径与标识符：`write_evidence_json` 和 `write_headroom_evidence` 要求合法的
-`output_dir` 路径及单层安全的 `subdir` 名称（不允许 `.`、`..`、路径分隔符或 `:`）；
+校验路径与标识符：`write_evidence_json`、`write_headroom_evidence` 和
+`write_tokenless_evidence` 要求合法的 `output_dir` 路径（在执行磁盘探针前即拒绝空白、
+控制字符和主目录不可用的 `~` 路径）及单层安全的 `subdir` 名称（不允许 `.`、`..`、
+路径分隔符或 `:`）；
 `resolve_proxy_url` 与 `RunReport` / `RunReport.from_results` 会拒绝空白、控制字符、
 主目录不可用的 `~` 路径、目录路径、非目录祖先路径以及末尾带分隔符的文件路径；
 `OpenClawClient` 会拒绝 `profile`、`agent_id`、`session_id` 与 `cli_path` 中的空白和
@@ -543,7 +545,12 @@ Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件
 `validate_prompt_resources`）会拒绝非目录技能子目录、目录形态的目标文件以及目录内
 悬空符号链接；`write_input_manifest` 会在执行 git 元数据采集前拒绝
 `input-manifests` 下的文件/目录路径冲突；`load_dataset` 也会在调用 HuggingFace
-`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径。相对路径
+`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径；`openclaw_sqlite`
+用量读取接口（`read_store_usage`、`find_agent_stores`、`read_profiles_usage` 与
+`build_usage_report`）及 `openclaw_source` 追踪源解析也会在扫描或连接 SQLite 前以
+`SqliteUsageError` / `ExtractionError` 校验存储文件与 profile 目录路径；
+`AgentConfig.base_config` 及配置文本字段则会拒绝目录语法文件路径（`.`、`..`、`~`、
+`*/.`、`*/..` 与尾随分隔符）并在空值检查前优先报告 Unicode `Cc` 控制字符。相对路径
 `./~/...` 仍锚定到当前工作目录，合法路径中的字面空格会原样保留。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续

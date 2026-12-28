@@ -33,13 +33,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-import unicodedata
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
 from swe_runner.agents.openclaw.profile import active_profile_dirs
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -298,7 +298,18 @@ def _decode_store_text(raw: bytes) -> str | None:
         return None
 
 
-def read_store_usage(store_path: Path) -> SessionUsage:
+def _resolve_sqlite_path(value: Path | str, *, label: str, expect_dir: bool) -> Path:
+    try:
+        return (
+            resolve_directory_path(value, label=label)
+            if expect_dir
+            else resolve_file_path(value, label=label)
+        )
+    except ValueError as exc:
+        raise SqliteUsageError(f"invalid {label}: {exc}") from exc
+
+
+def read_store_usage(store_path: Path | str) -> SessionUsage:
     """Read token usage from one ``openclaw-agent.sqlite``.
 
     Raises:
@@ -306,7 +317,8 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             for instance because the transcript table is absent, or contains
             billed turns from multiple sessions that cannot be attributed to one.
     """
-    uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
+    resolved_store = _resolve_sqlite_path(store_path, label="store_path", expect_dir=False)
+    uri = f"file:{quote_from_bytes(bytes(resolved_store))}?mode=ro"
     try:
         # SQLite's transaction context does not close the underlying file.
         with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
@@ -315,18 +327,18 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             # cursor is exhausted. Pin it until we have read the aggregate.
             if not connection.in_transaction:
                 connection.execute("BEGIN")
-            session_id, turns = _read_turns(connection, store_path)
-            usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
+            session_id, turns = _read_turns(connection, resolved_store)
+            usage = SessionUsage(store_path=str(resolved_store), session_id=session_id, turns=turns)
             usage.reported = _read_aggregate(connection, session_id, usage.billing_totals)
     except (sqlite3.Error, _DuplicateFieldError) as exc:
-        raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
+        raise SqliteUsageError(f"cannot read OpenClaw agent store {resolved_store}: {exc}") from exc
 
     if usage.aggregate_agrees is False:
         # Loud rather than fatal: the numbers are still reportable, but they can
         # no longer be presented as corroborated by two independent readings.
         logger.error(
             "OPENCLAW_SQLITE_USAGE_MISMATCH store=%s per_turn=input:%s,output:%s,cacheRead:%s reported=%s",
-            store_path,
+            resolved_store,
             usage.input_tokens,
             usage.output_tokens,
             usage.cache_read_tokens,
@@ -335,24 +347,26 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     return usage
 
 
-def find_agent_stores(profile_dir: Path) -> list[Path]:
+def find_agent_stores(profile_dir: Path | str) -> list[Path]:
     """Return the agent SQLite stores inside one OpenClaw profile directory."""
-    return sorted(profile_dir.glob(AGENT_STORE_GLOB))
+    resolved_profile_dir = _resolve_sqlite_path(profile_dir, label="profile_dir", expect_dir=True)
+    return sorted(resolved_profile_dir.glob(AGENT_STORE_GLOB))
 
 
-def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
+def read_profiles_usage(profiles_root: Path | str) -> dict[str, SessionUsage]:
     """Map original instance IDs to usage from their active profiles.
 
     Raises:
         SqliteUsageError: The root is missing or contains no profiles, or a
             profile does not contain exactly one agent store of its own.
     """
+    resolved_root = _resolve_sqlite_path(profiles_root, label="profiles_root", expect_dir=True)
     try:
-        if not profiles_root.is_dir():
-            raise SqliteUsageError(f"profiles root not found: {profiles_root}")
-        entries = active_profile_dirs(profiles_root)
+        if not resolved_root.is_dir():
+            raise SqliteUsageError(f"profiles root not found: {resolved_root}")
+        entries = active_profile_dirs(resolved_root)
     except (OSError, ValueError) as exc:
-        raise SqliteUsageError(f"cannot access profiles root {profiles_root}: {exc}") from exc
+        raise SqliteUsageError(f"cannot access profiles root {resolved_root}: {exc}") from exc
 
     usages: dict[str, SessionUsage] = {}
     owners: dict[tuple[int, int] | Path, str] = {}
@@ -380,26 +394,27 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
             raise SqliteUsageError(f"profiles {owner!r} and {instance_id!r} refer to the same SQLite store")
         usages[instance_id] = read_store_usage(store)
     if not usages:
-        raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
+        raise SqliteUsageError(f"no profiles under profiles root: {resolved_root}")
     return usages
 
 
 def validate_report_arm(arm: str) -> str:
     """Validate the arm label recorded in a token usage report."""
-    if not isinstance(arm, str) or not arm.strip() or any(unicodedata.category(ch) == "Cc" for ch in arm):
+    if not isinstance(arm, str) or has_control_chars(arm) or not arm.strip():
         raise ValueError("arm must be a non-empty string without control characters")
     return arm
 
 
-def build_usage_report(*, arm: str, profiles_root: Path) -> dict[str, object]:
+def build_usage_report(*, arm: str, profiles_root: Path | str) -> dict[str, object]:
     """Build the per-arm token report that downstream comparisons are computed from."""
     validated_arm = validate_report_arm(arm)
-    usages = read_profiles_usage(profiles_root)
+    resolved_root = _resolve_sqlite_path(profiles_root, label="profiles_root", expect_dir=True)
+    usages = read_profiles_usage(resolved_root)
     instances = {instance_id: usage.to_dict() for instance_id, usage in sorted(usages.items())}
     return {
         "schema_version": 1,
         "arm": validated_arm,
-        "profiles_root": str(profiles_root),
+        "profiles_root": str(resolved_root),
         # metric_definition travels with the numbers on purpose: the same totals
         # support opposite readings depending on whether requests are shown.
         "metric_definition": {

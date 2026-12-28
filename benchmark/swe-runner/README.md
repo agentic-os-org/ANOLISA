@@ -576,9 +576,11 @@ Tokenless helper discovery resolves home paths lazily rather than freezing
 `Path.home()` at import time.
 
 Direct OpenClaw helpers and `RunReport` also validate paths and identifiers
-before disk, subprocess, or aggregation work: `write_evidence_json` and
-`write_headroom_evidence` require valid `output_dir` paths and single-component
-`subdir` names (no `.`, `..`, path separators, or `:`); `resolve_proxy_url` and
+before disk, subprocess, or aggregation work: `write_evidence_json`,
+`write_headroom_evidence`, and `write_tokenless_evidence` require valid
+`output_dir` paths (rejecting blank, control-character, and unavailable `~`
+paths before running probes) and single-component `subdir` names (no `.`, `..`,
+path separators, or `:`); `resolve_proxy_url` and
 `RunReport` / `RunReport.from_results` reject blank, control-character,
 unavailable `~`, directory, non-directory-ancestor, or trailing-separator file
 paths; `OpenClawClient` rejects blank or Unicode `Cc` control characters in
@@ -605,9 +607,16 @@ launch-time error classification, prompt and skill resource resolution
 `validate_prompt_resources`) rejects non-directory skill subdirectories,
 directory file targets, and in-bounds broken symlinks, `write_input_manifest`
 rejects file/directory collisions under `input-manifests` before running git
-metadata probes, and `load_dataset` validates local broken symlinks and `*/.` /
-`*/..` subset paths before calling HuggingFace `datasets`. Relative `./~/...`
-paths stay anchored to the working directory and literal spaces are preserved.
+metadata probes, `load_dataset` validates local broken symlinks and `*/.` /
+`*/..` subset paths before calling HuggingFace `datasets`, `openclaw_sqlite`
+usage readers (`read_store_usage`, `find_agent_stores`, `read_profiles_usage`,
+and `build_usage_report`) and `openclaw_source` trace source resolution
+validate store and profile directory paths with `SqliteUsageError` /
+`ExtractionError` up front, and `AgentConfig.base_config` / config text fields
+reject directory-only file syntax (`.`, `..`, `~`, `*/.`, `*/..`, and trailing
+separators) and Unicode `Cc` control characters before blankness checks.
+Relative `./~/...` paths stay anchored to the working directory and literal
+spaces are preserved.
 
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
