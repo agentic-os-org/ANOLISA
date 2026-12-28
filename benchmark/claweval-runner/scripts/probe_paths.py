@@ -30,12 +30,37 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(s for s in (os.sep, os.altsep) if s)
 
 
-def has_available_home() -> bool:
-    """Return True when a non-blank, control-free home directory is resolvable."""
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _is_bare_home_target(raw: str) -> bool:
+    return raw == "~" or (
+        os.name != "nt" and raw.startswith("~") and not raw.startswith("~\\") and "/" not in raw
+    )
+
+
+def has_available_home(raw: str = "~") -> bool:
+    """Return True when the home directory referenced by *raw* is usable."""
+    is_current = _is_current_user_tilde(raw)
+    if not is_current:
+        if os.name == "nt" or raw.startswith("~\\"):
+            return False
+        try:
+            import pwd
+
+            getpwnam = getattr(pwd, "getpwnam", None)
+            return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
+        except (ImportError, KeyError, AttributeError):
+            return False
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
             val = os.environ[key]
-            if not val.strip() or _has_control_chars(val):
+            if not _valid_home(val):
                 return False
             if key == "HOMEPATH" and _has_control_chars(os.environ.get("HOMEDRIVE", "")):
                 return False
@@ -44,30 +69,44 @@ def has_available_home() -> bool:
         home_str = str(Path.home())
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and not _has_control_chars(home_str)
+    return _valid_home(home_str)
 
 
 def expand_config_path(path: str | Path, *, flag: str = "--config") -> Path:
     """Validate and expand *path* without misdirecting ``~`` or trimming spaces."""
     raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ValueError(f"{flag} must not be empty")
     if "\x00" in raw:
         raise ValueError(f"{flag} must not contain NUL bytes")
     if _has_control_chars(raw):
         raise ValueError(f"{flag} must not contain control characters")
+    if not raw.strip():
+        raise ValueError(f"{flag} must not be empty")
     if raw.startswith("~"):
-        tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
-        if (raw == "~" or raw.startswith(tilde_prefixes)) and not has_available_home():
-            raise ValueError(
-                f"Cannot resolve {flag}: home directory is unavailable or blank"
-            )
-        try:
-            return Path(raw).expanduser()
-        except RuntimeError as exc:
-            raise ValueError(
-                f"Cannot resolve {flag}: home directory is unavailable or blank"
-            ) from exc
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not has_available_home(raw):
+                raise ValueError(
+                    f"Cannot resolve {flag}: home directory is unavailable or blank"
+                )
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"Cannot resolve {flag}: home directory is unavailable or blank"
+                ) from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and is_current and _valid_home(home_env):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    return Path(home_env) / suffix if suffix else Path(home_env)
+                raise ValueError(
+                    f"Cannot resolve {flag}: home directory is unavailable or blank"
+                )
+            if not _valid_home(expanded):
+                raise ValueError(
+                    f"Cannot resolve {flag}: home directory is unavailable or blank"
+                )
+            return Path(expanded)
     resolved = Path(raw)
     if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
         return Path.cwd() / resolved
@@ -75,9 +114,17 @@ def expand_config_path(path: str | Path, *, flag: str = "--config") -> Path:
 
 
 def validate_config_target(path: Path, raw: str | Path | None = None) -> None:
-    """Reject directory targets, trailing separators, and non-directory ancestors."""
-    if raw is not None and os.fsdecode(os.fspath(raw)).endswith(_platform_separators()):
-        raise IsADirectoryError(f"config path is a directory: {raw}")
+    """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
+    seps = _platform_separators()
+    raw_str = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
+    if (
+        raw_str.endswith(seps)
+        or _is_bare_home_target(raw_str)
+        or raw_str in (".", "..")
+        or any(raw_str.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+        or path.name in (".", "..")
+    ):
+        raise IsADirectoryError(f"config path is a directory: {raw_str}")
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -90,9 +137,14 @@ def validate_config_target(path: Path, raw: str | Path | None = None) -> None:
                 raise ValueError(
                     f"config path has a non-directory ancestor: {ancestor}"
                 ) from exc
-            if not stat.S_ISDIR(anc_st.st_mode) and not (
-                stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
-            ):
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    anc_st = os.stat(ancestor)
+                except FileNotFoundError:
+                    raise ValueError(
+                        f"config path has a non-directory ancestor: {ancestor}"
+                    ) from None
+            if not stat.S_ISDIR(anc_st.st_mode):
                 raise ValueError(
                     f"config path has a non-directory ancestor: {ancestor}"
                 ) from None
@@ -100,5 +152,13 @@ def validate_config_target(path: Path, raw: str | Path | None = None) -> None:
         return
     except NotADirectoryError as exc:
         raise ValueError(f"config path has a non-directory ancestor: {path}") from exc
-    if stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir()):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"config path is a broken symlink: {path}") from exc
+    if stat.S_ISDIR(target_st.st_mode):
         raise IsADirectoryError(f"config path is a directory: {path}")
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"config path must be a regular file: {path}")

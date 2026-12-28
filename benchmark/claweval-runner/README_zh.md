@@ -96,11 +96,12 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 只读取配置，接受这样的文件。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c`、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径型
+`--config` / `-c`、Unicode `Cc` 控制字符（先于空白校验）、尾随平台路径分隔符、目录型
+路径语法（`.`、`..`、`~`）、目录、损坏符号链接、非普通文件或非目录父路径型
 `--config`，或在主目录为空白、含控制字符或不可用时解析 `~/...` 或默认配置路径，
 都会在执行搭建、探测或清理前以状态码 2 报错退出。
 省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
-解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
+解析；字面相对路径 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）会锚定在当前目录，不会被展开到 `$HOME`。
 
 ### 不启动网关，单独运行单元测试
 
@@ -572,8 +573,9 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
-`--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和
-POSIX 尾随 `\`，并拒绝空白值、控制字符、目录、非目录父路径及非 JSON 对象的 `--env-snapshot`）。
+`--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...`、Windows `~user` 与 POSIX
+`~\...` 锚定到当前目录，保留字面空格和 POSIX 尾随 `\`，并拒绝空白值、控制字符、目录型
+语法、目录、损坏符号链接、非普通文件、非目录父路径及非 JSON 对象的 `--env-snapshot`）。
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
 
@@ -991,8 +993,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
 不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空
-时展开开头 `~`（保留字面空格与 `./~/...`），并在探测前拒绝空白、控制字符、
-目录、尾随路径分隔符或非目录父路径（状态码 2）。当 YAML 配置包含
+时展开开头 `~`（保留字面空格并将 `./~/...`、Windows `~user` 与 POSIX `~\...` 锚定到当前目录），并在探测前拒绝空白、控制字符、
+目录型语法（`.`、`..`、`~`）、目录、尾随路径分隔符、损坏符号链接、非普通文件或非目录父路径（状态码 2）。当 YAML 配置包含
 `user_agent_model` 段时，`scripts/check_api_key.py` 还会探测解析后的模拟器目标：
 该段中缺失或空白的 `api_key`、`base_url`、`model_id` 字段会回退到 YAML `judge`
 段的对应字段。该预检回退只读取 YAML `judge` 字段，不解析 runner 同样支持的
