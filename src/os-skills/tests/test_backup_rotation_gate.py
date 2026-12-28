@@ -79,12 +79,16 @@ class BackupRotationTests(unittest.TestCase):
             old = root / f"{prefix}20200101_120000.tar.gz"
             original = archive_bytes()
             old.write_bytes(original)
+            script = backup_script(name)
+            if name == "workspace":
+                (root / "project").mkdir()
+                script = script.replace("/path/to/project", "$TARGET/project")
             if payload is not None:
                 (root / "payload").write_bytes(payload)
             expected = str(root / f"{prefix}20260101_120000.tar.gz")
             staged_prefix = str(root / f".{prefix}20260101_120000")
             result = subprocess.run(
-                ["bash", "-c", STUBS + backup_script(name)],
+                ["bash", "-c", STUBS + script],
                 cwd=root,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,

@@ -65,7 +65,7 @@ def _block(doc: str, heading: str) -> str:
 
 @unittest.skipUnless(BASH and REAL_TAR, "requires Bash and tar")
 class BackupArchivePublishTests(unittest.TestCase):
-    def _run(self, doc, heading, pattern, *, seed=None, tar_rc=0, verify_rc=0, sqlite_rc=0):
+    def _run(self, doc, heading, pattern, *, seed=None, tar_rc=0, verify_rc=0, sqlite_rc=0, source=None):
         tmp = tempfile.TemporaryDirectory(prefix="backup-publish-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
@@ -96,7 +96,7 @@ class BackupArchivePublishTests(unittest.TestCase):
         script = _block(doc, heading)
         script = script.replace("/backups/", f"{root}/backups/")
         script = script.replace("/path/to/backups", f"{root}/backups")
-        script = script.replace("/path/to/project", str(root / "project"))
+        script = script.replace("/path/to/project", str(source or root / "project"))
         script = script.replace("/path/to/database.db", str(root / "app.db"))
         if heading == "## 方法二：tar 全量系统打包":
             script = re.sub(r"(--exclude='?)/", rf"\g<1>{root}/", script)
@@ -127,6 +127,41 @@ class BackupArchivePublishTests(unittest.TestCase):
                 self.assertEqual(old.read_bytes(), b"previous")
                 self.assertEqual(archives, [old])
                 self.assertEqual(staged, [])
+
+    def test_workspace_link_cannot_replace_a_previous_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release").mkdir()
+            (root / "release/main.py").write_text("work", encoding="utf-8")
+            link = root / "current"
+            link.symlink_to("release", target_is_directory=True)
+            for doc, heading, pattern, tool, final in CASES:
+                if doc != "workspace.md" or tool != "tar":
+                    continue
+                for source in (str(link), f"{link}/"):
+                    with self.subTest(heading=heading, source=source):
+                        result, old, archives, staged = self._run(doc, heading, pattern, seed=final, source=source)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("SOURCE", result.stderr)
+                        self.assertEqual(old.read_bytes(), b"previous")
+                        self.assertEqual(archives, [old])
+                        self.assertEqual(staged, [])
+
+    def test_workspace_exclusions_only_apply_below_the_project_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "node_modules"
+            (project / "src/node_modules").mkdir(parents=True)
+            (project / "main.py").write_text("work", encoding="utf-8")
+            (project / "src/node_modules/omit").touch()
+            for doc, heading, pattern, tool, _ in CASES:
+                if doc != "workspace.md" or tool != "tar":
+                    continue
+                with self.subTest(heading=heading):
+                    result, _, archives, _ = self._run(doc, heading, pattern, source=project)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    with tarfile.open(archives[0]) as package:
+                        self.assertIn("node_modules/main.py", package.getnames())
+                        self.assertNotIn("node_modules/src/node_modules/omit", package.getnames())
 
     def test_verify_failure_publishes_nothing(self) -> None:
         for doc, heading, pattern, tool, final in CASES:
