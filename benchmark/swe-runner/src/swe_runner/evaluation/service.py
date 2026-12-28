@@ -238,10 +238,26 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
         ) from exc
 
 
-def _check_selected_ids(source: Path, selected: set[str]) -> None:
+def _saved_split(source: Path) -> tuple[Iterable[str], list[Path]]:
+    """Read the selected split as SWE-bench does, ignoring unrelated cache files."""
+    from datasets import load_from_disk
+
+    try:
+        split = load_from_disk(str(source), keep_in_memory=False)
+        files = [source / "state.json", source / "dataset_info.json"]
+        files.extend(Path(item["filename"]) for item in split.cache_files)
+        if len(files) == 2:
+            raise ValueError("No backing shards")
+        ids = split.select_columns(["instance_id"])
+        return (iid for batch in ids.iter(batch_size=1024) for iid in batch["instance_id"]), files
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, IndexError) as exc:
+        raise PredictionInputError("Cannot verify the saved dataset split. Check --subset and --split.") from exc
+
+
+def _check_selected_ids(ids: Iterable[str], selected: set[str]) -> None:
     """SWE-bench keys each worker's output and resume check by instance ID."""
     seen: set[str] = set()
-    for iid in _local_instance_ids(source):
+    for iid in ids:
         if not isinstance(iid, str) or iid not in selected:
             continue
         if iid in seen:
@@ -268,18 +284,25 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split
     source = Path(dataset_name)
     # SWE-bench prefers <split>.parquet over other directory layouts.
     # Verify that file while keeping the directory as the run.json identity.
+    saved_split = None
     if source.is_absolute() and source.is_dir():
         parquet = source / f"{split}.parquet"
         if parquet.is_file():
             source = parquet
+        elif (source / split / "dataset_info.json").is_file():
+            saved_split = source / split
     local = source.is_absolute() and source.suffix in {".json", ".jsonl", ".parquet"}
     error = f"Cannot verify the local dataset for run {run_id}. Use a fresh --run-id."
     try:
         # Never backfill an old run with today's data. Check for an empty run
         # before looking for the record so a concurrent creator is not ignored.
-        file_backed = local and source.is_file()
-        if file_backed:
-            _check_selected_ids(source, selected)
+        file_backed = saved_split is not None or (local and source.is_file())
+        files = [source]
+        if saved_split is not None:
+            ids, files = _saved_split(saved_split)
+            _check_selected_ids(ids, selected)
+        elif file_backed:
+            _check_selected_ids(_local_instance_ids(source), selected)
         initialize = file_backed and (not run.exists() or not any(run.iterdir()))
         if not initialize:
             try:
@@ -291,8 +314,14 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split
 
         if not run.resolve().is_relative_to(logs.resolve()):
             raise PredictionInputError(error)
-        with source.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
+        # Combine fixed-size digests in load order. Retain the original
+        # single-file digest so existing runs can still resume.
+        parts = []
+        for path in files:
+            with path.open("rb") as stream:
+                parts.append(hashlib.file_digest(stream, "sha256").digest())
+        identity = parts[0] if len(parts) == 1 else hashlib.sha256(b"".join(parts)).digest()
+        digest = identity.hex().encode("ascii")
         if initialize:
             run.mkdir(parents=True, exist_ok=True)
             try:

@@ -516,8 +516,13 @@ SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变�
 也要换用新的 `--run-id`。指定的本地目录含有 `<split>.parquet` 时，工具会校验
 所选分片的实例 ID 和文件摘要。例如，使用 `--subset ./dataset --split dev` 时，
 修改 `dev.parquet` 需要新的运行 ID，修改 `test.parquet` 则不影响续跑。
-评测过程中请勿修改所选文件。摘要校验不适用于 Hub 数据集、其他目录布局
-或未记录摘要的旧运行。
+评测过程中请勿修改所选文件。
+
+若没有 `<split>.parquet`，SWE-bench 可读取 Hugging Face Datasets 在
+`<split>/` 下保存的数据。工具会跨分片检查选中的实例 ID，并按加载顺序
+为保存状态、数据集信息和实际使用的 Arrow 文件计算组合摘要。修改这些文件
+需要新的运行 ID。无关缓存和其他数据划分不影响校验。摘要校验不适用于
+Hub 数据集、其他目录布局或未记录摘要的旧运行。
 
 使用单个 Parquet 文件进行评测需要 SWE-bench 5.0.0 或更高版本。
 使用 SWE-bench 4.x 时，请为 `evaluate` 提供本地 JSON 数组或 JSONL 文件。

@@ -461,3 +461,78 @@ def test_concurrent_local_run_keeps_the_first_digest(tmp_path: Path, monkeypatch
     assert result.exit_code == 1 and "--run-id" in result.output
     backend.assert_not_called()
     assert record.read_bytes() == b"0" * 64
+
+
+def _save_split(path: Path, keys: list[str], revision: str) -> None:
+    from datasets import Dataset
+
+    rows = [{"instance_id": key, "test_patch": revision if key == "case-1" else "same"} for key in keys]
+    Dataset(pa.Table.from_pylist(rows), fingerprint="fixture").save_to_disk(str(path), num_shards=2)
+
+
+def test_saved_split_checks_shards_before_reusing_a_verdict(tmp_path: Path) -> None:
+    pytest.importorskip("swebench", minversion="5.0.0")
+    from swebench.harness.utils import load_swebench_dataset
+
+    source = _predictions(tmp_path)
+    root = tmp_path / "tasks"
+    output = tmp_path / "evaluate"
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(root), "--split", "dev", "--run-id"]
+    keys = ["other", "case-1"]
+    _save_split(root / "dev", keys, "first")
+    assert load_swebench_dataset(str(root), "dev", ["case-1"])[0]["test_patch"] == "first"
+    with patch("swebench.run_evaluation") as backend:
+        first = CliRunner().invoke(app, [*args, "manual"])
+        assert first.exit_code == 0, first.exception
+        case = run / "model/case-1"
+        case.mkdir(parents=True)
+        (case / "report.json").write_bytes(b'{"case-1": {"resolved": true}}')
+        (case / "patch.diff").write_bytes(b"diff\n")
+        (run / "run.json").write_text(json.dumps({"dataset": str(root), "split": "dev"}))
+        _save_split(root / "test", keys, "unrelated")
+        (root / "dev/cache-unused.arrow").write_bytes(b"unrelated")
+        again = CliRunner().invoke(app, [*args, "manual"])
+        assert again.exit_code == 0, again.exception
+
+        # A restored shard can differ even with the original state and fingerprint.
+        _save_split(tmp_path / "replacement", keys, "other")
+        shard = sorted((tmp_path / "replacement").glob("data-*.arrow"))[-1]
+        (root / "dev" / shard.name).write_bytes(shard.read_bytes())
+        assert load_swebench_dataset(str(root), "dev", ["case-1"])[0]["test_patch"] == "other"
+        latest = output / "predictions.normalized.json"
+        latest.write_bytes(b"preserve")
+        changed = CliRunner().invoke(app, [*args, "manual"])
+        assert changed.exit_code == 1 and "--run-id" in changed.output
+        assert latest.read_bytes() == b"preserve" and backend.call_count == 2
+        fresh = CliRunner().invoke(app, [*args, "fresh"])
+        assert fresh.exit_code == 0, fresh.exception
+
+
+@pytest.mark.parametrize("keys", [["other", "another"], ["case-1", "case-1"]])
+def test_saved_split_requires_one_selected_row_across_shards(tmp_path: Path, keys: list[str]) -> None:
+    source = _predictions(tmp_path)
+    root = tmp_path / "tasks"
+    _save_split(root / "test", keys, "first")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(root), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "case-1" in result.output
+        backend.assert_not_called()
+        assert not (tmp_path / "evaluate/logs/run_evaluation/manual").exists()
+        _write_cases(root / "test.parquet", [{"instance_id": "case-1"}])
+        preferred = CliRunner().invoke(app, args)
+        assert preferred.exit_code == 0, preferred.exception
+        backend.assert_called_once()
+
+
+def test_saved_split_missing_shard_does_not_bind_run(tmp_path: Path) -> None:
+    root = tmp_path / "tasks"
+    _save_split(root / "test", ["other", "case-1"], "first")
+    next((root / "test").glob("data-*.arrow")).unlink()
+    args = ["evaluate", "-p", str(_predictions(tmp_path)), "-o", str(tmp_path), "-s", str(root), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "--split" in result.output
+        backend.assert_not_called()
+        assert not (tmp_path / "evaluate/logs/run_evaluation/manual").exists()
