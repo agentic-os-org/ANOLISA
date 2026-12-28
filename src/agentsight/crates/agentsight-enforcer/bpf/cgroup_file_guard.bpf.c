@@ -150,12 +150,41 @@ static __always_inline int check(struct inode *inode, __u32 operation, struct su
     __u32 *mask = bpf_map_lookup_elem(&rules, &key);
     return mask && (*mask & operation) ? -EPERM : 0;
 }
+// A single verifier pass covers the ancestor walk even for rename and link.
+// Linux 5.10 expects scalar arguments for global BPF functions.
+__noinline int check_ancestors(__u64 address, __u32 domain, __u32 generation,
+                               __u64 requested, __u64 excluded)
+{
+    struct dentry *dentry = (void *)address;
+#pragma clang loop unroll(disable)
+    for (int depth = 0; depth < 64; depth++) {
+        struct inode *inode = NULL;
+        struct dentry *parent = NULL;
+        struct file_key key = { .domain = domain, .generation = generation };
+        if (BPF_CORE_READ_INTO(&inode, dentry, d_inode) || !inode
+            || BPF_CORE_READ_INTO(&key.ino, inode, i_ino)
+            || BPF_CORE_READ_INTO(&key.dev, inode, i_sb, s_dev)
+            || BPF_CORE_READ_INTO(&key.object_generation, inode, i_generation)) return -EPERM;
+        struct tree_value *boundary = bpf_map_lookup_elem(&trees, &key);
+        if (boundary) {
+            excluded |= boundary->excludes;
+            if (boundary->includes & requested & ~excluded) return -EPERM;
+        }
+        if (BPF_CORE_READ_INTO(&parent, dentry, d_parent) || !parent) return -EPERM;
+        if (parent == dentry) return 0;
+        dentry = parent;
+    }
+    // 无法在已支持深度内判定时拒绝，不对超深文件目录静默漏管。
+    return -EPERM;
+}
 static __always_inline int check_tree(struct dentry *dentry, __u32 operation, struct subject policy)
 {
     __u64 requested = ((operation & READ) ? policy.tree_read : 0)
         | ((operation & WRITE) ? policy.tree_write : 0) | ((operation & DELETE) ? policy.tree_delete : 0);
     if (!policy.domain || !requested || !dentry) return 0;
-    // 名称排除只用于原始目录项，不让排除一个目录名自动排除其全部后代。
+    __u64 address;
+    if (bpf_probe_read_kernel(&address, sizeof(address), &dentry)) return -EPERM;
+    // Name exclusions apply only to the original directory entry.
     __u64 excluded = 0;
     struct name_key name = {};
     struct dentry *name_parent = NULL;
@@ -175,26 +204,7 @@ static __always_inline int check_tree(struct dentry *dentry, __u32 operation, st
     __u64 *entry_exclusion = bpf_map_lookup_elem(&names, &name);
     excluded = entry_exclusion ? *entry_exclusion : 0;
 tree_walk:
-#pragma clang loop unroll(disable)
-    for (int depth = 0; depth < 64; depth++) {
-        struct inode *inode = NULL;
-        struct dentry *parent = NULL;
-        struct file_key key = { .domain = policy.domain, .generation = policy.generation };
-        if (BPF_CORE_READ_INTO(&inode, dentry, d_inode) || !inode
-            || BPF_CORE_READ_INTO(&key.ino, inode, i_ino)
-            || BPF_CORE_READ_INTO(&key.dev, inode, i_sb, s_dev)
-            || BPF_CORE_READ_INTO(&key.object_generation, inode, i_generation)) return -EPERM;
-        struct tree_value *boundary = bpf_map_lookup_elem(&trees, &key);
-        if (boundary) {
-            excluded |= boundary->excludes;
-            if (boundary->includes & requested & ~excluded) return -EPERM;
-        }
-        if (BPF_CORE_READ_INTO(&parent, dentry, d_parent) || !parent) return -EPERM;
-        if (parent == dentry) return 0;
-        dentry = parent;
-    }
-    // 无法在已支持深度内判定时拒绝，不对超深文件目录静默漏管。
-    return -EPERM;
+    return check_ancestors(address, policy.domain, policy.generation, requested, excluded);
 }
 static __always_inline int check_anchor(struct dentry *dentry, struct subject policy)
 {
