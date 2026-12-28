@@ -26,6 +26,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from io import StringIO
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -58,13 +59,46 @@ def _strip_yaml_comment(value: str) -> str:
     return value
 
 
-def _load_yaml_simple(path: Path) -> dict:
-    """Minimal YAML parser for flat task.yaml files (no external deps)."""
+def _load_yaml_simple(path: Path) -> dict[str, str]:
+    """Decode YAML metadata without changing its flat string representation."""
+    content = path.read_text(encoding="utf-8-sig")
+    try:
+        import yaml
+    except ImportError:
+        return _load_legacy_metadata(content)
+
+    try:
+        document = yaml.compose(content, Loader=yaml.SafeLoader)
+        if not isinstance(document, yaml.MappingNode):
+            return _load_legacy_metadata(content)
+        result: dict[str, str] = {}
+        for key, value in document.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            if isinstance(value, yaml.ScalarNode):
+                result[key.value] = value.value
+            elif value.flow_style:
+                result[key.value] = content[
+                    value.start_mark.index : value.end_mark.index
+                ]
+            else:
+                result[key.value] = ""
+        for key, value in result.items():
+            key.encode("utf-8")
+            value.encode("utf-8")
+    except (yaml.YAMLError, RecursionError, UnicodeEncodeError):
+        # Older inventories accept some loose syntax that PyYAML cannot decode.
+        return _load_legacy_metadata(content)
+    return result
+
+
+def _load_legacy_metadata(content: str) -> dict[str, str]:
+    """Read flat metadata without PyYAML or from older, loose task files."""
     import re
 
     result = {}
-    with open(path, encoding="utf-8-sig") as f:
-        for line in f:
+    with StringIO(content) as source:
+        for line in source:
             line = line.rstrip()
             if not line or line.startswith("#"):
                 continue
