@@ -49,6 +49,7 @@ class LvmSnapshotSignalCleanupTests(unittest.TestCase):
         tar_body: str = BLOCKING_TAR,
         blkid_body: str = 'printf "%s\\n" "${BLKID_TYPE:-ext4}"\n',
         overrides: dict[str, str] | None = None,
+        pause_at: str | None = None,
         release_continue: bool = False,
     ) -> tuple[int, str, str, list[str]]:
         bin_dir = root / "bin"
@@ -58,8 +59,22 @@ class LvmSnapshotSignalCleanupTests(unittest.TestCase):
         _write_stub(bin_dir, "blkid", blkid_body)
         _write_stub(bin_dir, "sudo", 'printf "sudo %s\\n" "$*" >> "$LOG_FILE"\nexec "$@"\n')
         _write_stub(bin_dir, "tar", tar_body)
-        for name, rc_var in (("lvcreate", "LVCREATE_RC"), ("mount", "MOUNT_RC"), ("umount", "UMOUNT_RC"), ("lvremove", "LVREMOVE_RC")):
-            _write_stub(bin_dir, name, f'printf "%s %s\\n" "{name}" "$*" >> "$LOG_FILE"\nexit "${{{rc_var}:-0}}"\n')
+        for name, rc_var in (
+            ("lvcreate", "LVCREATE_RC"),
+            ("mount", "MOUNT_RC"),
+            ("umount", "UMOUNT_RC"),
+            ("lvremove", "LVREMOVE_RC"),
+        ):
+            pause = ""
+            if name == pause_at:
+                pause = ': > "$READY_FILE"\nwhile [ ! -f "$CONTINUE_FILE" ]; do sleep 0.02; done\n'
+            _write_stub(
+                bin_dir,
+                name,
+                f'printf "%s %s\\n" "{name}" "$*" >> "$LOG_FILE"\n'
+                + pause
+                + f'exit "${{{rc_var}:-0}}"\n',
+            )
         env = {
             "HOME": str(root), "PATH": f"{bin_dir}:/usr/bin:/bin",
             "LOG_FILE": str(log_file), "READY_FILE": str(ready), "CONTINUE_FILE": str(cont),
@@ -89,6 +104,34 @@ class LvmSnapshotSignalCleanupTests(unittest.TestCase):
                 proc.wait(timeout=5)
         events = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
         return proc.returncode, stdout, stderr, events
+
+    def test_interruption_during_snapshot_setup_cleans_only_completed_steps(self) -> None:
+        cases = (
+            ("lvcreate", {}, ["lvcreate", "lvremove"]),
+            ("lvcreate", {"LVCREATE_RC": "5"}, ["lvcreate"]),
+            ("mount", {}, ["lvcreate", "mount", "umount", "lvremove"]),
+            ("mount", {"MOUNT_RC": "32"}, ["lvcreate", "mount", "lvremove"]),
+            ("mount", {"UMOUNT_RC": "32"}, ["lvcreate", "mount", "umount"]),
+        )
+        for sig, code in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            for step, overrides, expected in cases:
+                with self.subTest(signal=sig.name, step=step, overrides=overrides):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        root = Path(tmpdir)
+                        rc, stdout, stderr, events = self._run_and_signal(
+                            root,
+                            sig,
+                            pause_at=step,
+                            release_continue=True,
+                            overrides=overrides,
+                            tar_body='echo tar >> "$LOG_FILE"\nexit 1\n',
+                        )
+                        self.assertEqual(rc, code, stderr)
+                        self.assertEqual(stdout, "")
+                        self.assertEqual([line.split()[0] for line in events], expected)
+                        if "UMOUNT_RC" in overrides:
+                            self.assertIn("umount failed", stderr)
+                        self.assertEqual(list((root / "backups").iterdir()), [])
 
     def test_hup_int_term_stop_tar_before_unmount_and_clean_up(self) -> None:
         for sig, expected_rc in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
