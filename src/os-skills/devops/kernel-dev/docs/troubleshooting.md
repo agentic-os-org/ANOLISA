@@ -311,3 +311,18 @@ sudo yum reinstall gcc gcc-c++ make kernel-devel-$(uname -r)
 # 4. Or use a known-good kernel version
 ./scripts/build-kernel.sh upstream 6.6.102 8 defconfig
 ```
+
+## Dependency installation checks the wrong tree or stops early
+
+If `install-deps.sh` reports `Installation Incomplete` after the packages
+install, compare the printed path with the tree used by `check-env.sh`.
+Check the mount, symlink targets and permissions on the directory and its
+`Makefile`. A shell variable may have been lost when running `sudo`.
+[Pass the same paths to both commands](../references/install-deps-overrides.md).
+
+For a control character error, retype the named path without pasted line
+breaks or terminal escapes. An `OS_RELEASE_FILE` control character error and
+`Unsupported architecture` stop installation before the package manager runs;
+a `KERNEL_BUILD_DIR` control character is reported during the verification
+step. For `Unsupported architecture`, check `uname -m`: only `x86_64` and
+`aarch64` are accepted.

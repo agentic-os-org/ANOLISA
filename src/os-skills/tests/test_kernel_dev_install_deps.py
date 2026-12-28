@@ -26,6 +26,7 @@ def run_install_deps(
     bash: str,
     *,
     build_dir_mode: str,
+    arch: str = "x86_64",
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = root / "bin"
@@ -35,12 +36,12 @@ def run_install_deps(
         "uname": (
             "#!/bin/sh\n"
             'case "$1" in\n'
-            "  -m) echo x86_64 ;;\n"
+            '  -m) printf "%s\\n" "$TEST_ARCH" ;;\n'
             f"  -r) echo {KERNEL_VER} ;;\n"
             "  *)  echo Linux ;;\n"
             "esac\n"
         ),
-        "yum": "#!/bin/sh\nexit 0\n",
+        "yum": "#!/bin/sh\n: > yum-ran\n",
     }
     for name, body in stubs.items():
         stub = bindir / name
@@ -94,6 +95,7 @@ def run_install_deps(
         "TMPDIR": str(root),
         "LC_ALL": "C",
         "TERM": "dumb",
+        "TEST_ARCH": arch,
     }
     if extra_env:
         env.update(extra_env)
@@ -104,7 +106,7 @@ def run_install_deps(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
         timeout=60,
     )
 
@@ -259,6 +261,54 @@ class TestKernelDevInstallDeps(unittest.TestCase):
             )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Kernel build directory verified", proc.stdout)
+
+    def test_supported_architectures_reach_verification(self) -> None:
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                proc = run_install_deps(
+                    root, self.bash, build_dir_mode="valid_symlink", arch=arch
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"Architecture: {arch}", proc.stdout)
+                self.assertTrue((root / "yum-ran").exists())
+                self.assertIn("Kernel build directory verified", proc.stdout)
+
+    def test_unsupported_machines_stop_before_package_operations(self) -> None:
+        for arch in ("riscv64", "ppc64le", "i686", "s390x"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                proc = run_install_deps(
+                    root, self.bash, build_dir_mode="valid_symlink", arch=arch
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(f"Unsupported architecture: {arch}", proc.stderr)
+                self.assertIn("Supported: x86_64, aarch64", proc.stderr)
+                self.assertFalse((root / "yum-ran").exists())
+
+    def test_only_exact_uname_names_match(self) -> None:
+        for arch in ("amd64", "arm64", "X86_64", "aarch64_be", "x86_64-v3"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                proc = run_install_deps(
+                    root, self.bash, build_dir_mode="missing", arch=arch
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(f"Unsupported architecture: {arch}", proc.stderr)
+                self.assertNotIn("Installation Incomplete", proc.stdout)
+                self.assertFalse((root / "yum-ran").exists())
+
+    def test_malformed_machine_is_distinct_from_unsupported_machine(self) -> None:
+        for arch in ("", "x86 64", "arm/64", "x86_64\nother"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                proc = run_install_deps(
+                    root, self.bash, build_dir_mode="valid_symlink", arch=arch
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("invalid host architecture from uname -m", proc.stderr)
+                self.assertNotIn("Unsupported architecture", proc.stderr)
+                self.assertFalse((root / "yum-ran").exists())
 
 
 if __name__ == "__main__":

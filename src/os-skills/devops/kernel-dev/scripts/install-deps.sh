@@ -8,14 +8,25 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-OS_RELEASE_FILE="/etc/os-release"
-
 usage() {
     printf '%s\n' \
         'Usage: sudo ./install-deps.sh [-h|--help]' \
         '' \
         'Install kernel development dependencies with apt-get, dnf or yum.' \
         'Verify the Kbuild directory for the running kernel.'
+}
+
+validate_path() {
+    if contains_control_char "$2"; then
+        printf 'Error: %s path must not contain newlines or control characters\n' "$1" >&2
+        return 1
+    fi
+}
+
+resolve_paths() {
+    # Command substitution would strip trailing newlines before validation.
+    OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+    validate_path "OS_RELEASE_FILE" "$OS_RELEASE_FILE"
 }
 
 while [ $# -gt 0 ]; do
@@ -41,10 +52,14 @@ if ! ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
     echo "Error: failed to detect host architecture (uname -m failed)." >&2
     exit 1
 fi
-ARCH="${ARCH%%$'\n'*}"
 ARCH="${ARCH%$'\r'}"
 if [[ ! "$ARCH" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "Error: invalid host architecture from uname -m: '$ARCH'" >&2
+    printf 'Error: invalid host architecture from uname -m: %q\n' "$ARCH" >&2
+    exit 1
+fi
+if [ "$ARCH" != x86_64 ] && [ "$ARCH" != aarch64 ]; then
+    echo "Error: Unsupported architecture: $ARCH" >&2
+    echo "  Supported: x86_64, aarch64" >&2
     exit 1
 fi
 
@@ -58,6 +73,9 @@ if ! is_valid_kernel_ver "$KERNEL_VER"; then
     echo "Error: invalid running kernel version from uname -r: '$KERNEL_VER'" >&2
     exit 1
 fi
+
+# Validate the paths before changing packages. Installation may create the tree.
+resolve_paths || exit 1
 
 echo "System Information:"
 echo "  Architecture: $ARCH"
