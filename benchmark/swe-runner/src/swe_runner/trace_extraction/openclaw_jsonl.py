@@ -457,10 +457,24 @@ def _attach_tool_responses(step: dict[str, Any], responses: list[dict[str, Any]]
         step[field] = int(step.get(field, 0)) + metrics[field]
 
 
+def _reject_argument_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant in exec arguments: {value}")
+
+
 def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     if part.get("name") != "exec":
         return None
     arguments = part.get("arguments")
+    if isinstance(arguments, str):
+        # Decode only for metrics. Keep the original arguments in the trace.
+        try:
+            arguments = json.loads(
+                arguments.strip().lstrip("\ufeff"),
+                object_pairs_hook=_unique_session_fields,
+                parse_constant=_reject_argument_constant,
+            )
+        except (ValueError, RecursionError):
+            return None
     if not isinstance(arguments, dict):
         return None
     for key in ("command", "cmd"):

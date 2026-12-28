@@ -1255,3 +1255,57 @@ def test_exec_metrics_exclude_printed_examples(tmp_path: Path, command: str, exp
     assert trace is not None
     assert trace["exec_command_count"] == 1
     assert (trace["pytest_command_count"], trace["git_diff_command_count"], trace["search_command_count"]) == expected
+
+
+_DEEP_ARGUMENT_DEPTH = max(10000, sys.getrecursionlimit() * 2 + 100)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"command": "rtk pytest -q && git diff && rg TODO"}, (2, 1, 1, 1)),
+        ('{"command":"rtk pytest -q && git diff && rg TODO"}', (2, 1, 1, 1)),
+        (' \ufeff{"cmd":"git diff"}', (2, 0, 1, 0)),
+        ('{"command":"pytest","cmd":"rg TODO"}', (2, 1, 0, 0)),
+        ('{"command":" ","cmd":"grep needle"}', (2, 0, 0, 1)),
+        ('{"command":"pytest","command":"git diff"}', (1, 0, 0, 0)),
+        ('{"command":"pytest"', (1, 0, 0, 0)),
+        ('["pytest"]', (1, 0, 0, 0)),
+        ('{"command":false}', (1, 0, 0, 0)),
+        ('{"command":"pytest","extra":NaN}', (1, 0, 0, 0)),
+        (json.dumps('{"command":"pytest"}'), (1, 0, 0, 0)),
+        (
+            '{"command":"pytest","extra":' + "[" * _DEEP_ARGUMENT_DEPTH + "]" * _DEEP_ARGUMENT_DEPTH + "}",
+            (1, 0, 0, 0),
+        ),
+    ],
+    ids=[
+        "object", "serialized", "bom", "priority", "fallback", "duplicate",
+        "broken", "array", "flag", "nonfinite", "twice", "deep",
+    ],
+)
+def test_exec_argument_encoding_preserves_trace(
+    tmp_path: Path, arguments: object, expected: tuple[int, ...]
+) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    calls = [
+        {"type": "toolCall", "name": "exec", "arguments": arguments},
+        {"type": "toolCall", "name": "read", "arguments": '{"command":"pytest"}'},
+        {"type": "toolCall", "name": "exec", "arguments": {"command": "pwd"}},
+    ]
+    message = {"role": "assistant", "content": calls, "usage": {"input": 7}}
+    path = tmp_path / "session.jsonl"
+    path.write_text(json.dumps({"type": "message", "message": message}), encoding="utf-8")
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["steps"][0]["assistant_output"][0]["arguments"] == arguments
+    assert trace["tool_call_counts"] == {"exec": 2, "read": 1}
+    assert trace["total_input_tokens"] == 7
+    assert (
+        trace["exec_command_count"],
+        trace["pytest_command_count"],
+        trace["git_diff_command_count"],
+        trace["search_command_count"],
+    ) == expected

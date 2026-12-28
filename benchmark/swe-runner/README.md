@@ -926,6 +926,12 @@ the exporter tries to restore the previous CSVs. If a file cannot be restored,
 look in `.trace-csv-backup-*` under the analysis output directory. Do not run
 concurrent exports into the same directory.
 
+The collector reads `exec` arguments as an object or a string containing
+one JSON object. It uses `command` first and falls back to `cmd` for a
+missing, blank or non-string command. If the string is malformed or has
+duplicate keys, the trace retains the tool call and its original arguments
+without counting a command. Recollect archived sessions to update metrics.
+
 For each recorded `exec` call, the test, diff and search counters inspect the
 script in commands such as `bash -lc 'pytest -q'`. A quoted search term such as
 `grep "run pytest here" notes.md` counts as a search. Shell comments such as
