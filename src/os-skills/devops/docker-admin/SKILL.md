@@ -168,6 +168,8 @@ Safety rules:
 docker system df                 # totals and reclaimable per object type
 docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
 docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
+docker network ls --filter type=custom --format 'table {{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}'
+docker network inspect <network-id> --format 'name={{.Name}} created={{.Created}} driver={{.Driver}} scope={{.Scope}} internal={{.Internal}} attachable={{.Attachable}} endpoints={{len .Containers}}'
 docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
 docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
 ```
@@ -212,8 +214,10 @@ supports only `all` / `label` filters. `docker system prune` rejects
 separate `docker volume prune` step after confirming the inventory. Do not
 invent filters that will be silently ignored. Execute one category at a time
 (containers, then images, then builder cache) and re-check `docker system df`
-in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
-ordered inventory and prune commands without executing them.
+in between. `docker system prune` also removes unused custom networks; follow
+`references/network-inventory-checklist.md` before the first prune. The
+planner's `scripts/docker_prune_plan.py --until 24h --volumes` output includes
+this network preflight and the ordered prune commands without executing them.
 For microsecond cutoffs, the CLI preserves `µs` and `μs` on UTF-8 output.
 On other or unknown output encodings it prints the equivalent `us`, so a
 redirected command keeps the same duration.

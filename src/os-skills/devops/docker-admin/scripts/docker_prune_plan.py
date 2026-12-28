@@ -130,6 +130,55 @@ def _duration_part_ns(whole_str, frac_str, unit):
         total_ns += _go_fractional_ns(frac_str, unit_ns)
     return total_ns if total_ns <= _MAX_INT64 else None
 
+NETWORK_INVENTORY = (
+    "docker network ls --filter type=custom "
+    "--format 'table {{.ID}}\\t{{.Name}}\\t{{.Driver}}\\t{{.Scope}}'"
+)
+NETWORK_INSPECT_FORMAT = (
+    "name={{.Name}} created={{.Created}} driver={{.Driver}} "
+    "scope={{.Scope}} internal={{.Internal}} attachable={{.Attachable}} "
+    "endpoints={{len .Containers}}"
+)
+
+
+def _network_inspect_command():
+    """Return a read-only inspection loop for the custom networks just listed."""
+    return (
+        "ids=$(docker network ls --filter type=custom --format '{{.ID}}') || exit $?; "
+        "for network_id in $ids; do "
+        "docker network inspect --format '"
+        + NETWORK_INSPECT_FORMAT
+        + "' \"$network_id\" || "
+        "printf 'network %s disappeared before inspection\\n' \"$network_id\" >&2; "
+        "done"
+    )
+
+
+def _network_inventory_commands():
+    """Return commands that expose candidate networks and their endpoints."""
+    return [NETWORK_INVENTORY, _network_inspect_command()]
+
+
+def _network_review_notes(until=None):
+    """Return the operator checks that make the network preflight actionable."""
+    notes = [
+        "# Review custom networks before the first prune step",
+        "# Check each network's endpoint count, scope, driver, and attachment flags.",
+        "# The list is a candidate inventory; do not assume every listed network is unused.",
+    ]
+    if until:
+        notes.append(
+            "# Compare each Created timestamp with the until cutoff before proceeding."
+        )
+    else:
+        notes.append(
+            "# Without an until cutoff, confirm the intended unused-network set manually."
+        )
+    notes.append(
+        "# If a network disappears during inspect, refresh the list before pruning."
+    )
+    return notes
+
 
 def _duration_fits_go_int64(value):
     """Return True when a Go duration string fits within signed int64 nanoseconds."""
@@ -178,6 +227,7 @@ def validate_until(value):
 def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     until = validate_until(until)
     inventory = list(INVENTORY_COMMANDS)
+    inventory.extend(_network_inventory_commands())
     _append_volume_inventory(inventory, volumes)
     steps = []
     system = ["docker system prune"]
@@ -206,12 +256,14 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
         "until": until,
         "volumes": volumes,
         "split_volumes": bool(until and volumes),
+        "network_review": _network_review_notes(until),
     }
 
 
 def render_plan(plan):
     lines = ["# 1. Read-only inventory (show to the user before pruning)"]
     lines.extend(plan["inventory"])
+    lines.extend(plan.get("network_review", _network_review_notes(plan.get("until"))))
     _append_volume_review(lines, plan["volumes"])
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
