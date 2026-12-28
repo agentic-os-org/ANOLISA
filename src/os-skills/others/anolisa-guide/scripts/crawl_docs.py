@@ -258,19 +258,31 @@ def _renders_nothing(node: Any) -> bool:
 
 
 def _next_visible_sibling(tag: Any) -> Any:
-    """Return the first sibling after tag that renders visible content."""
-    parent = getattr(tag, "parent", None)
-    if parent is None:
-        return None
-    siblings = list(parent.children)
-    for index, child in enumerate(siblings):
-        if child is not tag:
-            continue
-        for sibling in siblings[index + 1:]:
-            if _renders_nothing(sibling):
+    """Return the first sibling after tag that renders visible content.
+
+    A list wrapped in inline markup (for example a CMS-generated
+    <span>) has no sibling of its own before the parent item
+    continues, so keep looking past such wrappers: the visible content
+    after the wrapper is what follows the list. Block wrappers already
+    separate their contents, so the search stops at them.
+    """
+    node = tag
+    while node is not None:
+        parent = getattr(node, "parent", None)
+        if parent is None:
+            return None
+        siblings = list(parent.children)
+        for index, child in enumerate(siblings):
+            if child is not node:
                 continue
-            return sibling
-        return None
+            for sibling in siblings[index + 1:]:
+                if _renders_nothing(sibling):
+                    continue
+                return sibling
+            break
+        if getattr(parent, "name", None) in _BLOCK_TAGS:
+            return None
+        node = parent
     return None
 
 
