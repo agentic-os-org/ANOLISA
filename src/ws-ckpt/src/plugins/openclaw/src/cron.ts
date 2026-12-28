@@ -109,14 +109,14 @@ function resolveCronBinary(): string | null {
 }
 
 // Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
-// optionally a u32 collision suffix without leading zeros (ws-abc123-2).
-const WS_ID_RE = /^ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?$/;
+// optionally a u32 collision suffix starting at 2 (ws-abc123-2).
+const WS_ID_RE = /^ws-[0-9a-f]{6}(?:-([1-9][0-9]*))?$/;
 
 function isGeneratedWsId(workspace: string): boolean {
   const match = WS_ID_RE.exec(workspace);
   if (match === null) return false;
   const suffix = match[1];
-  return suffix === undefined || Number(suffix) <= 0xffffffff;
+  return suffix === undefined || (Number(suffix) >= 2 && Number(suffix) <= 0xffffffff);
 }
 
 // Match the CLI's selector in the plugin's cwd, before cron changes it.
