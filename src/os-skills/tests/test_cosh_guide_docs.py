@@ -111,6 +111,70 @@ class TestCoshGuideDocs(unittest.TestCase):
     def test_main_returns_zero_for_repository_references(self) -> None:
         self.assertEqual(self.validator.main(), 0)
 
+    def test_sibling_locale_name_does_not_satisfy_required_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "features.md").write_text(
+                "// ~/.copilot-shell/locales/es.json\n", encoding="utf-8"
+            )
+            errors = self.validator.validate(refs)
+        joined = "\n".join(errors)
+        self.assertIn("missing required pattern", joined)
+        self.assertIn("~/.copilot-shell/locales/es.js", joined)
+
+    def test_longer_locale_suffixes_do_not_satisfy_required_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            for suffix in (".bak", "x", "/", "-old"):
+                (refs / "features.md").write_text(
+                    f"// ~/.copilot-shell/locales/es.js{suffix}\n", encoding="utf-8"
+                )
+                errors = self.validator.validate(refs)
+                self.assertIn(
+                    "missing required pattern", "\n".join(errors), suffix
+                )
+
+    def test_backticked_locale_example_satisfies_required_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "features.md").write_text(
+                "Create files in `~/.copilot-shell/locales/` and read "
+                "`~/.copilot-shell/locales/es.js`.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self.validator.validate(refs), [])
+
+    def test_sentence_ending_locale_example_satisfies_required_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "features.md").write_text(
+                "The Spanish locale lives in ~/.copilot-shell/locales/es.js.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self.validator.validate(refs), [])
+
+    def test_required_path_pattern_stops_at_a_path_boundary(self) -> None:
+        example = "~/.copilot-shell/locales/es.js"
+        accepted = (
+            "~/.copilot-shell/locales/es.js",
+            "`~/.copilot-shell/locales/es.js`",
+            "read ~/.copilot-shell/locales/es.js.",
+            "// ~/.copilot-shell/locales/es.js\n",
+            '"~/.copilot-shell/locales/es.js"',
+        )
+        rejected = (
+            "~/.copilot-shell/locales/es.json",
+            "~/.copilot-shell/locales/es.js.bak",
+            "~/.copilot-shell/locales/es.jsx",
+            "~/.copilot-shell/locales/es.js/",
+            "~/.copilot-shell/locales/es.js-1",
+            "~/.copilot-shell/locales/es.js~",
+        )
+        for text in accepted:
+            self.assertTrue(self.validator.has_required_path(text, example), text)
+        for text in rejected:
+            self.assertFalse(self.validator.has_required_path(text, example), text)
+
 
 if __name__ == "__main__":
     unittest.main()

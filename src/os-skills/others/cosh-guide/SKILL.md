@@ -48,4 +48,4 @@ description: Copilot Shell (cosh) CLI 用户指南和帮助文档。用于回答
 2. 用简洁清晰的语言回答，提供具体的命令或配置示例
 3. 如果问题涉及多个类别，综合多个参考文档的信息
 4. 对于不确定的信息，建议用户使用 `/help` 命令或查看官方文档
-5. 维护参考文档时运行 `python scripts/validate-docs.py`，避免路径拼写错误
+5. 维护参考文档时运行 `python scripts/validate-docs.py`，避免路径拼写错误；必需示例必须写成完整路径，`es.json`、`es.js.bak` 这类更长的文件名不会被当作 `~/.copilot-shell/locales/es.js`
