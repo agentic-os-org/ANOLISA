@@ -5,15 +5,18 @@
 import json
 import re
 import sys
+from typing import Any, BinaryIO
 
 
 def reject_constant(token: str):
     raise ValueError(f"non-standard number {token}")
 
 
-def load_json(stream):
+def load_json(stream: BinaryIO) -> Any:
     try:
-        return json.load(stream, parse_constant=reject_constant)
+        # stdin's surrogateescape can hide malformed bytes in unselected fields.
+        text = stream.read().decode("utf-8")
+        return json.loads(text, parse_constant=reject_constant)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
 
@@ -48,7 +51,7 @@ def main(argv):
         print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)", file=sys.stderr)
         return 2
     try:
-        data = load_json(sys.stdin)
+        data = load_json(sys.stdin.buffer)
         value = get_path(data, argv[1])
         output = format_value(value)
         # stdout may allow surrogateescape, silently producing invalid UTF-8.
