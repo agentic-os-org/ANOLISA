@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 
 # Layout observed under a runner-managed profile:
 #   <profile>/agents/<agent_id>/agent/openclaw-agent.sqlite
-AGENT_STORE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
+_STORE_PATH = "agent/openclaw-agent.sqlite"
+AGENT_STORE_GLOB = f"agents/*/{_STORE_PATH}"
 
 _TURN_TABLE = "transcript_events"
 # Both events carry an identical session total; either alone is enough to
@@ -350,7 +351,22 @@ def read_store_usage(store_path: Path | str) -> SessionUsage:
 def find_agent_stores(profile_dir: Path | str) -> list[Path]:
     """Return the agent SQLite stores inside one OpenClaw profile directory."""
     resolved_profile_dir = _resolve_sqlite_path(profile_dir, label="profile_dir", expect_dir=True)
-    return sorted(resolved_profile_dir.glob(AGENT_STORE_GLOB))
+    # glob can hide scan errors and make an ambiguous profile look unique.
+    try:
+        agents = sorted((resolved_profile_dir / "agents").iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+    stores = []
+    for agent in agents:
+        store = agent / _STORE_PATH
+        try:
+            # Keep dangling store links visible for the existing identity check.
+            store.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        stores.append(store)
+    return stores
 
 
 def read_profiles_usage(profiles_root: Path | str) -> dict[str, SessionUsage]:
