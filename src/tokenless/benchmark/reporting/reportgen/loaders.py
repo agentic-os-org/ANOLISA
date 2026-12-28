@@ -119,19 +119,25 @@ def legacy_l2(doc):
     return bind_aggregate_source(rows, doc)
 
 
-def resolve_text(doc, raw, field, index):
+def l2_fingerprint(doc, raw, field, index, verified_refs):
+    declared = raw.get("payload_hash" if field == "input" else "output_hash")
     reference = raw.get(f"{field}_ref")
     if reference is None:
-        return raw.get(field)
+        return fingerprint(declared, raw.get(field))
     if not isinstance(reference, str) or not isinstance(doc.get("text_store"), dict):
         raise ReportError(f"L2 行 {index} 的 {field} 引用无效")
     text = doc["text_store"].get(reference)
-    if not isinstance(text, str) or digest(text) != reference:
-        raise ReportError(f"L2 行 {index} 的 {field} 引用或指纹无效")
+    if reference not in verified_refs:
+        if not isinstance(text, str) or digest(text) != reference:
+            raise ReportError(f"L2 行 {index} 的 {field} 引用或指纹无效")
+        verified_refs.add(reference)
+    # Only the stored bytes are shared. Each row makes its own claims.
     inline = raw.get(field)
     if inline is not None and inline != text:
         raise ReportError(f"L2 行 {index} 的 {field} 引用与行内正文不一致")
-    return text
+    if declared is not None and declared != reference:
+        raise ReportError("声明指纹与实际正文不一致或指纹格式无效")
+    return reference
 
 
 def joined_flags(value, layer, index, field):
@@ -203,6 +209,7 @@ def l2(path):
     if not isinstance(doc.get("rows"), list):
         return legacy_l2(doc)
     result = []
+    verified_refs = set()
     for index, entry in enumerate(doc["rows"]):
         if not isinstance(entry, dict) or not isinstance(entry.get("row"), dict):
             raise ReportError(f"L2 行 {index} 的 row 必须是对象")
@@ -222,10 +229,8 @@ def l2(path):
             text_field(entry.get("category"), "l2", index, "category", "unknown"),
             count(raw.get("tokens_before")),
             count(raw.get("tokens_after")),
-            input_hash=fingerprint(raw.get("payload_hash"), resolve_text(doc, raw, "input", index)),
-            output_hash=fingerprint(
-                raw.get("output_hash"), resolve_text(doc, raw, "output", index)
-            ),
+            input_hash=l2_fingerprint(doc, raw, "input", index, verified_refs),
+            output_hash=l2_fingerprint(doc, raw, "output", index, verified_refs),
             tokenizer="o200k_base",
             disposition=post.get("disposition", "unknown"),
             recovery=post.get("recoverability", "unknown"),
