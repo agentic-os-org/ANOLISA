@@ -752,7 +752,9 @@ can appear in both `session_ids` and `openclaw_profile_dirs`, but only once
 in each object.
 
 Within each case, analysis counts a trace file once even if several names
-point to it. This covers symbolic links and, on file systems that expose
+point to it. A directory link that exposes the same file under the same
+recorded ID also counts only once, for both scans and explicit selections.
+This covers symbolic links and, on file systems that expose
 file IDs, hard links. Separate files with identical contents still count
 as separate executions. Explicit file selections resolve a trailing
 `..` in the case directory and reuse the first sorted spelling of the
