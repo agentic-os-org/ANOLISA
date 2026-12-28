@@ -52,6 +52,24 @@ def _resolve_dataset_load_path(subset: str) -> str:
     return str(resolve_filesystem_path(subset, label="dataset subset"))
 
 
+def _load_split(path: str, split: str) -> hf_datasets.Dataset:
+    source = Path(path)
+    # Match SWE-bench before Datasets can infer a different split name
+    # (e.g. validation for dev) or prefer an older Arrow copy.
+    if source.is_dir() and Path(split).name == split and split != "..":
+        parquet = source / f"{split}.parquet"
+        if parquet.is_file():
+            path = str(parquet)
+        elif (source / split / "dataset_info.json").is_file():
+            return hf_datasets.load_from_disk(str(source / split))
+
+    if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
+        # The file supplies the requested split. Datasets expands glob patterns.
+        reader = hf_datasets.Dataset.from_parquet if path.endswith(".parquet") else hf_datasets.Dataset.from_json
+        return reader(glob.escape(path), split=split)
+    return hf_datasets.load_dataset(path, split=split)
+
+
 def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
     if not isinstance(config.split, str) or not config.split.strip() or has_control_chars(config.split):
         raise ValueError("Dataset split must be a non-empty string without control characters")
@@ -62,12 +80,7 @@ def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
         path,
         config.split,
     )
-    if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
-        # The file is the requested split. Datasets treats file paths as glob patterns.
-        reader = hf_datasets.Dataset.from_parquet if path.endswith(".parquet") else hf_datasets.Dataset.from_json
-        ds = reader(glob.escape(path), split=config.split)
-    else:
-        ds = hf_datasets.load_dataset(path, split=config.split)
+    ds = _load_split(path, config.split)
     instances = [SWEInstance.from_dataset_row(row) for row in ds]
     logger.info("DATASET_LOAD_DONE instance=global raw_instances=%s path=%s", len(instances), path)
     filtered = filter_instances(instances, config)

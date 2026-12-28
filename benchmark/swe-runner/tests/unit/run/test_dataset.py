@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import datasets
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -98,6 +99,29 @@ class TestGetDatasetName:
 
 
 class TestLoadDataset:
+    def test_saved_split_uses_literal_name_and_filters(self, tmp_path: Path) -> None:
+        root = tmp_path / "local"
+        datasets.DatasetDict(
+            {
+                "dev": datasets.Dataset.from_list(MOCK_DATASET_ROWS[:2]),
+                "test": datasets.Dataset.from_list(MOCK_DATASET_ROWS[2:]),
+            }
+        ).save_to_disk(str(root))
+        config = DatasetConfig(subset=str(root), split="dev", instance_ids=[MOCK_DATASET_ROWS[1]["instance_id"]])
+        assert load_dataset(config) == [_mock_instances()[1]]
+
+    def test_named_parquet_wins_over_saved_split(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+        root = tmp_path / "cases[1]"
+        old = dict(MOCK_DATASET_ROWS[0], base_commit="old")
+        datasets.Dataset.from_list([old]).save_to_disk(str(root / "test"))
+        pq.write_table(pa.Table.from_pylist(MOCK_DATASET_ROWS[:1]), root / "test.parquet")
+        sibling = tmp_path / "cases1"
+        sibling.mkdir()
+        pq.write_table(pa.Table.from_pylist([old]), sibling / "test.parquet")
+
+        assert load_dataset(DatasetConfig(subset=str(root), split="test")) == [_mock_instances()[0]]
+
     @pytest.mark.parametrize("name", ["cases.json", "cases[1].jsonl", "cases.parquet"])
     def test_load_local_file(self, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
