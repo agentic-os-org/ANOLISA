@@ -37,6 +37,34 @@ print_error() {
     print_status "$RED" "✗" "$1" >&2
 }
 
+print_sudo_remediation() {
+    echo "  Run this script as root, or install sudo and re-run." >&2
+}
+
+require_sudo() {
+    if ! command -v sudo >/dev/null 2>&1; then
+        print_error "sudo not found"
+        print_sudo_remediation
+        return 1
+    fi
+}
+
+configure_sudo() {
+    echo "  Please enter your sudo password when prompted."
+    SUDO_CMD="sudo"
+}
+
+check_privileges() {
+    if [ "$EUID" -ne 0 ]; then
+        print_status "$YELLOW" "⚠" "Root privileges required for package installation"
+        require_sudo || return 1
+        configure_sudo
+    else
+        print_status "$GREEN" "✓" "Running as root"
+        SUDO_CMD=""
+    fi
+}
+
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Detect architecture
@@ -108,14 +136,7 @@ echo ""
 
 # Check root privileges
 print_step "Step 3: Privilege Check"
-if [ "$EUID" -ne 0 ]; then 
-    print_status "$YELLOW" "⚠" "Root privileges required for package installation"
-    echo "  Please enter your sudo password when prompted."
-    SUDO_CMD="sudo"
-else
-    print_status "$GREEN" "✓" "Running as root"
-    SUDO_CMD=""
-fi
+check_privileges || exit 1
 echo ""
 
 # Install dependencies
