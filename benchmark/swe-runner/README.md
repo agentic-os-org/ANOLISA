@@ -517,7 +517,14 @@ when `use_per_case_prompt=False`. Similarly, `check_disk_space`,
 `validate_staged_openclaw_profile`, and `install_repo_exclude_rules` reject
 blank values, Unicode `Cc` control characters, unavailable `~` homes,
 broken symlinks, non-directory ancestors, and file/directory mismatches before
-disk or subprocess side effects. Relative `./~/...` paths stay anchored to the
+disk or subprocess side effects. Shared path helpers (`resolve_file_path`,
+`resolve_directory_path`, `resolve_filesystem_path`, and `expand_home_path`),
+OpenClaw host state/config resolution (`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`,
+`OPENCLAW_CONFIG_PATH`, and `load_openclaw_config`), and Headroom `proxyUrl`
+validation likewise reject broken symlinks, directory-only file syntax
+(`.`), non-directory ancestors, control characters in home variables or
+`proxyUrl` (including leading/trailing C0 and C1 `Cc` characters), and
+Windows `~user` home prefixes. Relative `./~/...` paths stay anchored to the
 working directory and literal spaces are preserved.
 
 If the base config file does not exist, runner writes an empty config object for
