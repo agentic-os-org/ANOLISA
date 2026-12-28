@@ -950,6 +950,18 @@ class OpenClawExternalAgent(BaseAgent):
                 model_cfg = _dict_or_empty(defaults.get("model"))
                 model_cfg["primary"] = self.model_name
                 defaults["model"] = model_cfg
+            agents = agents_config.get("list")
+            if isinstance(agents, list):
+                for entry in agents:
+                    if not isinstance(entry, dict) or entry.get("id") != agent_id:
+                        continue
+                    # The selected agent's model can take precedence over the default.
+                    model_cfg = entry.get("model")
+                    if isinstance(model_cfg, str):
+                        entry["model"] = self.model_name
+                    elif isinstance(model_cfg, dict):
+                        model_cfg["primary"] = self.model_name
+                    break
             allowed = _dict_or_empty(defaults.get("models"))
             defaults["models"] = allowed
             allowed[self.model_name] = allowed.get(self.model_name, {})
@@ -1079,6 +1091,7 @@ class OpenClawExternalAgent(BaseAgent):
         oc_session_id: str | None = None
         stdout_text = stderr_text = ""
         parsed: dict[str, Any] | None = None
+        model_option = ["--model", self.model_name] if self.model_name else []
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
@@ -1090,13 +1103,10 @@ class OpenClawExternalAgent(BaseAgent):
                 "--timeout", timeout,
                 "--thinking", thinking,
             ]
-            # Pass the model from harbor's -m flag to OpenClaw.
-            if self.model_name:
-                cmd.extend(["--model", self.model_name])
 
-            def command_for_session(sid: str | None) -> list[str]:
+            def command_for_session(sid: str | None, options: list[str]) -> list[str]:
                 resume = ["--session-id", sid] if sid else []
-                return [*cmd, *resume, "--message", current_instruction]
+                return [*cmd, *options, *resume, "--message", current_instruction]
 
             self.logger.info(
                 "%s: iteration %d | prompt=%d chars | session=%s",
@@ -1105,10 +1115,26 @@ class OpenClawExternalAgent(BaseAgent):
             )
 
             returncode, stdout_text, stderr_text = await self._run_openclaw(
-                command_for_session(oc_session_id), trial_env
+                command_for_session(oc_session_id, model_option), trial_env
             )
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
+            if (
+                iteration == 1
+                and model_option
+                and returncode == 1
+                and not stdout_text.strip()
+                and parsed is None
+                and self._strip_ansi(stderr_text).strip() == "error: unknown option '--model'"
+            ):
+                # The argument parser stopped before a turn began. The trial
+                # profile already selects the requested model for older CLIs.
+                model_option = []
+                returncode, stdout_text, stderr_text = await self._run_openclaw(
+                    command_for_session(oc_session_id, model_option), trial_env
+                )
+                parsed = self._parse_openclaw_response(stdout_text, stderr_text)
+
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
             self.logger.info(
                 "%s: iteration %d | returncode=%d | parsed=%s",
@@ -1140,7 +1166,7 @@ class OpenClawExternalAgent(BaseAgent):
                 # session before the guard interrupts the first attempt.
                 oc_session_id = _reply_session_id(parsed) or oc_session_id
                 returncode, stdout_text, stderr_text = await self._run_openclaw(
-                    command_for_session(oc_session_id), trial_env
+                    command_for_session(oc_session_id, model_option), trial_env
                 )
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
                 timed_out = _no_output_timeout(stdout_text, stderr_text)

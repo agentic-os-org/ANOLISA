@@ -147,7 +147,12 @@ harbor run \
 The external agent applies `-m` to the trial profile. It accepts either a model
 name or an object with `primary` and `fallbacks` in the host's
 `agents.defaults.model`. For an object, the trial overrides `primary` and keeps
-the configured fallbacks.
+the configured fallbacks. It also overrides the selected agent's model if set;
+other agents and the host configuration are unchanged.
+
+When OpenClaw (for example, 2026.4.14) rejects `--model` before the first turn,
+the runner retries without that flag and uses the trial profile for the chosen
+model. Other errors do not trigger this compatibility retry.
 
 The external agent uses the latest nonblank `meta.agentMeta.sessionId`
 returned by OpenClaw for the next `--session-id` and for per-round usage.
