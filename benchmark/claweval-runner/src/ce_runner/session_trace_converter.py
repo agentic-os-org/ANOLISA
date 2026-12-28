@@ -474,6 +474,20 @@ def _link_process_polls(
             target = launch.get("mcporter_transport_for")
             if target and state in ("running", "completed", "failed"):
                 call["mcporter_transport_for"] = target
+                # Older transcripts may only have unread output plus a
+                # process notice. Recognize a complete validation response
+                # before a later poll consumes the remaining output.
+                notice = (
+                    "\n\nProcess still running."
+                    if state == "running"
+                    else "\n\nProcess exited with code 0."
+                )
+                body = call["result"]
+                if call["response_status"] == 422 or (
+                    body.endswith(notice)
+                    and derive_response_status(body.removesuffix(notice), False) == 422
+                ):
+                    launch["poll_validation_error"] = True
             if state == "running":
                 # OpenClaw polls return unread output. A diagnostic may
                 # already have been consumed before the final poll.
@@ -1072,6 +1086,13 @@ def convert_session_to_trace(
                 ):
                     status = 500
                 output = details.get("aggregated")
+                if (
+                    status == 200
+                    and tc_info.get("poll_validation_error")
+                    and not (isinstance(output, str) and output.strip())
+                    and not _mcporter_error(result_body)
+                ):
+                    status = 422
             elif (
                 details.get("status") == "completed"
                 and type(details.get("exitCode")) is int

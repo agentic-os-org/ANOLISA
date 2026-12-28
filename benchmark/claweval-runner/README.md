@@ -1032,7 +1032,10 @@ does the whole dialogue when a user or assistant timestamp is missing.
 For a completed background call, the virtual tool record uses the terminal
 poll's nonempty `details.aggregated` output when available. This preserves
 page status codes even if a previous poll consumed the output. Older
-sessions without that field still use the poll text.
+sessions without that field still use the poll text. If a matching poll
+contains a complete FastAPI validation error before the process notice,
+the virtual call reports 422 even when the final poll has no new output.
+Reconvert old sessions before grading.
 
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.

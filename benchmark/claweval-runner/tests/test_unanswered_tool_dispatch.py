@@ -715,3 +715,48 @@ def _convert(
     return [
         json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()
     ], metadata
+
+
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize(
+    ("aggregate", "exit_code", "expected"),
+    [(None, 0, 422), (" ", 0, 422), ('{"ok":true}', 0, 200), (None, 1, 500)],
+)
+def test_legacy_poll_validation_status(
+    tmp_path: Path, early: bool, aggregate: str | None, exit_code: int, expected: int
+) -> None:
+    rows = []
+    error = '{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}'
+    _background_call(rows, "one")
+    if early:
+        _background_call(
+            rows, "one", {"status": "running"}, text=error + "\n\nProcess still running."
+        )
+    terminal = "(no new output)" if early else error
+    display = terminal + f"\n\nProcess exited with code {exit_code}."
+    done = {"status": "failed" if exit_code else "completed", "exitCode": exit_code}
+    if aggregate is not None:
+        done["aggregated"] = aggregate
+    _background_call(rows, "one", done, text=display)
+
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[-1]["response_body"] == display
+    assert calls[1]["response_body"] == (aggregate if aggregate and aggregate.strip() else display)
+    assert calls[1]["response_status"] == expected
+
+
+def test_legacy_poll_validation_needs_matching_session_and_body(tmp_path: Path) -> None:
+    rows = []
+    error = '{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}'
+    _background_call(rows, "one")
+    _background_call(rows, "two")
+    _background_call(
+        rows, "one", {"status": "running"}, text=error + "\n\nProcess still running."
+    )
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "two", done, text=error + "\nextra\n\nProcess exited with code 0.")
+    _background_call(rows, "one", done, text="(no new output)\n\nProcess exited with code 0.")
+    events, _ = _convert(tmp_path, rows)
+    lookups = [e for e in events if e.get("tool_name") == "lookup"]
+    assert [e["response_status"] for e in lookups] == [422, 200]
