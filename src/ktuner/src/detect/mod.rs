@@ -6,6 +6,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+mod cgroup_mount;
+
 #[cfg(test)]
 mod java_application_argument_regressions {
     use super::*;
@@ -741,7 +743,7 @@ fn read_cgroup_memory_limit_kb() -> u64 {
 /// answered from the mount-root approximation instead of the chain that
 /// binds the process.
 fn read_cgroup_memory_limit_kb_at(root: &Path, self_cgroup_path: &Path) -> u64 {
-    let self_cgroup = fs::read(self_cgroup_path).unwrap_or_default();
+    let self_cgroup = cgroup_mount::read_membership(root, self_cgroup_path);
     cgroup_memory_limit_kb_from(root, &self_cgroup)
 }
 
@@ -989,7 +991,7 @@ fn read_cgroup_cpu_limit_cores() -> u64 {
 /// and a strict read turned the whole membership file into the empty string,
 /// silently answering from the mount-root approximation.
 fn read_cgroup_cpu_limit_cores_at(root: &Path, self_cgroup_path: &Path) -> u64 {
-    let self_cgroup = fs::read(self_cgroup_path).unwrap_or_default();
+    let self_cgroup = cgroup_mount::read_membership(root, self_cgroup_path);
     cgroup_cpu_limit_cores_from(root, &self_cgroup)
 }
 
