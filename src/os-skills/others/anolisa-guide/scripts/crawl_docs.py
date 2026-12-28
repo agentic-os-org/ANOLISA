@@ -3,6 +3,9 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
+
+from __future__ import annotations
+
 import copy
 import json
 import os
@@ -14,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from html import escape as escape_html
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 markdownify = None
@@ -827,7 +830,7 @@ def _sanitize_link_title(title: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", " ", title).replace("\\", "\\\\")
 
 
-def _html_int_attribute(tag: Any, attribute: str) -> int | None:
+def _html_int_attribute(tag: Any, attribute: str) -> Optional[int]:
     """Return a signed ASCII integer attribute, or None for invalid values."""
     if not tag.has_attr(attribute):
         return None
@@ -843,7 +846,7 @@ def _html_int_attribute(tag: Any, attribute: str) -> int | None:
         return None
 
 
-def _ordered_item_numbers(parent: Any) -> dict[int, int]:
+def _ordered_item_numbers(parent: Any) -> Dict[int, int]:
     """Number the direct children of one <ol>, including empty reset items."""
     items = parent.find_all("li", recursive=False)
     reversed_list = parent.has_attr("reversed")
@@ -908,7 +911,7 @@ def _convert_guide(html: str) -> str:
         return re.sub(rf"<(?={markup})", "&lt;", prose)
 
     # The parsed tags stay alive for this conversion only.
-    ordered_numbers: dict[int, int] = {}
+    ordered_numbers: Dict[int, int] = {}
 
     class GuideConverter(markdownify.MarkdownConverter):
 

@@ -48,6 +48,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **嵌套围栏保护**: Markdown 后处理识别块引用（`> `）与列表项（`- `/`1. `）内的围栏代码块，代码块内部不清理链接文字，闭合围栏后继续处理正文
 - **嵌套列表尾部文本分离**: 列表项内嵌套列表（包括被 `<span>` 等行内元素包裹的嵌套列表）之后的文本、行内元素或媒体（如 `<code>`、`<strong>`、链接、图片、视频）会与嵌套列表之间插入空行，避免被并入最后一个子列表项；含列表的页面统一走 `GuideConverter` 转换
 - **帮助信息不依赖爬取库**: `python3 crawl_docs.py --help` 在尚未安装 `requests`、`beautifulsoup4`、`markdownify` 时也会打印用法并退出 0。真正开始爬取时若缺少这些库，脚本向 stderr 说明缺失依赖并返回 1，不再抛出导入回溯
+- **Python 3.8+ 兼容性**: `crawl_docs.py` 启用 `from __future__ import annotations` 并使用 `typing.Optional` / `typing.Dict` 类型注解（与 `check_docs.py`、`setup_env.py` 一致），避免在 Python 3.8/3.9 环境下执行 `--help` 或刷新缓存时因 PEP 604/585 注解触发导入期 `TypeError`
 - **行内代码转义保护**: Markdown 后处理清理标题加粗与链接文本尾随空格时，会保留紧跟在转义反引号（奇数个反斜杠后接反引号）之后的行内代码跨度，同时维持代码跨度内部反斜杠的字面语义（CommonMark §6.1）
 - 正文中作为示例展示的 HTML 注释、带属性的标签和 XML 声明也会保留为可见文字。
 - **表格单元格管道转义**: 表格中的 `|` 会被转义，避免 GFM 将内容拆成多列。正文、链接文字和 URL 保留已有的转义。代码中的反斜杠属于原文，渲染后 `grep 'foo\|bar'` 和 `grep 'foo|bar'` 仍是两条不同的命令。仅含表格和管道符的页面也适用。
