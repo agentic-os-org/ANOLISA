@@ -881,7 +881,9 @@ swe-runner analyze-traces \
 
 请用 `--output report.json` 等单独的路径保存报告。命令会拒绝覆盖本次运行的
 `run_metadata.json`，也会拒绝写入 profile 的 `.swe-runner-instance-id`，
-即使旧 profile 原本没有这个标记。请将报告保存在 profile 根目录之外或直接放在
+即使旧 profile 原本没有这个标记。SQLite 会在数据库文件名后附加 `-wal`、
+`-shm` 或 `-journal`。即使这些文件暂时不存在，也不能将这些路径用作报告
+文件或其父目录。请将报告保存在 profile 根目录之外或直接放在
 根目录下。在根目录新建非隐藏子目录会让下次统计多出一个空 profile。
 
 如果 SQLite 事件中用于识别计量消息或读取用量的字段重复，`token-report` 会停止并

@@ -1040,6 +1040,9 @@ marked IDs remain separate even when their normalized names match.
 Choose a separate report path such as `--output report.json`. The report
 cannot replace the run's `run_metadata.json` or write a profile's
 `.swe-runner-instance-id`, even in a legacy profile without a marker.
+SQLite also reserves the database filename with `-wal`, `-shm` and
+`-journal` appended. Do not use these paths for a report or its parent
+directory, even when the files are absent.
 Save reports outside the profiles directory or directly in its root.
 Creating a visible subdirectory there would add an empty profile to the next scan.
 

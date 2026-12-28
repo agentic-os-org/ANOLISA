@@ -288,6 +288,26 @@ def analyze_traces(
     console.print("[green]Per-model summary CSV:[/green]", Text(str(result.model_summary_csv)), soft_wrap=True)
 
 
+def _conflicts_with_token_store(profiles: Path, destination: Path) -> bool:
+    from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
+
+    # Superseded stores are absent from the totals but still belong to the run.
+    exists = destination.exists()
+    for store in profiles.glob(f"*/{AGENT_STORE_GLOB}"):
+        if not store.is_file():
+            continue
+        if exists and destination.samefile(store):
+            return True
+        # A WAL can hold committed turns. Reserve SQLite's companion names
+        # even between transactions, before creating any output directories.
+        database = store.resolve()
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = database.with_name(database.name + suffix)
+            if destination.is_relative_to(sidecar) or (exists and sidecar.is_file() and destination.samefile(sidecar)):
+                return True
+    return False
+
+
 def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     """Publish a complete report without replacing any input transcript."""
     # Follow an existing report symlink without re-expanding relative './~/...' paths.
@@ -295,16 +315,12 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     profiles = Path(report["profiles_root"])
     if conflicts_with_profile_inputs(profiles, destination):
         raise SqliteUsageError(f"report output would change profile metadata or discovery: {output}")
+    if _conflicts_with_token_store(profiles, destination):
+        raise SqliteUsageError(f"report output refers to an input SQLite store or its sidecar: {output}")
     previous_mode = None
     if destination.exists():
-        from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
-
         if not destination.is_file():
             raise OSError(f"report output is not a regular file: {output}")
-        # Superseded stores are absent from the totals but still belong to the run.
-        for store in profiles.glob(f"*/{AGENT_STORE_GLOB}"):
-            if store.is_file() and destination.samefile(store):
-                raise SqliteUsageError(f"report output refers to an input SQLite store: {output}")
         if not os.access(destination, os.W_OK):
             raise PermissionError(f"report output is not writable: {output}")
         previous_mode = destination.stat().st_mode & 0o777
@@ -340,7 +356,7 @@ def token_report(
     If a store contains billed turns from multiple sessions or two profiles
     refer to the same SQLite store, the command exits non-zero before writing
     a report. Use a regular output file separate from the SQLite stores,
-    run metadata and profile owner markers.
+    their -wal, -shm and -journal files, run metadata and profile owner markers.
     Failed writes leave the previous report intact.
     """
     try:
