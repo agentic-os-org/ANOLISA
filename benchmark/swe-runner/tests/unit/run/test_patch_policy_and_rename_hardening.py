@@ -701,3 +701,17 @@ def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Pa
     assert not (clean_checkout / "nested_lib").exists()
     assert not (clean_checkout / "repro.py").exists()
     assert not (clean_checkout / "verify_patch.py").exists()
+
+
+def test_clean_strips_quoted_new_root_helper_scripts() -> None:
+    quoted_helper = (
+        'diff --git "a/test_\\"repro\\".py" "b/test_\\"repro\\".py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/test_\\"repro\\".py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('repro')\n"
+    )
+    assert clean_model_patch_diff(quoted_helper) is None
+    assert clean_model_patch_diff(quoted_helper + _VALID_FOO_DIFF) == _VALID_FOO_DIFF

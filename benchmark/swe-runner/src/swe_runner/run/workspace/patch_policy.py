@@ -169,7 +169,9 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
 
 _BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
 _GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")
-_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)\s*$")
+_DIFF_HEADER_RE = re.compile(
+    r'^diff --git (?:"a/((?:[^"\\]|\\.)*)"|a/(.*?)) (?:"b/((?:[^"\\]|\\.)*)"|b/(.*?))\s*$'
+)
 _HUNK_RE = re.compile(r"^@@ ")
 _NEW_FILE_RE = re.compile(r"^new file mode ")
 _DEV_NULL_OLD_RE = re.compile(r"^--- /dev/null(?:\t|\s*$)")
@@ -221,9 +223,15 @@ def _split_section_header_and_body(section: str) -> tuple[list[str], list[str]]:
 
 
 def _unquote_git_path(path: str) -> str:
-    """Remove optional surrounding double quotes from a git header path."""
+    """Remove optional surrounding double quotes and unescape git header escapes."""
     if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
-        return path[1:-1]
+        inner = path[1:-1]
+        return (
+            inner.replace(r'\"', '"')
+            .replace(r"\\", "\\")
+            .replace(r"\t", "\t")
+            .replace(r"\n", "\n")
+        )
     return path
 
 
@@ -327,8 +335,10 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         if _NEW_FILE_RE.match(line) or _DEV_NULL_OLD_RE.match(line):
             is_created = True
             continue
-        if line.startswith("+++ b/"):
-            plus_dest = _unquote_git_path(line[6:].split("\t", 1)[0])
+        if line.startswith("+++ "):
+            candidate = _unquote_git_path(line[4:].split("\t", 1)[0])
+            if candidate.startswith("b/"):
+                plus_dest = candidate[2:]
             continue
 
     if not is_created:
@@ -339,7 +349,8 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         return plus_dest
     diff_header = _DIFF_HEADER_RE.match(header_lines[0])
     if diff_header:
-        return _unquote_git_path(diff_header.group(2))
+        raw_dest = diff_header.group(3) if diff_header.group(3) is not None else diff_header.group(4)
+        return _unquote_git_path(f'"{raw_dest}"') if diff_header.group(3) is not None else raw_dest
     return None
 
 
