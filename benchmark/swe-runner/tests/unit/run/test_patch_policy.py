@@ -130,3 +130,40 @@ def test_clean_model_patch_diff_drops_new_root_helper_scripts_only() -> None:
     assert cleaned is not None
     assert "diff --git a/test_fix.py b/test_fix.py" not in cleaned
     assert "diff --git a/pkg/test_fix.py b/pkg/test_fix.py" in cleaned
+
+
+def test_clean_model_patch_diff_strips_quoted_new_root_helper_scripts() -> None:
+    cleaned = clean_model_patch_diff(
+        'diff --git "a/test_fix.py" "b/test_fix.py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/test_fix.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('temporary')\n"
+        'diff --git "a/pkg/test_fix.py" "b/pkg/test_fix.py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/pkg/test_fix.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('project file')\n"
+    )
+
+    assert cleaned is not None
+    assert 'diff --git "a/test_fix.py" "b/test_fix.py"' not in cleaned
+    assert 'diff --git "a/pkg/test_fix.py" "b/pkg/test_fix.py"' in cleaned
+
+
+def test_clean_model_patch_diff_keeps_quoted_tracked_root_helper() -> None:
+    patch = (
+        'diff --git "a/test_fix.py" "b/test_fix.py"\n'
+        "index 1111111..2222222 100644\n"
+        '--- "a/test_fix.py"\n'
+        '+++ "b/test_fix.py"\n'
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    assert clean_model_patch_diff(patch) == patch
