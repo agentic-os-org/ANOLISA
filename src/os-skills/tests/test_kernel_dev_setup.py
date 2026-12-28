@@ -47,6 +47,7 @@ esac
 """
 
 SUDO_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "${SUDO_LOG:-/dev/null}"
 exec "$@"
 """
 
@@ -75,17 +76,17 @@ def build_env(
     kmod_stub: str = KMOD_STUB,
     with_make: bool = True,
     with_kmod: bool = True,
+    with_sudo: bool = True,
     pkg_managers: tuple[str, ...] = ("yum",),
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
     bindir = root / "bin"
     bindir.mkdir()
 
-    stubs = [
-        ("uname", uname_stub),
-        ("sudo", SUDO_STUB),
-        *((mgr, PKG_MGR_STUB) for mgr in pkg_managers),
-    ]
+    stubs = [("uname", uname_stub)]
+    if with_sudo:
+        stubs.append(("sudo", SUDO_STUB))
+    stubs.extend((mgr, PKG_MGR_STUB) for mgr in pkg_managers)
     if with_make:
         stubs.append(("make", make_stub))
     if with_kmod:
@@ -152,11 +153,13 @@ def build_env(
     return bindir
 
 
-def redirected_script(root: Path) -> Path:
+def redirected_script(root: Path, *, simulate_root: bool = False) -> Path:
     """Copy setup.sh with its absolute paths pointed into the fake root."""
     source = SETUP_SH.read_text()
     source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))
     source = source.replace("/lib/modules/", str(root / "lib" / "modules") + os.sep)
+    if simulate_root:
+        source = source.replace('if [ "$EUID" -ne 0 ]; then', 'if [ "0" -ne 0 ]; then')
     target = root / "setup-under-test.sh"
     target.write_text(source)
     target.chmod(0o755)
@@ -178,6 +181,8 @@ def run_setup(
     kmod_stub: str = KMOD_STUB,
     with_make: bool = True,
     with_kmod: bool = True,
+    with_sudo: bool = True,
+    simulate_root: bool = False,
     pkg_managers: tuple[str, ...] = ("yum",),
     kernel_build_dir: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -192,9 +197,10 @@ def run_setup(
         kmod_stub=kmod_stub,
         with_make=with_make,
         with_kmod=with_kmod,
+        with_sudo=with_sudo,
         pkg_managers=pkg_managers,
     )
-    script = redirected_script(root)
+    script = redirected_script(root, simulate_root=simulate_root)
     env = {
         "PATH": str(bindir),
         "HOME": str(root),
@@ -202,6 +208,7 @@ def run_setup(
         "TERM": "dumb",
         "YUM_LOG": str(root / "yum.log"),
         "PKG_LOG": str(root / "pkg.log"),
+        "SUDO_LOG": str(root / "sudo.log"),
         "COMMON_INSTALL_STATUS": str(common_install_status),
         "KERNEL_INSTALL_STATUS": str(kernel_install_status),
     }
