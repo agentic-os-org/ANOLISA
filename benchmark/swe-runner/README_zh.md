@@ -931,9 +931,10 @@ Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。�
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
 
-Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、无效 JSON、
-嵌套层数过深的 trace JSON 及非对象根节点会作为分析错误报告，并包含对应路径。
-嵌套层数过深的运行元数据也会以相同方式报告，并包含元数据路径。
+Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、符号链接环或路径解析失败、
+无效 JSON、嵌套层数过深的 trace JSON 及非对象根节点会作为分析错误报告，并包含对应路径。
+嵌套层数过深的运行元数据也会以相同方式报告，并包含元数据路径。数值型用量或指标字段中的
+布尔值不会按 `0`/`1` 计入整数汇总。
 
 会话记录中的无效时间戳会触发警告，并在可用时采用其他支持的时间字段。
 即使记录没有有效时间戳，消息和 token 用量仍会保留；显式分析时间范围仍会校验。
@@ -994,7 +995,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
-| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
+| `--trim-ratio` | `0.1` | 有限数值截尾平均比例，范围 `[0, 0.5)`（拒绝布尔值、非数值、非有限浮点数及包括超大整数在内的越界整数，统一报分析错误而非 `OverflowError`/`ValueError`）。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
 | `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录（须配合 `--start` 或 `--run-metadata`） |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
 | `--end` | `now` | 补录窗口结束时间（须配合 `--start` 或 `--run-metadata`） |

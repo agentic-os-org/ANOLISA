@@ -1122,10 +1122,12 @@ not establish that a test passed.
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
-Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
+Trace files must contain UTF-8 JSON objects. Unreadable files, symlink loops
+or path-resolution failures, invalid JSON,
 over-nested trace JSON, and non-object roots are reported as analysis errors
 with the affected path. Over-nested run metadata is reported the same way with
-the metadata path.
+the metadata path. Boolean values in numeric usage or metric fields are
+excluded from integer summaries rather than counted as `0` or `1`.
 
 Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
@@ -1197,7 +1199,7 @@ relative `./~/...` paths and literal spaces are preserved.
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
-| `--trim-ratio` | `0.1` | Tail trim ratio in `[0, 0.5)`. Both normal and dry runs reject invalid values before writing logs or collecting traces. |
+| `--trim-ratio` | `0.1` | Finite numeric tail trim ratio in `[0, 0.5)` (rejects booleans, non-numeric values, non-finite floats, and out-of-range integers including arbitrarily large integers with an analysis error instead of `OverflowError`/`ValueError`). Both normal and dry runs reject invalid values before writing logs or collecting traces. |
 | `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory (requires `--start` or `--run-metadata`) |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
 | `--end` | `now` | Trace collection window end (requires `--start` or `--run-metadata`) |
