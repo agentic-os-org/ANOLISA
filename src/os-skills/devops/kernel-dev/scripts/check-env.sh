@@ -66,12 +66,12 @@ check_package() {
     local pkg="$1" version
     if [ "$PKG_MGR" = apt-get ]; then
         if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
-            echo -e "  ${GREEN}✓${NC} $pkg"
+            printf '  %b %s\n' "${GREEN}✓${NC}" "$pkg"
             return 0
         fi
     elif version=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null) &&
         [[ "$version" =~ [^[:space:]] ]]; then
-        echo -e "  ${GREEN}✓${NC} $pkg (${version%%$'\n'*})"
+        printf '  %b %s (%s)\n' "${GREEN}✓${NC}" "$pkg" "${version%%$'\n'*}"
         return 0
     fi
     echo -e "  ${RED}✗${NC} $pkg (missing)"
@@ -136,7 +136,7 @@ if command -v gcc &>/dev/null; then
     elif ! gcc_meets_minimum "$GCC_VERSION"; then
         GCC_ERROR="GCC >= 10.0 required: $GCC_VERSION"
     else
-        echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
+        printf '  %b %s\n' "${GREEN}✓${NC}" "$GCC_VERSION"
     fi
 else
     echo -e "  ${RED}✗${NC} gcc not found"

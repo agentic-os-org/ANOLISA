@@ -61,6 +61,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         unprivileged: bool = False,
         missing: str | tuple[str, ...] | None = None,
         gcc_body: str | None = None,
+        rpm_body: str | None = None,
         kernel_build_dir: str | None = None,
         manager: str = "rpm",
     ) -> subprocess.CompletedProcess[str]:
@@ -96,7 +97,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                 _write_exe(fake_bin / "dpkg", "#!/bin/sh\necho amd64\nexit 0\n")
                 _write_exe(fake_bin / "apt-get", "#!/bin/sh\nexit 0\n")
             else:
-                rpm_body = "#!/bin/sh\necho 1.0.0\nexit 0\n"
+                rpm_body = rpm_body or "#!/bin/sh\necho 1.0.0\nexit 0\n"
                 if missing_names:
                     checks = "".join(
                         f'[ "$2" = "{name}" ] && exit 1\n' for name in missing_names
@@ -423,6 +424,38 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("gcc (fake) 12.0", proc.stdout)
         self.assertIn("All dependencies are installed!", proc.stdout)
+
+    def test_gcc_version_backslash_escapes_are_printed_literally(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(
+            valid_build,
+            gcc_body=(
+                "#!/bin/sh\n"
+                "printf '%s\\n' 'gcc (GCC) 12.3.1 \\033[31mred\\033[0m'\n"
+            ),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(r"gcc (GCC) 12.3.1 \033[31mred\033[0m", proc.stdout)
+        self.assertNotIn("\x1b[31m", proc.stdout)
+
+    def test_package_version_backslash_escapes_are_printed_literally(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(
+            valid_build,
+            rpm_body=(
+                "#!/bin/sh\n"
+                "printf '%s\\n' '1.0.0 \\033[31mred\\033[0m'\n"
+            ),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(r"gcc (1.0.0 \033[31mred\033[0m)", proc.stdout)
+        self.assertNotIn("\x1b[31m", proc.stdout)
 
     def test_option_like_kernel_build_dir_resolves_as_a_path(self) -> None:
         seen: dict = {}
