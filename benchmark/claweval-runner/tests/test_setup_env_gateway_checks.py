@@ -184,3 +184,91 @@ def test_docker_ls_failure_is_reported_and_fails_fix_env(tmp_path, monkeypatch, 
     output = capsys.readouterr().out
     assert "issue(s) remain after cleanup" in output
     assert "docker container ls failed (status 1)" in output
+
+
+def _verify_fake_run(
+    *,
+    gateway_stdout: str = "",
+    gateway_stderr: str = "",
+    docker_code: int = 0,
+    docker_stderr: str = "",
+):
+    def fake_run(cmd, check=True, timeout=300, env=None):
+        if cmd[:3] == ["openclaw", "gateway", "status"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=gateway_stdout, stderr=gateway_stderr
+            )
+        if cmd[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(cmd, docker_code, stdout="", stderr=docker_stderr)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return fake_run
+
+
+def test_verify_installation_does_not_report_stopped_gateway_as_running(
+    tmp_path, monkeypatch, capsys
+):
+    setup_env = _load_script("setup_env_verify_stopped_gateway", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"gateway": {"port": 18789}}', encoding="utf-8")
+    monkeypatch.setattr(
+        setup_env,
+        "run",
+        _verify_fake_run(
+            gateway_stdout="Service: stopped (not running)\nGateway runtime: stopped\n"
+        ),
+    )
+
+    setup_env.verify_installation(config_path=config)
+
+    out = capsys.readouterr().out
+    assert "openclaw gateway not running" in out
+    assert "openclaw gateway running" not in out
+
+
+@pytest.mark.parametrize(
+    ("gateway_stdout", "gateway_stderr"),
+    [("runtime: running\n", ""), ("", "Runtime running\n")],
+)
+def test_verify_installation_accepts_running_gateway_status(
+    tmp_path, monkeypatch, capsys, gateway_stdout, gateway_stderr
+):
+    setup_env = _load_script("setup_env_verify_running_gateway", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"gateway": {"port": 18789}}', encoding="utf-8")
+    monkeypatch.setattr(
+        setup_env,
+        "run",
+        _verify_fake_run(
+            gateway_stdout=gateway_stdout, gateway_stderr=gateway_stderr
+        ),
+    )
+
+    setup_env.verify_installation(config_path=config)
+
+    out = capsys.readouterr().out
+    assert "openclaw gateway running" in out
+    assert "openclaw gateway not running" not in out
+
+
+def test_verify_installation_reports_docker_info_failure(tmp_path, monkeypatch, capsys):
+    setup_env = _load_script("setup_env_verify_docker_failure", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"gateway": {"port": 18789}}', encoding="utf-8")
+    monkeypatch.setattr(
+        setup_env,
+        "run",
+        _verify_fake_run(
+            gateway_stdout="runtime: running\n",
+            docker_code=1,
+            docker_stderr="Cannot connect to the Docker daemon\n",
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        setup_env.verify_installation(config_path=config)
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Docker daemon is not running (run `docker info` to verify)" in out
+    assert "Docker running" not in out
