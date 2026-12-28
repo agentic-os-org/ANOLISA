@@ -363,6 +363,10 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank home directory), preserves literal leading/trailing spaces and `./~/...`, and rejects blank values, control characters, missing paths, files, and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); validates, deduplicates, and selects retained trials before copying their records, then re-runs errored and unattempted trials |
 
+A checkpoint entry's `web_real_warned` must be a boolean when present.
+Older entries without it can still recover search warnings from matching
+trials in `batch_results.json`.
+
 During `--retry-failed`, errored trials selected for retry are discarded after
 validation and do not need to be deep-copied. This lets a recoverable batch
 continue when discarded metadata is unusually deeply nested. Retained trials
