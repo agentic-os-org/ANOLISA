@@ -482,9 +482,24 @@ impl<'a> Event<'a> {
         // Missing identity is an invocation failure, never evidence of non-coverage.
         // Native hooks need the same normalized contract as structured Providers.
         let started = Instant::now();
-        let withheld = replaces_result && self.results.withheld()?;
+        let withheld = replaces_result && self.results.begin_writer()?;
         let mut selection = (|| -> Result<bool, Failure> {
-            check(deadline, self.cancelled)?;
+            if let Err(error) = check(deadline, self.cancelled) {
+                // A selector miss on the already validated result requires no
+                // Provider work, even when the previous writer used the budget.
+                if matches!(error, aw_exec::Error::DeadlineExceeded)
+                    && replaces_result
+                    && !shadow
+                    && self.native_input.is_some()
+                    && callback.is_none()
+                    && self.validated.get().is_some()
+                    && self.has_checked_predecessor()
+                    && !step.matches_tool(value)
+                {
+                    return Ok(false);
+                }
+                return Err(error.into());
+            }
             if callback.is_some() {
                 self.host.protocol.validate_event(value)?;
             } else if self.validated.get().is_none() {
