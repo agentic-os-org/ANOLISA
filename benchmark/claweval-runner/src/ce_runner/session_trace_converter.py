@@ -650,7 +650,7 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     return {**payload, **named}
 
 
-def _mcporter_request(params: dict[str, Any], schema: Any) -> dict[str, Any]:
+def _fastmcp_request(params: dict[str, Any], schema: Any) -> dict[str, Any]:
     """Restore string lists accepted by FastMCP without guessing from text alone."""
     properties = schema.get("properties") if isinstance(schema, dict) else None
     if not isinstance(properties, dict):
@@ -902,14 +902,30 @@ def _dispatch_tool_name(name: str, task_id: str) -> str:
     return name.split("__", 1)[-1]
 
 
+def _native_dispatch(
+    name: str, args: dict, task_id: str, schemas: dict[str, Any]
+) -> tuple[str, dict]:
+    """Match the task's FastMCP inputs for both grading and audit ownership."""
+    tool = _dispatch_tool_name(name, task_id)
+    if (
+        task_id
+        and tool in schemas
+        and isinstance(args, dict)
+        and name in (f"{mock_mcp_name(task_id)}__{tool}", f"ce-mock-{task_id}__{tool}")
+    ):
+        args = _fastmcp_request(args, schemas[tool])
+    return tool, args
+
+
 def _branch_calls(
     records: list[dict],
     active: list[dict],
-    tools: set[str],
+    schemas: dict[str, Any],
     urls: dict,
     task_id: str,
 ) -> dict:
     """Index the original call entries, including ancestors of shortened results."""
+    tools = set(schemas)
     active_ids = {event.get("id") for event in active}
     calls = defaultdict(list)
     for event in records:
@@ -935,7 +951,7 @@ def _branch_calls(
                     continue
                 name, args, _ = parsed
             else:
-                name = _dispatch_tool_name(name, task_id)
+                name, args = _native_dispatch(name, args, task_id, schemas)
             if name in tools and isinstance(urls.get(name), str):
                 path = urlsplit(urls[name])[:3]
                 calls[path].append((event.get("id") in active_ids, args, mcporter))
@@ -1182,7 +1198,7 @@ def convert_session_to_trace(
     branch_calls = {}
     if len(records) != len(session_events) and _required_audit_services(task):
         branch_calls = _branch_calls(
-            records, session_events, task_tools, endpoint_urls, server_task_id
+            records, session_events, tool_schemas, endpoint_urls, server_task_id
         )
     del records
 
@@ -1254,7 +1270,7 @@ def convert_session_to_trace(
             "tool_use_id": f"mcporter_{tool_call_id}",
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
-            "request_body": _mcporter_request(input_params, tool_schemas[tool_name]),
+            "request_body": _fastmcp_request(input_params, tool_schemas[tool_name]),
             "response_status": status,
             "response_body": result_body,
             "latency_ms": 0.0,
@@ -1263,7 +1279,9 @@ def convert_session_to_trace(
 
     def _make_tool_dispatch(tool_id: str, tc_info: dict):
         """Build a tool_dispatch event from tool_call_map entry."""
-        tool_name = _dispatch_tool_name(tc_info["name"], server_task_id)
+        tool_name, request = _native_dispatch(
+            tc_info["name"], tc_info.get("input", {}), server_task_id, tool_schemas
+        )
 
         endpoint_url = endpoint_urls.get(tool_name, "") if tool_name in task_tools else ""
 
@@ -1273,7 +1291,7 @@ def convert_session_to_trace(
             "tool_use_id": tool_id,
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
-            "request_body": tc_info.get("input", {}),
+            "request_body": request,
             "response_status": tc_info["response_status"],
             "response_body": tc_info.get("result", ""),
             "latency_ms": 0.0,

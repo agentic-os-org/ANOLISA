@@ -975,6 +975,12 @@ For task IDs containing `__` or ending in `_`, reconvert the original
 session before grading. Conversion now removes the full task server name
 so successful calls count and discarded writes are checked against the audit.
 
+When a native mock tool declares a list of strings, FastMCP can accept
+the list as JSON text. The converter now uses the decoded list for grading
+and matching writes to session branches. The assistant message keeps the
+original input. If a correct share failed or a calendar event lost attendee
+credit, reconvert the original session before regrading.
+
 For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
