@@ -57,6 +57,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        project_trace_timing,
         resolve_task_id,
     )
 except ImportError:
@@ -340,10 +341,7 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         report["task_scoring_components"] = components
         report["task_judge_rubric"] = _text(task_info.get("judge_rubric"))[:500]
         report["task_primary_dimensions"] = primary_dims
-        if isinstance(trace_end, dict) and trace_end:
-            for key in ("total_turns", "wall_time_s"):
-                value = trace_end.get(key)
-                report[key] = value if _finite_number(value) else None
+        report.update(project_trace_timing(trace_end))
 
         if settings.get("classify_failures", True):
             classification = llm_classify_failure(

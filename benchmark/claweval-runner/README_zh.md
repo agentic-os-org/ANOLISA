@@ -1122,6 +1122,11 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+对于含 trace-end 事件的失败试验，两条报告命令都会保留有效的 `total_turns`
+和 `wall_time_s`（包括零），并将缺失或无效的计时写为 `null`。`analyze.py`
+重新处理原始 trace 时，如果轨迹证据和评判模型配置未变，且缓存分类仍有效，
+会修复旧报告中的计时，不再请求评判模型。
+
 当 `analyze.py` 读取没有分类的归档报告时，`report.json` 中试验的 `failure_reason`
 会保留与 CSV 相同的说明，最多两条，每条最多 80 个字符。这些说明不计入失败类别
 统计。没有可用说明时，仍省略该字段。
