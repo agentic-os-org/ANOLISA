@@ -150,11 +150,17 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             "<p>Run <code>pwd</code><kbd>Enter</kbd>.</p>"
             "<p><samp>Ready?</samp><kbd>Y</kbd></p>"
             "<p><kbd><kbd>Ctrl</kbd>+<kbd>K</kbd></kbd></p>"
+            "<p><span><kbd>Ctrl</kbd></span><kbd>C</kbd></p>"
+            "<p><kbd>Ctrl</kbd><span><kbd>V</kbd></span></p>"
+            "<p>Run <span><code>ls</code></span><code>-l</code>.</p>"
         )
         self.assertIn("Press `Ctrl` `Shift` `P`.", saved)
         self.assertIn("Run `pwd` `Enter`.", saved)
         self.assertIn("`Ready?` `Y`", saved)
         self.assertIn("`Ctrl+K`", saved)
+        self.assertIn("`Ctrl` `C`", saved)
+        self.assertIn("`Ctrl` `V`", saved)
+        self.assertIn("Run `ls-l`.", saved)
 
     def test_inline_command_preserves_spaces_in_quoted_arguments(self):
         saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
