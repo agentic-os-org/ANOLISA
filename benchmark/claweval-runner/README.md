@@ -97,7 +97,20 @@ non-directory ancestors, and existing broken symlinks are rejected. As fallback
 exceptions, an empty `preserve_session_file` (`""`) still skips session
 preservation (like `None`, whereas whitespace-only `preserve_session_file` is
 rejected), and an empty or whitespace-only `OPENCLAW_CONFIG` (without other `Cc`
-control characters) still falls back to `~/.openclaw/openclaw.json`. When
+control characters) still falls back to `~/.openclaw/openclaw.json`. The same
+path validation rules apply to `ce_runner.pipeline`
+(`archive_session_alongside_trace` and `phase_convert`),
+`ce_runner.mcp_mock_services` (`MockServiceManager` and `--task-yaml`),
+`ce_runner.mcp_sandbox_tools` (`--task-yaml`), and `scripts/debug_task.py`
+(`OPENCLAW_CONFIG` resolution and `verify_mcp_tools`) before creating archive
+directories, reading YAML files, or starting gateway checks or MCP bridges:
+Unicode `Cc` control characters are rejected ahead of blank/empty fallbacks,
+while `None`/`""` remain no-op fallbacks for `session_file` in
+`archive_session_alongside_trace` and `audit_data_path` in `phase_convert`,
+an omitted or missing regular `--task-yaml` in `mcp_sandbox_tools` still falls
+back to `"sandbox"` (whereas existing broken symlinks are rejected), and an
+empty or ASCII-space-only `OPENCLAW_CONFIG` environment variable in
+`scripts/debug_task.py` falls back to `~/.openclaw/openclaw.json`. When
 `OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
 requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
 UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.

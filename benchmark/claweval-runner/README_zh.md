@@ -81,7 +81,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 显式空白路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录/文件类型不匹配、非目录祖先及
 已存在的损坏符号链接；不过保留两项回退行为：空的 `preserve_session_file`（`""`）仍与
 `None` 一样表示不保留会话（仅空白字符的 `preserve_session_file` 会被拒绝），空或仅含空白的
-`OPENCLAW_CONFIG`（不含其他 `Cc` 控制字符时）仍回退到 `~/.openclaw/openclaw.json`。设置 `OPENCLAW_CONFIG`
+`OPENCLAW_CONFIG`（不含其他 `Cc` 控制字符时）仍回退到 `~/.openclaw/openclaw.json`。`ce_runner.pipeline`（`archive_session_alongside_trace`、`phase_convert`）、`ce_runner.mcp_mock_services`（`MockServiceManager` 与 `--task-yaml`）、`ce_runner.mcp_sandbox_tools`（`--task-yaml`）及 `scripts/debug_task.py`（`OPENCLAW_CONFIG` 解析与 `verify_mcp_tools`）在创建归档目录、读取 YAML、探测网关或启动 MCP 桥接进程前同样执行上述路径校验：会先于空/空格回退拒绝 Unicode `Cc` 控制字符；同时保留 `archive_session_alongside_trace` 中 `session_file` 与 `phase_convert` 中 `audit_data_path` 的 `None`/`""` 空回退、`mcp_sandbox_tools` 省略或指向不存在普通文件的 `--task-yaml` 回退为 `"sandbox"`（已存在的损坏符号链接仍被拒绝），以及 `scripts/debug_task.py` 中空或仅含 ASCII 空格的 `OPENCLAW_CONFIG` 环境变量回退到 `~/.openclaw/openclaw.json`。设置 `OPENCLAW_CONFIG`
 时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
 按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
 

@@ -43,11 +43,22 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .worker_paths import has_control_chars, validate_file_path
+
 try:
     import yaml
 except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
+
+
+def _validate_mock_task_yaml(value: object, *, label: str = "task_yaml_path") -> Path:
+    """Validate and expand a mock-service task YAML path before opening it."""
+    if isinstance(value, (str, os.PathLike)) and has_control_chars(
+        os.fsdecode(os.fspath(value))
+    ):
+        raise ValueError(f"{label} must not contain control characters")
+    return validate_file_path(value, label=label, must_exist=True)
 
 
 _JSON_TYPE_MAP = {
@@ -304,7 +315,8 @@ class MockServiceManager:
     """Manages claw-eval mock service processes + exposes them via HTTP and MCP."""
 
     def __init__(self, task_yaml_path: str | Path, port_offset: int = 0) -> None:
-        self.task_yaml_path = Path(task_yaml_path).resolve()
+        validated_yaml = _validate_mock_task_yaml(task_yaml_path, label="task_yaml_path")
+        self.task_yaml_path = validated_yaml.resolve()
         self.task_dir = self.task_yaml_path.parent
         # task YAML is at: claw-eval/tasks/<ID>/task.yaml
         # project root (claw-eval/) is parent.parent.parent
@@ -787,8 +799,14 @@ class AuditHTTPServer:
 
 
 def main():
+    def _task_yaml_arg(value: str) -> str:
+        try:
+            return str(_validate_mock_task_yaml(value, label="--task-yaml"))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task-yaml", required=True)
+    parser.add_argument("--task-yaml", required=True, type=_task_yaml_arg)
     parser.add_argument("--http-port", type=int, default=17090,
                         help="Port for audit HTTP server (default: 17090)")
     parser.add_argument("--mcp-only", action="store_true",
