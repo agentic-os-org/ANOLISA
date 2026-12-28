@@ -1926,6 +1926,62 @@ def test_resume_matches_the_selected_grader(tmp_path: Path, by_id: bool) -> None
     assert pending() == [2]
 
 
+def test_resume_tracks_inherited_peer_grader(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    task = _make_task_dir(tasks, "T044", "T044")
+    peer = tasks / "T043zh"
+    peer.mkdir()
+    (peer / "grader.py").write_text("denominator = 8\n", encoding="utf-8")
+    (task / "grader.py").write_text(
+        "from claw_eval.graders.base import load_peer_grader\n"
+        "_Base = load_peer_grader(\"T043zh\")\n",
+        encoding="utf-8",
+    )
+
+    def metadata() -> dict[str, dict[str, object]]:
+        return batch_runner._collect_task_inputs([str(task)])[2]
+
+    original = metadata()
+    error = _trial_entry("T044", 2, score=0.0, passed=False, error="timeout")
+    checkpoint = Path(
+        batch_resume.write_batch_checkpoint(
+            tmp_path,
+            [_trial_entry("T044", 1), error],
+            task_meta=original,
+            trials_per_task=2,
+            chunk_size=1,
+            n_chunks=1,
+        )
+    )
+    saved = checkpoint.read_bytes()
+
+    unrelated = tasks / "T999"
+    unrelated.mkdir()
+    (unrelated / "grader.py").write_text("credit = 1.0\n", encoding="utf-8")
+    assert metadata()["T044"]["task_grader_sha256"] == original["T044"]["task_grader_sha256"]
+
+    (peer / "grader.py").write_text("denominator = 12\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"T044.*grader\.py"):
+        batch_resume.load_resume_state(
+            tmp_path, ["T044"], 2, task_meta=metadata(), retry_failed=True
+        )
+    assert checkpoint.read_bytes() == saved
+
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    batch_resume.write_batch_checkpoint(
+        retry,
+        [error],
+        task_meta=original,
+        trials_per_task=2,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    assert batch_resume.load_resume_state(
+        retry, ["T044"], 2, task_meta=metadata(), retry_failed=True
+    ) == ([], {"T044": [1, 2]})
+
+
 def test_changed_definition_can_replace_discarded_errors_only(tmp_path):
     task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
     _, _, original = batch_runner._collect_task_inputs([str(task)])
