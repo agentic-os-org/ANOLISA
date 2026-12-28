@@ -27,6 +27,21 @@ fetch_metadata() {
   fi
 }
 
+validate_path() {
+  local path="$1"
+  case "$path" in
+    ""|/*|*..*)
+      printf 'Invalid metadata path: %s\n' "$path" >&2
+      return 1
+      ;;
+  esac
+  if [[ $path == *[[:space:][:cntrl:]]* || $path == *[?#%]* || $path == *\\* ]]; then
+    printf 'Invalid metadata path: %s\n' "$path" >&2
+    return 1
+  fi
+  return 0
+}
+
 main() {
   local use_v2=0
   while [ "$#" -gt 0 ]; do
@@ -51,9 +66,7 @@ main() {
   fi
 
   local path="$1"
-  case "$path" in
-    /*|*..*) echo "Invalid metadata path: $path" >&2; return 2 ;;
-  esac
+  validate_path "$path" || return 2
 
   local token=""
   if [ "$use_v2" -eq 1 ]; then

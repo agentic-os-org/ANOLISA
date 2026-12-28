@@ -78,6 +78,8 @@ curl http://100.100.100.200/latest/meta-data/
 ./scripts/get-metadata.sh --v2 instance-id
 ```
 
+路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符、`?`、`#`、`%` 或反斜杠；否则脚本在调用 `curl` 前以退出码 2 拒绝。
+
 ---
 
 ## IMDSv2（更安全的访问方式）
