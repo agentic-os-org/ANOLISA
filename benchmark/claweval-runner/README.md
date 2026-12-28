@@ -1555,7 +1555,12 @@ not count as mismatches.
 In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
-Otherwise both scripts number that task's rows from #1 in file order.
+For a completed batch with `trials_per_task` and `"trial_score_sum": "fsum"`,
+`analyze.py` checks numbered tasks before replacing an export. Each must
+contain every number from 1 through `trials_per_task` exactly once, in any
+order. If the check fails, restore the matching results and summary.
+Unnumbered tasks and older archives retain the file-order fallback from #1.
+`summarize_results.py` still uses that fallback for invalid numbers.
 In `report.json`, each trial's integer `trial` field uses the same number.
 The separate `trial_id` remains the trace suffix and may be empty.
 

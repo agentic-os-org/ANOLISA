@@ -108,3 +108,26 @@ def test_invalid_measurements_preserve_existing_export(tmp_path: Path, field: st
     assert b"Traceback" not in result.stderr
     assert saved.read_bytes() == b"previous report"
     assert not (out / "batch/summary.csv").exists()
+
+
+def test_repeated_pass_cannot_replace_an_export(tmp_path: Path) -> None:
+    src, out = tmp_path / "batch", tmp_path / "out"
+    src.mkdir()
+    results = src / "batch_results.json"
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "pass_hat_2": 1}
+    (src / "batch_summary.json").write_text(json.dumps(summary))
+    trials = [{"trial": n, "passed": True, "task_score": 1.0} for n in (2, 1)]
+    data = [{"task_id": "T1", "trials": trials}]
+    results.write_text(json.dumps(data))
+    assert run_analyze(src, out).returncode == 0
+    exports = [out / "batch" / name for name in ("report.json", "summary.csv", "summary.txt")]
+    before = [path.read_bytes() for path in exports]
+    assert [t["trial"] for t in json.loads(before[0])["tasks"][0]["trials"]] == [2, 1]
+
+    trials[0] = trials[1]
+    results.write_text(json.dumps(data))
+    result = run_analyze(src, out)
+    assert result.returncode != 0
+    assert b"trial" in result.stderr and b"T1" in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert [path.read_bytes() for path in exports] == before
