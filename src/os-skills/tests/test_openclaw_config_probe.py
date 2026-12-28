@@ -117,6 +117,8 @@ class ConfigProbeTests(unittest.TestCase):
             calls.append((cmd[0], child.get(CONFIG)))
             if cmd == VERSION and not self.npm.called:
                 return subprocess.CompletedProcess(cmd, 1, "", "broken launcher")
+            if cmd == VERSION:
+                return subprocess.CompletedProcess(cmd, 0, "2026.12", "")
             return subprocess.CompletedProcess(cmd, 0, "22", "")
 
         with patch.object(subprocess, "run", side_effect=probe):
@@ -143,7 +145,7 @@ class ConfigProbeTests(unittest.TestCase):
         selected.symlink_to(target / "actual.json")
         selected.write_text("{}", encoding="utf-8")
         for name, body in (
-            ("openclaw", 'test "$1" = --version && node'),
+            ("openclaw", 'test "$1" = --version && node >/dev/null && echo 2026.12'),
             ("node", 'test "$OPENCLAW_CONFIG_PATH" = "$EXPECTED" && echo 22'),
         ):
             tool = self.root / f"{name}-bin" / name

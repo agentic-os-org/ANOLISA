@@ -1930,10 +1930,24 @@ def command_output(
     return (result.stdout or result.stderr or "").strip()
 
 
+_OPENCLAW_VERSION = re.compile(
+    r"(?:openclaw[ \t]+)?v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*"
+    r"(?:[ \t]+\([^)]*\))?"
+)
+
+
+def _valid_openclaw_version(value):
+    first = value.splitlines()[0].strip() if value else ""
+    return bool(_OPENCLAW_VERSION.fullmatch(first))
+
+
 def openclaw_version(args: argparse.Namespace, *, require_success: bool) -> str:
     """Probe the selected config with the launcher available at this stage."""
     probe = _prepare_command(["openclaw", "--version"], env=openclaw_env(args))
-    return command_output(probe, require_success=require_success)
+    version = command_output(probe, require_success=require_success)
+    if not _valid_openclaw_version(version):
+        return ""
+    return version.splitlines()[0].strip()
 
 
 def node_major():

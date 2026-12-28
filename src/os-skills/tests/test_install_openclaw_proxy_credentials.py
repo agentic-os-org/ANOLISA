@@ -30,7 +30,7 @@ class OpenClawProxyCredentialsTests(unittest.TestCase):
         for name in ("env", "ln"):
             (self.root / name).symlink_to(shutil.which(name))
         self.stub("node", "echo 22")
-        self.stub("openclaw", "echo openclaw")
+        self.stub("openclaw", "echo 2026.12")
         self.stub(
             "sudo",
             """printf '%s\\n' "$@" >> "$HOME/argv"
