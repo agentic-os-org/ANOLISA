@@ -221,6 +221,60 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertEqual(content2.count("ARRAY /dev/md0 metadata=1.2 UUID=abc"), 1)
         self.assertEqual(content2.count("ARRAY /dev/md1 metadata=1.2 UUID=def"), 1)
 
+    def test_rejects_conflicting_array_names_before_publishing(self) -> None:
+        current = "ARRAY /dev/md0 UUID=11111111:22222222:33333333:44444444"
+        scanned = "ARRAY /dev/md0 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd"
+        for existing, scan in (
+            (current, scanned),
+            (current, "ARRAY /dev/md1 UUID=new\n" + scanned),
+            ('arr "/dev/md0"\n    UUID=old', scanned),
+            ("# no arrays yet", current + "\n" + scanned),
+            (current + "\n" + scanned, scanned),
+            ("ARRAY UUID=old\n    /dev/md0 # continued", scanned),
+        ):
+            with self.subTest(existing=existing, scan=scan), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                config = root / "mdadm.conf"
+                backup = root / "mdadm.conf.bak"
+                original = (existing + "\n").encode()
+                config.write_bytes(original)
+                backup.write_bytes(b"previous backup\n")
+
+                proc, _, rebuilds, _ = run_mdadm_config(
+                    root, self.bash, "--config", str(config), mdadm_output=scan, uid=1000
+                )
+
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("/dev/md0", proc.stderr)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(backup.read_bytes(), b"previous backup\n")
+                self.assertEqual(rebuilds, [])
+                self.assertFalse(list(root.glob(".mdadm.conf.tmp.*")))
+
+    def test_ignored_unnamed_and_commented_arrays_do_not_reserve_a_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "mdadm.conf"
+            original = (
+                "# ARRAY /dev/md0 UUID=old\n"
+                "ARRAY <ignore> UUID=first\n"
+                "ARRAY <ignore> UUID=second\n"
+                "ARRAY UUID=third # /dev/md0\n"
+                'ARRAY name="local:old name" UUID=fourth\n'
+                "ARRAY /dev/md01 UUID=other\n"
+            )
+            write_text_lf(config, original)
+            scan = "ARRAY /dev/md0 UUID=new"
+
+            proc, _, rebuilds, _ = run_mdadm_config(
+                root, self.bash, "--config", str(config), mdadm_output=scan
+            )
+
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(config.read_bytes(), (original + scan + "\n").encode())
+            self.assertEqual((root / "mdadm.conf.bak").read_bytes(), original.encode())
+            self.assertEqual(rebuilds, ["-f"])
+
     def test_sudo_defaults_and_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
