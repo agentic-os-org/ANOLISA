@@ -22,6 +22,7 @@ but not an object failed the same way, one step later, on item assignment.
 """
 
 import json
+import sys
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -127,6 +128,28 @@ def test_prediction_update_preserves_ambiguous_map(store, document: str) -> None
 
     assert store.predictions_path.read_bytes() == original
     assert list(store.output_dir.iterdir()) == [store.predictions_path]
+
+
+@pytest.mark.parametrize("kind", ["integer", "nesting"])
+def test_decoder_limit_preserves_completed_predictions(store, kind):
+    if kind == "integer":
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 100_000:
+            pytest.skip("no bounded integer limit to exercise")
+        value = "1" * (limit + 1)
+    else:
+        value = "[0]"
+    store.output_dir.mkdir()
+    original = ('{"old":{"model_patch":"diff"},"extra":{"value":' + value + "}}").encode()
+    store.predictions_path.write_bytes(original)
+
+    with pytest.raises(RunResumeError, match="preds.json.*limit"):
+        if kind == "nesting":
+            with patch.object(json.JSONDecoder, "raw_decode", side_effect=RecursionError):
+                store.write_prediction(_prediction("next"))
+        else:
+            store.write_prediction(_prediction("next"))
+    assert store.predictions_path.read_bytes() == original
 
 
 def test_duplicate_key_crossing_the_read_boundary_is_not_a_new_instance() -> None:
