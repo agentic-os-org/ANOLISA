@@ -173,6 +173,7 @@ def from_stats(
                 "instance": instance,
                 "arm": arm,
                 "call_id": tool_use or f"stats-{rid}",
+                "_session_id": session,
                 "tool_name": None,
                 "original": before,
                 "compressed": after,
@@ -288,10 +289,20 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
-        key = (row["original"], row["compressed"])
+        key = (
+            row.get("instance"),
+            row.get("session_id", row.get("_session_id")),
+            row.get("call_id"),
+            row["original"],
+            row["compressed"],
+        )
         if key not in seen:
             seen.add(key)
-            unique.append(row)
+            unique.append(
+                {k: v for k, v in row.items() if k != "_session_id"}
+                if "_session_id" in row
+                else row
+            )
     if len(unique) <= maximum:
         return unique
     if maximum == 1:

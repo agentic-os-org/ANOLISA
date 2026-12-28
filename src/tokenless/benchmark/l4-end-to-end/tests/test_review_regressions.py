@@ -1727,10 +1727,101 @@ def test_capture_thin_keeps_nul_distinct_tool_result_pairs() -> None:
     prefix = "path/" * 50
     pairs = [(prefix, "a\0b"), (prefix + "\0a", "b"), (prefix, "a\0b")]
     rows = [
-        {"original": original, "compressed": compressed, "call_id": index}
-        for index, (original, compressed) in enumerate(pairs)
+        {"original": original, "compressed": compressed, "call_id": "call_0"}
+        for original, compressed in pairs
     ]
-    assert [row["call_id"] for row in capture.thin(rows, 400, 200)] == [0, 1]
+    assert [
+        (row["original"], row["compressed"]) for row in capture.thin(rows, 400, 200)
+    ] == pairs[:2]
+
+
+def test_proxy_capture_keeps_distinct_calls_with_identical_content(
+    tmp_path: Path,
+) -> None:
+    payload = "x" * 250
+    turn1 = {
+        "timestamp": "2027-01-15T08:01:00Z",
+        "request_messages": [
+            {"role": "tool", "tool_call_id": "call_a", "content": payload},
+            {"role": "tool", "tool_call_id": "call_b", "content": payload},
+        ],
+        "compressed_messages": [
+            {"role": "tool", "tool_call_id": "call_a", "content": "short"},
+            {"role": "tool", "tool_call_id": "call_b", "content": "short"},
+        ],
+    }
+    turn2 = {
+        "timestamp": "2027-01-15T08:02:00Z",
+        "request_messages": [
+            {"role": "tool", "tool_call_id": "call_a", "content": payload},
+        ],
+        "compressed_messages": [
+            {"role": "tool", "tool_call_id": "call_a", "content": "short"},
+        ],
+    }
+    log = tmp_path / "proxy.jsonl"
+    log.write_text(
+        "\n".join(json.dumps(entry) for entry in (turn1, turn2)) + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        "2027-01-15T08:00:00Z",
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+    )
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(output.read_text(encoding="utf-8"))
+    assert captured["changed_results"] == 3
+    assert [row["call_id"] for row in captured["rows"]] == ["call_a", "call_b"]
+
+
+def test_stats_capture_keeps_distinct_sessions_and_calls_with_identical_content(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "stats.db"
+    payload = "y" * 250
+    since_ns = 1_800_000_000 * 10**9
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "CREATE TABLE stats (id INTEGER PRIMARY KEY, timestamp_ns INTEGER, operation TEXT, "
+            "session_id TEXT, tool_use_id TEXT, before_text TEXT, after_text TEXT, "
+            "content_type TEXT, recoverability TEXT, applied_operations TEXT, "
+            "before_tokens INTEGER, after_tokens INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO stats (timestamp_ns, operation, session_id, tool_use_id, "
+            "before_text, after_text, content_type, recoverability, applied_operations, "
+            "before_tokens, after_tokens) "
+            "VALUES (?, 'compress-response', ?, ?, ?, 'short', 'text', 'recoverable', '[]', 75, 1)",
+            [
+                (since_ns + 1, "sess-a", "call_1", payload),
+                (since_ns + 2, "sess-a", "call_2", payload),
+                (since_ns + 3, "sess-b", "call_1", payload),
+                (since_ns + 4, "sess-a", "call_1", payload),
+            ],
+        )
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm",
+        "b",
+        "--since",
+        "2027-01-15T08:00:00Z",
+        "--output",
+        str(output),
+        "--stats-db",
+        str(db),
+    )
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(output.read_text(encoding="utf-8"))
+    assert captured["changed_results"] == 4
+    assert [row["call_id"] for row in captured["rows"]] == ["call_1", "call_2", "call_1"]
+    assert all("_session_id" not in row for row in captured["rows"])
 
 
 @pytest.mark.parametrize("dry", ["0", "1"])
