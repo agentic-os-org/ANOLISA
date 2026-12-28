@@ -526,6 +526,12 @@ results lack those digests, start a new batch for tasks with grader files
 and retained grades, including failing grades. Tasks without grader files
 and retries that discard all errors and retain no grades can still resume.
 
+During batch snapshot collection, the runner checks the actual bytes it
+attaches from `local_grader_files`. If a reference changes, disappears or
+appears during capture, that trial records an execution error and keeps
+the session for inspection. Restore the selected files and rerun with
+`--resume-from DIR --retry-failed`.
+
 A queued trial compiles only the grader source bytes that match the digest
 recorded at selection. The worker checks the file again after loading.
 On a mismatch it leaves the trace ungraded and reports `grader_rc_75`.

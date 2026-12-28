@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -240,6 +241,26 @@ def test_rejects_non_string_entry(tmp_path: Path, bad_entry: object) -> None:
     with pytest.raises(ValueError):
         attach_local_grader_files(snapshot, _task_def([bad_entry]), str(task_dir))
     assert snapshot == {}
+
+
+def test_reference_mismatch_leaves_snapshot_intact(tmp_path: Path) -> None:
+    (tmp_path / "first").write_bytes(b"ok")
+    (tmp_path / "second").write_bytes(b"new")
+    snapshot = {"existing": {"ok": True}}
+    expected = {"first": hashlib.sha256(b"ok").hexdigest(), "second": None}
+    with pytest.raises(ValueError, match="second"):
+        attach_local_grader_files(
+            snapshot,
+            _task_def(["first", "second"]),
+            str(tmp_path),
+            expected_sha256=expected,
+        )
+    assert snapshot == {"existing": {"ok": True}}
+    with pytest.raises(ValueError, match="list changed"):
+        attach_local_grader_files(
+            snapshot, _task_def(["first"]), str(tmp_path), expected_sha256=expected
+        )
+    assert snapshot == {"existing": {"ok": True}}
 
 
 def test_failure_does_not_partially_mutate_snapshot(tmp_path: Path) -> None:

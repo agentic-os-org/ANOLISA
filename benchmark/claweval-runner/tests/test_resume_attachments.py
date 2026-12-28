@@ -16,10 +16,11 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from ce_runner import batch_runner, run_task
+from ce_runner import batch_runner, run_task, sandbox
 from tests.test_batch_resume import _make_batch_args, _make_task_dir, _patch_batch_env
 
 
@@ -191,6 +192,61 @@ def declare_reference(task, field="local_grader_files"):
     path = task / "reference.bin"
     path.write_bytes(b"\x89PNG\x00\xff")
     return path
+
+
+@pytest.mark.parametrize("change", ["edited", "removed", "restored"])
+def test_snapshot_cannot_grade_with_a_different_local_reference(
+    batch: tuple, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    task, traces, work, _, _, run = batch
+    ref = declare_reference(task)
+    original = ref.read_bytes()
+    if change == "restored":
+        ref.unlink()
+    setup = batch_runner.setup_parallel_workers
+
+    def with_reference(*args: object, **kwargs: object) -> dict:
+        workers = setup(*args, **kwargs)
+        for slot in workers["task_slots"].values():
+            slot["task_def"] = SimpleNamespace(local_grader_files=[ref.name])
+        return workers
+
+    def collect(*args: object) -> dict:
+        # The sandbox request completes after the last check of the task files.
+        if change == "removed":
+            ref.unlink()
+        else:
+            ref.write_bytes(b"replacement")
+        return {}
+
+    def attach(*args: object, **kwargs: object) -> None:
+        try:
+            sandbox.attach_local_grader_files(*args, **kwargs)
+        finally:
+            # Simulate a fixture refresh that is undone before grading starts.
+            if change == "restored":
+                ref.unlink()
+            else:
+                ref.write_bytes(original)
+
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", with_reference)
+    with monkeypatch.context() as capture:
+        capture.setattr(batch_runner, "collect_env_snapshot", collect)
+        capture.setattr(batch_runner, "attach_local_grader_files", attach)
+        run()
+    assert work == [("T001", 1)]
+    results = traces / "batch_results.json"
+    trial = json.loads(results.read_bytes())[0]["trials"][0]
+    assert not trial["passed"]
+    assert "reference.bin" in trial["error"]
+    assert Path(trial["session_archive_file"]).is_file()
+
+    monkeypatch.setattr(
+        batch_runner, "attach_local_grader_files", sandbox.attach_local_grader_files
+    )
+    run(resume=True, retry=True)
+    assert work == [("T001", 1), ("T001", 1)]
+    assert json.loads(results.read_bytes())[0]["avg_passed"]
 
 
 @pytest.mark.parametrize("field", ["local_grader_files", "sandbox_grader_files"])
