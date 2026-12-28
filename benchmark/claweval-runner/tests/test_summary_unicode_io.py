@@ -50,6 +50,41 @@ def run_summary(*arguments: str) -> subprocess.CompletedProcess[bytes]:
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "format_name"),
+    [
+        ("input_tokens", True, "csv"),
+        ("output_tokens", -4, "table"),
+        ("input_tokens", 1.25, "table"),
+        ("wall_time_s", -0.5, "csv"),
+    ],
+)
+def test_bad_usage_keeps_previous_summary(tmp_path, field, value, format_name):
+    source = tmp_path / "batch_results.json"
+    output = tmp_path / "summary"
+    trials = [{"input_tokens": 5}, {field: value}]
+    source.write_text(json.dumps([{"task_id": "A", "trials": trials}]), encoding="utf-8")
+    output.write_bytes(b"prior")
+
+    result = run_summary("--input", source, "--format", format_name, "--output", output)
+
+    assert result.returncode == 1
+    assert f"task[0].trials[1].{field}".encode() in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert not result.stdout
+    assert output.read_bytes() == b"prior"
+
+
+def test_summary_keeps_unknown_usage_distinct_from_zero(tmp_path):
+    source = tmp_path / "batch_results.json"
+    trials = [{"input_tokens": 8.0, "output_tokens": None}, {"output_tokens": 0}]
+    source.write_text(json.dumps([{"task_id": "A", "trials": trials}]), encoding="utf-8")
+    result = run_summary("--input", source, "--format", "csv")
+    assert result.returncode == 0, result.stderr
+    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8")))
+    assert [(r["Input Toks"], r["Output Toks"]) for r in rows] == [("8", "N/A"), ("N/A", "0")]
+
+
 @pytest.mark.parametrize("format_name", ["csv", "table"])
 @pytest.mark.parametrize("to_file", [False, True])
 def test_unicode_output_does_not_depend_on_locale(

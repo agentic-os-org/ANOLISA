@@ -16,6 +16,7 @@
 
 import csv
 import io
+import math
 import ntpath
 import os
 import sys
@@ -232,6 +233,38 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
                 raise ValueError(
                     f"task[{index}].trials[{trial_index}].passed must be a boolean or null"
                 )
+
+
+def trial_totals(data: list) -> tuple[int, int, float]:
+    """Sum reported values only. An unknown measurement stays null in the trial."""
+    counts = {"input_tokens": 0, "output_tokens": 0}
+    times = []
+    for i, task in enumerate(data):
+        for j, trial in enumerate(task.get("trials", [])):
+            field = f"task[{i}].trials[{j}]"
+            for key in counts:
+                value = trial.get(key)
+                if value is None:
+                    continue
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError(f"{field}.{key} must be a nonnegative integer or null")
+                counts[key] += value
+            elapsed = trial.get("wall_time_s")
+            if elapsed is None:
+                continue
+            if type(elapsed) not in (float, int) or not 0 <= elapsed <= sys.float_info.max:
+                raise ValueError(f"{field}.wall_time_s must be a finite nonnegative number or null")
+            times.append(elapsed)
+    # Preserve native archive rounding. Runner summaries use their verified time.
+    try:
+        seconds = sum(times)
+        if not math.isfinite(seconds):
+            raise ValueError("wall_time_s must give a finite total")
+    except OverflowError as exc:
+        raise ValueError("wall_time_s total overflow") from exc
+    return counts["input_tokens"], counts["output_tokens"], seconds
 
 
 def count_passed_trials(trials: list[dict[str, Any]]) -> int:
