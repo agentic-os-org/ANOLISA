@@ -207,3 +207,35 @@ def test_cli_reports_nonobject_trace_as_normal_error(tmp_path: Path) -> None:
     assert str(path) in result.output.replace("\n", "")
     assert "JSON object" in result.output
     assert "AttributeError" not in result.output
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("alias_name", ["a-first", "z-last"])
+def test_case_alias_after_restoring_the_recorded_id(tmp_path: Path, selected: bool, alias_name: str) -> None:
+    case = tmp_path / "lib_v1"
+    case.mkdir()
+    alias = tmp_path / alias_name
+    try:
+        alias.symlink_to(case, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    paths = []
+    for name, tokens in (("trace1.json", 10), ("trace2.json", 30)):
+        trace = case / name
+        trace.write_text(
+            json.dumps({"source": "openclaw-jsonl", "issue_id": "lib+v1", "total_input_tokens": tokens}),
+            encoding="utf-8",
+        )
+        paths.append(trace)
+    # A legacy trace still takes its logical case from each directory.
+    legacy = case / "trace3.json"
+    legacy.write_text('{"total_input_tokens": 70}', encoding="utf-8")
+    files = [*paths, alias / paths[0].name, legacy, alias / legacy.name] if selected else None
+
+    details, summaries = analyze_trace_files(tmp_path, trace_files=files, include_metrics=True)
+
+    by_id = {row["instance_id"]: row for row in summaries}
+    assert by_id["lib+v1"]["execution_count"] == 2
+    assert by_id["lib+v1"]["avg_input_tokens"] == "20.00"
+    assert by_id[alias_name]["execution_count"] == by_id["lib_v1"]["execution_count"] == 1
+    assert len(details) == 4

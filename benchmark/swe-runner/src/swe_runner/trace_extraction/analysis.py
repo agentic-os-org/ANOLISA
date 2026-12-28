@@ -115,7 +115,6 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     except OSError as exc:
         raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
-    seen: set[tuple[str, tuple[int, int] | Path]] = set()
     for instance_dir in children:
         # glob can hide scan errors. An unreadable case would look empty,
         # causing the exporter to retire its previous detail CSV.
@@ -126,17 +125,12 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
         except OSError as exc:
             raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
         for trace_file in traces:
-            key = (instance_dir.name, _trace_identity(trace_file))
-            if key in seen:
-                continue
-            seen.add(key)
             yield instance_dir.name, trace_file
 
 
 def _iter_selected_trace_files(trace_files: Sequence[str | Path]) -> Iterator[tuple[str, Path]]:
-    """Count a selected path once per instance, even across overlapping selections."""
+    """Normalize case directories for an explicit trace selection."""
     resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
-    seen: set[tuple[str, tuple[int, int] | Path]] = set()
     case_names: dict[tuple[int, int], str] = {}
     for trace_file in sorted(resolved_files):
         parent = trace_file.absolute().parent
@@ -157,10 +151,6 @@ def _iter_selected_trace_files(trace_files: Sequence[str | Path]) -> Iterator[tu
         instance_id = parent.name
         if info is not None and info.st_ino:
             instance_id = case_names.setdefault((info.st_dev, info.st_ino), instance_id)
-        key = (instance_id, _trace_identity(trace_file))
-        if key in seen:
-            continue
-        seen.add(key)
         yield instance_id, trace_file
 
 
@@ -271,10 +261,21 @@ def analyze_trace_files(
         resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
         file_iter = _iter_trace_files(resolved_root)
 
+    seen_paths: set[tuple[str, tuple[int, int] | Path]] = set()
+    seen_cases: set[tuple[str, tuple[int, int] | Path]] = set()
     for directory, trace_file in file_iter:
+        identity = _trace_identity(trace_file)
+        if (directory, identity) in seen_paths:
+            continue
+        seen_paths.add((directory, identity))
         trace_data = _read_trace_object(trace_file)
 
+        # Directory aliases can restore the same recorded ID. Legacy
+        # traces still belong to each of their named cases separately.
         instance_id = _trace_instance_id(directory, trace_data, trace_file.parent)
+        if (instance_id, identity) in seen_cases:
+            continue
+        seen_cases.add((instance_id, identity))
         task_id = trace_data.get("session_id") or trace_file.stem
         model_value = _extract_model_value(trace_data)
         input_tokens = _safe_int(trace_data.get("total_input_tokens"))
