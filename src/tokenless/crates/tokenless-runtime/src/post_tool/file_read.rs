@@ -159,8 +159,9 @@ const LONG_ARG_OPTIONS: &[(&str, &[&str])] = &[
 /// Parses options and operands for [`PRINT_PROGRAMS`] so that option arguments
 /// (e.g. `head -n 50`, `bat --style plain`) and `less`/`more` `+cmd` tokens
 /// are not mistaken for file paths, `--` allows filenames beginning with `-`
-/// or `+`, and stdin (`-`) or empty operands keep the command classified as
-/// command output.
+/// or `+`, stdin (`-`) disqualifies the command, and empty operands do not
+/// count as local files on their own (while preserving `file_read` when
+/// paired with a real file operand such as `cat page.html ''`).
 ///
 /// Shares the `--`, short-cluster, dangling-argument, and stdin (`-`) contract
 /// with [`sed_prints_local_files`], but intentionally stays permissive on
@@ -179,10 +180,12 @@ fn print_program_reads_local_files(program: &str, rest: &[&str]) -> bool {
             continue;
         }
         if operands_only || !word.starts_with('-') || word == "-" {
-            if word == "-" || word.is_empty() {
+            if word == "-" {
                 return false;
             }
-            has_operand = true;
+            if !word.is_empty() {
+                has_operand = true;
+            }
             continue;
         }
         if word == "--" {
@@ -598,6 +601,8 @@ mod tests {
             "more --lines 20 page.html",
             "more +5 page.html",
             "cat -- -page.html",
+            "cat page.html ''",
+            "cat '' page.html",
         ] {
             assert!(prints_local_files(command), "{command:?}");
         }
@@ -626,13 +631,12 @@ mod tests {
             "less +G",
             "more -n 20",
             "more +5",
-            // Explicit stdin (`-`) or empty operands disqualify the command.
+            // Explicit stdin (`-`) or an empty operand alone disqualify the command.
             "cat page.html -",
             "cat - page.html",
             "cat a.rs - b.rs",
             "cat -- -",
             "cat ''",
-            "cat '' page.html",
         ] {
             assert!(!prints_local_files(command), "{command:?}");
         }
