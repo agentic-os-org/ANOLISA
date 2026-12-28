@@ -9,6 +9,30 @@ from typing import List
 from release_catalog import read_catalog
 
 
+class _Object(list):
+    """JSON object captured as ordered pairs so duplicate keys stay visible."""
+
+
+def _unique_value(value, path: str):
+    if isinstance(value, _Object):
+        result = {}
+        for key, item in value:
+            if key in result:
+                raise ValueError(f"duplicate JSON key in COSH manifest: {path}.{key}")
+            result[key] = _unique_value(item, f"{path}.{key}")
+        return result
+    if isinstance(value, list):
+        return [
+            _unique_value(item, f"{path}[{index}]") for index, item in enumerate(value)
+        ]
+    return value
+
+
+def _load_manifest(text: str) -> dict:
+    """Parse a COSH manifest, rejecting duplicate keys in any object."""
+    return _unique_value(json.loads(text, object_pairs_hook=_Object), "$")
+
+
 def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     """Return manifests whose Skill lists differ from the release catalog."""
     released = read_catalog(source)
@@ -20,10 +44,14 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     for category in sorted(categories):
         expected[category] = [path.name for path in released if path.parent == category]
 
+    manifests = {}
+    for directory in expected:
+        path = source / directory / "cosh-extension.json"
+        manifests[path] = _load_manifest(path.read_text(encoding="utf-8"))
     changed = []
     for directory, skills in expected.items():
         path = source / directory / "cosh-extension.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = manifests[path]
         if manifest.get("skills") != skills:
             changed.append(path)
             if write:

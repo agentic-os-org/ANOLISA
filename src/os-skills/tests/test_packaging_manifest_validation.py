@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -11,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / "packaging"
 with patch.object(sys, "path", [str(PACKAGING), *sys.path]):
+    from cosh_manifests import sync_manifests
     from release_catalog import release_manifest
 
 ADAPTER = (
@@ -227,6 +231,70 @@ class ReleaseManifestParsingTest(unittest.TestCase):
     def test_trailing_dot_headers_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "invalid OS Skills manifest key"):
             release_manifest("[component.]\n", [Path("ai/alpha")])
+
+
+
+class CoshManifestDuplicateKeyTest(unittest.TestCase):
+    def fixture(self, root_manifest: str, category_manifest: str = '{"skills": []}\n'):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(temporary.name)
+        (source / "packaging").mkdir()
+        (source / "packaging/released-skills.txt").write_text(
+            "ai/alpha\n", encoding="utf-8"
+        )
+        skill = source / "ai/alpha/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("x\n", encoding="utf-8")
+        (source / "cosh-extension.json").write_text(root_manifest, encoding="utf-8")
+        (source / "ai/cosh-extension.json").write_text(category_manifest, encoding="utf-8")
+        return source
+
+    def test_duplicate_keys_are_rejected_with_path(self) -> None:
+        for manifest, path in (
+            ('{"name": "a", "name": "b", "skills": []}\n', "$.name"),
+            (
+                '{"metadata": {"name": "a", "name": "b"}, "skills": []}\n',
+                "$.metadata.name",
+            ),
+            ('{"na\\u006de": 1, "name": 2, "skills": []}\n', "$.name"),
+            ('{"items": [{"id": 1, "id": 2}], "skills": []}\n', "$.items[0].id"),
+        ):
+            with self.subTest(manifest=manifest):
+                source = self.fixture(manifest)
+                with self.assertRaisesRegex(ValueError, re.escape(path)):
+                    sync_manifests(source, write=True)
+                self.assertEqual(
+                    (source / "cosh-extension.json").read_text(encoding="utf-8"),
+                    manifest,
+                )
+                self.assertEqual(
+                    (source / "ai/cosh-extension.json").read_text(encoding="utf-8"),
+                    '{"skills": []}\n',
+                )
+
+    def test_duplicate_key_in_category_manifest_blocks_root_rewrite(self) -> None:
+        source = self.fixture(
+            '{"name": "a", "skills": []}\n',
+            '{"name": "a", "name": "b", "skills": []}\n',
+        )
+        with self.assertRaisesRegex(ValueError, re.escape("$.name")):
+            sync_manifests(source, write=True)
+        self.assertEqual(
+            (source / "cosh-extension.json").read_text(encoding="utf-8"),
+            '{"name": "a", "skills": []}\n',
+        )
+
+    def test_valid_manifest_still_syncs(self) -> None:
+        source = self.fixture('{"name": "a", "skills": []}\n')
+        self.assertEqual(
+            sync_manifests(source, write=True),
+            [source / "cosh-extension.json", source / "ai/cosh-extension.json"],
+        )
+        self.assertEqual(
+            json.loads((source / "cosh-extension.json").read_text(encoding="utf-8")),
+            {"name": "a", "skills": ["ai/alpha"]},
+        )
 
 
 if __name__ == "__main__":
