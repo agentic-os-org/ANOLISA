@@ -318,7 +318,11 @@ settings, dataset resolution, and disk-space checks requires a non-blank
 available home directory (failing fast before logging or environment checks when
 home is empty or unavailable), rejects blank or NUL-byte paths, keeps `./~/...`
 anchored to the working directory without expanding `~`, and preserves literal
-spaces.
+spaces. CLI summaries and diagnostics across `run`, `evaluate`,
+`analyze-traces`, and `token-report` render dynamic paths, instance IDs, and
+error messages literally without Rich markup parsing, emoji substitution, or
+mid-path line breaks (so names such as `./out[/v1]` or `[eval]/run` print
+intact).
 
 #### Skill
 
