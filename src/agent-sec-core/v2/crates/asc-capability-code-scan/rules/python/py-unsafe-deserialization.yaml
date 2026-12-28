@@ -7,12 +7,13 @@ desc_en: >-
 desc_zh: >-
   代码使用 pickle、dill、cPickle、yaml.load()、marshal 或 shelve
   反序列化数据，可能从不受信任的输入执行任意代码。
+# engine/yaml_loader.rs drops `yaml.load(` matches that select a restricted loader.
 regex: |-
   \bpickle\.(load|loads)\s*\(
   |\bpickle\.Unpickler\s*\(
   |\bdill\.(load|loads)\s*\(
   |\bcPickle\.(load|loads)\s*\(
-  |\byaml\.load\s*\((?![^)]*Loader\s*=)
+  |\byaml\.load\s*\(
   |\byaml\.(unsafe_load|full_load)\s*\(
   |\bmarshal\.(load|loads)\s*\(
   |\bshelve\.open\s*\(
