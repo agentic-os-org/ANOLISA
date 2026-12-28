@@ -1271,9 +1271,11 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
 分数和各次试验结果保持不变。
 
-失败的试验可能在 `batch_results.json` 中将 `trace` 显式记录为 `null`，而不省略该键。
-两个汇总工具会将其视为缺失轨迹，在表格、CSV 和 `report.json` 中保留该试次、
-空的 Trial ID、判定结果及失败原因。其他非字符串的 `trace` 值仍然无效，汇总会报错。
+两个汇总工具根据原生 `trace` 路径的文件名匹配试次报告。如果 `trace` 缺失、
+为 `null` 或为空字符串，则改用 `ce-runner batch` 写入的 `trace_file`。表格、CSV
+和 `analyze.py` 生成的 `report.json` 都会保留 Trial ID 及匹配的失败证据。如果两个字段都未提供轨迹路径，
+汇总仍会保留该试次、空的 Trial ID，以及试次自身记录的失败原因。选中的字段包含其他
+非字符串值时，汇总仍会报错。
 
 重新评分后，请使用与 `batch_results.json` 同一次运行生成的报告。即使两次评分都未通过，
 只要任务总分或双方都有记录的任一维度分数不同，两个汇总工具都会略去旧报告的失败原因，
