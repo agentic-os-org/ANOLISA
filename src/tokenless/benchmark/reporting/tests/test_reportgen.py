@@ -1847,3 +1847,96 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+def test_l4_aggregate_dispute_list_withholds_usage_and_keeps_verdict(tmp_path):
+    from reportgen.l4 import usage
+
+    root = tmp_path / "runs"
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["case"], "attempt_complete": True})
+    save(arm / "run/preds.json", {})
+    save(
+        arm / "report.json",
+        {
+            "totals": {"instances_with_disagreeing_aggregate": ["case"]},
+            "instances": {
+                "case": {
+                    "input_tokens": 12340,
+                    "cache_read_tokens": 5,
+                    "output_tokens": 21,
+                    "requests": 7,
+                }
+            },
+        },
+    )
+    assert usage(arm, {"case"}) == (None, None, "逐回合计量与总量不一致")
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "12,345" not in text
+        assert "| 7 |" not in text
+        assert "| 1 | 0 | 0 | 0.0% |" in text
+        assert "逐回合计量与总量不一致" in text
+        assert "计量不完整" in text
+
+    scored = l4_snapshot(tmp_path / "scored")
+    score_l4_snapshot(scored, ["fixture"])
+    meter = scored / "out/repeat-1/arm-b/report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = {"instances_with_disagreeing_aggregate": ["fixture"]}
+    save(meter, doc)
+    scored_docs = generate(
+        parser().parse_args(["--l4", str(scored), "--out", str(tmp_path / "scored-out")])
+    )
+    for text in scored_docs.values():
+        assert "| 1 | 1 | 1 | 100.0% |" in text
+        assert "官方已评分" in text
+        assert "逐回合计量与总量不一致" in text
+        assert "| 100 |" not in text
+
+
+def test_l4_aggregate_dispute_list_ignores_unselected_instances(tmp_path):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    meter = arm / "report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = {"instances_with_disagreeing_aggregate": ["unselected-case"]}
+    save(meter, doc)
+    tokens, requests, note = usage(arm, {"fixture"})
+    assert tokens == 100 and requests == 1 and "逐回合计量与总量不一致" not in note
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "| 100 | 1 |" in text
+        assert "逐回合计量与总量不一致" not in text
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        None,
+        [],
+        "fixture",
+        1,
+        {"instances_with_disagreeing_aggregate": None},
+        {"instances_with_disagreeing_aggregate": "fixture"},
+        {"instances_with_disagreeing_aggregate": [""]},
+        {"instances_with_disagreeing_aggregate": [123]},
+    ],
+)
+def test_l4_malformed_aggregate_dispute_list_fails_closed(tmp_path, totals):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    meter = arm / "report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = totals
+    save(meter, doc)
+    assert usage(arm, {"fixture"}) == (None, None, "计量字段缺失或非法，不作为零费用")
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "| 100 |" not in text
+        assert "计量字段缺失或非法，不作为零费用" in text
+        assert "计量不完整" in text
