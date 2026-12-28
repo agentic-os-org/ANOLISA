@@ -19,8 +19,6 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-import json5
-
 from swe_runner.common.dataset_registry import expand_home_path
 
 # ---------------------------------------------------------------------------
@@ -121,6 +119,8 @@ def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
         raw_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise RuntimeError(f"Failed to read OpenClaw config in {path}: {exc}") from exc
+    import json5
+
     try:
         data = json5.loads(raw_text)
     except (ValueError, RecursionError) as exc:
