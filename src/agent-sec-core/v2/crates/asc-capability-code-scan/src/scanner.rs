@@ -12,6 +12,7 @@ use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
 use crate::extractor::{
     decode_python_escapes, extract_all_inline_code, extract_python_shell_commands,
+    inert_python_heredoc_header,
 };
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
@@ -136,7 +137,11 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
                     merge_findings(&mut findings, target_findings);
                 }
             }
-            merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
+            let shell_source = inert_python_heredoc_header(code).unwrap_or(code);
+            merge_findings(
+                &mut findings,
+                scan_with_regex(shell_source, Language::Bash, rules)?,
+            );
             Ok(findings)
         })()
     } else {
