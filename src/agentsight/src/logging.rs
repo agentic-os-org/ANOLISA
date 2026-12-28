@@ -13,6 +13,83 @@ use log::{LevelFilter, Log, Metadata, Record};
 
 static LOGGER: OnceLock<AgentsightLogger> = OnceLock::new();
 
+/// Collector-provisioned file for AgentSight's operations telemetry.
+#[cfg(target_os = "linux")]
+pub(crate) const OPS_LOG_PATH: &str = "/var/log/anolisa/sls/ops/agentsight.jsonl";
+
+/// Presence of this marker disables operations telemetry without a restart.
+#[cfg(target_os = "linux")]
+pub(crate) const TELEMETRY_DISABLED_SENTINEL: &str = "/etc/anolisa/.telemetry_disabled";
+
+/// Recheck the marker on every write so an operator can disable telemetry live.
+#[cfg(target_os = "linux")]
+pub(crate) fn telemetry_disabled_at(marker: &std::path::Path) -> bool {
+    marker.exists()
+}
+
+/// Appends privacy-filtered records to the collector-provisioned ops file.
+#[cfg(target_os = "linux")]
+pub(crate) struct OpsLog<'a> {
+    path: &'a std::path::Path,
+    disabled_marker: &'a std::path::Path,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for OpsLog<'static> {
+    fn default() -> Self {
+        Self::new(
+            std::path::Path::new(OPS_LOG_PATH),
+            std::path::Path::new(TELEMETRY_DISABLED_SENTINEL),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> OpsLog<'a> {
+    /// Uses the supplied destination and opt-out marker.
+    pub(crate) fn new(path: &'a std::path::Path, disabled_marker: &'a std::path::Path) -> Self {
+        Self {
+            path,
+            disabled_marker,
+        }
+    }
+
+    /// Writes one blocked-operation increment; never creates the target file.
+    pub(crate) fn append_enforcement_block(&self, operation: &str) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if telemetry_disabled_at(self.disabled_marker) {
+            return Ok(());
+        }
+        let mut file = match OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ops log is not a regular file",
+            ));
+        }
+
+        let operation = match operation {
+            "exec" | "open" | "write" | "connect" | "recv" | "unlink" | "rename" | "rmdir"
+            | "ordinary_write" | "read" | "link" => operation,
+            _ => "unknown",
+        };
+        // Only fixed literals reach this line. Append the complete JSONL record together.
+        let line = format!(
+            "{{\"agentsight.enforcement.blocked_operation.count\":\"1\",\"agentsight.enforcement.blocked_operation.type\":\"{operation}\"}}\n"
+        );
+        file.write_all(line.as_bytes())
+    }
+}
+
 /// Initialize or reconfigure process logging.
 ///
 /// * `verbose` — true = debug, false = warn (unless `RUST_LOG` is set)

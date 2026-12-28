@@ -16,6 +16,7 @@ use super::exporter::GenAIExporter;
 use super::instance_id;
 use super::semantic::GenAISemanticEvent;
 use crate::interruption::types::InterruptionEvent;
+use crate::logging::{OPS_LOG_PATH, TELEMETRY_DISABLED_SENTINEL, telemetry_disabled_at};
 use crate::skill_metrics::extractor::extract_skill_load_counts_from_messages;
 
 /// 环境变量名称
@@ -25,7 +26,7 @@ pub const LOGTAIL_ENV_VAR: &str = "SLS_LOGTAIL_FILE";
 ///
 /// 当 `SLS_LOGTAIL_FILE` 环境变量未指向 `/var/sysom/` 目录时，
 /// AgentSight 使用此路径作为本地默认 SLS 输出文件。
-pub const DEFAULT_SLS_LOGTAIL_PATH: &str = "/var/log/anolisa/sls/ops/agentsight.jsonl";
+pub const DEFAULT_SLS_LOGTAIL_PATH: &str = OPS_LOG_PATH;
 
 /// 写入默认 SLS 路径（[`DEFAULT_SLS_LOGTAIL_PATH`]）时保留的字段白名单。
 ///
@@ -63,28 +64,12 @@ fn slim_records_for_default_path(records: &mut [BTreeMap<String, String>]) {
     }
 }
 
-/// 遥测禁用哨兵文件路径（默认路径写前门控的第二级）。
-///
-/// 默认路径写入采用两级门控：第一级是目标文件必须存在
-/// （`require_path_exists`，标识 iLogtail 已部署）；第二级即本哨兵文件 ——
-/// 运维创建此文件即可显式关闭默认路径遥测。sysom / 环境变量路径不受影响。
-const TELEMETRY_DISABLED_SENTINEL: &str = "/etc/anolisa/.telemetry_disabled";
-
 /// 检查默认路径遥测是否被哨兵文件禁用。
 ///
 /// 每次调用都执行一次 `stat`（经由 [`std::path::Path::exists`]），不做缓存，
 /// 以便运维通过创建 / 删除哨兵文件即时开关默认路径遥测。
 fn default_path_telemetry_disabled() -> bool {
     telemetry_disabled_at(std::path::Path::new(TELEMETRY_DISABLED_SENTINEL))
-}
-
-/// 判定给定哨兵路径是否存在（存在即视为遥测被禁用）。
-///
-/// 抽出路径参数以便单元测试用临时文件覆盖存在 / 不存在两种分支，
-/// 生产逻辑通过 [`default_path_telemetry_disabled`] 传入固定的
-/// [`TELEMETRY_DISABLED_SENTINEL`]。
-fn telemetry_disabled_at(sentinel: &std::path::Path) -> bool {
-    sentinel.exists()
 }
 
 /// 动态 Logtail 路径（由 config watcher 运行时设置）
