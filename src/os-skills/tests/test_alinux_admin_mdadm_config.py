@@ -572,6 +572,25 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
             self.assertEqual(mdadm_calls, ["--detail --scan"])
             self.assertEqual(sudo_calls, [])
 
+    def test_config_path_starting_with_dash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "-mdadm.conf"
+            proc, mdadm_calls, dracut_calls, sudo_calls = run_mdadm_config(
+                root,
+                self.bash,
+                "--config",
+                "-mdadm.conf",
+            )
+            exists = config.exists()
+            content = config.read_text(encoding="utf-8") if exists else ""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(exists)
+        self.assertEqual(mdadm_calls, ["--detail --scan"])
+        self.assertEqual(dracut_calls, ["-f"])
+        self.assertEqual(sudo_calls, [])
+        self.assertIn("ARRAY /dev/md0", content)
+
     def test_write_config_checks_existing_config_via_sudo(self) -> None:
         # Simulate a root-only (0700) config dir: unprivileged [ -f ] sees no
         # file under restricted/, while sudo maps accesses to real_etc/.
