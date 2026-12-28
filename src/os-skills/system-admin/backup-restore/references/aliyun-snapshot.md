@@ -25,7 +25,7 @@ python3 scripts/json_get.py '.SnapshotId' <<< "$JSON"
 
 `json_get.py` 只按点号路径读取对象字段，不使用 `eval`；缺少字段、路径为空或中间值不是对象时会输出错误并以非零状态退出。详细说明见 `references/json-get-helper.md`。
 
-如果系统有 `jq`（`sudo yum install -y jq`），可以直接用 `jq -r '.SnapshotId'`，更简洁。下面的示例同时提供两种写法。
+从 `backup-restore` 技能目录运行下方的快照创建脚本。脚本使用 Python 3 和 `scripts/ecs_snapshot_id.py` 核对 [CreateSnapshot 响应](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createsnapshot)。只有命令成功且响应中有明确的 `s-` 开头的快照 ID 时，脚本才报告已提交。若无法确认，请先按云盘和快照名称核对状态，避免重复提交。
 
 ---
 
@@ -115,7 +115,17 @@ aliyun ecs DescribeDisks \
 
 ### 对单块云盘创建快照
 
+单独执行时，请先导出第一步确认的 `REGION`，并将 `DISK_ID` 替换为目标云盘 ID。
+
 ```bash
+#!/bin/bash
+set -euo pipefail
+
+: "${REGION:?请先确认地域}"
+if ! command -v python3 >/dev/null || [[ ! -f scripts/ecs_snapshot_id.py || ! -r scripts/ecs_snapshot_id.py ]]; then
+    echo "请安装 Python 3 并从 backup-restore 技能目录运行" >&2
+    exit 1
+fi
 DISK_ID="d-bp1xxxxxxxxxxxx"
 SNAPSHOT_NAME="manual-$(date +%Y%m%d-%H%M%S)"
 
@@ -124,19 +134,19 @@ echo "此操作将产生阿里云快照存储费用，是否继续？[y/N]"
 read -r CONFIRM
 [ "$CONFIRM" != "y" ] && echo "已取消" && exit 0
 
-SNAP_RESULT=$(aliyun ecs CreateSnapshot \
+SNAPSHOT_ID=$(aliyun ecs CreateSnapshot \
     --region "$REGION" \
     --DiskId "$DISK_ID" \
     --SnapshotName "$SNAPSHOT_NAME" \
-    --Description "手动备份 $(date '+%Y-%m-%d %H:%M:%S')")
-
-# 用 jq 或 python3 解析 JSON
-SNAPSHOT_ID=$(echo "$SNAP_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['SnapshotId'])")
-# 如果有 jq：SNAPSHOT_ID=$(echo "$SNAP_RESULT" | jq -r '.SnapshotId')
+    --Description "手动备份 $(date '+%Y-%m-%d %H:%M:%S')" \
+    | python3 scripts/ecs_snapshot_id.py) || {
+    echo "无法确认云盘 $DISK_ID 的快照请求，请先核对 $SNAPSHOT_NAME 的状态" >&2
+    exit 1
+}
 
 echo "[OK] 快照创建请求已提交"
 echo "  快照 ID：$SNAPSHOT_ID"
-echo "  状态：进行中（快照在后台异步完成，不影响磁盘使用）"
+echo "  请按快照 ID 查询创建进度"
 ```
 
 ### 批量备份实例所有云盘
@@ -148,6 +158,10 @@ echo "  状态：进行中（快照在后台异步完成，不影响磁盘使用
 set -euo pipefail
 
 : "${REGION:?请先确认地域}" "${INSTANCE_ID:?请先确认实例 ID}"
+if ! command -v python3 >/dev/null || [[ ! -f scripts/ecs_snapshot_id.py || ! -r scripts/ecs_snapshot_id.py ]]; then
+    echo "请安装 Python 3 并从 backup-restore 技能目录运行" >&2
+    exit 1
+fi
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 
 # 先获取完整清单。管道任一环节失败均在创建快照前退出。
@@ -182,11 +196,14 @@ read -r CONFIRM
 
 for DISK_ID in "${DISKS[@]}"; do
     SNAP_NAME="batch-${TIMESTAMP}-${DISK_ID}"
-    RESULT=$(aliyun ecs CreateSnapshot \
+    SNAP_ID=$(aliyun ecs CreateSnapshot \
         --region "$REGION" \
         --DiskId "$DISK_ID" \
-        --SnapshotName "$SNAP_NAME")
-    SNAP_ID=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['SnapshotId'])")
+        --SnapshotName "$SNAP_NAME" \
+        | python3 scripts/ecs_snapshot_id.py) || {
+        echo "无法确认云盘 $DISK_ID 的快照请求，请先核对 $SNAP_NAME 的状态" >&2
+        exit 1
+    }
     echo "[已提交] 云盘 $DISK_ID → 快照 $SNAP_ID"
 done
 ```

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the documented ECS disk inventory without calling cloud services."""
+"""Exercise the documented ECS snapshot commands without calling cloud services."""
+
+from __future__ import annotations
 
 import json
 import os
@@ -10,7 +12,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-DOC = Path(__file__).resolve().parents[1] / "system-admin/backup-restore/references/aliyun-snapshot.md"
+DOC = (
+    Path(__file__).resolve().parents[1]
+    / "system-admin/backup-restore/references/aliyun-snapshot.md"
+)
 
 # The CLI returns one page by default. Its pager merges the nested array
 # before the shell can display a plan or request any snapshots.
@@ -35,6 +40,10 @@ aliyun() {
         CreateSnapshot)
             while [[ "$1" != --DiskId ]]; do shift; done
             echo "$2" >> calls
+            if [[ -z "$TEST_DISK" || "$2" == "$TEST_DISK" ]]; then
+                printf '%s\n' "$TEST_REPLY"
+                return "$TEST_STATUS"
+            fi
             echo '{"SnapshotId":"s-test"}'
             ;;
         *) return 8 ;;
@@ -45,13 +54,28 @@ aliyun() {
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
 class SnapshotInventoryTests(unittest.TestCase):
-    def run_batch(self, ids, answer="y", status=0):
-        def response(values):
-            return json.dumps({"Disks": {"Disk": [{"DiskId": key} for key in values] or None}})
+    def run_example(
+        self,
+        ids: list[str] | None = None,
+        answer: str = "y",
+        status: int = 0,
+        *,
+        reply: str = '{"SnapshotId":"s-valid"}',
+        create_status: int = 0,
+        with_reader: bool = True,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        def response(values: list[str]) -> str:
+            disks = [{"DiskId": key} for key in values]
+            return json.dumps({"Disks": {"Disk": disks or None}})
 
-        section = DOC.read_text(encoding="utf-8").split("### 批量备份实例所有云盘\n", 1)[1]
+        single = ids is None
+        heading = "对单块云盘创建快照" if single else "批量备份实例所有云盘"
+        section = DOC.read_text(encoding="utf-8").split(f"### {heading}\n", 1)[1]
+        ids = ids or []
         script = section.split("```bash\n", 1)[1].split("```", 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
+            if with_reader:
+                Path(tmp, "scripts").symlink_to(DOC.parents[1] / "scripts")
             calls = Path(tmp) / "calls"
             calls.touch()
             result = subprocess.run(
@@ -60,26 +84,83 @@ class SnapshotInventoryTests(unittest.TestCase):
                 input=answer + "\n",
                 capture_output=True,
                 text=True,
+                check=False,
                 timeout=10,
-                env=dict(
-                    HOME=tmp,
-                    PATH=os.environ["PATH"],
-                    REGION="cn-hangzhou",
-                    INSTANCE_ID="i-local",
-                    FIRST=response(ids[:10]),
-                    PAGES=response(ids),
-                    STATUS=str(status),
-                ),
+                env={
+                    "HOME": tmp,
+                    "PATH": os.environ["PATH"],
+                    "REGION": "cn-hangzhou",
+                    "INSTANCE_ID": "i-local",
+                    "FIRST": response(ids[:10]),
+                    "PAGES": response(ids),
+                    "STATUS": str(status),
+                    "TEST_DISK": "" if single else "d-2",
+                    "TEST_REPLY": reply,
+                    "TEST_STATUS": str(create_status),
+                },
             )
             return result, calls.read_text().splitlines()
 
+    def test_missing_reader_never_starts_a_snapshot(self) -> None:
+        for ids in (None, ["d-1"]):
+            with self.subTest(ids=ids):
+                result, calls = self.run_example(ids, with_reader=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("backup-restore", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_single_confirmation_and_valid_response(self) -> None:
+        cancelled, calls = self.run_example(answer="n")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(calls, [])
+        result, calls = self.run_example()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("s-valid", result.stdout)
+
+    def test_single_requires_success_and_an_unambiguous_id(self) -> None:
+        for status, reply in (
+            (9, '{"SnapshotId":"s-stale"}'),
+            (0, "invalid"),
+            (0, "{}"),
+            (0, '{"SnapshotId":null}'),
+            (0, '{"SnapshotId":123}'),
+            (0, '{"SnapshotId":" "}'),
+            (0, '{"SnapshotId":"d-wrong"}'),
+            (0, '{"SnapshotId":"s-one","other":NaN}'),
+            (0, r'{"SnapshotId":"s-one","\u0053napshotId":"s-two"}'),
+        ):
+            with self.subTest(status=status, reply=reply):
+                result, calls = self.run_example(reply=reply, create_status=status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("[OK]", result.stdout)
+                self.assertNotIn("s-stale", result.stdout)
+                self.assertIn(calls[0], result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_batch_stops_at_first_unconfirmed_disk(self) -> None:
+        for status, reply in (
+            (9, '{"SnapshotId":"s-stale"}'),
+            (0, '{"SnapshotId":null}'),
+        ):
+            with self.subTest(status=status):
+                result, calls = self.run_example(
+                    ["d-1", "d-2", "d-3"], reply=reply, create_status=status
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, ["d-1", "d-2"])
+                self.assertIn("s-test", result.stdout)
+                self.assertEqual(result.stdout.count("[已提交]"), 1)
+                self.assertIn("d-2", result.stderr)
+
     def test_full_inventory_is_shown_before_confirmation(self):
         ids = [f"d-{n}" for n in range(51)]
-        cancelled, calls = self.run_batch(ids, answer="n")
+        cancelled, calls = self.run_example(ids, answer="n")
         self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
         self.assertIn("d-50", cancelled.stdout.splitlines())
         self.assertEqual(calls, [])
-        confirmed, calls = self.run_batch(ids)
+        confirmed, calls = self.run_example(ids)
         self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
         self.assertEqual(calls, ids)
 
@@ -87,12 +168,12 @@ class SnapshotInventoryTests(unittest.TestCase):
         cases = [(["d-1"], 1), (["d-1", "d-1"], 0), (["d-1", ""], 0), (["d-1 d-2"], 0)]
         for ids, status in cases:
             with self.subTest(ids=ids, status=status):
-                result, calls = self.run_batch(ids, status=status)
+                result, calls = self.run_example(ids, status=status)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
 
     def test_empty_inventory_has_no_targets(self):
-        result, calls = self.run_batch([])
+        result, calls = self.run_example([])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [])
 
