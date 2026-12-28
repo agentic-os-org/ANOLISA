@@ -69,7 +69,7 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 ### 步骤 1: 检查并安装 uv
 
-QwenPaw 依赖 `uv` 作为 Python 包管理器。安装脚本先检查 `PATH` 中的 `uv`，再检查 `~/.local/bin/uv`，复用第一个能成功输出版本的程序。两处都不可用时才尝试安装。手动操作时可按以下步骤选择命令：
+QwenPaw 依赖 `uv` 作为 Python 包管理器。安装脚本先检查 `PATH` 中的 `uv`，再依次检查 `~/.local/bin/uv` 与 `~/.cargo/bin/uv`，复用第一个能成功输出版本的程序。均不可用时，按 `pip` → `pip3` → `python3 -m pip` 顺序通过阿里云 PyPI 镜像安装并在刷新命令缓存（`hash -r`）后复检上述路径，全部失败或未获得可用 `uv` 时再回退到官方安装脚本。手动操作时可按以下步骤选择命令：
 
 ```bash
 uv_command=uv
@@ -78,12 +78,17 @@ if version="$(uv --version 2>/dev/null)" && [ -n "$version" ]; then
 elif version="$("$HOME/.local/bin/uv" --version 2>/dev/null)" && [ -n "$version" ]; then
   uv_command="$HOME/.local/bin/uv"
   echo "uv 已安装: $version ($uv_command)"
+elif version="$("$HOME/.cargo/bin/uv" --version 2>/dev/null)" && [ -n "$version" ]; then
+  uv_command="$HOME/.cargo/bin/uv"
+  echo "uv 已安装: $version ($uv_command)"
 else
-  # 方式 1: pip + 阿里云镜像（推荐）
-  pip install uv -i https://mirrors.aliyun.com/pypi/simple/
-  # 方式 2: 官方安装脚本（pip 不可用时）
+  # 方式 1: pip / pip3 / python3 -m pip + 阿里云镜像（推荐）
+  pip install uv -i https://mirrors.aliyun.com/pypi/simple/ \
+    || pip3 install uv -i https://mirrors.aliyun.com/pypi/simple/ \
+    || python3 -m pip install uv -i https://mirrors.aliyun.com/pypi/simple/
+  # 方式 2: 官方安装脚本（pip 均不可用时）
   # curl -LsSf https://astral.sh/uv/install.sh | sh
-  # 安装后重新执行本步骤，确认版本再继续。
+  # 安装后执行 hash -r 并重新执行本步骤，确认版本再继续。
 fi
 ```
 
