@@ -1974,11 +1974,7 @@ fn cmdline_names_helper<'a>(args: impl Iterator<Item = &'a str>) -> bool {
         // config.yaml` is the Prometheus JMX exporter's documented standalone
         // form — a collector whose jar carries no "exporter" token, which is
         // how a metrics-only host kept being detected as a Java workload.
-        return args
-            .iter()
-            .position(|a| *a == "-jar")
-            .and_then(|i| args.get(i + 1))
-            .is_some_and(|&jar| jvm_jar_names_helper(jar));
+        return java_launch_jar(&args[1..]).is_some_and(jvm_jar_names_helper);
     }
     false
 }
@@ -2179,6 +2175,61 @@ fn cmdline_names_service_tool(cmdline: &str) -> bool {
 /// the server, the client tools and the keeper all share.
 fn program_is_clickhouse_multi_call(program: &str) -> bool {
     program.rsplit('/').next().unwrap_or(program) == "clickhouse"
+}
+
+// Both the collector filter and the service matcher must step over the
+// same option values before deciding which program the launcher runs.
+fn launcher_option_takes_value(arg: &str, java: bool) -> bool {
+    matches!(arg, "-cp" | "-classpath" | "--class-path")
+        || (java
+            && matches!(
+                arg,
+                "-p" | "--module-path"
+                    | "--upgrade-module-path"
+                    | "--add-modules"
+                    | "--limit-modules"
+                    | "--add-exports"
+                    | "--add-opens"
+                    | "--add-reads"
+                    | "--patch-module"
+                    | "--enable-native-access"
+                    | "--source"
+            ))
+}
+
+fn is_argument_file(value: &str) -> bool {
+    value.len() > 1 && value.starts_with('@') && !value.starts_with("@@")
+}
+
+// Once Java selects a class, source file or module, a later -jar belongs
+// to the application. Keep empty option values in their original slots.
+fn java_launch_jar<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut args = args.iter().copied();
+    let mut argument_files_enabled = true;
+    while let Some(arg) = args.next() {
+        if arg == "-jar" {
+            return args.next();
+        }
+        if matches!(arg, "-m" | "--module") || arg.starts_with("--module=") {
+            return None;
+        }
+        if arg == "--disable-@files" {
+            argument_files_enabled = false;
+            continue;
+        }
+        let takes_value = launcher_option_takes_value(arg, true);
+        let value = if takes_value { args.next()? } else { arg };
+        if argument_files_enabled && is_argument_file(value) {
+            // An unexpanded file can supply part of an option. Keep the
+            // previous scan when the launch boundary is unknown.
+            args.find(|&value| value == "-jar")?;
+            return args.next();
+        }
+        if !takes_value && !arg.starts_with('-') {
+            return None;
+        }
+    }
+    None
 }
 
 /// Whether the jar a JVM runs names a metrics collector. The Prometheus JMX
@@ -2398,8 +2449,6 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
     }
     let mut bound_java_entrypoint = is_java;
     let mut argument_files_enabled = true;
-    let is_argument_file =
-        |value: &str| value.len() > 1 && value.starts_with('@') && !value.starts_with("@@");
     while let Some(arg) = args.next() {
         if bound_java_entrypoint && arg == "--disable-@files" {
             argument_files_enabled = false;
@@ -2433,24 +2482,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
         } else if bound_java_entrypoint && arg.starts_with("--module=") {
             candidates.push(&arg["--module=".len()..]);
             break;
-        } else if arg == "-cp"
-            || arg == "-classpath"
-            || arg == "--class-path"
-            || (bound_java_entrypoint
-                && matches!(
-                    arg,
-                    "-p" | "--module-path"
-                        | "--upgrade-module-path"
-                        | "--add-modules"
-                        | "--limit-modules"
-                        | "--add-exports"
-                        | "--add-opens"
-                        | "--add-reads"
-                        | "--patch-module"
-                        | "--enable-native-access"
-                        | "--source"
-                ))
-        {
+        } else if launcher_option_takes_value(arg, bound_java_entrypoint) {
             // Search paths and JVM option values describe the launch
             // environment, not the application entrypoint.
             if let Some(value) = args.next() {
@@ -5816,6 +5848,39 @@ mod tests {
         assert!(cmdline_names_helper(
             "java\0-jar\0/opt/cassandra_exporter-2.3.8.jar".split('\0')
         ));
+    }
+
+    #[test]
+    fn collector_jar_arguments_do_not_hide_java_applications() {
+        for launch in [
+            "java\0-cp\0.\0kafka.Kafka\0Report",
+            "/usr/bin/java\0kafka.Kafka",
+            "java\0--source\x0021\0Report.java",
+            "java\0--module-path\0mods\0-m\0app/Main",
+            "java\0--module=app/Main",
+            "java\0-jar\0app.jar",
+            "java\0-cp\0-jar\0kafka_exporter.jar",
+            "java\0--disable-@files\0@Report.java",
+        ] {
+            for jar in ["jmx_prometheus_httpserver-1.2.1.jar", "kafka_exporter.jar"] {
+                let cmdline = format!("{launch}\0-jar\0{jar}\0");
+                assert!(!cmdline_names_helper(cmdline.split('\0')), "{cmdline:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn collector_jar_after_launcher_options_is_still_excluded() {
+        for options in [
+            "-cp\0.",
+            "--class-path\0",
+            "--add-opens\0java.base/java.lang=ALL-UNNAMED",
+            "@options.txt",
+            "-cp\0@classpath.txt\0/opt/lib",
+        ] {
+            let cmdline = format!("java\0{options}\0-jar\0/opt/kafka_exporter.jar\0");
+            assert!(cmdline_names_helper(cmdline.split('\0')), "{cmdline:?}");
+        }
     }
 
     #[test]
