@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #define DEVICE_NAME "chardev"
 #define CLASS_NAME "chardev_class"
@@ -166,7 +167,11 @@ static int __init char_device_init(void)
     }
     
     /* Create device class */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
     char_class = class_create(CLASS_NAME);
+#else
+    char_class = class_create(THIS_MODULE, CLASS_NAME);
+#endif
     if (IS_ERR(char_class)) {
         printk(KERN_ERR "char_device: Failed to create device class\n");
         cdev_del(&char_cdev);

@@ -176,6 +176,7 @@ Architecture: x86_64
 - 实现 open/read/write/release
 - 创建 `/dev/chardev` 设备节点
 - 支持读写操作
+- 兼容 Linux < 6.4（`class_create(THIS_MODULE, name)`）与 >= 6.4（`class_create(name)`）的设备类创建接口
 
 **编译和测试：**
 ```bash

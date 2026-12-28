@@ -156,6 +156,13 @@ static inline void device_destroy(struct class *cls, dev_t devt) {
 }
 #endif
 """.lstrip(),
+    "linux/version.h": r"""
+#ifndef _STUB_VERSION_H
+#define _STUB_VERSION_H
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + ((c) > 255 ? 255 : (c)))
+#define LINUX_VERSION_CODE KERNEL_VERSION(6, 6, 0)
+#endif
+""".lstrip(),
     "linux/uaccess.h": r"""
 #ifndef _STUB_UACCESS_H
 #define _STUB_UACCESS_H
