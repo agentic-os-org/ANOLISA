@@ -10,18 +10,12 @@ from typing import List
 
 CATALOG = Path("packaging/released-skills.txt")
 SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
-TABLE = re.compile(r"(?m)^[ \t]*\[")
-ADAPTER_SKILL = re.compile(r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#.*)?")
 NAME = re.compile(
-    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*(?P<quote>["'])(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)(?P=quote)[ \t]*(?:#.*)?\r?$"""
 )
 SOURCE = re.compile(
-    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*source[ \t]*=[ \t]*(?P<quote>["'])\{datadir\}/skills/(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P=quote)[ \t]*(?:#.*)?\r?$"""
 )
-SKILLS_KEY = re.compile(
-    r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
-)
-ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
 ADAPTER_VALUE = re.compile(
     r'(?P<key>framework|name|display_name|adapter_type|trust|dest)[ \t]*=[ \t]*"(?P<value>[^"\\\r\n]+)"'
     r"[ \t]*(?:#.*)?"
@@ -60,25 +54,187 @@ def read_catalog(source: Path) -> List[Path]:
     return result
 
 
+def _strip_comment(line: str) -> str:
+    """Drop a trailing TOML comment that is outside quoted strings."""
+    quote = None
+    escaped = False
+    for index, char in enumerate(line):
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = None
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
+            return line[:index]
+    return line
+
+
+def _split_key_path(text: str) -> List[str]:
+    """Split a TOML dotted key such as ``a."b.c".d`` into its segments."""
+    parts = []
+    index = 0
+    length = len(text)
+    while True:
+        while index < length and text[index] in " \t":
+            index += 1
+        if index >= length:
+            break
+        if text[index] in "\"'":
+            quote = text[index]
+            index += 1
+            value = []
+            while index < length and text[index] != quote:
+                if quote == '"' and text[index] == "\\" and index + 1 < length:
+                    escape = text[index + 1]
+                    if escape in "uU":
+                        size = 6 if escape == "u" else 10
+                        digits = text[index + 2 : index + size]
+                        if len(digits) == size - 2 and re.fullmatch(
+                            r"[0-9A-Fa-f]+", digits
+                        ):
+                            value.append(chr(int(digits, 16)))
+                            index += size
+                            continue
+                    index += 1
+                value.append(text[index])
+                index += 1
+            if index >= length:
+                raise ValueError(f"invalid OS Skills manifest key: {text.strip()}")
+            index += 1
+            parts.append("".join(value))
+        else:
+            start = index
+            while index < length and text[index] not in " \t.":
+                index += 1
+            part = text[start:index]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", part):
+                raise ValueError(f"invalid OS Skills manifest key: {text.strip()}")
+            parts.append(part)
+        while index < length and text[index] in " \t":
+            index += 1
+        if index >= length:
+            break
+        if text[index] != ".":
+            raise ValueError(f"invalid OS Skills manifest key: {text.strip()}")
+        index += 1
+        while index < length and text[index] in " \t":
+            index += 1
+        if index >= length:
+            raise ValueError(f"invalid OS Skills manifest key: {text.strip()}")
+    if not parts:
+        raise ValueError(f"invalid OS Skills manifest key: {text.strip()}")
+    return parts
+
+
+def _parse_key_path(header: str) -> tuple:
+    """Return ``(is_array, key_path)`` for a TOML table header line."""
+    line = _strip_comment(header).strip()
+    if line.startswith("[["):
+        if not line.endswith("]]"):
+            raise ValueError(f"invalid OS Skills manifest table header: {header}")
+        return True, _split_key_path(line[2:-2])
+    if line.startswith("["):
+        if not line.endswith("]"):
+            raise ValueError(f"invalid OS Skills manifest table header: {header}")
+        return False, _split_key_path(line[1:-1])
+    raise ValueError(f"invalid OS Skills manifest table header: {header}")
+
+
+def _scan_manifest(text: str) -> tuple:
+    """Locate table headers and top-level keys, skipping strings and comments."""
+    headers = []
+    keys = []
+    multiline = None
+    depth = 0
+    offset = 0
+    for line in text.split("\n"):
+        start = offset
+        offset += len(line) + 1
+        stripped = line.lstrip(" \t")
+        if multiline is None and depth == 0 and stripped.startswith("["):
+            header = stripped.rstrip("\r")
+            is_array, path = _parse_key_path(header)
+            headers.append((start + len(line) - len(stripped), header, is_array, path))
+            continue
+        index = 0
+        length = len(line)
+        key_end = None
+        while index < length:
+            char = line[index]
+            if multiline is not None:
+                if multiline == '"""' and char == "\\":
+                    index += 2
+                    continue
+                if line.startswith(multiline, index):
+                    index += 3
+                    while index < length and line[index] == multiline[0]:
+                        index += 1
+                    multiline = None
+                    continue
+                index += 1
+                continue
+            if char == "#":
+                break
+            if line.startswith('"""', index) or line.startswith("'''", index):
+                multiline = line[index : index + 3]
+                index += 3
+                continue
+            if char == '"':
+                index += 1
+                while index < length:
+                    if line[index] == "\\":
+                        index += 2
+                        continue
+                    if line[index] == '"':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == "'":
+                closing = line.find("'", index + 1)
+                index = length if closing < 0 else closing + 1
+                continue
+            if char == "=" and depth == 0 and not headers and key_end is None:
+                key_end = index
+            if char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth = max(0, depth - 1)
+            index += 1
+        if key_end is not None:
+            keys.append(_split_key_path(line[:key_end]))
+    return headers, keys
+
+
 def release_manifest(text: str, released: List[Path]) -> str:
     """Filter the manifest's two adapter arrays while preserving unrelated TOML."""
     names = {path.name for path in released}
-    starts = [match.start() for match in TABLE.finditer(text)]
+    headers, keys = _scan_manifest(text)
+    starts = [header[0] for header in headers]
     output = [text[: starts[0]]] if starts else [text]
-    if SKILLS_KEY.search(output[0]):
-        raise ValueError("unsupported top-level OS Skills adapter declaration")
+    for key in keys:
+        if key[0] in ("adapters", "skills"):
+            raise ValueError("unsupported top-level OS Skills adapter declaration")
     seen = set()
     framework = None
-    for start, end in zip(starts, starts[1:] + [len(text)]):
+    for (start, header, is_array, path), end in zip(
+        headers, starts[1:] + [len(text)]
+    ):
         section = text[start:end]
-        header, _, contents = section.lstrip().partition("\n")
+        _, _, contents = section.partition("\n")
         lines = [
             line.strip()
-            for line in contents.splitlines()
+            for line in contents.split("\n")
             if line.strip() and not line.lstrip().startswith("#")
         ]
-        skill_table = ADAPTER_SKILL.fullmatch(header)
-        if ADAPTER_TABLE.fullmatch(header):
+        if is_array and path == ["adapters"]:
             values = {}
             for line in lines:
                 field = ADAPTER_VALUE.fullmatch(line)
@@ -95,17 +251,23 @@ def release_manifest(text: str, released: List[Path]) -> str:
                 raise ValueError(
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
-        elif skill_table:
-            entry_names = NAME.findall(contents)
-            sources = SOURCE.findall(contents)
+        elif (
+            is_array
+            and len(path) == 3
+            and path[0] == "adapters"
+            and path[1] in ("openclaw", "hermes")
+            and path[2] == "skills"
+        ):
+            entry_names = [match["name"] for match in NAME.finditer(contents)]
+            sources = [match["name"] for match in SOURCE.finditer(contents)]
             if (
-                skill_table[1] != framework
+                path[1] != framework
                 or len(lines) != 2
                 or len(entry_names) != 1
                 or sources != entry_names
             ):
                 raise ValueError(f"invalid OS Skills adapter entry in {header}")
-            key = (skill_table[1], entry_names[0])
+            key = (path[1], entry_names[0])
             if key in seen:
                 raise ValueError(
                     f"duplicate OS Skills adapter entry in {header}: {entry_names[0]}"
@@ -113,7 +275,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
             seen.add(key)
             if entry_names[0] not in names:
                 continue
-        elif "adapters" in header or SKILLS_KEY.search(contents):
+        elif path[0] == "adapters":
             raise ValueError(f"unsupported OS Skills adapter declaration in {header}")
         output.append(section)
     return "".join(output)
