@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 mod cgroup_mount;
 
 #[cfg(test)]
-mod java_application_argument_regressions {
+mod runtime_application_argument_regressions {
     use super::*;
 
     #[test]
@@ -69,10 +69,45 @@ mod java_application_argument_regressions {
     fn non_java_runtime_matching_keeps_its_existing_behavior() {
         for (cmdline, expected) in [
             ("python3\0/opt/app/spark.py", Some("spark")),
-            ("node\0/opt/app/server.js\0kafka", Some("kafka")),
             ("python3\0/opt/app/sparklesh-report.py", None),
+            ("python3\0-m\0kafka", Some("kafka")),
         ] {
             assert_eq!(runtime_service_from_cmdline(cmdline), expected);
+        }
+    }
+
+    #[test]
+    fn identified_script_arguments_do_not_name_a_service() {
+        for cmdline in [
+            "python3\0worker.py\0--backend\0kafka",
+            "python3\0/opt/app/worker.py\0--output\0elasticsearch",
+            "node\0/opt/app/server.js\0kafka",
+            "node\0/opt/app/server.js\0--output\0elasticsearch",
+            "ruby\0/opt/app/worker.rb\0pulsar",
+        ] {
+            assert_eq!(runtime_service_from_cmdline(cmdline), None, "{cmdline:?}");
+        }
+    }
+
+    #[test]
+    fn identified_script_identity_is_not_overridden_by_application_arguments() {
+        for (cmdline, expected) in [
+            (
+                "python3\0/opt/app/kafka.py\0--output\0elasticsearch",
+                Some("kafka"),
+            ),
+            (
+                "python3\0/opt/app/spark.py\0--backend\0kafka",
+                Some("spark"),
+            ),
+            ("node\0/opt/app/kafka.js\0elasticsearch", Some("kafka")),
+            ("ruby\0/opt/app/spark.rb\0kafka", Some("spark")),
+        ] {
+            assert_eq!(
+                runtime_service_from_cmdline(cmdline),
+                expected,
+                "{cmdline:?}"
+            );
         }
     }
 
@@ -2886,6 +2921,13 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
         .next()
         .is_some_and(|program| program.rsplit('/').next() == Some("java"));
     let mut args = arguments(is_java);
+    let script = if is_java {
+        None
+    } else {
+        let argv: Vec<&str> = arguments(false).collect();
+        argv.first()
+            .and_then(|program| interpreter_script(program, &argv))
+    };
     if is_java {
         let _ = args.next();
     }
@@ -2938,7 +2980,9 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
             candidates.push(arg);
             // Java passes everything after its main class/source or JAR to
             // the application; those values cannot identify the JVM's service.
-            if bound_java_entrypoint {
+            // For an interpreted script, the script itself is the entrypoint
+            // and its data arguments must not add to or replace that identity.
+            if bound_java_entrypoint || script == Some(arg) {
                 break;
             }
         }
