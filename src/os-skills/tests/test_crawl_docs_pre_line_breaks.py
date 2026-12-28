@@ -214,6 +214,28 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             with self.subTest(html=html):
                 self.assertIn(expected, self._saved(html))
 
+    def test_literal_diff_signs_and_step_numbers_stay_in_paragraphs(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        content = self._saved(
+            "<p>- old value<br>+ new value</p><p>1) Check</p><p>12. Restart</p>"
+        )
+        rendered = MarkdownIt().render(content)
+        self.assertNotIn("<ul>", rendered)
+        self.assertNotIn("<ol", rendered)
+        for text in ("- old value", "+ new value", "1) Check", "12. Restart"):
+            self.assertIn(text, rendered)
+
+    def test_real_lists_and_non_markers_keep_their_markdown(self) -> None:
+        content = self._saved(
+            "<ul><li>Install</li></ul><ol><li>Run</li></ol>"
+            "<p>-v</p><p>+1</p><p>1.2</p><pre>- old\n+ new</pre>"
+        )
+        for text in ("- Install", "1. Run", "-v", "+1", "1.2", "- old\n+ new"):
+            self.assertIn(text, content)
+
     def test_real_guide_blocks_and_non_prompts_remain_markup(self) -> None:
         content = self._saved(
             "<h2>Usage</h2><blockquote><p>Note</p></blockquote>"
