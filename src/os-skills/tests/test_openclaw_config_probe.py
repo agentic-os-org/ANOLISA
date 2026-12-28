@@ -26,6 +26,7 @@ installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
 
 CONFIG = "OPENCLAW_CONFIG_PATH"
+STATE_DIR = "OPENCLAW_STATE_DIR"
 VERSION = ["openclaw", "--version"]
 STAGES = (
     (("--skip-install-openclaw", "--precheck-only"), "Dependency precheck failed"),
@@ -82,7 +83,10 @@ class ConfigProbeTests(unittest.TestCase):
             yield
         openclaw_calls = [call for call in calls if call[0] == VERSION]
         self.assertEqual(len(openclaw_calls), 1)
-        self.assertEqual(openclaw_calls[0][1], {**parent, CONFIG: str(selected)})
+        self.assertEqual(
+            openclaw_calls[0][1],
+            {**parent, CONFIG: str(selected), STATE_DIR: str(selected.parent)},
+        )
         self.assertEqual(dict(os.environ), parent)
 
     def test_each_stage_uses_the_selected_config(self) -> None:

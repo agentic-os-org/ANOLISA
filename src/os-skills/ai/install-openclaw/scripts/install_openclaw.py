@@ -34,9 +34,13 @@ from typing import NamedTuple, Optional, Union
 
 DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
 
-# OpenClaw reads its configuration override from this variable; the installer
-# stamps it into every child command so the children use the selected config.
+# OpenClaw reads its configuration and state directory overrides from these
+# variables; the installer stamps both into every child command and clears
+# inherited OPENCLAW_HOME so plugins, gateway, and probes share the same
+# profile directory.
 CONFIG_ENV_VAR = "OPENCLAW_CONFIG_PATH"
+STATE_DIR_ENV_VAR = "OPENCLAW_STATE_DIR"
+HOME_ENV_VAR = "OPENCLAW_HOME"
 
 BILLING_ALIASES = {
     "payg": "payg",
@@ -1779,23 +1783,51 @@ def _is_current_user_tilde(text):
     return text == "~" or (len(text) > 1 and text[0] == "~" and text[1] in "/\\")
 
 
-def openclaw_env(args, *, base=None):
-    """Return the environment for an OpenClaw child command.
-
-    Version probes run before the config is written. They need the same
-    absolute path as later plugin, gateway and agent commands, even when
-    the caller already exported OPENCLAW_CONFIG_PATH.
-    """
-    env = dict(os.environ if base is None else base)
+def _anchor_path(path):
     # A gateway service can start outside the installer's working directory.
     # OpenClaw collapses ".." lexically, which can skip a directory symlink
     # traversed by Python. Resolve through the last ".." and keep later links.
-    selected = resolved_config_path(args).absolute()
+    selected = path.absolute()
     for parent in selected.parents:
         if parent.name == os.pardir:
             selected = parent.resolve() / selected.relative_to(parent)
             break
+    return selected
+
+
+def _anchored_config_path(args):
+    return _anchor_path(resolved_config_path(args))
+
+
+def _shell_env_prefix(unset_vars, set_vars):
+    parts = []
+    if unset_vars:
+        parts.append("env")
+        for name in unset_vars:
+            parts.extend(["-u", name])
+    for name, value in set_vars:
+        parts.append(f"{name}={shlex.quote(str(value))}")
+    return (" ".join(parts) + " ") if parts else ""
+
+
+def openclaw_state_dir(args):
+    """Return the OpenClaw state directory paired with the selected --config."""
+    return _anchored_config_path(args).parent
+
+
+def openclaw_env(args, *, base=None):
+    """Return the environment for an OpenClaw child command.
+
+    Version probes run before the config is written. They need the same
+    absolute config and state-directory paths as later plugin, gateway and
+    agent commands, even when the caller already exported OPENCLAW_CONFIG_PATH,
+    OPENCLAW_STATE_DIR, or OPENCLAW_HOME.
+    """
+    env = dict(os.environ if base is None else base)
+    selected = _anchored_config_path(args)
     env[CONFIG_ENV_VAR] = str(selected)
+    env[STATE_DIR_ENV_VAR] = str(selected.parent)
+    env.pop(HOME_ENV_VAR, None)
     return env
 
 
@@ -2794,11 +2826,11 @@ def gateway_scope_blocked(result):
 
 
 def device_auth_path(args):
-    return resolved_config_path(args).parent / "identity" / "device-auth.json"
+    return openclaw_state_dir(args) / "identity" / "device-auth.json"
 
 
 def paired_devices_path(args):
-    return resolved_config_path(args).parent / "devices" / "paired.json"
+    return openclaw_state_dir(args) / "devices" / "paired.json"
 
 
 def has_write_scope(scopes):
@@ -3089,10 +3121,14 @@ def install_tokenless_plugin(args):
     except (subprocess.CalledProcessError, OSError) as exc:
         print(f"  tokenless plugin installation failed: {exc}")
         print("  You can install it later with:")
-        print(
-            f"    ANOLISA_ADAPTER_DIR={shlex.quote(str(adapter_dir))} "
-            f"bash {shlex.quote(str(install_script))}"
-        )
+        retry_vars = [
+            (key, env[key])
+            for key in (CONFIG_ENV_VAR, STATE_DIR_ENV_VAR, "ANOLISA_ADAPTER_DIR")
+            if env.get(key)
+        ]
+        retry_unset = [HOME_ENV_VAR] if env.get(STATE_DIR_ENV_VAR) else []
+        retry_prefix = _shell_env_prefix(retry_unset, retry_vars)
+        print(f"    {retry_prefix}bash {shlex.quote(str(install_script))}")
 
 
 def install_dingtalk_plugin(args):
@@ -3154,28 +3190,46 @@ def print_summary(metadata, args):
     print(f"  API key source: {metadata['api_key_url']}")
     print(f"  model catalog: {metadata['model_catalog_url']}")
 
-    config_path = openclaw_env(args, base={})[CONFIG_ENV_VAR]
-    default_path = str(expand_config_path(DEFAULT_CONFIG_PATH).absolute())
+    child_env = openclaw_env(args, base={})
+    config_path = child_env[CONFIG_ENV_VAR]
+    state_dir = child_env[STATE_DIR_ENV_VAR]
+    default_config = _anchor_path(expand_config_path(DEFAULT_CONFIG_PATH))
+    default_path = str(default_config)
+    default_state_dir = str(default_config.parent)
     inherited_path = os.environ.get(CONFIG_ENV_VAR)
-    prefix = ""
+    inherited_state_dir = os.environ.get(STATE_DIR_ENV_VAR)
+    inherited_home = os.environ.get(HOME_ENV_VAR)
+
+    unset_vars = []
+    set_vars = []
     if config_path != default_path or (inherited_path and inherited_path != config_path):
-        prefix = f"{CONFIG_ENV_VAR}={shlex.quote(config_path)} "
+        set_vars.append((CONFIG_ENV_VAR, config_path))
+    if (
+        state_dir != default_state_dir
+        or (inherited_state_dir and inherited_state_dir != state_dir)
+        or inherited_home
+    ):
+        unset_vars.append(HOME_ENV_VAR)
+        set_vars.append((STATE_DIR_ENV_VAR, state_dir))
+
+    prefix = _shell_env_prefix(unset_vars, set_vars)
 
     # The gateway was just installed on the selected port, so copied
     # gateway checks must not inherit a stale endpoint from the shell:
     # pin the port and drop any URL override, mirroring
     # gateway_check_env(). With --skip-gateway the existing endpoint
     # stays in charge, so leave those commands untouched.
-    gateway_prefix = prefix
-    if not args.skip_gateway:
-        gateway_prefix += (
-            f"env -u OPENCLAW_GATEWAY_URL "
-            f"OPENCLAW_GATEWAY_PORT={args.gateway_port} "
+    if args.skip_gateway:
+        gateway_prefix = prefix
+    else:
+        gateway_prefix = _shell_env_prefix(
+            [*unset_vars, "OPENCLAW_GATEWAY_URL"],
+            [*set_vars, ("OPENCLAW_GATEWAY_PORT", str(args.gateway_port))],
         )
 
     print("\nUseful checks:")
     if prefix:
-        print("  # POSIX shell examples using the selected config.")
+        print("  # POSIX shell examples using the selected config and state directory.")
     print(f"  {prefix}openclaw models list")
     print(f'  {gateway_prefix}openclaw agent --message "hello" --agent main')
     print(f"  {gateway_prefix}openclaw gateway health")

@@ -43,6 +43,8 @@ SCRIPT = (
 )
 
 CONFIG_ENV_VAR = "OPENCLAW_CONFIG_PATH"
+STATE_DIR_ENV_VAR = "OPENCLAW_STATE_DIR"
+HOME_ENV_VAR = "OPENCLAW_HOME"
 
 
 def load_installer():
@@ -363,26 +365,51 @@ class ConfigEnvTestCase(unittest.TestCase):
 
     def test_env_replaces_an_inherited_override_without_touching_os_environ(self):
         stale = self.tmpdir / "stale-openclaw.json"
+        stale_state = self.tmpdir / "stale-state"
+        stale_home = self.tmpdir / "stale-home"
         args = make_args("--config", str(self.selected))
-        with patch.dict(os.environ, {CONFIG_ENV_VAR: str(stale)}):
+        dirty = {
+            CONFIG_ENV_VAR: str(stale),
+            STATE_DIR_ENV_VAR: str(stale_state),
+            HOME_ENV_VAR: str(stale_home),
+        }
+        with patch.dict(os.environ, dirty):
             env = installer.openclaw_env(args)
             self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
-            self.assertEqual(os.environ[CONFIG_ENV_VAR], str(stale))
+            self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+            self.assertNotIn(HOME_ENV_VAR, env)
+            for key, value in dirty.items():
+                self.assertEqual(os.environ[key], value)
 
     def test_env_keeps_extra_variables_from_a_base_environment(self):
         args = make_args("--config", str(self.selected))
-        base = {"NPM_CONFIG_REGISTRY": "https://registry.example.invalid", "PATH": "/bin"}
+        base = {
+            "NPM_CONFIG_REGISTRY": "https://registry.example.invalid",
+            "PATH": "/bin",
+            STATE_DIR_ENV_VAR: "/stale/state",
+            HOME_ENV_VAR: "/stale/home",
+        }
         env = installer.openclaw_env(args, base=base)
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+        self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+        self.assertNotIn(HOME_ENV_VAR, env)
         self.assertEqual(
             env["NPM_CONFIG_REGISTRY"], "https://registry.example.invalid"
         )
         self.assertEqual(env["PATH"], "/bin")
+        self.assertEqual(base[STATE_DIR_ENV_VAR], "/stale/state")
+        self.assertEqual(base[HOME_ENV_VAR], "/stale/home")
 
     def test_start_gateway_children_receive_the_selected_config(self):
         args = make_args("--config", str(self.selected), doctor_fix=True)
         recorder = ChildCallRecorder()
-        with patch.object(installer, "run_command", recorder), patch.object(
+        dirty = {
+            STATE_DIR_ENV_VAR: str(self.tmpdir / "stale-state"),
+            HOME_ENV_VAR: str(self.tmpdir / "stale-home"),
+        }
+        with patch.dict(os.environ, dirty), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(
             installer, "clear_openclaw_gateway_port", lambda *_: None
         ), patch.object(installer, "wait_gateway_ready", lambda *_: None), patch.object(
             installer, "ensure_gateway_write_scope", lambda *_: None
@@ -393,6 +420,8 @@ class ConfigEnvTestCase(unittest.TestCase):
         self.assertEqual(len(commands), 4, commands)
         for _, env in recorder.calls:
             self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+            self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+            self.assertNotIn(HOME_ENV_VAR, env)
         for needle in (
             "doctor --fix",
             "gateway stop",
@@ -425,6 +454,8 @@ class ConfigEnvTestCase(unittest.TestCase):
         stale = {
             "OPENCLAW_GATEWAY_PORT": "19138",
             "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+            STATE_DIR_ENV_VAR: str(self.tmpdir / "stale-state"),
+            HOME_ENV_VAR: str(self.tmpdir / "stale-home"),
         }
         recorder = ChildCallRecorder()
         with patch.dict(os.environ, stale), patch.object(
@@ -441,6 +472,8 @@ class ConfigEnvTestCase(unittest.TestCase):
                 self.assertIsNone(env.get("OPENCLAW_GATEWAY_URL"))
                 self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), str(args.gateway_port))
                 self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+                self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+                self.assertNotIn(HOME_ENV_VAR, env)
 
     def test_deep_gateway_status_receives_the_selected_config(self):
         args = make_args("--config", str(self.selected), gateway_ready_timeout=0)
@@ -457,10 +490,16 @@ class ConfigEnvTestCase(unittest.TestCase):
     def test_dingtalk_plugin_install_receives_the_selected_config(self):
         args = make_args("--config", str(self.selected), npm_registry="https://registry.example.invalid")
         recorder = ChildCallRecorder()
-        with patch.object(installer, "run_command", recorder):
+        dirty = {
+            STATE_DIR_ENV_VAR: str(self.tmpdir / "stale-state"),
+            HOME_ENV_VAR: str(self.tmpdir / "stale-home"),
+        }
+        with patch.dict(os.environ, dirty), patch.object(installer, "run_command", recorder):
             installer.install_dingtalk_plugin(args)
         env = recorder.env_of("openclaw", "plugins", "install")
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+        self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+        self.assertNotIn(HOME_ENV_VAR, env)
         self.assertEqual(env["NPM_CONFIG_REGISTRY"], "https://registry.example.invalid")
 
     def test_tokenless_plugin_install_receives_the_selected_config(self):
@@ -472,7 +511,13 @@ class ConfigEnvTestCase(unittest.TestCase):
 
         args = make_args("--config", str(self.selected))
         recorder = ChildCallRecorder()
-        with patch.object(installer, "run_command", recorder), patch.object(
+        dirty = {
+            STATE_DIR_ENV_VAR: str(self.tmpdir / "stale-state"),
+            HOME_ENV_VAR: str(self.tmpdir / "stale-home"),
+        }
+        with patch.dict(os.environ, dirty), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(
             installer, "find_tokenless_adapter_dir", lambda: adapter
         ):
             installer.install_tokenless_plugin(args)
@@ -480,6 +525,8 @@ class ConfigEnvTestCase(unittest.TestCase):
         cmd, env = recorder.calls[0]
         self.assertEqual(cmd[:2], ["bash", str(install_script)])
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+        self.assertEqual(env[STATE_DIR_ENV_VAR], str(self.selected.parent))
+        self.assertNotIn(HOME_ENV_VAR, env)
         self.assertEqual(env["ANOLISA_TARGET"], "openclaw")
 
     def test_tokenless_plugin_falls_through_inaccessible_env_adapter_to_home(self):
@@ -558,12 +605,20 @@ class ConfigEnvTestCase(unittest.TestCase):
         stale.write_text(json.dumps({"models": {"mode": "merge"}}), encoding="utf-8")
         selected = self.tmpdir / "selected-openclaw.json"
 
-        with patch.dict(os.environ, {CONFIG_ENV_VAR: str(stale)}):
+        dirty = {
+            CONFIG_ENV_VAR: str(stale),
+            STATE_DIR_ENV_VAR: str(self.tmpdir / "stale-state"),
+            HOME_ENV_VAR: str(self.tmpdir / "stale-home"),
+        }
+        with patch.dict(os.environ, dirty):
             recorder = self.run_main("--config", str(selected))
-            self.assertEqual(os.environ[CONFIG_ENV_VAR], str(stale))
+            for key, value in dirty.items():
+                self.assertEqual(os.environ[key], value)
 
         for cmd, env in recorder.openclaw_children():
             self.assertEqual(env.get(CONFIG_ENV_VAR), str(selected), cmd)
+            self.assertEqual(env.get(STATE_DIR_ENV_VAR), str(selected.parent), cmd)
+            self.assertNotIn(HOME_ENV_VAR, env, cmd)
         self.assertEqual(stale.read_text(encoding="utf-8"), json.dumps({"models": {"mode": "merge"}}))
         written = json.loads(selected.read_text(encoding="utf-8"))
         self.assertIn("models", written)
