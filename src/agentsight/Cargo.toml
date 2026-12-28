@@ -181,6 +181,13 @@ harness = false
 [profile.dev]
 debug-assertions = false
 
+# Opt in for small sidecars without changing the workspace release build.
+[profile.enforcer-compact]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
 [build-dependencies]
 cc = { workspace = true }
 
