@@ -45,6 +45,97 @@ fn nested_cpu_limits_use_own_chain_not_siblings() {
 }
 
 #[test]
+fn subtree_mount_keeps_the_jobs_quota_memory_and_cpuset() {
+    let t = Tree::new();
+    let root = t.0.join("cg");
+    let membership = t.0.join("cgroup");
+    t.write("cgroup", "0::/team/job\n");
+    t.write("cg/job/cpu.max", "300000 100000");
+    t.write("cg/job/memory.max", "1073741824");
+    t.write("cg/cpuset.cpus.effective", "0-3");
+    let limits = || {
+        (
+            read_cgroup_cpu_limit_cores_at(&root, &membership),
+            read_cgroup_memory_limit_kb_at(&root, &membership),
+        )
+    };
+    // A bind mount covers the full hierarchy at the same mount point.
+    t.write(
+        "mountinfo",
+        &format!(
+            "25 23 0:22 / {0} rw - cgroup2 none rw\n\
+             27 25 0:22 /team {0} rw shared:6 - cgroup2 none rw\n",
+            root.display()
+        ),
+    );
+    assert_eq!(limits(), (3, 1024 * 1024));
+    t.write("cg/job/cpuset.cpus.effective", "0-1");
+    assert_eq!(limits(), (2, 1024 * 1024));
+
+    // With the original mount visible again the same membership must use
+    // the full path, even when the shorter one also exists.
+    t.write("cg/team/job/cpu.max", "100000 100000");
+    t.write("cg/team/job/memory.max", "536870912");
+    t.write(
+        "mountinfo",
+        &format!("25 23 0:22 / {} rw - cgroup2 none rw\n", root.display()),
+    );
+    assert_eq!(limits(), (1, 512 * 1024));
+}
+
+#[test]
+fn subtree_mount_matches_byte_paths_and_keeps_v1_membership() {
+    let t = Tree::new();
+    let root = t.0.join("cg");
+    let membership = t.0.join("cgroup");
+    let raw = b"7:cpu:/legacy\n0::/unit space\t\\\xff/job\n";
+    fs::write(&membership, raw).unwrap();
+    let read = || cgroup_mount::read_membership(&root, &membership);
+    assert_eq!(read(), raw);
+
+    // The top mount can precede its parent in the input. Mountinfo uses
+    // octal escapes while the membership contains the literal bytes.
+    let mut mounts = b"27 25 0:22 /unit\\040space\\011\\134\xff ".to_vec();
+    mounts.extend_from_slice(
+        format!(
+            "{0} rw - cgroup2 none rw\n25 23 0:22 / {0} rw - cgroup2 none rw\n",
+            root.display()
+        )
+        .as_bytes(),
+    );
+    fs::write(t.0.join("mountinfo"), &mounts).unwrap();
+    assert_eq!(read(), b"7:cpu:/legacy\n0::/job\n");
+
+    // A different filesystem above the bind mount hides it.
+    mounts.extend_from_slice(
+        format!("29 27 0:30 / {} rw - tmpfs none rw\n", root.display()).as_bytes(),
+    );
+    fs::write(t.0.join("mountinfo"), mounts).unwrap();
+    assert_eq!(read(), raw);
+}
+
+#[test]
+fn subtree_mount_strips_only_complete_components() {
+    let t = Tree::new();
+    let root = t.0.join("cg");
+    let membership = t.0.join("cgroup");
+    t.write(
+        "mountinfo",
+        &format!("27 25 0:22 /team {} rw - cgroup2 none rw\n", root.display()),
+    );
+    for (path, expected) in [
+        ("/team", "/"),
+        ("/team/team/job", "/team/job"),
+        ("/teammate/job", "/teammate/job"),
+        ("/", "/"),
+    ] {
+        t.write("cgroup", &format!("0::{path}\n"));
+        let raw = cgroup_mount::read_membership(&root, &membership);
+        assert_eq!(cgroup_v2_relative_path(&raw).unwrap(), Path::new(expected));
+    }
+}
+
+#[test]
 fn cpu_ancestors_compare_quota_ratios_with_existing_ceil() {
     let t = Tree::new();
     t.write("cpu.max", "400000 100000");
