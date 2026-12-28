@@ -1568,6 +1568,11 @@ trial's `passed`. Missing or `null` values remain unknown. Both summary tools
 reject other values, such as `"false"` or `1`, before writing reports. Correct
 the field named in the error and rerun the command.
 
+Both tools check trial usage before replacing a report. Use nonnegative
+whole numbers for `input_tokens` and `output_tokens` (`8.0` is accepted)
+and finite nonnegative seconds for `wall_time_s`. Omit unknown values or
+use `null` to display `N/A`. A measured zero stays zero.
+
 In both tools, the table and CSV keep extra digits for Task Score, Avg Score,
 Pass@1 and PassHatK when rounding would make a different value look like
 `0`, `0.75` or `1`. For example, a failing average of `0.7499` stays
