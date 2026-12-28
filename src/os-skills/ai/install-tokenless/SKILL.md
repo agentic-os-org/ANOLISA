@@ -138,7 +138,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### Step 3: Enable for an Agent Framework (Optional)
 
-Pick the enable path that matches how Step 1 installed Tokenless. Installation only places files on disk; it never registers Tokenless with an agent.
+Pick the enable path that matches how Step 1 installed Tokenless. A working
+`tokenless` binary alone does not confirm that an agent is using it.
 
 **Installed via Method A (anolisa CLI)** — the component is recorded, so use the adapter commands:
 
@@ -148,7 +149,13 @@ anolisa adapter enable tokenless <agent>
 anolisa adapter status tokenless
 ```
 
-**Installed via Method B, or via Method C's npm path** — the package postinstall copied the adapters to `~/.local/share/anolisa/adapters/tokenless/`, but there is **no anolisa component record**, so `anolisa adapter enable` is not available. Run the framework's bundled script instead:
+**Installed via Method B, or via Method C's npm path** — there is **no anolisa component record**, so `anolisa adapter enable` is not available. Use the bundled scripts under `~/.local/share/anolisa/adapters/tokenless/`.
+
+For Claude Code, npm postinstall may already have registered the plugin.
+Once the Claude CLI is available, check `claude plugin list` for
+`tokenless@anolisa-tokenless`. If it is already listed, skip the manual
+install. If registration was skipped or failed, resolve any reported
+problem and retry with the bundled script:
 
 ```bash
 ls ~/.local/share/anolisa/adapters/tokenless/          # confirm the directory exists
@@ -175,15 +182,38 @@ Restart the agent CLI, IDE, or gateway after enabling.
 
 ### Step 4: Test Compression
 
+Use a formatted sample so the CLI can save tokens just by removing
+whitespace. Enable compression and disable statistics for this one command:
+
 ```bash
-printf '%s\n' \
-  '{"status":"ok","data":{"name":"demo","items":[1,2,3]},"debug":{"trace":"verbose"},"metadata":null}' \
-  | tokenless compress-response
+TOKENLESS_COMPRESSION_ENABLED=1 TOKENLESS_STATS_ENABLED=0 TOKENLESS_SLS_ENABLED=0 \
+  tokenless compress-response <<'JSON'
+{
+  "status": "ok",
+  "items": [
+    1,
+    2,
+    3
+  ],
+  "done": true
+}
+JSON
 ```
 
-If the output is shorter than the input (debug/metadata fields removed), Tokenless is working.
+Expect a successful exit and a shorter JSON object with the same values
+(key order may vary):
 
-Check savings after using an agent:
+```json
+{"status":"ok","items":[1,2,3],"done":true}
+```
+
+An already compact response can pass through unchanged. If the CLI reports
+`response compression did not reduce size` on stderr, it found no token
+savings. The presence of `debug` or `metadata` fields alone does not
+indicate an installation failure.
+
+This checks the standalone CLI. To check agent integration, use an enabled
+agent with statistics turned on, then inspect its records:
 
 ```bash
 tokenless stats list --limit 5
