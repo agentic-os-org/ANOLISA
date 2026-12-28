@@ -1688,6 +1688,10 @@ Unnumbered tasks and older archives retain the file-order fallback from #1.
 In `report.json`, each trial's integer `trial` field uses the same number.
 The separate `trial_id` remains the trace suffix and may be empty.
 
+To validate a batch and discard the rendered summary, pass the exact platform
+null device name to `--output` (`/dev/null` on POSIX, `nul` on Windows).
+This does not allow other devices or links to the null device.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.

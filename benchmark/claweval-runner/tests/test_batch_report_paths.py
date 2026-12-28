@@ -774,6 +774,46 @@ def test_summary_streams_to_device(
     assert batch.read_bytes() == b"[]"
 
 
+def test_summary_discards_csv_after_validating_the_batch(tmp_path: Path) -> None:
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    command = [
+        sys.executable, str(SCRIPTS / "summarize_results.py"),
+        "-i", str(batch), "--format", "csv", "--output", os.devnull,
+    ]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"Written to {os.devnull}"
+    assert batch.read_bytes() == b"[]"
+    assert list(tmp_path.iterdir()) == [batch.parent]
+
+    batch.write_bytes(b"[")
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "batch_results.json" in result.stderr
+    assert "Written to" not in result.stdout
+    assert batch.read_bytes() == b"["
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX character device")
+@pytest.mark.parametrize("flag", ["--input", "--config", "--output"])
+def test_summary_limits_null_output_to_the_literal_device_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str,
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    args = [] if flag == "--input" else ["-i", str(batch)]
+    value = os.devnull
+    if flag == "--output":
+        alias = tmp_path / "null-link"
+        alias.symlink_to(os.devnull)
+        value = str(alias)
+    monkeypatch.setattr(sys, "argv", ["summary", *args, flag, value])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+    assert batch.read_bytes() == b"[]"
+
+
 def test_summary_refuses_to_leave_a_stale_hard_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
