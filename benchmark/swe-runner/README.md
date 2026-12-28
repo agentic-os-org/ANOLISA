@@ -245,6 +245,12 @@ exiting so a resume can skip them without losing their trace bindings.
 Queued cases that never started do not count as attempts. A hard process
 kill or an unwritable metadata file can still leave the record incomplete.
 
+Writes to `run_metadata.json` in the same run directory are serialized across
+processes on filesystems that support file locking. Do not remove
+`.run_metadata.lock` while a writer may still be active. This lock does not
+cover predictions, per-instance results, or traces; use separate output
+directories for independent runs.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.

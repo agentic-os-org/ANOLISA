@@ -235,6 +235,10 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 排队但未开始的实例不计入尝试次数。如果进程被强制终止或元数据文件不可写，
 记录仍可能不完整。
 
+在支持文件锁的文件系统上，不同进程会依次写入同一运行目录的 `run_metadata.json`。
+有进程可能仍在写入时，请勿移除 `.run_metadata.lock`。该锁不保护 prediction、
+单实例结果或 trace；独立运行应使用不同的输出目录。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
