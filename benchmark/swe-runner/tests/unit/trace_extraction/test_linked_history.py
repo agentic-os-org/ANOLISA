@@ -176,3 +176,29 @@ def test_mixed_links_do_not_silently_select_an_unrelated_history(tmp_path, pos):
     _write(path, rows)
     with pytest.raises(ExtractionError, match="mixed.jsonl"):
         reconstruct_openclaw_jsonl_session(path)
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_trailing_header_after_active_history(tmp_path: Path, linked: bool):
+    path = tmp_path / "demo.jsonl"
+    rows = _history()
+    if not linked:
+        for row in rows:
+            row.pop("parentId", None)
+    _write(path, [*rows, {"type": "session", "id": "unused"}])
+
+    trace = reconstruct_openclaw_jsonl_session(path, session_ids={"demo"})
+    assert trace["session_id"] == "demo"
+    assert trace["total_input_tokens"] == (30 if linked else 40)
+    assert reconstruct_openclaw_jsonl_session(path, session_ids={"unused"}) is None
+
+
+@pytest.mark.parametrize("selected", ["demo", "later"])
+def test_second_header_before_active_turn(tmp_path: Path, selected: str):
+    path = tmp_path / "joined.jsonl"
+    rows = _history()
+    rows.insert(-1, {"type": "session", "id": "later"})
+    _write(path, rows)
+
+    with pytest.raises(ExtractionError, match="multiple OpenClaw sessions"):
+        reconstruct_openclaw_jsonl_session(path, session_ids={selected})

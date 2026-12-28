@@ -111,7 +111,10 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
         leaf: str | None = None
         for entry in _records(handle, path):
             if entry.get("type") == "session":
-                yield entry
+                # Once links start, replay headers with their surrounding turns.
+                # Yielding them here moves even a trailing header before all messages.
+                if not linked:
+                    yield entry
                 continue
             if linked is None:
                 linked = "parentId" in entry
@@ -139,9 +142,15 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
         # Reuse the descriptor so a renamed file cannot supply a different suffix.
         handle.seek(0)
+        in_history = False
         for entry in _records(handle, path, warn=False):
+            if entry.get("type") == "session":
+                if in_history:
+                    yield entry
+                continue
+            in_history = True
             key = entry.get("id")
-            if entry.get("type") != "session" and isinstance(key, str) and key in active:
+            if isinstance(key, str) and key in active:
                 yield entry
         final = os.fstat(handle.fileno())
         if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
