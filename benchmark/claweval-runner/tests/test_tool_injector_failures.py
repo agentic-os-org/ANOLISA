@@ -307,7 +307,7 @@ def test_cleanup_parallel_sweeps_orphan_agent_dirs_preserves_tools_and_guards_sy
     assert list(saved["mcp"]["servers"].keys()) == ["custom-mcp"]
     assert saved["agents"]["list"] == [None, {"id": None}, {"id": 99}, {"id": "user-agent"}]
     assert saved["tools"] == {
-        "profile": "coding",
+        "profile": "minimal",
         "customFlag": True,
         "deny": ["user-custom-deny"],
     }
@@ -647,6 +647,12 @@ def test_setup_parallel_workers_uses_abs_task_yaml_and_handles_null_config_field
     assert f"{slot1['mock_mcp_name']}__cal_list" in agent1["tools"]["allow"]
     assert f"{slot2['mock_mcp_name']}__*" in agent1["tools"]["deny"]
     assert "external-srv__*" in agent1["tools"]["deny"]
+    assert "tools" not in saved
+
+    injector.cleanup_parallel(setup_info, skip_dirs=True)
+    after_cleanup = json.loads(cfg.read_text(encoding="utf-8"))
+    assert "tools" not in after_cleanup
+    assert list(after_cleanup["mcp"]["servers"]) == ["external-srv"]
 
 
 def test_configure_rejects_missing_task_id_and_non_object_openclaw_json(tmp_path: Path) -> None:
@@ -749,7 +755,7 @@ def test_cleanup_parallel_isolates_container_stop_errors_and_handles_non_dict_se
     )
     assert stopped_ok == ["h2"]
     saved = json.loads(cfg.read_text(encoding="utf-8"))
-    assert saved["tools"] == {"profile": "coding"}
+    assert saved["tools"] is None
     assert saved["agents"]["list"] == []
 
     # Non-dict setup_info is tolerated safely.
@@ -795,7 +801,7 @@ def test_cleanup_parallel_skip_dirs_retains_directories_but_sweeps_mcporter(tmp_
     saved = json.loads(cfg.read_text(encoding="utf-8"))
     assert saved["agents"]["list"] == []
     assert saved["mcp"]["servers"] == {}
-    assert saved["tools"]["profile"] == "coding"
+    assert saved["tools"] == {"profile": "minimal"}
 
 
 def _create_dir_link(link: Path, target: Path) -> None:
@@ -862,7 +868,7 @@ def test_infra_cleanup_config_blocks_traversal_and_preserves_unowned_dir_links(
     assert any("skipping unowned directory link" in line for line in logs)
     saved = json.loads(cfg.read_text(encoding="utf-8"))
     assert saved["agents"]["list"] == [{"id": "main"}]
-    assert saved["tools"] == {"profile": "coding", "custom": 1}
+    assert saved["tools"] == {"profile": "minimal", "custom": 1}
 
 
 def test_targeted_cleanup_preserves_unarchived_session_directory(tmp_path: Path) -> None:
