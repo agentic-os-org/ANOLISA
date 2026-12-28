@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "packaging/release_catalog.py"
 
@@ -66,6 +65,44 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             self.assertEqual(
                 list(destination.rglob("SKILL.md")), [destination / manifest]
             )
+
+    def test_stage_checks_all_skills_before_creating_the_destination(self) -> None:
+        catalog = self.source / "packaging/released-skills.txt"
+        catalog.write_text("devops/released\ndevops/incubating\n", encoding="utf-8")
+        skill = self.source / "devops/incubating"
+        output = skill / "build" / "output"
+        result = self.run_catalog(
+            "stage", str(self.source), str(output), "--layout", "flat"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("overlaps a released Skill", result.stderr)
+        self.assertFalse(output.parent.exists())
+
+    def test_stage_resolves_symlinked_output_parents(self) -> None:
+        alias = self.source / "alias"
+        skill = self.source / "devops/released"
+        try:
+            alias.symlink_to(skill, target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(str(error))
+        result = self.run_catalog(
+            "stage", str(self.source), str(alias / "build-output"), "--layout", "source"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("overlaps a released Skill", result.stderr)
+        self.assertFalse((skill / "build-output").exists())
+
+    def test_stage_rejects_targets_that_map_back_to_a_released_skill(self) -> None:
+        for layout, destination in (
+            ("flat", self.source / "devops"),
+            ("source", self.source),
+        ):
+            with self.subTest(layout=layout):
+                result = self.run_catalog(
+                    "stage", str(self.source), str(destination), "--layout", layout
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("overlaps a released Skill", result.stderr)
 
     def test_missing_action_reports_usage(self) -> None:
         result = self.run_catalog()

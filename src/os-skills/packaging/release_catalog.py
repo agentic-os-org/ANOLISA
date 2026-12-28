@@ -2,11 +2,10 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
-from pathlib import Path
 import re
 import shutil
+from pathlib import Path
 from typing import List
-
 
 CATALOG = Path("packaging/released-skills.txt")
 SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -120,11 +119,27 @@ def release_manifest(text: str, released: List[Path]) -> str:
 
 
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    # Check every output before mkdir: a later Skill can contain the entire
+    # staging tree, including copies of the earlier entries.
+    roots = {(source / path).resolve() for path in released}
+    targets = [
+        destination / (path if layout == "source" else path.name) for path in released
+    ]
+    for output in [destination, *targets]:
+        try:
+            resolved = output.resolve()
+        except RuntimeError as error:
+            # Path.resolve() reports symlink loops this way on older Python.
+            raise ValueError(f"cannot resolve staging path: {output}") from error
+        if resolved in roots or not roots.isdisjoint(resolved.parents):
+            raise ValueError(
+                f"OS Skills staging path overlaps a released Skill: {output}"
+            )
+
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
-    for path in released:
-        target = destination / (path if layout == "source" else path.name)
+    for path, target in zip(released, targets):
         shutil.copytree(source / path, target)
 
 

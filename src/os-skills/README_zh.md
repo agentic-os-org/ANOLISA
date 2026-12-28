@@ -174,6 +174,10 @@ sudo yum install os-skills
 在仓库根目录运行 `python3 src/os-skills/packaging/cosh_manifests.py --write`，
 并在 `component.toml` 中维护适用的适配器登记。CI 核对 COSH 扩展和发布清单是否一致。
 
+使用 `packaging/release_catalog.py stage` 时，请在清单中的所有技能目录之外选择一个空目录或新路径。
+`flat` 和 `source` 两种布局都会在创建暂存目录前，检查解析后的暂存路径和每个复制目标，
+避免将暂存副本递归复制到技能自身的目录中。
+
 ## 许可证
 
 Apache License 2.0 — 详见 [LICENSE](../../LICENSE)。

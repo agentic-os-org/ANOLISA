@@ -184,6 +184,11 @@ When maintainers approve default delivery, add the directory to
 root. Include any applicable adapter registrations in `component.toml`.
 CI verifies that the generated COSH manifests match the catalog.
 
+When using `packaging/release_catalog.py stage`, choose an empty or new
+directory outside every listed skill. Both `flat` and `source` layouts
+check the resolved destination and each copy target before creating the
+staging directory. This prevents a skill from including its own staged copy.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](../../LICENSE) for details.
