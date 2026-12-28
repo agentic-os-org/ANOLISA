@@ -23,7 +23,10 @@ from unittest.mock import Mock
 import pytest
 
 from ce_runner import agent, batch_runner, infra, pipeline, run_task, sandbox
-from ce_runner.session_trace_converter import convert_session_to_trace
+from ce_runner.session_trace_converter import (
+    convert_session_to_trace,
+    strip_timestamp_prefix,
+)
 
 from .test_batch_resume import _make_batch_args, _patch_batch_env
 from .test_sandbox_lifecycle_and_snapshot_hardening import _install_fake_claw_eval
@@ -174,13 +177,27 @@ def test_single_trial_passes_explicit_completion_to_the_converter(
         assert session.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        "",
+        "[Thu 2026-01-15 12:00 UTC] ",
+        "[Thu 2026-01-15 12:00 GMT] ",
+        "[Thu 2026-01-15 20:00 GMT+8] ",
+        "[Thu 2026-01-15 17:45 GMT+5:45] ",
+        "[Thu 2026-01-15 08:30 GMT-3:30] ",
+        "[Thu 2026-01-15 07:00 EST] ",
+        "[Wed 2026-07-15 05:00 PDT] ",
+        "[Thu 2026-01-15 03:00 AKST] ",
+    ],
+)
 @pytest.mark.parametrize("enabled", [True, False])
-def test_archived_session_only_reports_observed_replies(tmp_path, enabled):
+def test_archived_session_only_reports_observed_replies(tmp_path, enabled, header):
     session = tmp_path / "history.jsonl"
     session.write_text(
         _message("user", "Schedule")
         + _message("assistant", "When?")
-        + _message("user", "[user_agent]\nMonday")
+        + _message("user", header + "[user_agent]\nMonday")
         + _message("assistant", "You said [user_agent] and [DONE]"),
         encoding="utf-8",
     )
@@ -193,6 +210,19 @@ def test_archived_session_only_reports_observed_replies(tmp_path, enabled):
     )
     # A satisfied UserAgent emits no transcript message. Never infer it from text.
     assert _outcome(output) == ((1, 4, False) if enabled else (0, 0, False))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Keep [Thu 2026-01-15 12:00 UTC] this",
+        "[Thu 2026-01-15 12:00 LOG] note",
+        "[Thu 2026-01-15 12:00 GMT+5:99] note",
+        "[user_agent]\nMonday",
+    ],
+)
+def test_preserve_brackets_in_user_text(text):
+    assert strip_timestamp_prefix(text) == text
 
 
 @pytest.mark.parametrize("pending", [True, False])

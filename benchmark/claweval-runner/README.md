@@ -333,6 +333,11 @@ dialogue. Reaching the limit leaves it false. Offline conversion counts
 recorded `[user_agent]` replies. The transcript alone cannot establish
 completion because the runner consumes the final `[DONE]` signal locally.
 
+Conversion removes OpenClaw's leading timestamp before identifying replies,
+including UTC, GMT, short zone names such as PDT and offsets such as
+GMT+5:45. If replies were missed, convert the original session again and
+regrade the new trace.
+
 ### Key Options
 
 | Option | Default | Description |

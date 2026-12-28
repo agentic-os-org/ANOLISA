@@ -234,7 +234,10 @@ def _elapsed_seconds(
 
 
 _TIMESTAMP_PREFIX_RE = re.compile(
-    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[+-]\d+\]\s*"
+    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} "
+    # OpenClaw uses Intl's en-US short zone name, including daylight time.
+    r"(?:UTC|GMT(?:[+-]\d{1,2}(?::[0-5]\d)?)?|(?:A|AK|C|E|HA|M|P)[DS]T|HST)"
+    r"\]\s*"
 )
 
 
