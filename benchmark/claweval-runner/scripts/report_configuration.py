@@ -34,6 +34,35 @@ from task_paths import (  # noqa: E402
 )
 
 
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"expected a mapping node, but found {node.id}", node.start_mark
+            )
+        first_lines = {}
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    f"found unacceptable key ({exc})", key_node.start_mark,
+                ) from exc
+            if key in first_lines:
+                line = key_node.start_mark.line + 1
+                raise _DuplicateKeyError(
+                    f"Duplicate key {key!r} at line {line} (first defined at line {first_lines[key]})"
+                )
+            first_lines[key] = key_node.start_mark.line + 1
+        return super().construct_mapping(node, deep=deep)
+
+
 def _expand_user_path(raw: str, label: str) -> str:
     """Validate control characters and expand a leading ``~`` user prefix."""
     expanded = expand_script_path(raw, label=label, anchor_relative_tilde=False)
@@ -104,7 +133,9 @@ def resolve_report_configuration(
         config_file = _resolve_config_file(config_path)
         try:
             with config_file.open(encoding="utf-8") as handle:
-                config = yaml.safe_load(handle)
+                config = yaml.load(handle, Loader=_UniqueKeyLoader)
+        except _DuplicateKeyError as exc:
+            raise ValueError(f"Invalid report configuration {config_file}: {exc}") from exc
         except RecursionError as exc:
             raise ValueError(
                 f"Report configuration {config_file} is nested too deeply to load"
