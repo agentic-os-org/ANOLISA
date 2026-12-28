@@ -12,6 +12,7 @@ mod event_hub;
 #[cfg(feature = "mock-backend")]
 mod mock;
 mod service;
+pub mod session_control;
 
 #[cfg(feature = "actplane")]
 pub use actplane::{ActPlaneBackend, compile_credential_exfiltration_policy};
