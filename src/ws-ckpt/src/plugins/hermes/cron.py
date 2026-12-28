@@ -127,8 +127,8 @@ def _valid_cron_path(path: str) -> bool:
 
 
 # Mirrors the CLI's generated-ID grammar: ws- plus six lowercase hex digits,
-# optionally a u32 collision suffix without leading zeros (ws-abc123-2).
-_WS_ID_RE = re.compile(r"ws-[0-9a-f]{6}(?:-(0|[1-9][0-9]*))?")
+# optionally a u32 collision suffix starting at 2 (ws-abc123-2).
+_WS_ID_RE = re.compile(r"ws-[0-9a-f]{6}(?:-([1-9][0-9]*))?")
 
 
 def _is_generated_ws_id(workspace: str) -> bool:
@@ -137,7 +137,7 @@ def _is_generated_ws_id(workspace: str) -> bool:
     if match is None:
         return False
     suffix = match.group(1)
-    return suffix is None or int(suffix) <= 0xFFFFFFFF
+    return suffix is None or 2 <= int(suffix) <= 0xFFFFFFFF
 
 
 def _cron_workspace(workspace: str) -> Optional[str]:

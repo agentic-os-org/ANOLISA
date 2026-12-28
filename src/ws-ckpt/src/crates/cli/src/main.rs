@@ -1431,12 +1431,13 @@ fn is_generated_ws_id(workspace: &str) -> bool {
         return false;
     }
     match suffix {
-        // The collision counter is a u32 rendered without leading zeros.
+        // The collision counter is a u32 rendered without leading zeros,
+        // starting at 2 (the daemon's canonical workspace ID grammar).
         Some(suffix) => {
             !suffix.is_empty()
                 && suffix.bytes().all(|b| b.is_ascii_digit())
-                && (suffix.len() == 1 || !suffix.starts_with('0'))
-                && suffix.parse::<u32>().is_ok()
+                && !suffix.starts_with('0')
+                && suffix.parse::<u32>().is_ok_and(|value| value >= 2)
         }
         None => true,
     }
@@ -3963,7 +3964,13 @@ mod tests {
             "ws-abc12g",
             "ws-abc123-",
             "ws-abc123-x",
+            "ws-abc123-0",
+            "ws-abc123-1",
+            "ws-abc123-00",
+            "ws-abc123-01",
             "ws-abc123-02",
+            "ws-abc123-2-extra",
+            "ws-abc123-+2",
             "ws-abc123-4294967296",
             "ws-abc123/sub",
         ] {
@@ -3993,6 +4000,7 @@ mod tests {
             "ws-abcdef",
             "ws-abc123-2",
             "ws-abc123-42",
+            "ws-abc123-4294967295",
         ] {
             assert_eq!(
                 resolve_workspace_arg_from(Some(&cwd), id).unwrap(),
