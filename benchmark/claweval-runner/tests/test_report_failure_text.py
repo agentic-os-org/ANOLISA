@@ -88,6 +88,54 @@ class ReportFailureTextTests(unittest.TestCase):
                         module.extract_failure_info(reports.get(TRACE)), "N/A"
                     )
 
+    def test_conflicting_copy_types_never_supply_a_diagnosis(self) -> None:
+        data = deepcopy(DATA)
+        data[0]["trials"][0]["completion"] = 0
+        numeric = dict(failure_report(), scores={"completion": 1})
+        flag = dict(failure_report(), scores={"completion": True})
+        other = {"trace_file": "other.jsonl", "status": "succ"}
+        for module in (self.summarize, self.analyze):
+            for first, second in ((numeric, flag), (flag, numeric)):
+                with (
+                    self.subTest(script=module.__name__, first=first["scores"]),
+                    tempfile.TemporaryDirectory() as root,
+                    patch.object(sys, "stderr", new_callable=io.StringIO) as errors,
+                ):
+                    paths = [Path(root) / f"{i}.json" for i in range(4)]
+                    for path, report in zip(paths, (first, second, first, other)):
+                        path.write_text(json.dumps(report), encoding="utf-8")
+                    with patch.object(Path, "glob", return_value=iter(paths)):
+                        reports = module.load_reports(root)
+                    result = self.analyze.build_structured_data(
+                        data, reports, "example"
+                    )
+                    self.assertEqual(result["failure_distribution"], {})
+                    self.assertEqual(
+                        self.summarize.build_table(data, reports)[1][-1], "N/A"
+                    )
+                    self.assertEqual(reports, {"other.jsonl": other})
+                    self.assertEqual(errors.getvalue().count(TRACE), 1)
+
+    def test_nested_copy_types_distinguish_zero_and_false(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for i, value in enumerate((0.0, False)):
+                report = dict(failure_report(), details=[{"evidence": [value]}])
+                (Path(root) / f"{i}.json").write_text(
+                    json.dumps(report), encoding="utf-8"
+                )
+            self.assertEqual(self.summarize.load_reports(root), {})
+
+    def test_equivalent_report_copies_keep_numeric_equality_and_key_order(self) -> None:
+        first = dict(failure_report(), scores={"completion": 1, "other": [0.0, False]})
+        second = dict(failure_report(), scores={"other": [0, False], "completion": 1.0})
+        with tempfile.TemporaryDirectory() as root:
+            for i, report in enumerate((first, second)):
+                (Path(root) / f"{i}.json").write_text(
+                    json.dumps(report), encoding="utf-8"
+                )
+            for module in (self.summarize, self.analyze):
+                self.assertEqual(module.load_reports(root), {TRACE: first})
+
     def test_both_csv_reports_preserve_classified_reason(self) -> None:
         for module, builder in (
             (self.summarize, self.summarize.build_table),

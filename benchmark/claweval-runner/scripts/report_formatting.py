@@ -24,6 +24,24 @@ import unicodedata
 from typing import Any
 
 
+def _same_report(first: dict, second: dict) -> bool:
+    """Compare JSON values without treating a boolean as a numeric score."""
+    pending: list[tuple[Any, Any]] = [(first, second)]
+    while pending:
+        a, b = pending.pop()
+        if isinstance(a, dict):
+            if not isinstance(b, dict) or a.keys() != b.keys():
+                return False
+            pending.extend((value, b[key]) for key, value in a.items())
+        elif isinstance(a, list):
+            if not isinstance(b, list) or len(a) != len(b):
+                return False
+            pending.extend(zip(a, b))
+        elif isinstance(a, bool) != isinstance(b, bool) or a != b:
+            return False
+    return True
+
+
 def index_trial_report(
     reports: dict[str, dict],
     conflicts: set[str],
@@ -33,7 +51,7 @@ def index_trial_report(
     """Keep identical copies but never pick conflicting evidence by file order."""
     if trace_file in conflicts:
         return
-    if trace_file in reports and reports[trace_file] != report:
+    if trace_file in reports and not _same_report(reports[trace_file], report):
         del reports[trace_file]
         conflicts.add(trace_file)
         print(f"Skipping conflicting reports for {trace_file}", file=sys.stderr)

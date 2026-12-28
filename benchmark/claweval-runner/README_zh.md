@@ -1288,6 +1288,10 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 只要任务总分或双方都有记录的任一维度分数不同，两个汇总工具都会略去旧报告的失败原因，
 并保留当前的分数和判定结果。旧报告缺少的分数不参与比较。
 
+若多个归档报告指向同一轨迹，两个汇总工具都会跳过内容冲突的副本。即使在嵌套字段中，
+JSON 布尔值与数字（如 `true` 和 `1`）也视为冲突。改变对象的键顺序或把 `1` 写作
+`1.0` 不影响诊断。
+
 `scripts/analyze.py` 或 `scripts/summarize_results.py` 读取逐次试验报告时，如果某个报告
 在加载时抛出 `OSError`、`ValueError` 或 `RecursionError`，会跳过该文件并在 stderr 输出
 `Skipping <path>: <error>` 警告。这包括无效 UTF-8、重复字段以及深层嵌套的 JSON 元数据
