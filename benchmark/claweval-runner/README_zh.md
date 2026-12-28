@@ -1034,6 +1034,9 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+即使 ID 和计数都一致，出现第二条 `trace_start` 时，对比工具也会将该试次
+标为 `insufficient_evidence`。CSV 仍保留读到的 Token 计数。
+
 如果提供了 `trace_end.total_turns`，脚本会将它与轨迹中的助手消息数核对。
 一次回复即使调用多个工具也只算一轮。轮数不符时，CSV 状态会包含
 `trace_end_turns`，终端会同时显示记录的轮数和实际消息数。
@@ -1129,6 +1132,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
+
+每个轨迹文件只保存一次试验。出现第二条 `trace_start` 时，即使两条记录完全相同，
+两个报告命令也会将该试次标为错误，跳过缓存复用和分类。请恢复原始单次试验轨迹，
+再重新生成报告。
 
 若存在 `trace_start.task_id`，它必须与文件名中的任务 ID 一致。例如，
 `calendar_week_ab12.jsonl` 对应的任务 ID 是 `calendar_week`。两者不一致时，

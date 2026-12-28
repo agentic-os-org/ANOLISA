@@ -1289,6 +1289,9 @@ supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
+A second `trace_start` marks the trial `insufficient_evidence` even if both
+IDs and all counts match. The CSV still shows the observed token counts.
+
 When `trace_end.total_turns` is present, the comparison checks it against
 the number of assistant messages in the trace. A response that calls several
 tools counts once. A mismatch adds `trace_end_turns` to the CSV status and
@@ -1417,6 +1420,11 @@ contains a passing grade. Both commands skip classification and discard the
 score in the report. Rerun the trial to collect a complete trace.
 `grading_result.failure_modes` describes the evaluation and does not invalidate
 a completed run. The original trace and batch totals stay unchanged.
+
+Keep one trial per trace file. A second `trace_start` makes both report
+commands mark the trial as an error before cache reuse or classification,
+even if the headers are identical. Restore the original single-trial trace
+and regenerate the reports.
 
 When present, `trace_start.task_id` must match the task ID in the filename.
 For example, `calendar_week_ab12.jsonl` expects `calendar_week`. A mismatch

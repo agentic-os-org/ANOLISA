@@ -783,8 +783,21 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
 
 
 @pytest.mark.parametrize("passed", [True, False])
-def test_execution_failure_overrides_archived_grade(
-    reporter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passed: bool
+@pytest.mark.parametrize(
+    ("prefix", "reason"),
+    [
+        ([{"type": "trace_end", "failure_modes": ["TimeoutError: private detail"]}], "trace_end.failure_modes"),
+        ([{"type": "trace_start", "trace_id": "A"}] * 2, "second trace_start"),
+        ([{"type": "trace_start"}] * 2, "second trace_start"),
+    ],
+)
+def test_invalid_trial_overrides_archived_grade(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passed: bool,
+    prefix: list[dict],
+    reason: str,
 ) -> None:
     traces = tmp_path / "traces"
     traces.mkdir()
@@ -795,7 +808,6 @@ def test_execution_failure_overrides_archived_grade(
         "scores": {"completion": 0.7}, "failure_modes": ["incomplete_answer"],
     }
     end = {"type": "trace_end", "failure_modes": []}
-    failed = {"type": "trace_end", "failure_modes": ["TimeoutError: private detail"]}
 
     def report(*events: dict) -> dict:
         trace.write_text("".join(json.dumps(event) + "\n" for event in events))
@@ -813,18 +825,18 @@ def test_execution_failure_overrides_archived_grade(
         return result
 
     def unexpected_call(*args: object) -> None:
-        pytest.fail("Execution failures must not reach the classifier")
+        pytest.fail("Invalid trials must not reach the classifier")
 
     monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
     if passed:
         assert report(end, grade)["status"] == "succ"
         # The final end and grade still match the cached report.
-        assert report(failed, end, grade)["status"] == "error"
+        assert report(*prefix, end, grade)["status"] == "error"
 
-    result = report(failed, grade)
+    result = report(*prefix, grade)
     assert result["status"] == "error"
     assert result["task_score"] == 0 and result["scores"] == {}
-    assert "trace_end.failure_modes" in result["failure_reason"][0]["message"]
+    assert reason in result["failure_reason"][0]["message"]
     assert "private detail" not in json.dumps(result)
     if passed:
         assert report(end, grade)["task_score"] == 0.9

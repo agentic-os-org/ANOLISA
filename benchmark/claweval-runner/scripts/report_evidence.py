@@ -227,6 +227,7 @@ def load_grading_result(
     trace_end = None
     missing = object()
     trace_id = missing
+    started = False
     task_id = resolve_task_id(Path(trace_path).name)
     with open(trace_path, encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
@@ -252,6 +253,11 @@ def load_grading_result(
                     trace_id = declared
                 elif type(declared) is not type(trace_id) or declared != trace_id:
                     raise ConflictingTraceId(f"Conflicting trace_id at line {number}")
+            if event.get("type") == "trace_start":
+                # Match the grader even when both headers carry the same ID.
+                if started:
+                    raise InvalidTrialEvidence(f"second trace_start at line {number}")
+                started = True
             if event.get("type") == "grading_result":
                 grading = event
             if event.get("type") == "trace_end":
