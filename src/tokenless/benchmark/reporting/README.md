@@ -89,6 +89,11 @@ label scored, unrelated Headroom or inapplicable rows as unscored; row limits
 retain only their specific binding reason. Empty and unrelated directories are
 still visible even when no measurement row can be associated with them.
 
+An L4 evaluation matching the prediction digest must contain exactly one
+top-level `resolved_ids` field and at most one top-level `error_ids` field.
+Repeated verdict fields stop generation with exit code 2 before either
+Markdown report is replaced, even when the values agree.
+
 When both `started_at` and `ended_at` are present in L4 run metadata, the
 report checks both UTC offsets before calculating elapsed time. An offset
 with minutes or seconds above 59 (such as `+00:60`) stops generation with

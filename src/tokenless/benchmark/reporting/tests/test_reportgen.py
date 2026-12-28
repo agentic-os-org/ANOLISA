@@ -1674,6 +1674,45 @@ def test_l4_rejects_invalid_prediction_identities_even_without_resolutions(tmp_p
         load(root)
 
 
+@pytest.mark.parametrize(
+    ("payload", "field"),
+    [
+        ('{"resolved_ids": [], "resolved_ids": ["fixture"]}', "resolved_ids"),
+        ('{"resolved_ids": ["fixture"], "resolved_ids": []}', "resolved_ids"),
+        ('{"resolved_ids": [], "error_ids": ["fixture"], "error_ids": null}', "error_ids"),
+        (r'{"resolved_ids": [], "resolved\u005fids": []}', "resolved_ids"),
+        ('\ufeff{"resolved_ids": [], "error_ids": [], "error_ids": []}', "error_ids"),
+    ],
+)
+def test_l4_rejects_repeated_verdict_fields_before_writing(tmp_path, capsys, payload, field):
+    root = l4_snapshot(tmp_path)
+    score_l4_snapshot(root, ["fixture"])
+    output = tmp_path / "output"
+    args = ["--l4", str(root), "--out", str(output)]
+    assert main(args) == 0
+    reports = {path: path.read_bytes() for path in output.glob("*.md")}
+    assert len(reports) == 2
+
+    report = root / "eval/repeat-1-arm-b/evaluate/model.run.json"
+    report.write_text(payload, encoding="utf-8")
+    assert main(args) == 2
+    assert f"{field} 字段重复" in capsys.readouterr().err
+    assert {path: path.read_bytes() for path in output.glob("*.md")} == reports
+
+
+def test_l4_ignores_repeated_verdict_names_in_metadata(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    score_l4_snapshot(root, ["fixture"])
+    report = root / "eval/repeat-1-arm-b/evaluate/model.run.json"
+    report.write_text(
+        '{"metadata": {"error_ids": [], "error_ids": ["fixture"]}, "resolved_ids": ["fixture"]}',
+        encoding="utf-8",
+    )
+    assert load(root)[0].task["resolved"] == 1
+
+
 def test_l4_scoring_binds_to_current_predictions_and_keeps_timeout(tmp_path):
     inputs = data(tmp_path)
     root = inputs["l4"]
