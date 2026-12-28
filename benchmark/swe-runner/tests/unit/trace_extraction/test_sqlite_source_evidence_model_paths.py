@@ -120,7 +120,8 @@ def test_openclaw_source_validates_paths_upfront(tmp_path: Path, monkeypatch: py
     broken = _make_broken_symlink(tmp_path / "broken-dir")
     _set_home(monkeypatch, "   ")
 
-    bad_dirs: list[Path | str] = ["", "   ", "bad\u0085", "~/profiles", blocker, blocker / "sub"]
+    malformed = ("", "   ", "bad\u0085")
+    bad_dirs: list[Path | str] = [*malformed, "~/profiles", blocker, blocker / "sub"]
     bad_plan_paths: list[Path] = [Path("   "), Path("bad\u0085"), Path("~/profiles"), blocker, blocker / "sub"]
     if broken is not None:
         bad_dirs.append(broken)
@@ -131,13 +132,22 @@ def test_openclaw_source_validates_paths_upfront(tmp_path: Path, monkeypatch: py
             resolve_openclaw_jsonl_trace_source(
                 TraceSourceResolveContext(start_ns=1, end_ns=2, source_options={"openclaw_profiles_dir": bad_dir})
             )
-        with pytest.raises(ExtractionError, match=r"Invalid openclaw_profile_dirs\['c1'\]"):
-            resolve_openclaw_jsonl_trace_source(
-                TraceSourceResolveContext(
-                    start_ns=1, end_ns=2,
-                    metadata={"session_ids": {"c1": "s1"}, "openclaw_profile_dirs": {"c1": str(bad_dir)}},
-                )
-            )
+        recorded = TraceSourceResolveContext(
+            start_ns=1,
+            end_ns=2,
+            metadata={
+                "session_ids": {"c1": "s1"},
+                "openclaw_profile_dirs": {"c1": str(bad_dir)},
+            },
+        )
+        if bad_dir in malformed:
+            plan = resolve_openclaw_jsonl_trace_source(recorded)
+            assert isinstance(plan, OpenClawJsonlTraceSourcePlan)
+            assert plan.profile_dirs is None
+            assert plan.session_instances == {"s1": "c1"}
+        else:
+            with pytest.raises(ExtractionError, match=r"Invalid openclaw_profile_dirs\['c1'\]"):
+                resolve_openclaw_jsonl_trace_source(recorded)
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()

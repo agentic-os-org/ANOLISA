@@ -1466,12 +1466,35 @@ def test_analyze_traces_preserves_dot_slash_tilde_spaces_and_validates_collectio
     assert preview["trace_root"] == str(tmp_path / "~" / "traces")
     assert preview["collection_plan"]["profiles_root"] == str(tmp_path / "~" / "profiles")
 
-    for bad_dir in ("~/profiles/case-1", "", "   ", "bad\u0085dir"):
-        meta.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "instance_ids": ["case-1"], "session_ids": {"case-1": "s1"}, "openclaw_profile_dirs": {"case-1": bad_dir}}), encoding="utf-8")
-        for extra in ([], ["--dry-run"]):
-            bad_res = _invoke_analyze_no_side_effects(["--run-metadata", str(meta), "--output", str(tmp_path / "bad-out"), *extra])
-            assert bad_res.exit_code == 1 and "openclaw_profile_dirs" in bad_res.output
+    metadata = {
+        "started_at_ns": 1,
+        "ended_at_ns": 2,
+        "instance_ids": ["case-1"],
+        "session_ids": {"case-1": "s1"},
+        "openclaw_profile_dirs": {"case-1": "~/profiles/case-1"},
+    }
+    meta.write_text(json.dumps(metadata), encoding="utf-8")
+    bad_args = ["--run-metadata", str(meta), "--output", str(tmp_path / "bad-out")]
+    for extra in ([], ["--dry-run"]):
+        bad_res = _invoke_analyze_no_side_effects([*bad_args, *extra])
+        assert bad_res.exit_code == 1 and "openclaw_profile_dirs" in bad_res.output
     assert not (tmp_path / "bad-out").exists()
+
+    fallback = tmp_path / "openclaw-profiles"
+    _write_openclaw_jsonl(fallback, "case-1", "s1", 17, issue_prompt="Issue ID: repo__case-1")
+    for idx, ignored_dir in enumerate(("", "   ", "bad\u0085dir")):
+        metadata["openclaw_profile_dirs"] = {"case-1": ignored_dir}
+        meta.write_text(json.dumps(metadata), encoding="utf-8")
+        out = tmp_path / f"fallback-{idx}"
+        fallback_args = ["analyze-traces", "--run-metadata", str(meta), "--output", str(out)]
+        dry_run = runner.invoke(app, [*fallback_args, "--dry-run"])
+        assert dry_run.exit_code == 0
+        assert json.loads(dry_run.output)["collection_plan"]["profiles_root"] == str(fallback)
+        assert not out.exists()
+        result = runner.invoke(app, fallback_args)
+        assert result.exit_code == 0, result.output
+        detail = out / "analyze-traces" / "trace_details" / "case-1.csv"
+        assert ",17," in detail.read_text(encoding="utf-8")
 
     for root_arg, dirs_arg in [("", None), ("bad\u0085root", None), ("~/missing-home", None), (None, [""]), (None, ["~/missing-home"])]:
         with pytest.raises(ExtractionError):
