@@ -22,8 +22,10 @@ import os
 import shutil
 import stat
 import threading
+import uuid
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun, register_agent
@@ -51,9 +53,7 @@ from swe_runner.agents.openclaw.tokenless_evidence import write_tokenless_eviden
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
 from swe_runner.run.io.artifacts import RunArtifacts, merge_metadata
 from swe_runner.run.prompting.prompt_resources import load_optional_builtin_skill_text
-from swe_runner.run.workspace.docker import (
-    prepare_workspace_from_image,
-)
+from swe_runner.run.workspace.docker import prepare_workspace_from_image
 from swe_runner.run.workspace.docker_refs import default_workspace_root, get_docker_image_name
 from swe_runner.run.workspace.git import get_git_revision
 
@@ -185,8 +185,6 @@ class OpenClawAdapter(AgentAdapter):
     def prepare(self, instance: SWEInstance, settings: Settings) -> PreparedAgentRun:
         validate_profile_instance_id(instance.instance_id)
         image_name = get_docker_image_name(instance)
-        workspace_root = default_workspace_root(instance.instance_id)
-        openclaw_workspace_root = workspace_root / "openclaw-workspace"
         injection_mode, agents_text = _resolve_openclaw_agents_text(settings)
         prompt = build_openclaw_prompt(
             instance,
@@ -199,23 +197,29 @@ class OpenClawAdapter(AgentAdapter):
             profile_link_root=self._profile_link_root,
         )
         profile_manager.resolve_base_config_path()
-        work_dir = prepare_workspace_from_image(
-            image_name,
-            instance_id=instance.instance_id,
-            work_dir=workspace_root / "repo",
-            pull_registry=settings.agent.docker_pull_registry,
-            reset_workspace=lambda: clean_openclaw_workspace_root(workspace_root),
-        )
+
+        attempt_id = uuid.uuid4()
+        workspace_hint = default_workspace_root(instance.instance_id)
+        workspace_root = Path(mkdtemp(prefix=f"{workspace_hint.name[:48]}-", dir=workspace_hint.parent))
+        openclaw_workspace_root = workspace_root / "openclaw-workspace"
 
         def remove_workspace() -> None:
             clean_openclaw_workspace_root(workspace_root)
 
         cleanup_callbacks: list[Callable[[], None]] = [remove_workspace]
         try:
+            work_dir = prepare_workspace_from_image(
+                image_name,
+                instance_id=instance.instance_id,
+                work_dir=workspace_root / "repo",
+                pull_registry=settings.agent.docker_pull_registry,
+                preparation_id=attempt_id,
+            )
             base_revision = get_git_revision(work_dir)
 
             profile = profile_manager.prepare(
                 instance.instance_id,
+                exclusive_link=True,
                 prepare_staged=lambda staged: validate_staged_openclaw_profile(
                     staged,
                     tokenless=settings.agent.tokenless,
@@ -229,7 +233,8 @@ class OpenClawAdapter(AgentAdapter):
                 profile_manager.cleanup_link(profile)
 
             cleanup_callbacks.append(remove_profile_link)
-            runtime_agent_id = build_openclaw_agent_id(instance.instance_id)
+            agent_prefix = build_openclaw_agent_id(instance.instance_id)[:30]
+            runtime_agent_id = f"{agent_prefix}-{attempt_id.hex}"
 
             sandbox_manager = OpenClawSandboxManager(
                 config_path=profile.config_path,
