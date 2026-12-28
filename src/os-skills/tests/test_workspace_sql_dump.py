@@ -41,6 +41,33 @@ class WorkspaceDumpTests(unittest.TestCase):
                      DUMP_RC=str(status), DB_NAME="myapp"),
         )
 
+    def test_empty_dump_is_not_published(self):
+        for section, tool in ((MYSQL, "mysqldump"), ("PostgreSQL", "pg_dump")):
+            with self.subTest(section=section):
+                self.stub(tool, "exit 0")
+                result = self.run_example(section)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("empty", result.stderr)
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_empty_safety_dump_stops_restore(self):
+        source = self.out / "mysql_myapp_20240315.sql.gz"
+        source.write_bytes(gzip.compress(b"restore me"))
+        self.stub("mysqldump", "exit 0")
+        result = self.run_example(RESTORE)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "restored").exists())
+        self.assertEqual(list(self.out.iterdir()), [source])
+
+    def test_truncated_gzip_with_output_is_not_published(self):
+        self.stub(
+            "gzip",
+            'if [ "$#" -gt 0 ]; then exec /usr/bin/gzip "$@"; fi\n/usr/bin/gzip | head -c -1',
+        )
+        result = self.run_example(MYSQL)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_partial_dump_is_not_published(self):
         for section in (MYSQL, "PostgreSQL"):
             with self.subTest(section=section):

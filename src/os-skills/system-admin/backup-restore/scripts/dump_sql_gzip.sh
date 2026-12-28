@@ -14,6 +14,22 @@ case "$1" in
     *) echo "Unsupported SQL dump command: $1" >&2; exit 2 ;;
 esac
 
+publish_dump() {
+    local archive=$1 destination=$2 bytes
+
+    # A successful export can still produce a valid gzip of an empty stream.
+    # Drain it so pipefail also catches a damaged trailer after valid data.
+    if ! bytes=$(gzip -dc -- "$archive" | wc -c); then
+        echo 'dump_sql_gzip: cannot verify compressed dump' >&2
+        return 1
+    fi
+    if (( bytes == 0 )); then
+        echo 'dump_sql_gzip: empty dump, refusing to publish' >&2
+        return 1
+    fi
+    ln -T -- "$archive" "$destination"
+}
+
 umask 077
 tmp=$(mktemp -- "${output}.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
@@ -22,4 +38,4 @@ trap 'exit 1' HUP INT TERM
 "$@" | gzip > "$tmp"
 # Link within the same directory. A concurrent backup or a same-second
 # retry must not overwrite an existing archive or write into a directory.
-ln -T -- "$tmp" "$output"
+publish_dump "$tmp" "$output"
