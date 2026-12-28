@@ -62,6 +62,16 @@ warn() { echo -e "${YELLOW}[⚠]${NC} $1"; }
 error() { echo -e "${RED}[✗]${NC} $1"; }
 step() { echo -e "\n${CYAN}=== $1 ===${NC}"; }
 
+validate_path_overrides() {
+    local name
+    for name in OUTPUT_DIR WORK_DIR LOG_FILE BOOT_CONFIG_DIR; do
+        if contains_control_char "${!name}"; then
+            error "Path override $name must not contain control characters"
+            exit 1
+        fi
+    done
+}
+
 # Check root privileges
 check_root() {
     if [ "$EUID" -ne 0 ]; then
@@ -720,6 +730,8 @@ main() {
             exit 0
             ;;
     esac
+
+    validate_path_overrides
 
     if [ "$BUILD_METHOD" = upstream ]; then
         validate_config_type
