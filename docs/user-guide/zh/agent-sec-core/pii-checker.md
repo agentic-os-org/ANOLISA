@@ -42,7 +42,7 @@ V2 保留原有顶层结果字段，在 `summary` 中增加证据元数据：
 | `coverage.reasons` | 输入截断、规则无效、匹配受限或扫描失败的安全错误码 |
 | `input_sha256` | 检测器收到文本的 SHA-256，不代表未收到的原始内容 |
 | `scanned_input_sha256`、`scanned_bytes` | 实际扫描前缀的摘要及字节数 |
-| `scanner_version` | 检测语义版本，V2 当前为 `2.2.3` |
+| `scanner_version` | 检测语义版本，V2 当前为 `2.2.4` |
 | `ruleset_id` | scanner 版本及不可变内置/自定义规则配置的标识 |
 
 `bytes_scanned` 保留 V1 前缀计数，可能包含被 `scanned_bytes` 排除的不完整 UTF-8 尾部。
@@ -75,7 +75,7 @@ coverage `unavailable`，CLI 退出 `1`。单次正则调用受引擎回溯上�
 ## 检测语义版本
 
 `summary.scanner_version` 标识检测行为，独立于 AgentSecCore 包版本和 RPC schema。
-V2 的成功/失败扫描报告及审计结果均记录 `2.2.3`；内置 finding 的 engine 为 `regex_v2`，
+V2 的成功/失败扫描报告及审计结果均记录 `2.2.4`；内置 finding 的 engine 为 `regex_v2`，
 自定义 finding 为 `fancy_regex`。`ruleset_id` 包含此版本、内置模式及自定义配置，
 即使 YAML 内容不变，引擎行为变化仍可追溯。CI 的 commit SHA 标识被测构建，不是检测语义版本。检测器 2.2.3 将
 `Cookie`、`Set-Cookie` 与 `set_cookie` 字段按密钥字段识别。
@@ -205,6 +205,12 @@ agent-sec-cli scan-pii --input ./agent-output.txt --format text
 | 阿里云 AccessKey ID | `aliyun_access_key_id` | `warn` |
 | 阿里云 AccessKey 密钥 | `aliyun_access_key_secret` | `deny` |
 | 敏感字段 | `generic_secret_field` | `deny` |
+
+从检测器 2.2.4 起，同一行的 `Authorization` 或 `Proxy-Authorization` 请求头中的 Basic、
+Digest 和 Negotiate 凭据会触发 `bearer_token` 命中，严重级别为 `deny`。检测器检查 Base64
+编码的用户名与密码组合、Digest 用户名或响应值，以及 Base64 编码的 Negotiate 票据。
+使用 `--redact-output` 时，输出保留请求头名称和认证方案，用 `[REDACTED_TOKEN]` 替换凭据，
+包括整组 Digest 参数。独立 Bearer 令牌的检测规则不变。
 
 信用卡号、中国身份证号和 JWT candidate 在生成 finding 前会经过格式校验。周边安全关键词可能提高
 置信度。`example`、`dummy`、`test`、`sample` 只有匹配完整词时才会降低置信度，不区分 ASCII

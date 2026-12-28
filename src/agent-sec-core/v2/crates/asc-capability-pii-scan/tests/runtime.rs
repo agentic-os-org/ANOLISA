@@ -151,7 +151,7 @@ fn each_normal_partial_and_failed_call_has_one_terminal_event() {
     assert!(completed.success);
     assert_eq!(completed.exit_code, 0);
     assert_eq!(completed.data["verdict"], "deny");
-    assert_eq!(completed.data["summary"]["scanner_version"], "2.2.3");
+    assert_eq!(completed.data["summary"]["scanner_version"], "2.2.4");
     assert_eq!(completed.data["summary"]["coverage"]["status"], "complete");
     assert!(
         completed.data["redacted_text"]
@@ -183,7 +183,7 @@ fn each_normal_partial_and_failed_call_has_one_terminal_event() {
     assert!(!failed.success);
     assert_eq!(failed.exit_code, 1);
     assert_eq!(failed.data["verdict"], "error");
-    assert_eq!(failed.data["summary"]["scanner_version"], "2.2.3");
+    assert_eq!(failed.data["summary"]["scanner_version"], "2.2.4");
     assert_eq!(failed.data["summary"]["coverage"]["status"], "unavailable");
     assert_eq!(failed.data["summary"]["scanned_bytes"], 0);
     assert_eq!(
@@ -202,7 +202,7 @@ fn each_normal_partial_and_failed_call_has_one_terminal_event() {
     for record in &records[..3] {
         assert_eq!(
             record.details["result"]["summary"]["scanner_version"],
-            "2.2.3"
+            "2.2.4"
         );
     }
     for record in &*records {
@@ -221,6 +221,34 @@ fn each_normal_partial_and_failed_call_has_one_terminal_event() {
         TEXT.chars().count()
     );
     assert_eq!(records[0].details["request"]["agent_name"], "fixture-agent");
+}
+
+#[test]
+fn http_credentials_stay_out_of_audit_even_with_raw_evidence() {
+    let _guard = context().attach();
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = runtime(Arc::new(PiiRuleSet::builtin().unwrap()), sink.clone());
+    let mut request = request();
+    for (scheme, value) in [
+        ("Basic", "dXNlcjpwYXNz"),
+        (
+            "Digest",
+            r#"username="private-user", response="private-response""#,
+        ),
+        ("Negotiate", "YIIF+wAB/Ag="),
+    ] {
+        request.text = format!("Authorization: {scheme} {value}");
+        let result = runtime.invoke(&control(), &caller(), &request).unwrap();
+        assert_eq!(result.data["verdict"], "deny");
+        assert_eq!(result.data["findings"][0]["raw_evidence"], value);
+        let events = sink.0.lock().unwrap();
+        let event = events.last().unwrap();
+        assert_private(event);
+        let finding = &event.details["result"]["findings"][0];
+        assert_eq!(finding["evidence_redacted"], "[REDACTED_TOKEN]");
+        let stored = serde_json::to_string(event).unwrap();
+        assert!(!stored.contains(value) && !stored.contains("private-"));
+    }
 }
 
 #[test]
