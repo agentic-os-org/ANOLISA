@@ -1243,6 +1243,17 @@ class OpenClawExternalAgent(BaseAgent):
                     extracted_text[:self._DEBUG_TEXT_CHARS],
                 )
 
+            # Check the entire turn before Harbor can run even its first
+            # command. NUL cannot travel in argv, and lone surrogates
+            # cannot be encoded in UTF-8 command feedback.
+            if any(re.search(r"[\x00\ud800-\udfff]", command) for command in commands):
+                final_result = self._build_result(
+                    1, stdout_text,
+                    f"{stderr_text}\n{_LOG_PREFIX}: invalid command (NUL or unpaired surrogate)\n",
+                    parsed, container_id, iteration, all_executions,
+                )
+                break
+
             if commands:
                 feedback = []
                 for i, cmd_str in enumerate(commands):

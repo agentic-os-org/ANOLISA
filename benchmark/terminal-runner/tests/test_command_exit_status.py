@@ -66,3 +66,32 @@ def test_run_reports_command_failures_and_recovery(
         {"command": commands[1], "returncode": 0, "stdout": "recovered", "stderr": ""},
     ]
     assert context.metadata["exit_code"] == 0
+
+
+@pytest.mark.parametrize("bad", ["printf \x00", "printf \ud800"])
+@pytest.mark.parametrize("structured", [True, False])
+def test_invalid_command_batch_never_runs_a_partial_turn(
+    runner: Any, bad: str, structured: bool
+) -> None:
+    commands = ["printf first", bad]
+    if structured:
+        reply = {"meta": {"toolCalls": [
+            {"name": "exec", "arguments": {"command": cmd}} for cmd in commands
+        ]}}
+    else:
+        reply = {"payloads": [{"text": "".join(
+            "```bash\n" + cmd + "\n```\n" for cmd in commands
+        )}]}
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "invalid-command"
+    agent._run_openclaw = AsyncMock(side_effect=[
+        (0, json.dumps(reply), ""),
+        (0, '{"payloads":[{"text":"TASK_COMPLETE"}]}', ""),
+    ])
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0))
+    result = asyncio.run(agent._run_agent_loop("task", SimpleNamespace(exec=execute)))
+    execute.assert_not_awaited()
+    agent._run_openclaw.assert_awaited_once()
+    assert result["returncode"] != 0
+    assert "invalid command" in result["stderr"]
+    assert result["harbor_executions"] == []
