@@ -485,7 +485,11 @@ def bind_coordinator(coordinator):
         if call.entry is not entry or not call.native_done:
             raise ResidentFailure("AW native finalization preceded callback drain")
         entry.final_response, entry.end_state = pending_results.pop(call.identity)
-        return await original["_finalize_completed"](entry)
+        finalized = await original["_finalize_completed"](entry)
+        if not call.offloaded and (call.buffer_output or call.rejection):
+            # Native context pruning mutates this response after tool.after.
+            call.reviewed_response = (finalized, finalized.model_copy(deep=True))
+        return finalized
 
     async def supervise(self, entry, processor):
         call = current_call.get()
