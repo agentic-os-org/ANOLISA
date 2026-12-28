@@ -16,7 +16,7 @@ HOME_STAGE = ("user.md", "### 从完整家目录归档恢复", 0)
 HOME_FINAL = ("user.md", "### 从完整家目录归档恢复", 1)
 DOTFILES = ("user.md", "### 从 dotfiles 备份恢复", 0)
 SYSTEM = ("os.md", "### 从 tar 恢复系统", 0)
-BARE_METAL = ("os.md", "## 裸机恢复完整流程", 0)
+BARE_METAL = ("os.md", "### 方式 A：从 tar 归档恢复系统文件", 0)
 # Where each archive is unpacked, and whether the example first unpacks to a new directory.
 EXAMPLES = {
     WORKSPACE: ("restore", True),
@@ -70,8 +70,6 @@ exec "$real" "$@\"""")
         text = (REFERENCES / doc).read_text(encoding="utf-8")
         section = re.split(r"\n#{2,3} ", text.split(f"\n{heading}\n", 1)[1])[0]
         script = re.findall(r"```bash\n(.*?)```", section, re.S)[index]
-        if example == BARE_METAL:
-            script = script.split("# 方式 A", 1)[1].split("# 方式 B", 1)[0].split("\n", 1)[1]
         script, count = re.subn(r"/backups/\w+(/\w+)?\.tar\.gz", f"{self.root}/saved.tar.gz", script)
         self.assertEqual(count, 1)
         script = script.replace("/backups/restore", f"{self.root}/backups/restore")
@@ -171,10 +169,12 @@ exec "$real" "$@\"""")
         self.assertEqual(self.leftovers(), [])
 
     def test_unmounted_target_disk_is_not_written(self):
-        member, old = self.existing(SYSTEM)
-        self.archive(member)
-        self.assert_failed(self.restore(SYSTEM, MOUNT_RC="32"))
-        self.assertEqual(old.read_text(), "echo old\n")
+        for example in (SYSTEM, BARE_METAL):
+            with self.subTest(example=example):
+                member, old = self.existing(example)
+                self.archive(member)
+                self.assert_failed(self.restore(example, MOUNT_RC="32"))
+                self.assertEqual(old.read_text(), "echo old\n")
 
     def test_good_archives_are_restored(self):
         for example, (_, staged) in EXAMPLES.items():
