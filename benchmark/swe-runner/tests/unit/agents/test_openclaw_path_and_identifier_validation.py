@@ -19,7 +19,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from swe_runner.agents.openclaw import config as config_mod
 from swe_runner.agents.openclaw import sandbox as sandbox_mod
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, resolve_optional_path
@@ -121,6 +120,22 @@ def test_resolve_optional_path_rejects_control_characters(tmp_path: Path) -> Non
         assert resolve_optional_path(bad_path) is None, bad_path
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    (
+        "bad\x85path",  # C1 control
+        "bad\u200bpath",  # zero-width space
+        "bad\ufeffpath",  # byte-order mark
+        "bad\u2028path",  # line separator
+        "bad\u202epath",  # right-to-left override
+        "\tprofile",
+        "profile\n",
+    ),
+)
+def test_resolve_optional_path_rejects_unicode_and_edge_controls_before_trimming(bad_path: str) -> None:
+    assert resolve_optional_path(bad_path) is None
+
+
 def test_safe_session_component_bounds_overlong_ids_without_collisions() -> None:
     assert safe_session_component("django/django#13448") == "django-django-13448"
     assert safe_session_component("   ") == "instance"
@@ -153,9 +168,7 @@ def test_build_openclaw_session_id_and_agent_id_stay_bounded() -> None:
     assert len(agent_id) <= 63
 
 
-def test_config_env_paths_reject_control_characters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_config_env_paths_reject_control_characters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
         for bad_value in ("bad\nstate", "bad\x01state", "bad\x7fstate"):
             monkeypatch.setenv(env_name, bad_value)
@@ -222,9 +235,7 @@ def test_config_env_paths_reject_control_characters_before_trimming(
         monkeypatch.delenv("OPENCLAW_CONFIG_PATH")
 
 
-def test_config_env_paths_preserve_valid_spaced_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_config_env_paths_preserve_valid_spaced_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state_dir = tmp_path / "custom state"
     state_dir.mkdir()
     monkeypatch.setenv("OPENCLAW_STATE_DIR", str(state_dir))

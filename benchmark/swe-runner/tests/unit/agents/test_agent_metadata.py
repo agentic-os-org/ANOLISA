@@ -17,7 +17,6 @@
 from collections.abc import Mapping
 
 import pytest
-
 from swe_runner.agents import metadata as metadata_module
 from swe_runner.agents.metadata import CollectedMetadata, collect_result_metadata
 
@@ -48,6 +47,21 @@ def test_collect_result_metadata_extracts_openclaw_fields() -> None:
         "session_ids": "sess-1",
         "openclaw_profile_dirs": "/tmp/profile",
     }
+
+
+@pytest.mark.parametrize("bad_path", [" /tmp/profile\x85", " /tmp/profile\u200b", " /tmp/profile\ufeff"])
+def test_collect_result_metadata_drops_invalid_openclaw_profile_path(bad_path: str) -> None:
+    collected = collect_result_metadata({"openclaw_profile_dir": bad_path})
+    assert "openclaw_profile_dirs" not in collected.run_metadata_mappings
+
+
+def test_collect_result_metadata_preserves_the_profile_path_spelling() -> None:
+    raw_path = "run/openclaw-profiles/ profile "
+    collected = collect_result_metadata({"openclaw_profile_dir": raw_path})
+    assert collected.run_metadata_mappings["openclaw_profile_dirs"] == raw_path
+    edge_spaced_path = " profile "
+    collected = collect_result_metadata({"openclaw_profile_dir": edge_spaced_path})
+    assert collected.run_metadata_mappings["openclaw_profile_dirs"] == edge_spaced_path
 
 
 def test_collect_result_metadata_keeps_input_mapping_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:

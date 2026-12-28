@@ -1128,6 +1128,11 @@ top-level key, `swe-runner` ignores that collector mapping and logs a
 mapping entries, blank or non-string top-level mapping keys, and empty mappings
 are omitted on both first-run writes and merges.
 
+OpenClaw input manifests treat profile, injection mode, and resource paths
+containing Unicode controls, format characters, or line and paragraph
+separators as missing. `run_metadata.json` omits invalid OpenClaw profile
+paths and preserves valid recorded paths verbatim for trace collection.
+
 ## Project Structure
 
 ```text
