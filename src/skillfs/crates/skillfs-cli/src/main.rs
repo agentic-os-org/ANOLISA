@@ -2535,6 +2535,7 @@ async fn cmd_mount(
                 directive_enabled,
                 skill_discover_root,
                 max_skill_size: Some(config.max_skill_size),
+                reparse_pause: None,
             },
             listing_observer,
         )

@@ -485,8 +485,7 @@ impl SkillFs {
                 // entry: its manifest is untouched and a fresh scan
                 // re-discovers it.
                 if let PathType::SkillMd { skill_name } = &path_type {
-                    if self.store_entry_backs_manifest(skill_name, &physical) {
-                        self.store.write().remove(skill_name);
+                    if self.withdraw_store_entry(skill_name, &physical) {
                         info!(name = %skill_name, "sync: removed skill (SKILL.md deleted)");
                     } else {
                         info!(
@@ -505,8 +504,7 @@ impl SkillFs {
                 // owner (its manifest is untouched and a fresh scan
                 // re-discovers it).
                 if let PathType::NestedSkillMd { skill_name, .. } = &path_type {
-                    if self.store_entry_backs_manifest(skill_name, &physical) {
-                        self.store.write().remove(skill_name);
+                    if self.withdraw_store_entry(skill_name, &physical) {
                         info!(name = %skill_name, "sync: removed nested skill (SKILL.md deleted)");
                     } else {
                         info!(
@@ -524,8 +522,7 @@ impl SkillFs {
                 // keeps a losing same-leaf candidate's unlink from
                 // dropping the retained owner.
                 if let Some(skill_name) = path_type.inbox_manifest_skill() {
-                    if self.store_entry_backs_manifest(skill_name, &physical) {
-                        self.store.write().remove(skill_name);
+                    if self.withdraw_store_entry(skill_name, &physical) {
                         info!(name = %skill_name, "sync: removed inbox skill (SKILL.md deleted)");
                     } else {
                         info!(
@@ -733,8 +730,7 @@ impl SkillFs {
                         // candidate must not drop the retained owner —
                         // its manifest is untouched and a fresh scan
                         // re-discovers it.
-                        if self.store_entry_backs_manifest(skill_name, &physical.join("SKILL.md")) {
-                            self.store.write().remove(skill_name);
+                        if self.withdraw_store_entry(skill_name, &physical.join("SKILL.md")) {
                             info!(name = %skill_name, "sync: removed skill (directory deleted)");
                             Some(skill_name.clone())
                         } else {
@@ -1531,29 +1527,42 @@ impl SkillFs {
                             ..
                         },
                     ) => {
-                        // A same-leaf skill in another directory keeps its store key.
-                        if !self
-                            .store_entry_backs_manifest(old_name, &old_physical.join("SKILL.md"))
-                        {
-                            // Plain (never-activated) directory rename: the
-                            // store holds no entry originating here, so
-                            // leave it untouched — same stance as the
-                            // sentinel-gated inbox activation flow.
-                            info!(
-                                old = %old_name, new = %new_name,
-                                "sync: non-skill dir rename left the store untouched"
-                            );
-                        } else {
-                            // Reuse the shared #3999 refresh helper so the
-                            // rename keeps its invalid-dirname Degraded
-                            // semantics (adopt_directory_name) instead of
-                            // the previously inlined remove+upsert.
-                            self.update_store_after_skill_rename(old_name, new_name, &new_physical);
-                            info!(
-                                old = %old_name, new = %new_name,
-                                "sync: skill renamed (immediate store update)"
-                            );
-                        }
+                        // The old directory's manifest is withdrawn by this
+                        // rename: bump its fence generation under the same
+                        // lock as the store update so an in-flight reparse
+                        // that read the old manifest cannot resurrect it.
+                        let old_manifest =
+                            self.canonical_source_spelling(&old_physical.join("SKILL.md"));
+                        self.reparse_fence.invalidate_and(&old_manifest, || {
+                            // A same-leaf skill in another directory keeps its store key.
+                            if !self.store_entry_backs_manifest(
+                                old_name,
+                                &old_physical.join("SKILL.md"),
+                            ) {
+                                // Plain (never-activated) directory rename: the
+                                // store holds no entry originating here, so
+                                // leave it untouched — same stance as the
+                                // sentinel-gated inbox activation flow.
+                                info!(
+                                    old = %old_name, new = %new_name,
+                                    "sync: non-skill dir rename left the store untouched"
+                                );
+                            } else {
+                                // Reuse the shared #3999 refresh helper so the
+                                // rename keeps its invalid-dirname Degraded
+                                // semantics (adopt_directory_name) instead of
+                                // the previously inlined remove+upsert.
+                                self.update_store_after_skill_rename(
+                                    old_name,
+                                    new_name,
+                                    &new_physical,
+                                );
+                                info!(
+                                    old = %old_name, new = %new_name,
+                                    "sync: skill renamed (immediate store update)"
+                                );
+                            }
+                        });
                     }
                     (
                         PathType::SkillDir { skill_name }
@@ -1563,26 +1572,31 @@ impl SkillFs {
                         | PathType::InboxPassthrough { .. }
                         | PathType::NestedPassthrough { .. },
                     ) => {
-                        if self
-                            .store_entry_backs_manifest(skill_name, &old_physical.join("SKILL.md"))
-                        {
-                            // Discovery stops at a skill's own marker; a
-                            // directory moved inside it leaves the loadable set.
-                            if self.source_root_for(&new_physical).is_some_and(|root| {
-                                skillfs_core::store::is_loadable_categorized_skill(
-                                    &root,
-                                    &new_physical,
-                                )
-                            }) {
-                                self.update_store_after_skill_rename(
-                                    skill_name,
-                                    newname.to_str().expect("validated destination name"),
-                                    &new_physical,
-                                );
-                            } else {
-                                self.store.write().remove(skill_name);
+                        let old_manifest =
+                            self.canonical_source_spelling(&old_physical.join("SKILL.md"));
+                        self.reparse_fence.invalidate_and(&old_manifest, || {
+                            if self.store_entry_backs_manifest(
+                                skill_name,
+                                &old_physical.join("SKILL.md"),
+                            ) {
+                                // Discovery stops at a skill's own marker; a
+                                // directory moved inside it leaves the loadable set.
+                                if self.source_root_for(&new_physical).is_some_and(|root| {
+                                    skillfs_core::store::is_loadable_categorized_skill(
+                                        &root,
+                                        &new_physical,
+                                    )
+                                }) {
+                                    self.update_store_after_skill_rename(
+                                        skill_name,
+                                        newname.to_str().expect("validated destination name"),
+                                        &new_physical,
+                                    );
+                                } else {
+                                    self.store.write().remove(skill_name);
+                                }
                             }
-                        }
+                        });
                     }
                     (
                         PathType::Passthrough { .. }
@@ -1626,9 +1640,7 @@ impl SkillFs {
                             // backs the stored entry; a losing same-leaf
                             // candidate's rename must leave the retained
                             // owner in place.
-                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
-                                self.store.write().remove(skill_name);
-                            }
+                            self.withdraw_store_entry(skill_name, &old_physical);
                         }
                         // Hermes nested manifests: a rename onto a nested
                         // SKILL.md path re-parses it; a rename away drops
@@ -1655,7 +1667,7 @@ impl SkillFs {
                                     max_skill_size: self.max_skill_size,
                                 });
                             } else if !hermes_nested_marker_is_regular(&new_physical)
-                                && self.store_entry_backs_manifest(skill_name, &new_physical)
+                                && self.withdraw_store_entry(skill_name, &new_physical)
                             {
                                 // A non-regular marker replaced this
                                 // destination's manifest, so the path no
@@ -1669,7 +1681,6 @@ impl SkillFs {
                                 // destinations (separate semantics, never
                                 // synchronized from) back no entry. The
                                 // physical rename itself is untouched.
-                                self.store.write().remove(skill_name);
                                 info!(
                                     name = %skill_name,
                                     "sync: non-regular marker replaced the nested manifest — \
@@ -1678,9 +1689,7 @@ impl SkillFs {
                             }
                         }
                         if let PathType::NestedSkillMd { skill_name, .. } = &old_type {
-                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
-                                self.store.write().remove(skill_name);
-                            }
+                            self.withdraw_store_entry(skill_name, &old_physical);
                         }
                         // Inbox candidate manifests share the physical
                         // `source/<skill>/SKILL.md` path with flat skills.
@@ -1697,8 +1706,7 @@ impl SkillFs {
                                     source_path: new_physical.clone(),
                                     max_skill_size: self.max_skill_size,
                                 });
-                            } else if self.store_entry_backs_manifest(skill_name, &new_physical) {
-                                self.store.write().remove(skill_name);
+                            } else if self.withdraw_store_entry(skill_name, &new_physical) {
                                 info!(
                                     name = %skill_name,
                                     "sync: non-regular inbox manifest replaced the manifest — \
@@ -1707,9 +1715,7 @@ impl SkillFs {
                             }
                         }
                         if let Some(skill_name) = old_type.inbox_manifest_skill() {
-                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
-                                self.store.write().remove(skill_name);
-                            }
+                            self.withdraw_store_entry(skill_name, &old_physical);
                         }
                     }
                 }
@@ -2041,9 +2047,7 @@ impl SkillFs {
 
     fn sync_promoted_skill(&self, old_physical: &Path, new_physical: &Path) {
         if let Some(old_name) = old_physical.file_name().and_then(|name| name.to_str()) {
-            if self.store_entry_backs_manifest(old_name, &old_physical.join("SKILL.md")) {
-                self.store.write().remove(old_name);
-            }
+            self.withdraw_store_entry(old_name, &old_physical.join("SKILL.md"));
         }
         let Some(new_name) = new_physical.file_name().and_then(|name| name.to_str()) else {
             return;
@@ -2107,6 +2111,23 @@ impl SkillFs {
             );
         }
         collision
+    }
+
+    /// Withdraw the store entry backed by `manifest_physical` under the
+    /// reparse fence: bumping the manifest's generation invalidates any
+    /// in-flight reparse that read the manifest before this withdraw, and
+    /// holding the fence lock across the store removal serializes the two.
+    /// Returns whether the manifest backed the removed entry.
+    fn withdraw_store_entry(&self, skill_name: &str, manifest_physical: &Path) -> bool {
+        let manifest = self.canonical_source_spelling(manifest_physical);
+        self.reparse_fence.invalidate_and(&manifest, || {
+            if self.store_entry_backs_manifest(skill_name, manifest_physical) {
+                self.store.write().remove(skill_name);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Whether the store entry keyed by `skill_name` is backed by the

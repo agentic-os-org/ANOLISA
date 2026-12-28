@@ -29,7 +29,7 @@ use crate::security::{
     SkillEventSink, SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig,
     default_identity_resolver, lifecycle::is_reserved_lifecycle_name,
 };
-use crate::sync::{SyncEvent, spawn_sync_worker};
+use crate::sync::{ReparseFence, ReparsePause, SyncEvent, spawn_sync_worker};
 
 mod callbacks;
 mod discover;
@@ -88,6 +88,10 @@ pub struct SkillFs {
     skill_layout: SkillLayout,
     /// Channel to send sync events to the background sync worker.
     sync_tx: Option<std::sync::mpsc::Sender<SyncEvent>>,
+    /// Per-manifest generation fence shared with the sync worker: a withdraw
+    /// bumps the manifest's generation so an in-flight reparse that read the
+    /// manifest before the withdraw cannot upsert it back into the store.
+    reparse_fence: Arc<ReparseFence>,
     /// Written by the [`Filesystem::init`](fuser::Filesystem::init) callback
     /// (the kernel's FUSE_INIT) when `Some`: this session's readiness and
     /// mount identity, which the background mount entry waits on. `None` on
@@ -206,6 +210,7 @@ impl SkillFs {
             transform_pipeline,
             None,
             Default::default(),
+            None,
         )
     }
 
@@ -221,6 +226,7 @@ impl SkillFs {
         transform_pipeline: TransformPipeline,
         staging_matcher: Option<Arc<StagingMatcher>>,
         packages: Arc<skillfs_core::plugin::PackageStore>,
+        reparse_pause: Option<ReparsePause>,
     ) -> Self {
         // Disjoint roots make the first package an unambiguous identity
         // for a mount without a writable source or legacy views.
@@ -260,12 +266,15 @@ impl SkillFs {
         // source-root spelling. The worker keeps the fd alive until it drains the queue.
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         let sync_store = store.clone();
+        let reparse_fence = Arc::new(ReparseFence::new());
         spawn_sync_worker(
             sync_rx,
             sync_store,
             source.clone(),
             source_dirfd.clone(),
             staging_matcher.clone(),
+            reparse_fence.clone(),
+            reparse_pause,
         );
 
         let fs = Self {
@@ -286,6 +295,7 @@ impl SkillFs {
             in_place,
             skill_layout: SkillLayout::Flat,
             sync_tx: Some(sync_tx),
+            reparse_fence,
             session_signal: None,
             mounted_listing_observer: None,
             policy: Arc::new(SkillMetaProtectionPolicy),

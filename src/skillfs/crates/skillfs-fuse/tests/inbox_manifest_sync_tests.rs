@@ -1,9 +1,11 @@
 //! Integration tests: inbox candidate manifest mutations keep the live store synchronized.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use skillfs_core::SharedSkillStore;
+use skillfs_fuse::MountConfig;
 
 #[path = "common/mod.rs"]
 mod common;
@@ -139,6 +141,70 @@ fn inbox_manifest_unlink_rename_away_and_symlink_withdraw_the_store_entry() {
         wait_for(Duration::from_secs(5), || body(replaced.store(), "demo")
             .is_none()),
         "replacing the inbox manifest with a symlink must withdraw the stale entry"
+    );
+}
+
+#[test]
+fn inbox_manifest_unlink_during_reparse_does_not_resurrect_the_entry() {
+    skip_if_no_fuse!();
+    // A new skill not yet in the store: the rename onto the inbox manifest
+    // enqueues a reparse, and the worker is paused after parsing the
+    // manifest but before the upsert. The unlink lands in that window,
+    // while the store still has no entry to remove — only the reparse
+    // fence can keep the worker from inserting the content it read before
+    // the manifest was deleted.
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let paused_tx = Mutex::new(paused_tx);
+    let release_rx = Mutex::new(release_rx);
+    let config = MountConfig {
+        reparse_pause: Some(Arc::new(move |path: &Path| {
+            if path.ends_with("demo/SKILL.md") {
+                let _ = paused_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        })),
+        ..MountConfig::default()
+    };
+    let m = MountFixture::normal_with_config(
+        |src| {
+            write_manifest(&src.join("other"), "other", "other");
+            std::fs::create_dir_all(src.join("demo")).expect("empty demo dir");
+        },
+        config,
+    );
+    let tmp = inbox(&m, "demo/SKILL.md.tmp");
+    std::fs::write(
+        &tmp,
+        "---\nname: demo\ndescription: parsed\n---\nbody of parsed\n",
+    )
+    .expect("write temp manifest");
+    std::fs::rename(&tmp, inbox(&m, "demo/SKILL.md")).expect("rename onto inbox manifest");
+    paused_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sync worker must pause after parsing the inbox manifest");
+    std::fs::remove_file(inbox(&m, "demo/SKILL.md")).expect("unlink inbox manifest");
+    release_tx.send(()).expect("release sync worker");
+    // The worker handles events in order on one thread: a later reparse
+    // completing proves the paused event was fully processed (and skipped).
+    let other_tmp = inbox(&m, "other/SKILL.md.tmp");
+    std::fs::write(
+        &other_tmp,
+        "---\nname: other\ndescription: updated\n---\nbody of updated\n",
+    )
+    .expect("write other temp manifest");
+    std::fs::rename(&other_tmp, inbox(&m, "other/SKILL.md")).expect("rename other manifest");
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            body(m.store(), "other").is_some_and(|b| b.contains("updated"))
+        }),
+        "the later reparse must complete, body is {:?}",
+        body(m.store(), "other")
+    );
+    assert_eq!(
+        body(m.store(), "demo"),
+        None,
+        "the unlinked manifest must not be resurrected by the paused reparse"
     );
 }
 

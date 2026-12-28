@@ -67,7 +67,17 @@ pub struct MountConfig {
     /// loaded with a non-default [`skillfs_core::ParseConfig`] so reads,
     /// listings and reparses apply the same per-file ceiling.
     pub max_skill_size: Option<usize>,
+    /// Test-only synchronization hook for the background sync worker: called
+    /// with the manifest's canonical source path after the worker parses the
+    /// manifest and before it upserts the entry into the store.
+    #[doc(hidden)]
+    pub reparse_pause: Option<ReparsePauseHook>,
 }
+
+/// Test-only synchronization hook for the background sync worker; see
+/// [`MountConfig::reparse_pause`].
+#[doc(hidden)]
+pub type ReparsePauseHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 /// Mount the SkillFS FUSE filesystem (blocking) with a unified
 /// configuration struct.
@@ -126,6 +136,7 @@ pub fn mount_configured_observed(
         config.managed_fsname,
         None,
         observer,
+        config.reparse_pause,
     )
 }
 
@@ -614,6 +625,7 @@ fn spawn_background_mount(
             config.managed_fsname,
             Some(Arc::clone(&thread_outcome)),
             None,
+            config.reparse_pause,
         ) {
             error!(error = %e, "background mount failed");
             thread_outcome.record_failure(e);
@@ -674,6 +686,7 @@ fn mount_inner(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -714,6 +727,7 @@ fn mount_inner_with_outcome(
     managed_fsname: Option<String>,
     outcome: Option<Arc<BackgroundMountOutcome>>,
     observer: Option<MountedListingObserver>,
+    reparse_pause: Option<ReparsePauseHook>,
 ) -> Result<(), FuseError> {
     info!(mountpoint = %mountpoint.display(), source = %source.display(), in_place, "mounting SkillFS");
 
@@ -808,6 +822,7 @@ fn mount_inner_with_outcome(
         TransformPipeline::empty(),
         staging_matcher.clone(),
         options.packages,
+        reparse_pause,
     );
     // This session's readiness signal: FUSE_INIT sets it, the background
     // entry's wait loop polls it, and the lifecycle lock is released on it.

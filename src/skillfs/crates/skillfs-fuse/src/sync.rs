@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use skillfs_core::{SharedSkillStore, parser, store::adopt_directory_name};
 use tracing::{info, warn};
 
@@ -23,6 +24,68 @@ pub(crate) enum SyncEvent {
     },
 }
 
+/// Test-only synchronization point invoked by the sync worker after it
+/// parses a manifest and before it upserts the entry into the store.
+pub(crate) type ReparsePause = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Per-manifest generation fence between the FUSE withdraw paths and the
+/// background sync worker.
+///
+/// A reparse reads the manifest before it upserts the parsed entry. Without
+/// a fence, a withdraw (unlink, rename-away, rmdir, non-regular replacement)
+/// that lands between the read and the upsert is undone by the stale entry:
+/// the physical manifest is gone while the live store still serves it. The
+/// worker captures the manifest's generation before parsing and only upserts
+/// when the generation is unchanged; every withdraw bumps the generation and
+/// drops the store entry under the same lock, so a withdraw and an upsert of
+/// one manifest are serialized: either the upsert lands first and the
+/// withdraw removes it, or the withdraw lands first and the stale upsert is
+/// dropped.
+#[derive(Default)]
+pub(crate) struct ReparseFence {
+    generations: Mutex<HashMap<PathBuf, u64>>,
+}
+
+impl ReparseFence {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The manifest's current generation; 0 until its first withdraw.
+    pub(crate) fn generation(&self, manifest: &Path) -> u64 {
+        self.generations.lock().get(manifest).copied().unwrap_or(0)
+    }
+
+    /// Bump `manifest`'s generation and run `withdraw` while holding the
+    /// fence lock, so no in-flight reparse of the same manifest can upsert
+    /// between the withdraw and the bump.
+    pub(crate) fn invalidate_and<R>(&self, manifest: &Path, withdraw: impl FnOnce() -> R) -> R {
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(manifest.to_path_buf()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        let result = withdraw();
+        drop(generations);
+        result
+    }
+
+    /// Run `upsert` only when `manifest`'s generation still equals
+    /// `generation`, the value captured before the reparse read the manifest.
+    pub(crate) fn upsert_if_current<R>(
+        &self,
+        manifest: &Path,
+        generation: u64,
+        upsert: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let generations = self.generations.lock();
+        if generations.get(manifest).copied().unwrap_or(0) != generation {
+            return None;
+        }
+        let result = upsert();
+        drop(generations);
+        Some(result)
+    }
+}
+
 /// Spawn the background store-sync worker thread.
 ///
 /// Collects events from the FUSE write path, batches them with a 50 ms
@@ -34,6 +97,8 @@ pub(crate) fn spawn_sync_worker(
     source: PathBuf,
     source_dirfd: Option<Arc<std::fs::File>>,
     staging_matcher: Option<std::sync::Arc<crate::security::StagingMatcher>>,
+    fence: Arc<ReparseFence>,
+    reparse_pause: Option<ReparsePause>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // Keep the mount's original fd alive through the last queued reparse.
@@ -91,6 +156,16 @@ pub(crate) fn spawn_sync_worker(
                             warn!(path = %source_path.display(), "sync: manifest outside configured sources");
                             continue;
                         };
+                        // The fence key is the manifest's canonical source-root
+                        // spelling — the same spelling the FUSE withdraw paths
+                        // invalidate. The generation is captured before the
+                        // parse reads the manifest: a withdraw that lands
+                        // after this point bumps it and drops the upsert below.
+                        let manifest = source_path
+                            .strip_prefix(&primary)
+                            .map(|relative| source.join(relative))
+                            .unwrap_or_else(|_| source_path.clone());
+                        let generation = fence.generation(&manifest);
                         match parser::parse_managed_manifest(&root, source_path, limit) {
                             Ok(mut entry) => {
                                 // The directory name is the authoritative store
@@ -111,14 +186,29 @@ pub(crate) fn spawn_sync_worker(
                                 if let Ok(relative) = entry.source_path.strip_prefix(&primary) {
                                     entry.source_path = source.join(relative);
                                 }
+                                if let Some(pause) = &reparse_pause {
+                                    pause(&manifest);
+                                }
                                 info!(
                                     name = %skill_name,
                                     "sync: re-parsed SKILL.md"
                                 );
-                                if let Some(error) = store
-                                    .write()
-                                    .upsert_checked_replacing_staging(entry, &is_staging_root)
-                                {
+                                let Some(error) =
+                                    fence.upsert_if_current(&manifest, generation, || {
+                                        store.write().upsert_checked_replacing_staging(
+                                            entry,
+                                            &is_staging_root,
+                                        )
+                                    })
+                                else {
+                                    info!(
+                                        name = %skill_name,
+                                        path = %manifest.display(),
+                                        "sync: skipped stale reparse — manifest was withdrawn after it was read"
+                                    );
+                                    continue;
+                                };
+                                if let Some(error) = error {
                                     warn!(
                                         name = %skill_name,
                                         dropped = %error.path.display(),
@@ -166,7 +256,15 @@ mod tests {
 
         let store = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, store.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            store.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "demo".to_string(),
             source_path: md_path.clone(),
@@ -193,7 +291,15 @@ mod tests {
 
         let store = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, store.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            store.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "notes".into(),
             source_path: dir.join("SKILL.md"),
@@ -238,6 +344,8 @@ mod tests {
             store.clone(),
             source.path().into(),
             Some(Arc::new(dirfd)),
+            None,
+            Arc::new(ReparseFence::new()),
             None,
         );
         tx.send(SyncEvent::Reparse {
@@ -295,7 +403,15 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(store));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            shared.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "notes".to_string(),
             source_path: loser_md,
@@ -334,7 +450,15 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            shared.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "newbie".to_string(),
             source_path: source.path().join("alpha/newbie/SKILL.md"),
@@ -395,7 +519,15 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(store));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            shared.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         // The winner's manifest gained a line on disk...
         std::fs::write(
             &winner_md,
@@ -456,7 +588,15 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(SkillStore::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = spawn_sync_worker(rx, shared.clone(), source.path().into(), None, None);
+        let worker = spawn_sync_worker(
+            rx,
+            shared.clone(),
+            source.path().into(),
+            None,
+            None,
+            Arc::new(ReparseFence::new()),
+            None,
+        );
         tx.send(SyncEvent::Reparse {
             skill_name: "foo_bar".to_string(),
             source_path: md_path,
@@ -507,7 +647,15 @@ mod tests {
         ] {
             let store = Arc::new(RwLock::new(SkillStore::new()));
             let (tx, rx) = std::sync::mpsc::channel();
-            let worker = spawn_sync_worker(rx, store.clone(), tmp.path().into(), None, None);
+            let worker = spawn_sync_worker(
+                rx,
+                store.clone(),
+                tmp.path().into(),
+                None,
+                None,
+                Arc::new(ReparseFence::new()),
+                None,
+            );
             tx.send(SyncEvent::Reparse {
                 skill_name: "big".to_string(),
                 source_path: md_path.clone(),

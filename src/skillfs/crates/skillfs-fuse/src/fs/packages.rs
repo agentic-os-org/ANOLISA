@@ -289,6 +289,7 @@ mod tests {
             TransformPipeline::empty(),
             None,
             Arc::new(packages),
+            None,
         );
         let lookup = |path: &str| {
             fs.package_path(path)
