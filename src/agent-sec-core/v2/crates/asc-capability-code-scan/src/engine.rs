@@ -20,6 +20,7 @@ use crate::findings::Finding;
 use crate::rules::{Language, RuleDefinition};
 
 mod prefilter;
+mod yaml_loader;
 
 /// Minimum work budget for a single shipped-rule match.
 ///
@@ -30,6 +31,9 @@ const MIN_BACKTRACK_LIMIT: usize = 8_000_000;
 const BACKTRACK_STEPS_PER_BYTE: usize = 128;
 /// Hard bound for an RPC frame, including a 4 MiB maximum request body.
 const MAX_BACKTRACK_LIMIT: usize = 32_000_000;
+
+/// The rule whose `yaml.load(` matches depend on the call's `Loader=` keyword.
+const UNSAFE_DESERIALIZATION_RULE: &str = "py-unsafe-deserialization";
 
 /// Command separators used to split code into segments: `;`, newline, `|`, `&&`.
 ///
@@ -604,17 +608,26 @@ enum CompiledRegex {
 }
 
 impl CompiledRegex {
-    fn find_iter_text(&self, code: &str) -> Result<Vec<String>, CodeScanError> {
+    /// Returns the text of every match accepted by `keep`, which receives the
+    /// match and the code after it.
+    fn find_iter_text(
+        &self,
+        code: &str,
+        keep: &mut dyn FnMut(&str, &str) -> bool,
+    ) -> Result<Vec<String>, CodeScanError> {
         match self {
             Self::Linear(pattern) => Ok(pattern
                 .find_iter(code)
+                .filter(|found| keep(found.as_str(), &code[found.end()..]))
                 .map(|found| found.as_str().to_owned())
                 .collect()),
             Self::Fancy(pattern) => {
                 let mut out = Vec::new();
                 for found in pattern.find_iter(code) {
                     let text = found.map_err(|_| CodeScanError::EngineResource)?;
-                    out.push(text.as_str().to_owned());
+                    if keep(text.as_str(), &code[text.end()..]) {
+                        out.push(text.as_str().to_owned());
+                    }
                 }
                 Ok(out)
             }
@@ -997,14 +1010,33 @@ pub(crate) fn run_regex_rules_for_inputs(
         } else {
             None
         };
+        let checks_yaml_loader = rule.rule_id == UNSAFE_DESERIALIZATION_RULE;
+        let mut loader_budget = backtrack_limit(input_len);
+        let mut keep = |matched: &str, rest: &str| {
+            !checks_yaml_loader
+                || !matched.starts_with("yaml.load")
+                || yaml_loader::is_unrestricted(rest, &mut loader_budget)
+        };
         let mut evidence = Vec::new();
         // Match independently: joining calls could manufacture a shell pipeline.
         for (idx, code) in inputs.iter().enumerate() {
-            let mut matched =
-                match_single_input(code, &pattern, &targets, prefilter.as_ref(), language)?;
+            let mut matched = match_single_input(
+                code,
+                &pattern,
+                &targets,
+                prefilter.as_ref(),
+                language,
+                &mut keep,
+            )?;
             if let Some(norm) = normalized_inputs[idx].as_deref() {
-                let normalized =
-                    match_single_input(norm, &pattern, &targets, prefilter.as_ref(), language)?;
+                let normalized = match_single_input(
+                    norm,
+                    &pattern,
+                    &targets,
+                    prefilter.as_ref(),
+                    language,
+                    &mut keep,
+                )?;
                 let mut seen: HashSet<&str> = matched.iter().map(String::as_str).collect();
                 let additions: Vec<_> = normalized
                     .iter()
@@ -1035,12 +1067,13 @@ fn match_single_input(
     targets: &[CompiledRegex],
     prefilter: Option<&prefilter::Prefilter>,
     language: Language,
+    keep: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Result<Vec<String>, CodeScanError> {
     if targets.is_empty() {
-        if let Some(matches) = prefilter.and_then(|matcher| matcher.find_all(code)) {
+        if let Some(matches) = prefilter.and_then(|matcher| matcher.find_all(code, keep)) {
             return Ok(matches);
         }
-        return pattern.find_iter_text(code);
+        return pattern.find_iter_text(code, keep);
     }
     match_with_targets(code, pattern, targets, language)
 }

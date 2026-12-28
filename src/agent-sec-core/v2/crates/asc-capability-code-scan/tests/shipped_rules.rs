@@ -364,17 +364,15 @@ const UNSAFE_DESERIALIZATION_CASES: &[(&str, bool)] = &[
 
 #[test]
 fn unsafe_deserialization_covers_sibling_entry_points() {
-    let rule = load_rules(Language::Python)
-        .expect("rule set loads")
-        .into_iter()
-        .find(|rule| rule.rule_id == "py-unsafe-deserialization")
-        .expect("py-unsafe-deserialization is shipped");
-    let regex = Regex::new(&rule.regex).expect("pattern compiles");
+    let enabled = ["py-unsafe-deserialization".to_owned()];
     for (case, expected) in UNSAFE_DESERIALIZATION_CASES {
-        let matched = regex
-            .is_match(case)
-            .expect("match does not exhaust backtracking");
-        assert_eq!(matched, *expected, "py-unsafe-deserialization on: {case}");
+        let result = scan(case, Language::Python, Some(&enabled), "regex");
+        assert!(result.ok, "{case}: {}", result.summary);
+        assert_eq!(
+            !result.findings.is_empty(),
+            *expected,
+            "py-unsafe-deserialization on: {case}"
+        );
     }
 }
 
@@ -1149,4 +1147,116 @@ fn aliased_python_primitives_are_reported() {
             result.findings
         );
     }
+}
+
+/// `yaml.load` with a Loader that constructs arbitrary Python objects is the
+/// same operation as `yaml.unsafe_load`; the `Loader=` keyword must not switch
+/// the rule off for those loaders.
+#[test]
+fn yaml_load_with_an_unsafe_loader_is_reported() {
+    for code in [
+        "yaml.unsafe_load(f)",
+        "yaml.load(f)",
+        "yaml.load(f, Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=yaml.Loader)",
+        "yaml.load(f, Loader=yaml.CLoader)",
+        "yaml.load(f, Loader=yaml.CUnsafeLoader)",
+        "yaml.load(f, Loader=yaml.FullLoader)",
+        "yaml.load(f, Loader=yaml.CFullLoader)",
+        "yaml.load(f, Loader=FullLoader)",
+        "yaml.load(open(path), Loader=yaml.UnsafeLoader)",
+        "yaml.load(open(os.path.join(a, b)), Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=UnsafeLoader)",
+        "yaml.load(Loader=yaml.UnsafeLoader, stream=f)",
+        "yaml.load(\"Loader=yaml.SafeLoader, )\", Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, # Loader=yaml.SafeLoader\n Loader=yaml.UnsafeLoader)",
+        "yaml.load(factory(Loader=yaml.SafeLoader), Loader=yaml.UnsafeLoader)",
+        "yaml.load({'Loader': 'SafeLoader'}, Loader=yaml.Loader)",
+        "yaml.load(open(path))",
+        "yaml.load(factory(Loader=yaml.SafeLoader))",
+        "yaml.load(a(b(c(d(Loader=yaml.SafeLoader)))), Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=yaml. \\\n FullLoader)",
+        "yaml.load(Loader == yaml.SafeLoader)",
+        "yaml.load(f, Loader.SafeLoader)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "py-unsafe-deserialization"),
+            "{code:?} must be reported: {:?}",
+            result.findings
+        );
+    }
+
+    for code in [
+        "yaml.load(f, Loader=yaml.SafeLoader)",
+        "yaml.load(f, Loader=yaml.CSafeLoader)",
+        "yaml.load(f, Loader=yaml.BaseLoader)",
+        "yaml.safe_load(f)",
+        "yaml.load(open(path), Loader=yaml.SafeLoader)",
+        "yaml.load(open(os.path.join(a, b)), Loader=yaml.CSafeLoader)",
+        "yaml.load(Loader=yaml.SafeLoader, stream=open(path))",
+        "yaml.load(f, \\\n Loader=yaml.SafeLoader)",
+        "yaml.load(\"Loader=yaml.Loader, x\", Loader=yaml.SafeLoader)",
+        "yaml.load('Loader=yaml.Loader, x', Loader=yaml.SafeLoader)",
+        "yaml.load(\"\"\"Loader=yaml.Loader\"\"\", Loader=yaml.SafeLoader)",
+        "yaml.load('''Loader=yaml.Loader''', Loader=yaml.SafeLoader)",
+        "yaml.load(f, # Loader=yaml.Loader\n Loader=yaml.SafeLoader)",
+        "yaml.load(factory(Loader=yaml.Loader), Loader=yaml.SafeLoader)",
+        "yaml.load(factory(inner(Loader=yaml.Loader)), Loader=yaml.SafeLoader)",
+        "yaml.load(foo(bar(baz(Loader=yaml.Loader))), Loader=yaml.SafeLoader)",
+        "yaml.load(open(os.path.join(base, os.path.basename(p))), Loader=yaml.SafeLoader)",
+        "yaml.load(a([b({c(d((e(Loader=yaml.Loader))))})]), Loader=yaml.SafeLoader)",
+        "yaml.load([dict(Loader=yaml.Loader)], Loader=yaml.SafeLoader)",
+        "yaml.load({'k': fn(Loader=yaml.Loader)}, Loader=yaml.SafeLoader)",
+        "yaml.load(f, my_Loader=yaml.Loader, Loader=yaml.SafeLoader)",
+        "yaml.load(f, Loader=yaml.SafeLoader)\nother(Loader=yaml.Loader)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .all(|f| f.rule_id != "py-unsafe-deserialization"),
+            "{code:?} uses a restricted loader and must stay quiet: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn yaml_load_large_quoted_and_commented_args_do_not_exhaust_engine() {
+    let enabled = ["py-unsafe-deserialization".to_owned()];
+    let large_quoted = format!(
+        "yaml.load(\"{}\", Loader=yaml.SafeLoader)",
+        "a".repeat(300_000)
+    );
+    let repeated_comments = format!(
+        "yaml.load(f, {}Loader=yaml.SafeLoader)",
+        "# Loader=yaml.Loader\n".repeat(10_000)
+    );
+    let many_args = format!("yaml.load({}Loader=yaml.SafeLoader)", "x, ".repeat(10_000));
+    for (label, code) in [
+        ("300k quoted arg", large_quoted.as_str()),
+        ("10k repeated comments", repeated_comments.as_str()),
+        ("10k args", many_args.as_str()),
+    ] {
+        let result = scan(code, Language::Python, Some(&enabled), "regex");
+        assert!(result.ok, "{label}: {}", result.summary);
+        assert!(
+            result.findings.is_empty(),
+            "{label} must stay quiet: {:?}",
+            result.findings
+        );
+    }
+
+    // Every call scans to the end of the input, so the work must be bounded.
+    let unclosed_calls = "yaml.load(".repeat(100_000);
+    let result = scan(&unclosed_calls, Language::Python, Some(&enabled), "regex");
+    assert!(result.ok, "unclosed calls: {}", result.summary);
+    assert_eq!(result.findings.len(), 1);
 }

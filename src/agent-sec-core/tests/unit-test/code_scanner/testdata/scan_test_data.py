@@ -1594,12 +1594,6 @@ PY_UNSAFE_DESERIALIZATION_CASES = [
         0,
     ),
     (
-        "yaml.load(f, Loader=yaml.FullLoader)",
-        "python",
-        "py-unsafe-deserialization",
-        0,
-    ),
-    (
         "yaml.load(data, Loader=yaml.BaseLoader)",
         "python",
         "py-unsafe-deserialization",
