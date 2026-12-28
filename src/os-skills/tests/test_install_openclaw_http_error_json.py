@@ -68,8 +68,6 @@ class TestOpenClawHttpErrorJsonExtraction(unittest.TestCase):
             ('{"error": "rate_limited"}', "rate_limited"),
             ('{"error": "模型不可用"}', "模型不可用"),
             ('{"error": ""}', '{"error": ""}'),
-
-
             ('["bad", "payload"]', '["bad", "payload"]'),
             ("null", "null"),
             ('{"code": "InvalidParameter", "detail": "模型不可用"}', '{"code": "InvalidParameter", "detail": "模型不可用"}'),
