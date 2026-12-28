@@ -164,10 +164,14 @@ Safety rules:
 
 ## Disk usage and cleanup
 
+Stop before pruning if any inventory command fails. The two bounded listings
+use Bash `pipefail` to report Docker failures. `sed` reads the full output and
+displays only the first 80 detail lines or 50 images.
+
 ```bash
 docker system df                 # totals and reclaimable per object type
-docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
-docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
+bash -o pipefail -c 'docker system df -v | sed -n 1,80p'
+bash -o pipefail -c 'docker image ls --format "{{.Repository}}:{{.Tag}} {{.Size}}" | sed -n 1,50p'
 docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
 docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
 ```

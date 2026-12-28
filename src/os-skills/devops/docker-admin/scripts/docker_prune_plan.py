@@ -11,6 +11,7 @@ import argparse
 import calendar
 import codecs
 import re
+import shlex
 import sys
 
 _MAX_INT64 = 2**63 - 1
@@ -39,11 +40,21 @@ TIMESTAMP_RE = re.compile(
 )
 UNIX_RE = re.compile(r"^([0-9]{9,})(?:\.[0-9]{1,9})?\Z")
 
+
+def _bounded_inventory(command, limit):
+    """Limit displayed rows while preserving Docker's failure status."""
+    # Read to EOF so pipefail does not flag SIGPIPE on a long, successful listing.
+    pipeline = f"{command} | sed -n 1,{limit}p"
+    return "bash -o pipefail -c " + shlex.quote(pipeline)
+
+
 INVENTORY_COMMANDS = [
     "docker system df",
-    "docker system df -v | head -80",
+    _bounded_inventory("docker system df -v", 80),
     "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
-    "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50",
+    _bounded_inventory(
+        'docker image ls --format "{{.Repository}}:{{.Tag}} {{.Size}}"', 50
+    ),
 ]
 VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}\\t{{.Driver}}'"
 
