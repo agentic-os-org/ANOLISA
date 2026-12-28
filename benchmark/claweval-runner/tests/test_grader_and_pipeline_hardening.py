@@ -254,6 +254,45 @@ def test_calendar_date_rejection_is_not_availability(
         assert module._grading_dispatch(other) is other
 
 
+_NODE_NOTICE = (
+    "(node:42) ExperimentalWarning: SQLite is an experimental feature "
+    "and might change at any time\n"
+    "(Use `node --trace-warnings ...` to show where the warning was created)\n"
+)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_mcporter_warning_keeps_lookup_outcome(
+    grader_env: SimpleNamespace, newline: str
+) -> None:
+    miss = '{"error":"Note 007 not found"}'
+    raw = _NODE_NOTICE.replace("\n", newline) + miss
+    grade = grader_env.module._grading_dispatch
+    call = SimpleNamespace(
+        tool_use_id="mcporter_lookup",
+        tool_name="notes_get",
+        request_body={"note_id": "007"},
+        response_status=200,
+        response_body=raw,
+    )
+    assert grade(call).response_status == 404
+    assert call.response_status == 200 and call.response_body == raw
+
+    for body in (
+        _NODE_NOTICE + '{"error":"Note 008 not found"}',
+        _NODE_NOTICE + '{"note_id":"007","content":"not found"}',
+        raw + "\n{}",
+        "Other output\n" + miss,
+    ):
+        call.response_body = body
+        assert grade(call) is call
+
+    call.response_body = raw
+    for tool_id in ("native", None):
+        call.tool_use_id = tool_id
+        assert grade(call) is call
+
+
 def test_unrelated_errors_keep_their_recorded_status(
     grader_env: SimpleNamespace,
 ) -> None:

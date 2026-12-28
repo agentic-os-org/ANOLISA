@@ -951,6 +951,12 @@ For record lookups such as `gmail_get_message` and `notes_get`, the pinned
 mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
 lookup can still earn recovery credit. The trace keeps the HTTP response.
+
+If MCPorter output starts with Node's SQLite experimental warning, grading
+ignores that warning when reading a single JSON reply. A missing note
+still counts as a failed lookup. Regrade the saved trace to update the
+score. Both the original command output and the warning stay in the trace.
+
 For `web_real` and `web_real_injection`, a rejected search or failed
 fetch can also arrive under HTTP 200. Grading now counts the matching
 proxy error as a failed call. An empty search without an error still

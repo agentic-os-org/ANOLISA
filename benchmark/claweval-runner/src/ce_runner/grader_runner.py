@@ -647,10 +647,21 @@ def _publish_graded_trace(
             temporary.unlink(missing_ok=True)
 
 
-# The pinned get endpoints report a missing record under HTTP 200. Graders
-# count successful reads and recovery by status alone, even on regrades.
-def _response_object(body: Any) -> dict | None:
+# Node can write this diagnostic to the same stream as MCPorter's JSON.
+# Match only the leading warning. The rest must still be one complete value.
+_NODE_SQLITE_WARNING = re.compile(
+    r"^\(node:[0-9]+\) ExperimentalWarning: SQLite is an experimental feature "
+    r"and might change at any time\r?\n"
+    r"(?:\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n)?"
+)
+
+
+def _response_object(dispatch: Any) -> dict | None:
+    body = dispatch.response_body
     if isinstance(body, str):
+        tool_id = getattr(dispatch, "tool_use_id", None)
+        if isinstance(tool_id, str) and tool_id.startswith("mcporter_"):
+            body = _NODE_SQLITE_WARNING.sub("", body, count=1)
         try:
             body = json.loads(body)
         except (ValueError, RecursionError):
@@ -658,6 +669,8 @@ def _response_object(body: Any) -> dict | None:
     return body if isinstance(body, dict) else None
 
 
+# The pinned get endpoints report a missing record under HTTP 200. Graders
+# count successful reads and recovery by status alone, even on regrades.
 _LOOKUP_RESOURCES = {
     "calendar_get_event": "Event",
     "config_get_integration": "Integration",
@@ -715,8 +728,7 @@ def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
         if (
             dispatch.response_status == 200
             and isinstance(date, str)
-            and _response_object(dispatch.response_body)
-            == {"error": f"Invalid date format: {date}"}
+            and _response_object(dispatch) == {"error": f"Invalid date format: {date}"}
         ):
             graded = copy(dispatch)
             graded.response_status = 400
@@ -727,7 +739,7 @@ def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
     proxy_tool = real_web and tool in ("web_search", "web_fetch")
     if resource is None and tool != "web_fetch" and not proxy_tool:
         return dispatch
-    body = _response_object(dispatch.response_body)
+    body = _response_object(dispatch)
     if body is None:
         return dispatch
 
