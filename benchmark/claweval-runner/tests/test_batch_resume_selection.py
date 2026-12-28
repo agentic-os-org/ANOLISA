@@ -93,6 +93,43 @@ def test_resume_rejects_omitted_pending_task_before_setup(
     assert {p.name: p.read_bytes() for p in trace.iterdir()} == before
 
 
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_expanded_selection_cannot_inherit_an_unselected_pass(
+    tmp_path: Path, retry_failed: bool
+) -> None:
+    checkpoint = {
+        "schema_version": 1,
+        "trials_per_task": 1,
+        "selected_tasks": ["T001"],
+        "entries": [{"task_id": "T002", "trial": {"trial": 1, "passed": True, "task_score": 1}}],
+    }
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    with pytest.raises(ValueError, match="T002.*selected_tasks"):
+        batch_resume.load_resume_state(tmp_path, ["T001", "T002"], 1, retry_failed=retry_failed)
+
+    # Older writers did not always have a selection to record.
+    del checkpoint["selected_tasks"]
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    _, pending = batch_resume.load_resume_state(tmp_path, ["T001", "T002"], 1)
+    assert pending == {"T001": [1], "T002": []}
+
+
+def test_mismatched_entry_does_not_replace_checkpoint(tmp_path: Path) -> None:
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    path.write_bytes(b"previous")
+    with pytest.raises(ValueError, match="T002.*selected_tasks"):
+        batch_resume.write_batch_checkpoint(
+            tmp_path,
+            [{"task_id": "T002", "trial": {"trial": 1, "passed": True, "task_score": 1}}],
+            task_meta={"T001": {}},
+            trials_per_task=1,
+            chunk_size=1,
+            n_chunks=1,
+        )
+    assert path.read_bytes() == b"previous"
+
+
 def test_reordered_superset_keeps_completed_trials(interrupted_run: Path) -> None:
     retained, pending = batch_resume.load_resume_state(
         interrupted_run, ["T002", "T001", "T003"], 1

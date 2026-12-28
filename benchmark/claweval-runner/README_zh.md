@@ -290,7 +290,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trace-prefix` | `openclaw` | `claw-eval/traces/` 下单段 trace 目录名前缀（自动去首尾空白；禁止空白、路径分隔符、盘符前缀、控制字符或以 `.` 开头） |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用、非空白且不含控制字符，含 Windows `HOMEPATH` 回退时的 `HOMEDRIVE`，并拒绝未知 POSIX `~user`），保留字面前导/尾随空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、空白值、不存在路径、文件、符号链接循环（`ELOOP`）及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用、非空白且不含控制字符，含 Windows `HOMEPATH` 回退时的 `HOMEDRIVE`，并拒绝未知 POSIX `~user`），保留字面前导/尾随空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、空白值、不存在路径、文件、符号链接循环（`ELOOP`）及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。若 `selected_tasks` 非空，已保存的试验必须属于这份原始任务清单。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用（会在任务发现及 `--dry-run` 之前校验）；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 检查点条目中的 `web_real_warned` 若存在，必须为布尔值。旧条目缺少该字段时，仍可从 `batch_results.json` 中匹配的试验恢复搜索警告。
