@@ -373,6 +373,19 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertIn("Module.symvers missing", proc.stdout)
         self.assertIn("Test module compiled successfully", proc.stdout)
 
+    def test_newline_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": str(root / "bad\nbuild")},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Build directory exists:", proc.stdout)
+
     def test_invalid_build_dir_does_not_invoke_make(self) -> None:
         for mode in (
             "dangling_symlink",
