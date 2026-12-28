@@ -12,13 +12,127 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _run_archived_export(
+    tmp_path: Path, command: str, payload: str, *, preserve_existing: bool = False
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    archive = trace / "batch_results.json"
+    archive.write_text(payload, encoding="utf-8")
+    args = [sys.executable, str(SCRIPTS / command)]
+    if command == "analyze.py":
+        args += ["--trace-dir", str(trace), "--output-dir", str(tmp_path / "exports")]
+        output = tmp_path / "exports" / "batch" / "report.json"
+    else:
+        output = tmp_path / "summary.csv"
+        args += ["--input", str(archive), "--format", "csv", "--output", str(output)]
+    if preserve_existing:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"previous export\n")
+    result = subprocess.run(
+        args, cwd=tmp_path, capture_output=True, text=True, check=False, timeout=10
+    )
+    return result, output
+
+
+@pytest.mark.parametrize("command", ["summarize_results.py", "analyze.py"])
+@pytest.mark.parametrize(
+    ("field", "value", "trial"),
+    [
+        ("avg_score", "1e400", False),
+        ("pass_at_1", '"0.5"', False),
+        ("pass_hat_k", "false", False),
+        ("completion", "true", True),
+        ("completion", '{"top":1e400}', True),
+        ("task_score", "NaN", True),
+        ("model_time_s", "-1e400", True),
+        ("tool_time_s", "Infinity", True),
+        ("other_time_s", "1" + "0" * 400, True),
+        ("robustness", "[]", True),
+        ("communication", "false", True),
+        ("safety", '"high"', True),
+    ],
+    ids=[
+        "avg-overflow",
+        "pass-at-string",
+        "pass-hat-bool",
+        "completion-bool",
+        "completion-object",
+        "score-nan",
+        "negative-overflow",
+        "infinity",
+        "integer-overflow",
+        "robustness-array",
+        "communication-bool",
+        "safety-text",
+    ],
+)
+def test_archived_export_rejects_invalid_measurements(
+    tmp_path: Path, command: str, field: str, value: str, trial: bool
+) -> None:
+    invalid = f'"{field}":{value}'
+    if trial:
+        payload = '[{"task_id":"T001","trials":[{"passed":false,' + invalid + "}]}]"
+    else:
+        payload = '[{"task_id":"T001","trials":[{"passed":false}],' + invalid + "}]"
+    result, output = _run_archived_export(
+        tmp_path, command, payload, preserve_existing=True
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert "Traceback" not in result.stderr
+    location = "task[0] ('T001')" + (".trials[0]" if trial else "")
+    assert f"{location}.{field}" in result.stderr
+    assert output.read_bytes() == b"previous export\n"
+    if command == "analyze.py":
+        assert sorted(output.parent.iterdir()) == [output]
+    else:
+        assert sorted(tmp_path.iterdir()) == [tmp_path / "batch", output]
+
+
+@pytest.mark.parametrize("command", ["summarize_results.py", "analyze.py"])
+def test_archived_export_preserves_zero_finite_and_unmeasured_values(
+    tmp_path: Path, command: str
+) -> None:
+    payload = (
+        '[{"task_id":"T001","avg_score":0,"pass_at_1":0.25,"pass_hat_k":null,'
+        '"trials":[{"completion":0,"robustness":0.125,"communication":null,'
+        '"passed":false}]}]'
+    )
+    result, output = _run_archived_export(tmp_path, command, payload)
+    assert result.returncode == 0, result.stderr
+    if command == "analyze.py":
+        task = json.loads(output.read_text(encoding="utf-8"))["tasks"][0]
+        assert task["avg_score"] == 0
+        assert task["pass_at_1"] == 0.25
+        assert task["pass_hat_k"] is None
+        trial = task["trials"][0]
+        assert trial["completion"] == 0
+        assert trial["robustness"] == 0.125
+        assert trial["communication"] is trial["safety"] is None
+        assert trial["passed"] is False
+    else:
+        with output.open(encoding="utf-8", newline="") as handle:
+            row = next(csv.DictReader(handle))
+        assert row["Avg Score"] == "0"
+        assert row["Pass@1"] == "0.25"
+        assert row["PassHatK"] == "N/A"
+        assert row["Completion"] == "0"
+        assert row["Robustness"] == f"{0.125:.2f}"
+        assert row["Communication"] == row["Safety"] == "N/A"
+        assert row["Passed"] == "N"
 
 
 def _analyze(monkeypatch: pytest.MonkeyPatch):

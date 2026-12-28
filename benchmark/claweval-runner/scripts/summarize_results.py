@@ -56,6 +56,7 @@ from report_formatting import (
     render_table as render_table,
     trial_totals,
     unique_batch_fields,
+    validate_measurements,
     validate_pass_flags,
 )
 
@@ -298,7 +299,8 @@ def main():
     try:
         data = load_data(input_file)
         validate_pass_flags(data)
-        trial_totals(data)  # Check the same measurements as the structured report.
+        validate_measurements(data)
+        trial_totals(data)  # Check the same totals as the structured report.
     except ValueError as error:
         sys.exit(f"Error: batch_results.json: {error}")
     rows = build_table(data, reports)

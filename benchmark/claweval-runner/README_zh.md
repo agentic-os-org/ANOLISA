@@ -1304,6 +1304,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。例如，未达标的
 均分 `0.7499` 仍显示为 `0.7499`。耗时列沿用原有格式。
 
+两个汇总命令均拒绝归档中非数值或非有限的分数和测量值，包括布尔值以及超出浮点数有限范围的分数和耗时。
+错误会指出受影响的任务或试次字段，已有导出文件保持不变。
+对于允许缺测的字段，零值、`null` 和缺失值仍然有效。
+
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
 `scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
