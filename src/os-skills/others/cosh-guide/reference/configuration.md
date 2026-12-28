@@ -212,10 +212,13 @@ Use `@path/to/file.md` in context files to import other Markdown files.
 
 ## Command-Line Arguments
 
+This table covers Copilot Shell (`co`). For cosh-ng and the differences
+in stdin and JSON output, see [Headless Mode](features.md#headless-mode).
+
 | Argument | Alias | Description |
 |---|---|---|
 | `--model` | `-m` | Specify model |
-| `--prompt` | `-p` | Headless mode |
+| `--prompt` | `-p` | Deprecated in 2.8.0. Use a positional prompt. |
 | `--output-format` | `-o` | Output format |
 | `--debug` | `-d` | Debug mode |
 | `--all-files` | `-a` | Include all files |

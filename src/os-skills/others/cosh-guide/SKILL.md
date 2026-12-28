@@ -18,7 +18,8 @@ description: Copilot Shell (cosh) CLI 用户指南和帮助文档。用于回答
 
 ### 功能特性
 - 审批模式 (Plan/Default/Auto-Edit/YOLO)
-- Headless 模式 (非交互式/脚本化)
+- [Headless 模式](reference/features.md#headless-mode)。脚本传入文件时先检查读取结果，
+  再根据客户端选择标准输入和 JSON 输出参数。
 - MCP (Model Context Protocol) 外部工具集成。先确认用户使用的是哪个版本。
   cosh-ng 使用用户或系统级 TOML，旧版 Copilot Shell 使用 `settings.json`。
   参见 [MCP 配置与检查](reference/features.md#mcp-model-context-protocol)。

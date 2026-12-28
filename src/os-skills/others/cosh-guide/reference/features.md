@@ -30,42 +30,65 @@ I need to refactor our auth system to use OAuth2. Create a detailed migration pl
 
 ## Headless Mode
 
-Run Copilot Shell programmatically without interactive UI.
+Check which client runs the task. Copilot Shell 2.8.0 (`co --version`)
+combines piped input with a prompt argument. In cosh-ng 0.31.0
+(`cosh-cli --version`), `cosh --headless` takes either a prompt argument
+or `-` to read stdin. A prompt argument leaves piped data unread.
 
 ### Basic Usage
 
 ```bash
-# Direct prompt
-co --prompt "What is machine learning?"
-co -p "query"
+# Copilot Shell
+co "What is machine learning?"
+printf 'Explain this code\n' | co
 
-# Stdin input
-echo "Explain this code" | co
+# cosh-ng
+cosh --headless "What is machine learning?"
+printf 'Explain this code\n' | cosh --headless -
+```
 
+For a small text file, finish reading it before starting the client.
+In `cat README.md | co -p "Summarize this documentation"`, a failed
+`cat` can still send the instruction alone. The Bash example below
+sends the instruction and document together. For cosh-ng, use the second
+`client` assignment instead and keep the combined prompt within 1 MiB.
+
+```bash
 # File input
-cat README.md | co -p "Summarize this documentation"
+(
+    client=(co --output-format json)
+    # client=(cosh --headless --output json -)
+    if [[ ! -f README.md ]] || ! doc=$(cat -- README.md) || [[ ! $doc =~ [^[:space:]] ]]; then
+        echo "Expected a readable README.md with text" >&2
+        exit 1
+    fi
+    printf 'Summarize this documentation.\n\n%s\n' "$doc" | "${client[@]}"
+)
 ```
 
 ### Output Formats
 
-| Format | Flag | Description |
+| Format | Copilot Shell (`co`) | [cosh-ng public headless mode](https://github.com/agentic-os-org/ANOLISA/blob/main/docs/user-guide/en/cosh-ng/core/headless-mode.md) |
 |---|---|---|
-| Text (default) | `--output-format text` | Human-readable |
-| JSON | `--output-format json` | Structured, buffered |
-| Stream-JSON | `--output-format stream-json` | Real-time streaming |
+| Text (default) | `--output-format text` | `--output text` |
+| JSON | `--output-format json` returns an event array | `--output json` returns an object with `status` and `answer` |
+| Streaming | `--output-format stream-json` | `--output jsonl` |
 
-### Resume Sessions
+### Resume Sessions in Copilot Shell
+
+Use `--continue` for the latest session in this project, or set
+`SESSION_ID` to a saved session ID before using `--resume`.
 
 ```bash
-co --continue -p "Run the tests again"
-co --resume <session-id> -p "Apply the refactor"
+co --continue "Run the tests again"
+co --resume "$SESSION_ID" "Apply the refactor"
 ```
 
-### Key Options
+### Copilot Shell Options
 
 | Option | Description |
 |---|---|
-| `--prompt`, `-p` | Run headless |
+| `--prompt`, `-p` | Deprecated in 2.8.0. Use a positional prompt. |
 | `--output-format`, `-o` | Output format (text/json/stream-json) |
 | `--yolo`, `-y` | Auto-approve all |
 | `--approval-mode` | Set approval mode |
