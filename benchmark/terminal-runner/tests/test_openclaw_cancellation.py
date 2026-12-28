@@ -153,3 +153,24 @@ def test_sync_run_openclaw_passes_owned_pgid_on_cancel(
     assert rc != 0
     assert len(captured) == 1
     assert captured[0]["pgid"] == captured[0]["pid"]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_setup_probe_limits_use_trial_settings(runner: Any, stream: str) -> None:
+    limit = f"OPENCLAW_MAX_{stream.upper()}_BYTES"
+    agent = runner.OpenClawExternalAgent(extra_env={limit: "4", "TRIAL_ONLY": "fixture"})
+    agent._detect_harbor_container = AsyncMock(return_value="fixture")
+    agent._validate_docker_container = AsyncMock()
+    agent._setup_container_info = AsyncMock()
+    run = agent._sync_run_openclaw
+
+    def probe(cmd: list[str], env: dict[str, str], cancelled: threading.Event):
+        assert cmd == ["openclaw", "--version"]
+        assert "TRIAL_ONLY" not in env
+        source = f"import sys; print('12345', file=sys.{stream})"
+        return run([sys.executable, "-c", source], env, cancelled)
+
+    agent._sync_run_openclaw = probe
+    with pytest.raises(RuntimeError, match=f"{stream} exceeded 4B"):
+        asyncio.run(agent.setup(SimpleNamespace(environment_name="fixture")))
+    agent._validate_docker_container.assert_not_awaited()
