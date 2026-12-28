@@ -2411,10 +2411,14 @@ maybe_start_gateway() {
             esac
             return 0
         }
+        gateway_systemd_user_available() {
+            command -v systemctl >/dev/null 2>&1 || return 1
+            systemctl --user show-environment </dev/null >/dev/null 2>&1
+        }
 
         HERMES_CMD="$(get_hermes_command_path)"
 
-        if [ "$DISTRO" != "termux" ] && command -v systemctl &> /dev/null; then
+        if [ "$DISTRO" != "termux" ] && gateway_systemd_user_available; then
             log_info "Installing systemd service..."
             if "$HERMES_CMD" gateway install 2>/dev/null; then
                 log_success "Gateway service installed"
@@ -2429,6 +2433,8 @@ maybe_start_gateway() {
         else
             if [ "$DISTRO" = "termux" ]; then
                 log_info "Termux detected — starting gateway in best-effort background mode..."
+            elif command -v systemctl >/dev/null 2>&1; then
+                log_info "systemd user session not available — starting gateway in background..."
             else
                 log_info "systemd not available — starting gateway in background..."
             fi
