@@ -419,6 +419,49 @@ def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path, inline):
         l2(path)
 
 
+def test_l2_verifies_each_stored_text_once_per_document(tmp_path):
+    text = "shared ✓"
+    ref = digest(text)
+    doc = {
+        "schema_version": 2,
+        "text_store": {ref: text, digest("unused"): "unused"},
+        "rows": [
+            {
+                "side": "tokenless",
+                "row": {"sample_id": "a", "input_ref": ref, "output_ref": ref, "latency_s": t},
+            }
+            for t in (0.01, 0.02)
+        ],
+    }
+    path = save(tmp_path / "measurements.json", doc)
+    with patch("reportgen.loaders.digest", wraps=digest) as compute:
+        rows = l2(path)
+    compute.assert_called_once_with(text)
+    assert [(r.input_hash, r.output_hash) for r in rows] == [(ref, ref)] * 2
+    assert combine(rows)[0].latency_ms == [10, 20]
+
+    doc["text_store"][ref] = "changed"
+    with pytest.raises(ReportError, match="指纹"):
+        l2(save(path, doc))
+
+
+@pytest.mark.parametrize("field", ["input", "output", "payload_hash", "output_hash"])
+def test_l2_checks_each_row_reusing_a_verified_reference(tmp_path, field):
+    ref = digest("shared")
+    row = {"sample_id": "a", "input_ref": ref, "output_ref": ref}
+    conflict = digest("different") if field.endswith("_hash") else "different"
+    doc = {
+        "schema_version": 2,
+        "text_store": {ref: "shared"},
+        "rows": [
+            {"side": "tokenless", "row": row},
+            {"side": "headroom", "row": {**row, field: conflict}},
+        ],
+    }
+    with pytest.raises(ReportError, match="指纹|行内正文"):
+        l2(save(tmp_path / "measurements.json", doc))
+
+
 def test_l2_matching_empty_inline_text_is_valid(tmp_path):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())
