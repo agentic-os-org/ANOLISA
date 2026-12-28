@@ -264,6 +264,7 @@ echo 1 > /sys/block/nvme0n1/device/rescan_controller
 ### 3. 自动化脚本
 
 以下脚本仅用于直接在分区上创建的 XFS 或 ext4 文件系统**在线扩容**。
+用法：`./auto-expand-disk.sh <device> <partition>`（`<device>` 支持 `nvme0n1` 或 `/dev/nvme0n1` 两种写法，`<partition>` 为正整数分区号）。
 请先用 `findmnt --source /dev/vdb1`（替换为实际分区）核实唯一的可写挂载点。
 未挂载的 ext4 可能需要先离线检查，请勿用此脚本代替离线扩容流程。
 
@@ -273,9 +274,23 @@ echo 1 > /sys/block/nvme0n1/device/rescan_controller
 
 set -euo pipefail
 
-DEVICE=$1
+if [ "$#" -lt 2 ]; then
+    echo "用法: $0 <device> <partition>（例如: nvme0n1 3 或 /dev/vda 1）" >&2
+    exit 1
+fi
+
+DEVICE=${1#/dev/}
 PARTITION=$2
-NEW_SIZE=$3
+
+if [[ ! "$DEVICE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "❌ 无效的磁盘设备名：$1（用法: $0 <device> <partition>）" >&2
+    exit 1
+fi
+
+if [[ ! "$PARTITION" =~ ^[1-9][0-9]*$ ]]; then
+    echo "❌ 无效的分区号：$PARTITION（用法: $0 <device> <partition>）" >&2
+    exit 1
+fi
 
 case "$DEVICE" in
     nvme*|mmcblk*) PART_DEV="/dev/${DEVICE}p${PARTITION}" ;;
