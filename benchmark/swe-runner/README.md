@@ -579,8 +579,15 @@ For a local directory containing `<split>.parquet`, the runner checks
 the selected file's instance IDs and digest. For example, with
 `--subset ./dataset --split dev`, changing `dev.parquet` requires a new
 run ID, but changing `test.parquet` does not. Keep the file unchanged
-while grading. The digest check does not cover Hub datasets, other
-directory layouts or older runs without a digest.
+while grading.
+
+For a split saved with Hugging Face Datasets in `<split>/`, SWE-bench
+uses that split when there is no `<split>.parquet`. The runner checks
+the selected IDs across shards and records a combined digest of the
+saved state, dataset information and backing Arrow files in load order.
+Changing those files requires a new run ID. Unrelated cache files and
+other splits do not affect the check. It does not cover Hub datasets,
+other directory layouts or older runs without a digest.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
