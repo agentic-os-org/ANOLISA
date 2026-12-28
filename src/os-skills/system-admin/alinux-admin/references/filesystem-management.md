@@ -126,25 +126,41 @@ sudo lvextend -L +5G --resizefs /dev/vg_data/lv_data
 
 ### 缩减 LVM 卷
 
-**警告:** 如果不小心操作，可能导致数据丢失！
+**警告：缩容可能导致数据丢失。** 下面仅以单独挂载、使用默认挂载选项的普通 ext4
+数据卷从 10 GiB 缩至 8 GiB 为例。不要用于 XFS、根卷、加密层或共享卷。
+先验证可恢复的备份，在维护窗口停止读写和自动挂载，用 `lvs` 和 `df -hT`
+核对卷、挂载点及可用空间，确认目标大小能容纳数据并留有余量。
 
-**仅适用于 ext4 (XFS 无法缩减):**
+以下命令需要 `lvm2`、`e2fsprogs` 和 `util-linux`。按实际情况修改前三个变量。
+使用 [lvreduce --resizefs](https://man7.org/linux/man-pages/man8/lvreduce.8.html)
+先缩小文件系统，成功后再缩小逻辑卷。
+
 ```bash
-# 先卸载
-sudo umount /mnt/data
+(
+    lv=/dev/vg_data/lv_data
+    mnt=/mnt/data
+    size=8G
+    printf '确认已备份并将 %s（%s）缩至 %s？输入卷路径继续：' "$lv" "$mnt" "$size"
+    IFS= read -r answer || exit 1
+    [[ $answer == "$lv" ]] || exit 1
 
-# 检查文件系统
-sudo e2fsck -f /dev/vg_data/lv_data
+    dev=$(mountpoint -x "$lv") || exit 1
+    mounted=$(findmnt -nro MAJ:MIN,FSTYPE,FSROOT -M "$mnt") || exit 1
+    targets=$(findmnt -nro TARGET -S "$dev") || exit 1
+    if [[ -z $dev || $mounted != "$dev ext4 /" || $targets != "$mnt" ]]; then
+        echo "请核对设备、文件系统和挂载点，排除重复挂载" >&2
+        exit 1
+    fi
 
-# 先调整文件系统大小
-sudo resize2fs /dev/vg_data/lv_data 8G
-
-# 然后缩减 LV
-sudo lvreduce -L 8G /dev/vg_data/lv_data
-
-# 重新挂载
-sudo mount /dev/vg_data/lv_data /mnt/data
+    sudo umount "$mnt" || exit "$?"
+    sudo e2fsck -fn "$lv" || exit "$?"
+    sudo lvreduce --resizefs -L "$size" "$lv" || exit "$?"
+    sudo mount "$lv" "$mnt"
+)
 ```
+
+卸载后若检查或缩容失败，先保持卸载状态，核对文件系统、逻辑卷实际大小和报错。
+不要跳过检查单独运行 `lvreduce`。重新挂载成功后，用 `lvs`、`df -hT` 和抽样读取核验。
 
 ### LVM 快照
 
