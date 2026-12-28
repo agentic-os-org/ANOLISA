@@ -23,6 +23,7 @@ import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
+from hashlib import sha256
 from math import floor, isfinite
 from pathlib import Path
 from typing import Any
@@ -244,6 +245,16 @@ def sanitize_path_component(value: str | None) -> str:
     if not sanitized.strip("."):
         return "__unknown__"
     return sanitized
+
+
+def trace_directory_name(instance_id: str) -> str:
+    """Bound the ASCII directory name without shortening the ID in the trace."""
+    stem = sanitize_path_component(instance_id)
+    if len(stem) <= 255:
+        return stem
+    # The sanitizer never emits "~", keeping short names distinct.
+    suffix = "~" + sha256(instance_id.encode("utf-8")).hexdigest()[:16]
+    return stem[: 255 - len(suffix)] + suffix
 
 
 def _safe_int(value: object) -> int | None:

@@ -31,7 +31,7 @@ from swe_runner.trace_extraction.helpers import (
     _safe_int,
     _trimmed_mean,
     resolve_trace_io_path,
-    sanitize_path_component,
+    trace_directory_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,7 +164,7 @@ def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Pa
         and issue_id.isprintable()
         and issue_id.strip(" .")
     ):
-        sanitized = sanitize_path_component(issue_id)
+        sanitized = trace_directory_name(issue_id)
         if sanitized == directory:
             return issue_id
         # On a case-insensitive filesystem two case variants can be the same

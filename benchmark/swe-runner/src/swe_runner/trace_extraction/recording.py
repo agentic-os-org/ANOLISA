@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, sanitize_path_component
+from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, trace_directory_name
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
     iter_openclaw_jsonl_traces,
@@ -79,7 +79,7 @@ def _publish_trace(staged: Path, target: Path) -> None:
 def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
     """Write one session trace under the instance trace directory."""
     resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
-    issue_dir = resolved_root / sanitize_path_component(instance_id)
+    issue_dir = resolved_root / trace_directory_name(instance_id)
     issue_dir.mkdir(parents=True, exist_ok=True)
     # An analyzer may enumerate trace*.json while serialization is in flight.
     # Close the complete document before it acquires a numbered name.
