@@ -80,7 +80,9 @@ builds nor executes the supplied binary. Metadata binds `version`, `target_os`,
 `target_arch`, `binaries.agent-memory` (SHA256) and `plugin.sha256` to the inputs.
 The raw contract comes from [its component template](packaging/anolisa/raw/component.toml.in)
 and the Cargo version. Both raw targets must retain the same payload inventory,
-permissions and reproducibility checks.
+permissions and reproducibility checks. Adapter staging creates missing
+directories with `0755` but must preserve the permissions of pre-existing
+destination directories; do not widen an administrator's restrictive stage root.
 
 ANOLISA owns the RPM integration registry under
 [distribution/anolisa/manifests/components/](../../distribution/anolisa/manifests/components/).

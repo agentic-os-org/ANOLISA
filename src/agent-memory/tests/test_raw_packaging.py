@@ -280,6 +280,22 @@ class RawPackaging(unittest.TestCase):
         (self.bin / "agent-memory").unlink()
         self.run_package(success=False)
 
+    @unittest.skipUnless(os.name == "posix", "directory modes require POSIX")
+    def test_adapter_stage_preserves_destination_mode(self) -> None:
+        adapter = self.source / "adapters/agent-memory"
+        dist = adapter / "openclaw/dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "index.js").write_text("export default {};\n")
+        stage = runpy.run_path(str(ROOT / "packaging/stage-adapter.py"))["stage"]
+        destination = self.work / "stage"
+        destination.mkdir(mode=0o700)
+        destination.chmod(0o700)
+        stage(adapter, destination)
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(
+            (destination / "openclaw").stat().st_mode & 0o777, 0o755
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

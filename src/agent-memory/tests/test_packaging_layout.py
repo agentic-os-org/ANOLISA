@@ -420,9 +420,24 @@ class PackagingLayout(unittest.TestCase):
                 stage(source, self.destination)
         self.assertEqual(manifest.read_bytes(), b"previous")
         self.assertEqual(set(self.destination.iterdir()), {manifest, self.destination / "openclaw"})
+        self.destination.chmod(0o700)
         stage(source, self.destination)
         self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
         self.assertEqual(collision.parent.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.destination.stat().st_mode & 0o777, 0o700)
+
+    def test_adapter_stage_preserves_existing_directory_modes(self) -> None:
+        stage = runpy.run_path(str(self.source / "packaging/stage-adapter.py"))["stage"]
+        source = self.source / "adapters/agent-memory"
+        self.destination.mkdir(mode=0o700)
+        nested = self.destination / "openclaw"
+        nested.mkdir(mode=0o700)
+        self.destination.chmod(0o700)
+        nested.chmod(0o700)
+        stage(source, self.destination)
+        self.assertEqual(self.destination.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(nested.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((nested / "dist").stat().st_mode & 0o777, 0o755)
 
     def test_adapter_cli_checks_arguments_and_utf8(self) -> None:
         script = self.source / "packaging/stage-adapter.py"

@@ -77,6 +77,25 @@ def runtime_files(source: Path, dist_dir: Path | None = None) -> dict[Path, Path
     return files
 
 
+def _directory_mode(directory: Path) -> int | None:
+    """Return the mode of an existing staging directory, or None when missing."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"expected directory: {directory}")
+    return stat.S_IMODE(info.st_mode)
+
+
+def _staging_directories(destination: Path, files: dict[Path, Path]) -> dict[Path, int | None]:
+    """Map every directory touched by staging to its pre-existing mode."""
+    directories = {destination}
+    for relative in files:
+        directories.update(destination / parent for parent in relative.parents)
+    return {directory: _directory_mode(directory) for directory in directories}
+
+
 def stage(source: Path, destination: Path) -> None:
     check_path(source, directory=True)
     check_path(destination, directory=True, allow_missing=True)
@@ -89,7 +108,7 @@ def stage(source: Path, destination: Path) -> None:
         check_path(destination / relative, directory=False, allow_missing=True)
     # Without an installation manifest, undeclared files may belong to another
     # installer or an older payload and must not be pruned.
-    directories = {destination}
+    directories = _staging_directories(destination, files)
     for relative, source_file in files.items():
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -103,9 +122,9 @@ def stage(source: Path, destination: Path) -> None:
             os.replace(temporary, target)
         finally:
             Path(temporary).unlink(missing_ok=True)
-        directories.update(destination / parent for parent in relative.parents)
-    for directory in directories:
-        directory.chmod(0o755)
+    for directory, mode in directories.items():
+        if mode is None:
+            directory.chmod(0o755)
 
 
 if __name__ == "__main__":
