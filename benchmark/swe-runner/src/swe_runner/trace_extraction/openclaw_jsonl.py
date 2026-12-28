@@ -608,7 +608,9 @@ def reconstruct_openclaw_jsonl_session(
             if conflicting_header and (role is not None or _entry_usage(entry)):
                 mixed_sessions = True
             if role == "user" and first_user_msg is None:
-                first_user_msg = _text_from_parts(parts)
+                text = _text_from_parts(parts)
+                if text and text.strip():
+                    first_user_msg = text
             if role == "toolResult":
                 tool_response = _tool_response_from_entry(entry, parts)
                 pending_tool_responses.append(tool_response)

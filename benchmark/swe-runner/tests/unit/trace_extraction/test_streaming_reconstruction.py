@@ -167,6 +167,35 @@ def test_empty_blocks_do_not_hide_selected_session(tmp_path: Path, empty: list, 
     assert selected[0]["total_input_tokens"] == 31
 
 
+@pytest.mark.parametrize("blank", [" \t\n", [{"type": "text", "text": "　"}]])
+def test_blank_user_turn_does_not_hide_selected_session(tmp_path: Path, blank: str | list) -> None:
+    path = tmp_path / "agents/general/sessions/case.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = events("first")
+    prompt = "  Issue ID: owner__repo-17\n"
+    rows[1]["message"]["content"] = prompt
+    rows.insert(1, {"role": "user", "content": blank})
+    write_events(path, rows)
+
+    selected = iter_openclaw_jsonl_traces(
+        profile_dirs=[tmp_path], instance_ids={"owner__repo-17"}, start_ns=0, end_ns=50
+    )
+    assert len(selected) == 1
+    assert selected[0]["initial_user_message"] == prompt
+    assert selected[0]["issue_id"] == "owner__repo-17"
+    assert selected[0]["total_input_tokens"] == 16
+
+
+def test_followup_issue_id_does_not_replace_first_prompt(tmp_path: Path) -> None:
+    path = tmp_path / "case.jsonl"
+    rows = events("first")
+    rows.insert(2, {"role": "user", "content": "Issue ID: unrelated__repo-33"})
+    write_events(path, rows)
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace["initial_user_message"] == "Fix issue: owner__repo-17"
+    assert trace["issue_id"] is None
+
+
 @pytest.mark.parametrize("position", ["first", "late", "absent"])
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
 def test_canonical_trace_matches_baseline_golden(tmp_path, position, ending):
