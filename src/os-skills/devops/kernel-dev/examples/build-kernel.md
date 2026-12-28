@@ -34,7 +34,7 @@ sudo KBUILD_OUTPUT=/root/kernel-out KCONFIG_CONFIG=board.config \
 ```
 
 此例写入 `/root/kernel-out/board.config`。相对的 `KBUILD_OUTPUT` 从内核源码目录
-起算，绝对的 `KCONFIG_CONFIG` 则直接使用。后续调用 make 时保持这两个变量一致。
+起算，绝对的 `KCONFIG_CONFIG` 则直接使用。后续调用 `make` 或 `./scripts/build-kernel.sh install upstream` 时保持这两个变量一致（安装脚本会在 `make` 命令行显式传入 `O=` 和 `KCONFIG_CONFIG=`，不受 `sudo` 默认 `env_reset` 影响）。
 
 > 注意：运行 `build-kernel.sh srpm` 或 `build-kernel.sh upstream` 时，并行编译任务数参数 `jobs`（第 3 个参数，默认 `$(nproc)`）必须为正整数（如 `4`、`8`），否则脚本会在安装依赖前直接拒绝执行；`menuconfig` 要求标准输入与标准输出均为交互式终端（TTY），会直接连接终端运行而不经过 `tee` 管道（非交互环境请使用 `defconfig`、`tinyconfig` 或 `current`）；缺少或无 `ID=` 的 `/etc/os-release` 会安全回退为 `unknown`（可通过 `OS_RELEASE_FILE` 覆盖路径）。
 
@@ -271,7 +271,7 @@ ls -lh /root/rpmbuild/RPMS/x86_64/kernel-*.rpm
 
 ## 安装内核
 
-> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包、缺少 `linux-<version>` 源码目录或未找到 GRUB 更新命令（`grub2-mkconfig` / `update-grub` / `grub-mkconfig`）都会直接报错并退出。脚本会按发行版自动调用对应的 GRUB 更新命令，并支持通过 `OUTPUT_DIR`、`WORK_DIR`、`LOG_FILE` 覆盖默认路径。
+> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包、缺少 `linux-<version>` 源码目录或未找到 GRUB 更新命令（`grub2-mkconfig` / `update-grub` / `grub-mkconfig`）都会直接报错并退出。脚本会按发行版自动调用对应的 GRUB 更新命令，并支持通过 `OUTPUT_DIR`、`WORK_DIR`、`LOG_FILE` 覆盖默认路径；安装上游内核时若设置了 `KBUILD_OUTPUT` 或 `KCONFIG_CONFIG`，脚本会在 `make` 命令行显式传递 `O=` 和 `KCONFIG_CONFIG=`，避免 `sudo` 默认 `env_reset` 清除它们。
 
 ### 方式 A: 安装 Upstream 内核
 
