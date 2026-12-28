@@ -516,7 +516,10 @@ Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完�
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`、`$OPENCLAW_HOME/openclaw.json` 或 `~/.openclaw/openclaw.json`
 
-以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
+需要展开主目录的路径（包括默认的 `~/.openclaw` 和主目录中的 profile 链接根路径）要求主目录可用且非空；否则在准备工作区前报错，不会回退到 `/`。OpenClaw 路径拒绝 Unicode 控制字符。
+在 Windows 上，`~`、`~/...` 和 `~\...` 指向当前用户主目录；`OPENCLAW_CONFIG_PATH=~alice/openclaw.json` 会从当前工作目录读取 `~alice/openclaw.json`。
+在 POSIX 上，`~alice/...` 仍从系统用户数据库查找主目录，`~\...` 保持为字面相对路径。两种平台上的 `./~/...` 都相对于当前工作目录。
+宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
 
 直接调用 OpenClaw 辅助接口与 `RunReport` 时，也会在磁盘写入、子进程启动或结果汇总前
 校验路径与标识符：`write_evidence_json` 和 `write_headroom_evidence` 要求合法的

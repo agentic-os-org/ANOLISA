@@ -568,12 +568,16 @@ Base OpenClaw config resolution order:
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`, `$OPENCLAW_HOME/openclaw.json`, or `~/.openclaw/openclaw.json`
 
-Leading `~` paths and default `~/.openclaw` or home profile-link roots require a
-non-blank available home directory (failing before workspace preparation instead
-of falling back to `/`), reject Unicode control characters, and keep relative
-`./~/...` paths anchored under the current working directory. Host extension and
-Tokenless helper discovery resolves home paths lazily rather than freezing
-`Path.home()` at import time.
+Paths that require home expansion, including default `~/.openclaw` and home
+profile-link roots, require an available, non-blank home directory; the runner
+fails before workspace preparation rather than falling back to `/`. OpenClaw
+paths reject Unicode control characters. On Windows, `~`, `~/...`, and
+`~\...` refer to the current user's home; `OPENCLAW_CONFIG_PATH=~alice/openclaw.json`
+reads `~alice/openclaw.json` relative to the working directory. On POSIX,
+`~alice/...` still uses the system user database, while `~\...` is a literal
+relative path. `./~/...` stays relative to the working directory on both.
+Host extension and Tokenless helper discovery resolves home paths lazily rather
+than freezing `Path.home()` at import time.
 
 Direct OpenClaw helpers and `RunReport` also validate paths and identifiers
 before disk, subprocess, or aggregation work: `write_evidence_json` and
