@@ -4,9 +4,16 @@ use agentsight_enforcer::session_control::{SessionController, SessionKernel};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[path = "session_control/audit.rs"]
+mod audit;
+
 #[derive(Default)]
 struct Kernel {
     ready: bool,
+    pending: Vec<SessionAuditEvent>,
+    audit_errors: u64,
+    fail_counter: bool,
+    fail_read: bool,
     destroyed: bool,
     now: u64,
     invalidated: HashSet<Uuid>,
@@ -22,6 +29,18 @@ fn err(code: &str) -> RemoteError {
     }
 }
 impl SessionKernel for Kernel {
+    fn take_audit(&mut self) -> Result<Vec<SessionAuditEvent>, RemoteError> {
+        if self.fail_read {
+            return Err(err("read_failed"));
+        }
+        Ok(std::mem::take(&mut self.pending))
+    }
+    fn audit_error_count(&self) -> Result<u64, RemoteError> {
+        if self.fail_counter {
+            return Err(err("counter_failed"));
+        }
+        Ok(self.audit_errors)
+    }
     fn capabilities(&self) -> SessionCapabilities {
         SessionCapabilities::default()
     }
