@@ -155,6 +155,31 @@ def test_cli_preserves_log_when_result_scan_fails(tmp_path: Path) -> None:
     assert _files(tmp_path) == original
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        '{"case":{"model_name_or_path":"openclaw"},"case":{"model_name_or_path":"cosh"}}',
+        '{"case":{"model_name_or_path":"openclaw","model_name_or_path":"cosh"}}',
+    ],
+)
+def test_cli_refuses_ambiguous_predictions_before_starting(tmp_path: Path, document: str) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "preds.json").write_text(document, encoding="utf-8")
+    (run / "swe-runner.run.log").write_bytes(b"previous log")
+    original = _files(tmp_path)
+
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "preds.json" in result.output
+    assert "duplicate" in result.output
+    assert "--output" in result.output
+    session.assert_not_called()
+    assert _files(tmp_path) == original
+
+
 def test_cli_preserves_log_when_predictions_cannot_be_read(tmp_path: Path) -> None:
     run = tmp_path / "run"
     (run / "preds.json").mkdir(parents=True)
