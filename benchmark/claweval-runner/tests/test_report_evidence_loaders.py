@@ -221,6 +221,75 @@ def test_report_commands_accept_leading_utf8_bom(
     assert report["trace_file"] == "T001_a.jsonl"
 
 
+def test_report_batch_isolates_malformed_trace(
+    reporter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    output = tmp_path / "output"
+    broken = traces / "T001_a.jsonl"
+    healthy = traces / "T001_b.jsonl"
+    grade = json.dumps(
+        {
+            "type": "grading_result",
+            "passed": True,
+            "task_score": 1,
+            "scores": {"completion": 1},
+        }
+    )
+    end = json.dumps({"type": "trace_end"})
+    broken_text = f'{grade}\n \t\n{end}\n{{"truncated":\n'
+    broken.write_text(broken_text, encoding="utf-8")
+    healthy.write_text(f"\n{grade}\n \t\n{end}\n\n", encoding="utf-8")
+    trials = [
+        {"trace": path.name, "passed": True, "task_score": 1}
+        for path in (broken, healthy)
+    ]
+    (traces / "batch_results.json").write_text(
+        json.dumps([{"task_id": "T001", "trials": trials}]), encoding="utf-8"
+    )
+
+    def unexpected_classification(*args: object) -> None:
+        pytest.fail("Neither a passing nor a malformed trace should reach the judge")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_classification)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            reporter.__name__,
+            "--trace-dir",
+            str(traces),
+            "--tasks-dir",
+            str(tasks),
+            "--output-dir",
+            str(output),
+            "--judge-model",
+            "fixture",
+            "--judge-api-key",
+            "unused",
+        ],
+    )
+    reporter.main()
+
+    def read_report(trace: Path) -> dict:
+        (report,) = list(output.rglob(trace.with_suffix(".json").name))
+        return json.loads(report.read_text(encoding="utf-8"))
+
+    bad_report = read_report(broken)
+    assert bad_report["status"] == "error"
+    assert bad_report["task_score"] == 0 and bad_report["scores"] == {}
+    assert "failure_classification" not in bad_report
+    message = bad_report["failure_reason"][0]["message"]
+    assert f"{broken}:4:" in message
+    assert "truncated" not in message
+    assert broken.read_text(encoding="utf-8") == broken_text
+    good_report = read_report(healthy)
+    assert good_report["status"] == "succ" and good_report["task_score"] == 1
+
+
 def test_missing_trace_propagates_file_error(reporter, tmp_path):
     with pytest.raises(FileNotFoundError):
         reporter.load_grading_result(str(tmp_path / "absent.jsonl"))
@@ -442,9 +511,9 @@ def test_trial_report_directory_is_literal(
     judged = []
     load = reporter.load_grading_result
 
-    def record_input(path: str) -> tuple:
+    def record_input(path: str, *, for_report: bool) -> tuple:
         inputs.append(Path(path))
-        return load(path)
+        return load(path, for_report=for_report)
 
     def classify(task_info: dict, *args: object) -> dict:
         judged.append(task_info["task_id"])

@@ -202,7 +202,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         )
         try:
-            grading, trace_end = load_grading_result(trace_path)
+            grading, trace_end = load_grading_result(trace_path, for_report=True)
         except InvalidTrialEvidence as exc:
             grading = trace_end = None
             error = str(exc)
