@@ -162,3 +162,15 @@ def test_transport_failure_keeps_the_id_used_for_the_last_call(runner: Any) -> N
     assert meta["session_tokens"]["session_file"] == "next.jsonl"
     assert meta["stderr"] == "provider offline"
     assert "final_message" not in meta
+
+
+@pytest.mark.parametrize("invalid", ["bad\x00id", "bad\ud800id", "bad\udcffid"])
+def test_unusable_session_cannot_replace_active_transcript(runner: Any, invalid: str) -> None:
+    resumed, meta = _run(
+        runner, [_reply("start"), _reply(invalid), _reply(invalid, "TASK_COMPLETE")]
+    )
+    assert resumed == [None, "start", "start"]
+    assert meta["openclaw"]["session_id"] is None
+    assert meta["session_tokens"]["session_file"] == "start.jsonl"
+    assert meta["session_tokens"]["total_tokens"] == 6
+    assert json.loads(meta["stdout"])["meta"]["agentMeta"]["sessionId"] == invalid

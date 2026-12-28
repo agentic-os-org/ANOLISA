@@ -694,7 +694,11 @@ def _token_count(value: object) -> int | None:
 
 def _session_id(agent_meta: Any) -> str | None:
     value = _dict_or_empty(agent_meta).get("sessionId")
-    return (value.strip() or None) if isinstance(value, str) else None
+    # JSON escapes can decode to values that cannot be passed to the
+    # next CLI invocation or used as a UTF-8 transcript name.
+    if not isinstance(value, str) or re.search(r"[\x00\ud800-\udfff]", value):
+        return None
+    return value.strip() or None
 
 
 def _reply_session_id(reply: dict[str, Any] | None) -> str | None:
