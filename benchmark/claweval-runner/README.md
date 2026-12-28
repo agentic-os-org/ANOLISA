@@ -1410,6 +1410,12 @@ failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
 
+For a failed trial with a trace-end event, both report commands retain valid
+`total_turns` and `wall_time_s`, including zero, and write `null` for unavailable
+or invalid timing. When `analyze.py` reprocesses the original trace, it repairs
+stale timing without another judge request if the trace evidence, judge
+selection, and cached classification still match.
+
 When `analyze.py` reads archived reports without a classification, the trial's
 `failure_reason` in `report.json` keeps the same explanation as the CSV (up
 to two messages of 80 characters each). These messages do not add a failure

@@ -95,6 +95,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        project_trace_timing,
         resolve_task_id,
     )
 except ImportError:
@@ -235,6 +236,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         out_path = _trial_report_path(Path(report_dir), trace_path)
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
         projected_score = task_score if _finite_number(task_score) else 0
+        timing = (
+            project_trace_timing(trace_end) if not error and not grading["passed"] else {}
+        )
         migrated_classification = None
         if not error and out_path.is_file():
             try:
@@ -252,7 +256,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                     and (grading["passed"] or _valid_classification(classification))
                 ):
                     # The digest describes the inputs, not the saved report.
-                    # Repair stale scores without repeating a valid judgment.
+                    # Repair stale projections without repeating a valid judgment.
                     if (
                         cached.get("task_id") == task_id
                         and cached.get("trial_id") == trial_id
@@ -260,6 +264,12 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                         and cached["task_score"] == projected_score
                         and cached.get("scores") == scores
                         and all(_finite_number(v) for v in cached["scores"].values())
+                        and all(
+                            key in cached
+                            and type(cached[key]) is type(value)
+                            and cached[key] == value
+                            for key, value in timing.items()
+                        )
                     ):
                         record_outcome(i, cached["status"])
                         continue
@@ -297,9 +307,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             report["task_scoring_components"] = task_info.get("scoring_components", [])
             report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
             report["task_primary_dimensions"] = task_info.get("primary_dimensions", [])
-            if trace_end:
-                report["total_turns"] = trace_end.get("total_turns")
-                report["wall_time_s"] = trace_end.get("wall_time_s")
+            report.update(timing)
             if migrated_classification is None:
                 migrated_classification = llm_classify_failure(
                     task_info, grading, trace_end,

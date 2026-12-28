@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +270,26 @@ def load_grading_result(
                     )
                 trace_end = event
     return grading, trace_end
+
+
+def project_trace_timing(
+    trace_end: dict[str, Any] | None,
+) -> dict[str, int | float | None]:
+    """Project report timing without changing the trace used as judge evidence."""
+    if not trace_end:
+        return {}
+
+    turns = trace_end.get("total_turns")
+    seconds = trace_end.get("wall_time_s")
+    # Compare against the float bound without converting arbitrary-size integers.
+    return {
+        "total_turns": turns
+        if type(turns) is int and 0 <= turns <= sys.float_info.max
+        else None,
+        "wall_time_s": seconds
+        if type(seconds) in (int, float) and 0 <= seconds <= sys.float_info.max
+        else None,
+    }
 
 
 def grading_error(grading: dict | None, task_id: str) -> str | None:
