@@ -56,11 +56,11 @@ BOOT_CONFIG_DIR="${BOOT_CONFIG_DIR:-/boot}"
 [[ "$BOOT_CONFIG_DIR" = /* ]] || BOOT_CONFIG_DIR="$PWD/$BOOT_CONFIG_DIR"
 
 # Color output functions
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
-success() { echo -e "${GREEN}[✓]${NC} $1"; }
-warn() { echo -e "${YELLOW}[⚠]${NC} $1"; }
-error() { echo -e "${RED}[✗]${NC} $1"; }
-step() { echo -e "\n${CYAN}=== $1 ===${NC}"; }
+info() { printf '%b[INFO]%b %s\n' "$BLUE" "$NC" "$1"; }
+success() { printf '%b[✓]%b %s\n' "$GREEN" "$NC" "$1"; }
+warn() { printf '%b[⚠]%b %s\n' "$YELLOW" "$NC" "$1"; }
+error() { printf '%b[✗]%b %s\n' "$RED" "$NC" "$1"; }
+step() { printf '\n%b=== %s ===%b\n' "$CYAN" "$1" "$NC"; }
 
 validate_path_overrides() {
     local name
