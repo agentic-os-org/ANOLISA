@@ -236,39 +236,69 @@ _probe_uv() {
   fi
   return 1
 }
+_resolve_installed_uv() {
+  hash -r 2>/dev/null || true
+  if [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+    uv_command="$HOME/.local/bin/uv"
+    return 0
+  elif [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.cargo/bin/uv")"; then
+    uv_command="$HOME/.cargo/bin/uv"
+    return 0
+  elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+    uv_command="uv"
+    return 0
+  fi
+  return 1
+}
+_try_pip_install_uv() {
+  local label="$1"
+  shift
+  if "$@" install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
+    if _resolve_installed_uv; then
+      echo "  uv 安装完成 ($label): $uv_version"
+      return 0
+    fi
+  fi
+  return 1
+}
 uv_command=""
 uv_version=""
 if command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
   uv_command="uv"
   echo "  uv 已安装: $uv_version"
-elif [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+elif [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
   # Non-login shells may not include the user installation on PATH yet.
   uv_command="$HOME/.local/bin/uv"
   echo "  uv 已安装: $uv_version ($uv_command)"
+elif [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.cargo/bin/uv")"; then
+  # Legacy uv installs and cargo-installed uv live under ~/.cargo/bin.
+  uv_command="$HOME/.cargo/bin/uv"
+  echo "  uv 已安装: $uv_version ($uv_command)"
 else
-  if command -v uv &>/dev/null; then
+  if command -v uv &>/dev/null \
+    || { [ -f "$HOME/.local/bin/uv" ] && [ -x "$HOME/.local/bin/uv" ]; } \
+    || { [ -f "$HOME/.cargo/bin/uv" ] && [ -x "$HOME/.cargo/bin/uv" ]; }; then
     echo "  警告: 检测到 uv 但无法正常运行，尝试重新安装..." >&2
   else
     echo "  uv 未安装，正在安装..."
   fi
-  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
-      uv_command="$HOME/.local/bin/uv"
-    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
-      uv_command="uv"
-    fi
-    if [ -n "$uv_command" ]; then
-      echo "  uv 安装完成 (pip): $uv_version"
-    fi
+  if [ -z "$uv_command" ] && command -v pip &>/dev/null; then
+    _try_pip_install_uv "pip" pip || true
+  fi
+  if [ -z "$uv_command" ] && command -v pip3 &>/dev/null; then
+    _try_pip_install_uv "pip3" pip3 || true
+  fi
+  if [ -z "$uv_command" ] && command -v python3 &>/dev/null; then
+    _try_pip_install_uv "python3 -m pip" python3 -m pip || true
   fi
   if [ -z "$uv_command" ]; then
     echo "  pip 安装失败或未获得可用 uv，尝试官方脚本..."
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
-    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
-      uv_command="$HOME/.local/bin/uv"
-    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
-      uv_command="uv"
+    if _resolve_installed_uv; then
+      if [ "$uv_command" = "$HOME/.cargo/bin/uv" ]; then
+        export PATH="$HOME/.cargo/bin:$PATH"
+      fi
     else
       echo "错误: uv 安装后仍不可用，请手动安装 uv 并确保其在 PATH 中可执行" >&2
       exit 1
