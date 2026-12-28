@@ -24,7 +24,7 @@ import stat
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -263,6 +263,12 @@ def _validated_task_id(task_id: Any, source: str) -> str:
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError(f"{source}: expected non-empty string task_id")
     return task_id
+
+
+def _check_selected_task(task_id: str, selected: Collection[str]) -> None:
+    # Older writers could emit an empty list when task metadata was unavailable.
+    if selected and task_id not in selected:
+        raise ValueError(f"Checkpoint entry for {task_id!r} is outside selected_tasks")
 
 
 def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
@@ -575,6 +581,7 @@ def load_resume_state(
             entry = _normalize_entry(
                 item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
+            _check_selected_task(entry["task_id"], recorded_task_ids)
             if "user_agent_model" in item:
                 model = item["user_agent_model"]
                 if not isinstance(model, str) or not model.strip():
@@ -928,6 +935,7 @@ def write_batch_checkpoint(
     ):
         checkpoint_payload["judge_model"] = judge_model
     for row in snapshot:
+        _check_selected_task(row["task_id"], task_meta)
         if "judge_model" in checkpoint_payload or row["trial"].get("error") or row["judge_model"] is None:
             del row["judge_model"]
     if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
