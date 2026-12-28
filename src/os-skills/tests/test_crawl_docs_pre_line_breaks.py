@@ -350,6 +350,33 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 ]
                 self.assertEqual(commands, ["before", *lines, "after"])
 
+    def test_inline_code_keeps_edge_spaces(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        markdown = MarkdownIt("commonmark").enable("table")
+        command = "printf '%s' tail\\ "
+        saved = self._saved(
+            f"<p>Run <code>{command}</code> or <code> --flag </code>.</p>"
+            "<table><tr><th>Command</th><th>Result</th></tr>"
+            f"<tr><td><code>{command}</code></td><td>ok</td></tr>"
+            "<tr><td><kbd>Ctrl </kbd><samp> done</samp></td>"
+            "<td>ok</td></tr></table>"
+        )
+        commands = [
+            child.content
+            for token in markdown.parse(saved)
+            for child in token.children or []
+            if child.type == "code_inline"
+        ]
+        self.assertEqual(
+            commands, [command, " --flag ", command, "Ctrl ", " done"]
+        )
+        keys = self._saved("<p>Press <kbd>Ctrl </kbd> then <samp> done</samp>.</p>")
+        self.assertIn("` Ctrl  `", keys)
+        self.assertIn("`  done `", keys)
+
     def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
         content = self._saved(
             "<p>note<br>line</p>"

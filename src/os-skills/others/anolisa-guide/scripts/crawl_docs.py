@@ -894,7 +894,8 @@ def _convert_guide(html: str) -> str:
     markup = rf"(?!br(?:&gt;|>))(?:[!?]|/?{word}(?=[ \t\r\n/]|&gt;|>))"
     has_placeholders = re.search(rf"&lt;{markup}", html)
     if (
-        "<pre" not in html and "<code" not in html and not heading_images
+        "<pre" not in html and "<code" not in html
+        and "<kbd" not in html and "<samp" not in html and not heading_images
         and not has_labels and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
         and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
@@ -1026,6 +1027,21 @@ def _convert_guide(html: str) -> str:
             # Only add the newline needed to put the closing fence on its own line.
             body = text if text.endswith("\n") else text + "\n"
             return f"\n\n{fence}{language}\n{body}{fence}\n\n"
+
+        def convert_code(self, el: Any, text: str, parent_tags: Any) -> str:
+            # markdownify chomps edge spaces out of inline spans, dropping
+            # an escaped trailing space from a copied command. Pad the span
+            # so CommonMark trims the padding, not the command.
+            if "_noformat" in parent_tags or "\n" in text or text == text.strip():
+                return super().convert_code(el, text, parent_tags)
+            fence = "`" * (
+                1 + max((len(run) for run in re.findall(r"`+", text)), default=0)
+            )
+            padding = " " if text.strip() else ""
+            return f"{fence}{padding}{text}{padding}{fence}"
+
+        convert_kbd = convert_code
+        convert_samp = convert_code
 
         def convert_img(self, el: Any, text: str, parent_tags: Any) -> str:
             # Attribute text cannot contain authored HTML code or emphasis.
