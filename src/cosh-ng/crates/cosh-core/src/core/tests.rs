@@ -5162,6 +5162,34 @@ async fn malformed_tool_arguments_fail_without_executing_the_tool() {
     assert!(event_types.contains(&"tool.requested"));
     assert!(event_types.contains(&"tool.failed"));
     assert!(!event_types.contains(&"tool.execution.started"));
+    assert_eq!(
+        replayed_arguments(&core, "call-shell"),
+        "{}",
+        "providers reject a replayed call whose arguments are not a JSON object"
+    );
+}
+
+fn replayed_arguments<'a>(core: &'a CoshCore, tool_call_id: &str) -> &'a str {
+    core.messages
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .find(|call| call.id == tool_call_id)
+        .map(|call| call.function.arguments.as_str())
+        .expect("assistant tool call kept in the provider conversation")
+}
+
+#[test]
+fn replayable_arguments_only_replaces_what_providers_reject() {
+    for kept in [r#"{"command":"ls"}"#, " { } "] {
+        assert_eq!(tool_execution::replayable_arguments(kept), kept);
+    }
+    for replaced in ["", "  ", r#"{"command":"ls -l"#, "[]", "null", r#""ls""#] {
+        assert_eq!(
+            tool_execution::replayable_arguments(replaced),
+            "{}",
+            "{replaced:?}"
+        );
+    }
 }
 
 /// Tools that take no parameters legitimately arrive with empty arguments, which

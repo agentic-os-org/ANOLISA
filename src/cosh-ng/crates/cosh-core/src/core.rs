@@ -39,7 +39,7 @@ use crate::truncator::OutputTruncator;
 
 use self::tool_execution::{
     hash_bytes, hash_json, invalid_arguments_exhausted_error, invalid_arguments_message,
-    json_shape, parse_in_band_question, parse_tool_arguments, InBandQuestion,
+    json_shape, parse_in_band_question, parse_tool_arguments, replayable_arguments, InBandQuestion,
     InvalidArgumentStreak, IN_BAND_MARKER, MAX_INVALID_ARGUMENT_ATTEMPTS,
 };
 
@@ -1438,7 +1438,7 @@ impl CoshCore {
                     call_type: "function".to_string(),
                     function: crate::provider::ToolCallFunction {
                         name: tc.name.clone(),
-                        arguments: tc.arguments.clone(),
+                        arguments: replayable_arguments(&tc.arguments),
                     },
                 })
                 .collect();
