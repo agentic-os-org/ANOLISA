@@ -8,8 +8,10 @@ import gzip
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -272,6 +274,45 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 5, proc.stderr)
         self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
         self.assertIn("/dev/aliyun_vg/root_snap", proc.stdout + proc.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_snapshot_sigterm_cleans_up_mount_and_snapshot(self) -> None:
+        self.log.write_text("", encoding="utf-8")
+        ready = self.root / "tar_ready"
+        for name in ("lvs", "vgs", "lvcreate"):
+            self._stub(name, "exit 0")
+        self._stub("sudo", 'exec "$@"')
+        self._stub("blkid", "echo ext4")
+        self._stub("umount", 'echo "umount $*" >> "$LOG"; exit 0')
+        self._stub("lvremove", 'echo "lvremove $*" >> "$LOG"; exit 0')
+        self._stub("tar", 'printf partial > "$2"\nprintf "%s\n" "$PPID" > "$READY.tmp"\nmv "$READY.tmp" "$READY"\nexec sleep 30')
+        script = _block("方法四：LVM 快照（适用于 LVM 环境）").replace("scripts/lvm_snapshot_backup.sh", SCRIPT.as_posix())
+        env = {
+            "PATH": f"{self.stubs}:{os.environ['PATH']}", "LOG": str(self.log), "READY": str(ready),
+            "BACKUP_DIR": str(self.root / "backups/system"), "MOUNT_POINT": str(self.mount_point),
+            "SNAPSHOT_NAME": "root_snap", "SNAPSHOT_SIZE": "5G",
+            "SOURCE_LV": "/dev/aliyun_vg/root", "SNAPSHOT_LV": "/dev/aliyun_vg/root_snap",
+        }
+        proc = subprocess.Popen(
+            ["bash", "-c", script], env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "tar stub did not start")
+            os.kill(int(ready.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 143, stdout + stderr)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
+        self.assertEqual(list((self.root / "backups/system").iterdir()), [])
 
 
 if __name__ == "__main__":

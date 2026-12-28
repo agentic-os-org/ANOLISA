@@ -13,13 +13,14 @@ SUDO="${SUDO-sudo}"
 SNAPSHOT_CREATED=0
 MOUNTED=0
 TMP_BACKUP=""
+TAR_PID=""
 
 usage() {
     printf '%s\n' \
         'Usage: ./lvm_snapshot_backup.sh [-h|--help]' \
         '' \
         'Create a read-only LVM snapshot, archive it with tar, and always clean up' \
-        'the mount and snapshot. The failing command status is preserved.'
+        'the mount and snapshot on exit or HUP/INT/TERM. Failure and signal statuses are preserved.'
 }
 
 derive_snapshot_lv() {
@@ -92,12 +93,34 @@ snapshot_mount_opts() {
     fi
 }
 
+stop_active_tar() {
+    if [ -n "$TAR_PID" ]; then
+        # Send TERM (not INT, which POSIX ignores for backgrounded commands)
+        # and reap tar so MOUNT_POINT is no longer busy when umount runs.
+        if [ -n "$SUDO" ]; then
+            $SUDO kill -TERM "$TAR_PID" 2>/dev/null || kill -TERM "$TAR_PID" 2>/dev/null || true
+        else
+            kill -TERM "$TAR_PID" 2>/dev/null || true
+        fi
+        wait "$TAR_PID" 2>/dev/null || true
+        TAR_PID=""
+    fi
+}
+
+handle_signal() {
+    local rc="$1"
+    trap '' HUP INT TERM
+    exit "$rc"
+}
+
 cleanup_snapshot() {
     local rc=$?
     local umount_rc=0
     local remove_rc=0
     trap - EXIT
+    trap '' HUP INT TERM
     set +e
+    stop_active_tar
     if [ -n "$TMP_BACKUP" ]; then
         $SUDO rm -f -- "$TMP_BACKUP"
         TMP_BACKUP=""
@@ -126,7 +149,7 @@ cleanup_snapshot() {
 }
 
 run_backup() {
-    local timestamp backup_file mount_opts
+    local timestamp backup_file mount_opts tar_rc
     derive_snapshot_lv
     timestamp="$(date +%Y%m%d_%H%M%S)"
     backup_file="${BACKUP_DIR}/${BACKUP_PREFIX}_${timestamp}.tar.gz"
@@ -138,12 +161,20 @@ run_backup() {
     $SUDO mount -o "$mount_opts" "$SNAPSHOT_LV" "$MOUNT_POINT"
     MOUNTED=1
     # Stage into a private temporary file so a failed tar never publishes a
-    # partial archive at the final path.
+    # partial archive at the final path. Run tar asynchronously and wait so
+    # HUP/INT/TERM traps fire immediately instead of blocking until tar ends.
     TMP_BACKUP="$($SUDO mktemp "${BACKUP_DIR}/.${BACKUP_PREFIX}_${timestamp}.XXXXXX")"
     $SUDO tar -czf "$TMP_BACKUP" \
         --exclude='./proc/*' \
         --exclude='./sys/*' \
-        -C "$MOUNT_POINT" .
+        -C "$MOUNT_POINT" . &
+    TAR_PID=$!
+    tar_rc=0
+    wait "$TAR_PID" || tar_rc=$?
+    TAR_PID=""
+    if [ "$tar_rc" -ne 0 ]; then
+        return "$tar_rc"
+    fi
     $SUDO mv -fT -- "$TMP_BACKUP" "$backup_file"
     TMP_BACKUP=""
     printf '%s\n' "$backup_file"
@@ -164,6 +195,9 @@ main() {
             ;;
     esac
     trap cleanup_snapshot EXIT
+    trap 'handle_signal 129' HUP
+    trap 'handle_signal 130' INT
+    trap 'handle_signal 143' TERM
     run_backup
 }
 
