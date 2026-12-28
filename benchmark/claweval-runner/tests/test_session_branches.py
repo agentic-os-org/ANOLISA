@@ -318,6 +318,89 @@ def _call_entry(block: dict) -> dict:
     }
 
 
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_native_string_lists_identify_the_same_write(
+    tmp_path: Path, ambiguous: bool
+) -> None:
+    schema = {
+        "properties": {
+            "attendees": {"type": "array", "items": {"type": "string"}},
+            "title": {"type": "string"},
+        }
+    }
+    task = dict(TASK, tools=[{"name": "create", "input_schema": schema}])
+    session = Path(_session(tmp_path))
+    rows = [json.loads(s) for s in session.read_bytes().splitlines()]
+    old = rows[2]["message"]["content"][0]
+    old["name"] = "ce-mock-T086__create"
+    names = ["Li Ming", "王芳"]
+    title = '["Planning"]'
+    old["arguments"] = {
+        "attendees": json.dumps(names if ambiguous else ["Other"]),
+        "title": title,
+    }
+    args = {"attendees": names if ambiguous else json.dumps(names), "title": title}
+    rows.insert(-1, _call_entry(dict(old, id="current", arguments=args)))
+    rows[-1]["parentId"] = "active"
+    session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+
+    request = {"attendees": names, "title": title}
+    call = {"endpoint": CREATE, "request_body": request}
+    audit = {"calendar": {"created_events": [request], "calls": [call]}}
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"prior")
+    if ambiguous:
+        with pytest.raises(converter.RequiredAuditError, match="discarded"):
+            converter.convert_session_to_trace(
+                str(session), task, str(trace), preloaded_audit_data=audit
+            )
+        assert trace.read_bytes() == b"prior"
+        return
+
+    converter.convert_session_to_trace(
+        str(session), task, str(trace), preloaded_audit_data=audit
+    )
+    events = list(map(json.loads, trace.read_bytes().splitlines()))
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["request_body"] == request
+    (message,) = [
+        e["message"]
+        for e in events
+        if e["type"] == "message" and e["message"]["content"][0]["type"] == "tool_use"
+    ]
+    assert message["content"][0]["input"] == args
+
+
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        ("ce-mock-T086", ["Li", "007"]),
+        ("ce-sb-T086", '["Li","007"]'),
+        ("other", '["Li","007"]'),
+    ],
+)
+def test_only_task_mock_requests_restore_list_fields(
+    tmp_path: Path, server: str, expected: object
+) -> None:
+    field = {"type": "array", "items": {"type": "string"}}
+    schema = {"properties": {"attendees": field, "invalid": field}}
+    task = dict(TASK, tools=[{"name": "create", "input_schema": schema}])
+    session = Path(_session(tmp_path, rewrite=True))
+    rows = [json.loads(s) for s in session.read_bytes().splitlines()]
+    call = rows[2]["message"]["content"][0]
+    call["name"] = f"{server}__create"
+    args = {"attendees": '["Li","007"]', "invalid": "[1]", "extra": '["text"]'}
+    call["arguments"] = args
+    session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    trace = tmp_path / "trace.jsonl"
+    converter.convert_session_to_trace(
+        str(session), task, str(trace), preloaded_audit_data={"calendar": {}}
+    )
+    events = map(json.loads, trace.read_bytes().splitlines())
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["request_body"] == dict(args, attendees=expected)
+
+
 @pytest.mark.parametrize("mcporter", [False, True])
 def test_shared_endpoint_does_not_hide_a_discarded_action(
     tmp_path: Path, mcporter: bool
