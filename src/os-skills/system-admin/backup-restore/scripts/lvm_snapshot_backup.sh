@@ -84,8 +84,17 @@ derive_snapshot_lv() {
 }
 
 snapshot_mount_opts() {
-    local fstype
-    fstype="$($SUDO blkid -o value -s TYPE "$SNAPSHOT_LV")"
+    local fstype rc
+    # Bash can clear errexit inside the caller's command substitution.
+    fstype="$($SUDO blkid -o value -s TYPE "$SNAPSHOT_LV")" || {
+        rc=$?
+        printf 'Error: blkid failed for %s (exit %s)\n' "$SNAPSHOT_LV" "$rc" >&2
+        return "$rc"
+    }
+    if [[ -z "${fstype//[[:space:]]/}" ]]; then
+        printf 'Error: blkid returned no filesystem type for %s\n' "$SNAPSHOT_LV" >&2
+        return 1
+    fi
     if [ "$fstype" = "xfs" ]; then
         printf 'ro,nouuid\n'
     else
