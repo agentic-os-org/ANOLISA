@@ -57,7 +57,7 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 报错只给出模板路径，不显示键名和数值。
 
-服务启动后会将进程号原子写入 `~/.qwenpaw/qwenpaw.pid`（权限 `0600`），重跑脚本时仅校验并停止该记录对应的当前用户 `qwenpaw app` 进程，避免全局匹配误停其他进程。
+服务启动前，脚本先把即将运行服务的进程号原子写入 `~/.qwenpaw/qwenpaw.pid`（权限 `0600`）。如果无法写入，脚本报错退出，不启动新服务。重跑脚本时仅校验并停止该记录对应的当前用户 `qwenpaw app` 进程，避免全局匹配误停其他进程。
 
 执行前需要先将本 skill 目录上传到服务器，或通过工具将 `scripts/setup.sh` 和 `reference/` 目录写入服务器。
 
