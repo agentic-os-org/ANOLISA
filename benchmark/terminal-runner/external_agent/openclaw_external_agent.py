@@ -113,7 +113,8 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     r"\b(?:not|never|don't|do\s+not|cannot|can't|avoid|without|before|until|instead\s+of|no\s+longer)\b"
     r"[^.\n!?;]*\bTASK_COMPLETE\b",
     re.IGNORECASE,
-)_UNCHECKED_TASK_COMPLETE_RE = re.compile(
+)
+_UNCHECKED_TASK_COMPLETE_RE = re.compile(
     r"^[ \t]*(?:[-*+]\s+|\d+[.)]\s+)\[\s*\]\s*(?:[*_~`]*)TASK_COMPLETE\b",
     re.IGNORECASE,
 )

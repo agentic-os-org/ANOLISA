@@ -194,6 +194,10 @@ harbor run \
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 
+Checklist-style text only completes a trial when the `TASK_COMPLETE` item is checked.
+Unchecked items such as `- [ ] TASK_COMPLETE` remain open. This behavior is covered by
+the verified fix in commit [`c6b0023`](https://github.com/gracelei1001-beep/ANOLISA/commit/c6b0023b7fceec803c98749724ce3b6b3d3b1b77).
+
 A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
 
 A zero CLI exit code does not guarantee a successful turn. The external agent
