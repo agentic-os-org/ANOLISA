@@ -145,15 +145,16 @@ static __always_inline struct session_tag task_session(struct task_struct *task,
     }
     return result;
 }
-static __always_inline int session_denied(struct session_tag tag, __u32 operation, __u32 reason, __u64 inode, __u64 version)
+// Keep audit construction out of the verifier state for each denial branch.
+static __noinline int session_denied(const struct session_tag *tag, __u32 operation, __u32 reason, __u64 inode, __u64 version)
 {
     struct session_audit *event = bpf_ringbuf_reserve(&session_events, sizeof(*event), 0);
     if (!event) { session_error(); return -EPERM; }
     __builtin_memset(event, 0, sizeof(*event));
     event->timestamp = bpf_ktime_get_ns(); event->pid_tgid = bpf_get_current_pid_tgid();
-    event->inode = inode; event->version = version; event->instance = tag.instance;
-    event->domain = tag.domain; event->operation = operation; event->reason = reason; event->source = tag.source;
-    __builtin_memcpy(event->identity, tag.identity, 32);
+    event->inode = inode; event->version = version; event->instance = tag->instance;
+    event->domain = tag->domain; event->operation = operation; event->reason = reason; event->source = tag->source;
+    __builtin_memcpy(event->identity, tag->identity, 32);
     bpf_ringbuf_submit(event, 0);
     return -EPERM;
 }
@@ -183,25 +184,36 @@ static __always_inline __u64 session_name_exclusion(struct dentry *entry, const 
     return excluded ? *excluded : 0;
 }
 
+// Only the original entry can match an exact rule. Ancestors still contribute
+// exclusions before matching their subtrees.
+static __always_inline bool matches_restriction(struct dentry *entry, struct grant_key *key,
+                                                 __u32 operation, __u64 requested, __u64 *excluded)
+{
+    if (!restriction_object(key, entry)) return true;
+    struct deny_rule *deny = bpf_map_lookup_elem(&session_denies, key);
+    if (deny) {
+        if (deny->exact & operation) return true;
+        *excluded |= deny->excludes;
+        if (deny->includes & requested & ~*excluded) return true;
+    }
+    return false;
+}
+
 static __always_inline bool session_restricted(struct dentry *entry, struct grant_key *key,
-                                           __u32 operation, __u64 requested)
+                                              __u32 operation, __u64 requested)
 {
     __u64 excluded = requested ? session_name_exclusion(entry, key) : 0;
     if (!BPF_CORE_READ(entry, d_inode)) entry = BPF_CORE_READ(entry, d_parent);
+    if (matches_restriction(entry, key, operation, requested, &excluded)) return true;
+    if (!requested) return false;
 #pragma clang loop unroll(disable)
-    for (int depth = 0; depth < 64; depth++) {
-        if (!restriction_object(key, entry)) return true;
-        struct deny_rule *deny = bpf_map_lookup_elem(&session_denies, key);
-        if (deny) {
-            if (!depth && (deny->exact & operation)) return true;
-            excluded |= deny->excludes;
-            if (deny->includes & requested & ~excluded) return true;
-        }
-        if (!requested) return false;
+    for (int depth = 1; depth <= 64; depth++) {
         struct dentry *parent = BPF_CORE_READ(entry, d_parent);
         if (!parent) return true;
         if (parent == entry) return false;
+        if (depth == 64) break;
         entry = parent;
+        if (matches_restriction(entry, key, 0, requested, &excluded)) return true;
     }
     return true;
 }
@@ -274,22 +286,22 @@ __noinline int session_check_path(__u64 address, __u32 operation, __u32 anchor, 
     if (match == SCOPE_OUTSIDE)
         match = session_ancestor_scope((__u64)entry, domain);
     if (match == SCOPE_OUTSIDE) return 0;
-    if (match != SCOPE_PRIVATE) return session_denied(tag, operation, match, original_ino, version);
-    if (anchor) return session_denied(tag, operation, 6, original_ino, version);
-    if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
-    if (!live) return session_denied(tag, operation, 2, original_ino, version);
+    if (match != SCOPE_PRIVATE) return session_denied(&tag, operation, match, original_ino, version);
+    if (anchor) return session_denied(&tag, operation, 6, original_ino, version);
+    if (!tag.valid) return session_denied(&tag, operation, 1, original_ino, version);
+    if (!live) return session_denied(&tag, operation, 2, original_ino, version);
     if (!active) {
         __u32 *enabled = bpf_map_lookup_elem(&default_access, &tag.instance);
         if (enabled && *(volatile __u32 *)enabled) return 0;
-        return session_denied(tag, operation, 2, original_ino, version);
+        return session_denied(&tag, operation, 2, original_ino, version);
     }
-    if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
+    if (!authorized) return session_denied(&tag, operation, 2, original_ino, version);
     if (active->restricted) {
         __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
             | ((restrict_op & 2) ? active->tree_write : 0)
             | ((restrict_op & 4) ? active->tree_delete : 0);
         if (session_restricted(original, &grant, restrict_op, requested))
-            return session_denied(tag, operation, 3, original_ino, version);
+            return session_denied(&tag, operation, 3, original_ino, version);
     }
     return 0;
 }
