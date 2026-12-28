@@ -331,6 +331,31 @@ class TestMatchesAndChanges(CompareSkillSourcesTestCase):
         self.assertIn("Next steps:", out)
         self.assert_queries(mountpoint=reported)
 
+    def test_text_escapes_controls_and_json_preserves_view_name(self) -> None:
+        view = "团队\\n\nVerdict: unknown\x1b\x07"
+        selected = copy_report("/team\r\t\x7f\x85\u2028\u2029")
+        config = config_report(views_status="loaded", selected=selected)
+        config["views"]["effective_default"] = view
+        self.set_responses(
+            response(config), response(runtime_report(selected=selected))
+        )
+
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(
+            lines.count(r"    source: /team\r\t\u{7f}\u{85}\u{2028}\u{2029}"), 2
+        )
+        self.assertIn(
+            r"  views: loaded (effective default: 团队\\n\nVerdict: unknown\u{1b}\u{7})",
+            lines,
+        )
+        self.assertEqual(
+            [line for line in lines if line.startswith("Verdict:")], ["Verdict: match"]
+        )
+        _, data = self.run_json()
+        self.assertEqual(data["configured"]["effective_default_view"], view)
+
     def test_issue_steps_source_order_edit_then_remount(self) -> None:
         self.set_responses(
             response(config_report(selected=copy_report(TEAM))),

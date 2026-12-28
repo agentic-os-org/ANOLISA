@@ -503,6 +503,9 @@ python3 <skill_dir>/scripts/compare_skill_sources.py \
 skill 目录名。输出会列出两侧选中的副本（来源、包 ID 与声明的版本（如有）、
 `SKILL.md` 路径）、是否出现在默认 `/skills` 目录，以及建议的下一步。
 
+文本报告会转义控制字符，并将每个反斜杠显示为两个反斜杠。
+如需原始值，请解析 `--format json` 的输出。
+
 | 结论 | 含义与下一步 |
 | --- | --- |
 | `match` | 两侧选中的副本和默认列表可见性一致。这不代表文件内容相同或 agent 已加载该 skill；需读取挂载内的 `SKILL.md` 验证内容。 |

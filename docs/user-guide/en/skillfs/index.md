@@ -571,6 +571,9 @@ must match the skill directory name exactly. The output shows each side's
 selected copy (source, package ID and version when present, and `SKILL.md`
 path), whether it is listed in the default `/skills` directory, and next steps.
 
+The text report escapes control characters and doubles each backslash.
+Parse the output of `--format json` to get the original values.
+
 | Verdict | Meaning and next check |
 | --- | --- |
 | `match` | Both sides selected the same copy and agree on default listing. This says nothing about file contents or whether an agent loaded the skill; read the mounted `SKILL.md` to verify content. |
