@@ -38,7 +38,8 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use super::activation::{
-    ACTIVATION_FILE, ActivationError, fail_safe_hidden, load_activation_prefer_xattr,
+    ActivationError, fail_safe_hidden, load_activation_prefer_xattr_under_root,
+    open_dir_nofollow_at, open_skill_dir_nofollow, open_skill_dir_under_root,
 };
 use super::active::{ActiveSkillResolver, ActiveTarget};
 
@@ -168,15 +169,13 @@ impl ActivationReloadController {
     }
 
     fn publish_in_dir(&self, skill_name: &str, skill_dir: &Path, target: ActiveTarget) -> bool {
-        // Serialize the check and publication with other reloads. A reload
-        // for the new owner cannot publish between this check and set().
-        // skill_dir() releases the store read lock before set() runs.
+        // Serialize publication and verify ownership atomically under the
+        // store lock so a concurrent owner move cannot be overwritten by a
+        // stale directory reload.
         let _publication = self.publication.lock();
-        if self.skill_dir(skill_name) != skill_dir {
-            return false;
-        }
-        self.resolver.set(skill_name, target);
-        true
+        self.resolver
+            .set_for_skill_dir_under(&self.source_root, skill_name, skill_dir, target)
+            .is_ok()
     }
 
     pub fn resolver(&self) -> &Arc<ActiveSkillResolver> {
@@ -193,8 +192,9 @@ impl ActivationReloadController {
 
     /// Reload activation for a single skill once (no polling).
     ///
-    /// Reads activation via A2 (`load_activation_prefer_xattr`), updates
-    /// the resolver on success, fail-safe hides on error.
+    /// Reads activation via root-anchored A2
+    /// (`load_activation_prefer_xattr_under_root`), updates the resolver on
+    /// success, fail-safe hides on error.
     pub fn reload_skill_once(&self, skill_name: &str) -> ReloadOutcome {
         self.reload_skill_once_in_dir(skill_name, &self.skill_dir(skill_name))
     }
@@ -204,7 +204,7 @@ impl ActivationReloadController {
         skill_name: &str,
         skill_dir: &Path,
     ) -> ReloadOutcome {
-        match load_activation_prefer_xattr(skill_dir) {
+        match load_activation_prefer_xattr_under_root(&self.source_root, skill_dir) {
             Ok(target) => {
                 if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
                     return ReloadOutcome::Unchanged;
@@ -235,8 +235,8 @@ impl ActivationReloadController {
     /// Reload activation for multiple skills once (no polling).
     ///
     /// Returns a `Vec<(skill_name, ReloadOutcome)>` in the same order as
-    /// the input. Each skill is loaded via A2
-    /// (`load_activation_prefer_xattr`).
+    /// the input. Each skill is loaded via root-anchored A2
+    /// (`load_activation_prefer_xattr_under_root`).
     pub fn reload_many_once(&self, skill_names: &[String]) -> Vec<(String, ReloadOutcome)> {
         skill_names
             .iter()
@@ -264,7 +264,11 @@ impl ActivationReloadController {
     /// ctime (for xattr changes).
     pub fn snapshot_freshness(&self, skill_name: &str) -> ActivationFreshness {
         let skill_dir = self.skill_dir(skill_name);
-        ActivationFreshness::snapshot(&skill_dir)
+        self.snapshot_freshness_in_dir(&skill_dir)
+    }
+
+    pub(super) fn snapshot_freshness_in_dir(&self, skill_dir: &Path) -> ActivationFreshness {
+        ActivationFreshness::snapshot_under_root(&self.source_root, skill_dir)
     }
 
     /// Poll activation for `skill_name` until the activation artifact
@@ -303,11 +307,11 @@ impl ActivationReloadController {
             if self.skill_dir(skill_name) != skill_dir {
                 return ReloadOutcome::Unchanged;
             }
-            let current = ActivationFreshness::snapshot(skill_dir);
-            let is_fresh = baseline_freshness.has_advanced(&current);
+            let current = self.snapshot_freshness_in_dir(skill_dir);
+            let is_fresh = baseline_freshness.has_advanced(&current) || current.is_unsafe_path();
 
             if is_fresh {
-                match load_activation_prefer_xattr(skill_dir) {
+                match load_activation_prefer_xattr_under_root(&self.source_root, skill_dir) {
                     Ok(target) => {
                         if !targets_equal(baseline.as_ref(), &target) {
                             if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
@@ -401,28 +405,67 @@ pub struct ActivationFreshness {
     skill_dir: PathBuf,
     pub json_mtime: Option<SystemTime>,
     pub dir_ctime: Option<SystemTime>,
+    unsafe_path: bool,
 }
 
 impl ActivationFreshness {
-    /// Snapshot the current freshness state for `skill_dir`.
+    /// Snapshot the current freshness state for `skill_dir` without following
+    /// symlinks on `skill_dir`, `.skill-meta`, or `activation.json`.
     pub fn snapshot(skill_dir: &Path) -> Self {
-        let json_mtime = {
-            let path = skill_dir.join(ACTIVATION_FILE);
-            std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
+        Self::snapshot_from_open(skill_dir, open_skill_dir_nofollow(skill_dir), false)
+    }
+
+    /// Snapshot the current freshness state for `skill_dir` anchored under
+    /// `source_root` without following symlinks at any component below
+    /// `source_root`.
+    pub fn snapshot_under_root(source_root: &Path, skill_dir: &Path) -> Self {
+        Self::snapshot_from_open(
+            skill_dir,
+            open_skill_dir_under_root(source_root, skill_dir),
+            true,
+        )
+    }
+
+    fn snapshot_from_open(
+        skill_dir: &Path,
+        opened: std::io::Result<std::fs::File>,
+        under_root: bool,
+    ) -> Self {
+        let skill_fd = match opened {
+            Ok(fd) => fd,
+            Err(e) => {
+                let unsafe_path =
+                    matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                        || (under_root
+                            && matches!(e.raw_os_error(), Some(libc::EXDEV) | Some(libc::EINVAL)));
+                return Self {
+                    skill_dir: skill_dir.to_path_buf(),
+                    json_mtime: None,
+                    dir_ctime: None,
+                    unsafe_path,
+                };
+            }
         };
-        let dir_ctime = dir_ctime_systemtime(skill_dir);
+
+        let dir_ctime = fd_ctime_systemtime(&skill_fd);
+        let (json_mtime, unsafe_path) = activation_json_mtime_from_dir_fd(&skill_fd);
         Self {
             skill_dir: skill_dir.to_path_buf(),
             json_mtime,
             dir_ctime,
+            unsafe_path,
         }
     }
 
     /// The directory whose activation freshness was recorded.
     pub fn skill_dir(&self) -> &Path {
         &self.skill_dir
+    }
+
+    /// Whether a symlink, non-regular file, or out-of-root path was observed
+    /// while snapshotting freshness.
+    pub fn is_unsafe_path(&self) -> bool {
+        self.unsafe_path
     }
 
     /// Whether freshness has yet to advance for this directory.
@@ -432,7 +475,8 @@ impl ActivationFreshness {
 
     pub fn has_advanced(&self, current: &ActivationFreshness) -> bool {
         self.skill_dir == current.skill_dir
-            && (time_advanced(&self.json_mtime, &current.json_mtime)
+            && (self.unsafe_path != current.unsafe_path
+                || time_advanced(&self.json_mtime, &current.json_mtime)
                 || time_advanced(&self.dir_ctime, &current.dir_ctime))
     }
 }
@@ -445,24 +489,58 @@ fn time_advanced(baseline: &Option<SystemTime>, current: &Option<SystemTime>) ->
     }
 }
 
-/// Read `st_ctime` of a directory as a `SystemTime`. On Linux, xattr
-/// mutations (`lsetxattr`) update `st_ctime` but not `st_mtime`.
-#[cfg(target_os = "linux")]
-fn dir_ctime_systemtime(path: &Path) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    let ctime_secs = meta.ctime();
-    let ctime_nsec = meta.ctime_nsec();
-    if ctime_secs < 0 {
-        return None;
+fn activation_json_mtime_from_dir_fd(skill_fd: &std::fs::File) -> (Option<SystemTime>, bool) {
+    use std::os::fd::AsRawFd;
+
+    let meta_fd = match open_dir_nofollow_at(skill_fd, ".skill-meta") {
+        Ok(fd) => fd,
+        Err(e) => {
+            let unsafe_path = matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR));
+            return (None, unsafe_path);
+        }
+    };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            meta_fd.as_raw_fd(),
+            c"activation.json".as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        let unsafe_path = matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR));
+        return (None, unsafe_path);
     }
-    let d = std::time::Duration::new(ctime_secs as u64, ctime_nsec as u32);
-    Some(std::time::UNIX_EPOCH + d)
+
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return (None, true);
+    }
+    (stat_mtime_systemtime(&st), false)
+}
+
+fn stat_mtime_systemtime(st: &libc::stat) -> Option<SystemTime> {
+    let secs = u64::try_from(st.st_mtime).ok()?;
+    let nsecs = u32::try_from(st.st_mtime_nsec).ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nsecs))
+}
+
+/// Read `st_ctime` of an already-opened directory fd as a `SystemTime`. On
+/// Linux, xattr mutations (`lsetxattr`) update `st_ctime` but not `st_mtime`.
+#[cfg(target_os = "linux")]
+fn fd_ctime_systemtime(dir_fd: &std::fs::File) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir_fd.metadata().ok()?;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nsecs = u32::try_from(meta.ctime_nsec()).ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nsecs))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn dir_ctime_systemtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+fn fd_ctime_systemtime(dir_fd: &std::fs::File) -> Option<SystemTime> {
+    dir_fd.metadata().ok().and_then(|m| m.modified().ok())
 }
 
 // ---------------------------------------------------------------------------

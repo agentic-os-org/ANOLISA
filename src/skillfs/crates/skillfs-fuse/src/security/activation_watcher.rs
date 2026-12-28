@@ -250,7 +250,7 @@ impl WatcherInner {
 
         for name in &skills {
             let skill_dir = self.reload_controller.skill_dir(name);
-            let current = ActivationFreshness::snapshot(&skill_dir);
+            let current = self.reload_controller.snapshot_freshness_in_dir(&skill_dir);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {
@@ -888,6 +888,68 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────
     // Accessor
     // ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn watcher_hides_symlinked_category_without_repeat_spam_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        setup_skill_with_snapshot(dir.path(), "cat/demo", "v000001");
+        setup_skill_with_activation(dir.path(), "cat/demo", valid_json);
+        setup_skill_with_snapshot(outside.path(), "demo", "v000001");
+        setup_skill_with_activation(outside.path(), "demo", valid_json);
+
+        let (watcher, resolver, writer) = make_watcher(dir.path(), Duration::from_secs(60));
+        watcher.register_skill("cat/demo");
+
+        // Tick 1: initial healthy load.
+        let outcomes = watcher.tick_for_testing();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            resolver.get("cat/demo"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+
+        // Swap `cat` to a symlink pointing outside source_root.
+        std::fs::remove_dir_all(dir.path().join("cat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("cat")).unwrap();
+
+        // Tick 2: transitions to unsafe_path=true -> fail-safe hidden.
+        let outcomes = watcher.tick_for_testing();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes[0].1,
+            ReloadOutcome::FailSafeHidden { .. }
+        ));
+        assert!(matches!(
+            resolver.get("cat/demo"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+        let events_after_hide = writer.events().len();
+
+        // Tick 3: still symlinked -> no redundant reload or event spam.
+        let outcomes = watcher.tick_for_testing();
+        assert!(outcomes.is_empty(), "expected no repeat spam: {outcomes:?}");
+        assert_eq!(writer.events().len(), events_after_hide);
+
+        // Restore real directory + valid activation -> watcher recovers cleanly.
+        std::fs::remove_file(dir.path().join("cat")).unwrap();
+        setup_skill_with_snapshot(dir.path(), "cat/demo", "v000001");
+        setup_skill_with_activation(dir.path(), "cat/demo", valid_json);
+
+        let outcomes = watcher.tick_for_testing();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes[0].1,
+            ReloadOutcome::Updated(ActiveTarget::Snapshot { .. })
+        ));
+        assert!(matches!(
+            resolver.get("cat/demo"),
+            Some(ActiveTarget::Snapshot { .. })
+        ));
+    }
 
     #[test]
     fn watcher_interval_accessor() {

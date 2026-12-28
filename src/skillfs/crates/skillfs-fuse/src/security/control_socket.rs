@@ -639,12 +639,23 @@ fn reload_skill_once_into(
     source_root: &Path,
     skill_name: &str,
 ) -> ReloadOutcome {
-    use super::activation::{fail_safe_hidden, load_activation_prefer_xattr};
+    use super::activation::{fail_safe_hidden, load_activation_prefer_xattr_under_root};
 
+    // Match the exact directory targeted by the control-socket write handlers
+    // (`ctx.source_root.join(skill_name)`) and publish atomically through
+    // `set_for_skill_dir_under` so a stale or non-owning directory cannot
+    // overwrite another store owner's active mapping.
     let skill_dir = source_root.join(skill_name);
-    match load_activation_prefer_xattr(&skill_dir) {
+    match load_activation_prefer_xattr_under_root(source_root, &skill_dir) {
         Ok(target) => {
-            let prev = resolver.get(skill_name);
+            let Ok(prev) = resolver.set_for_skill_dir_under(
+                source_root,
+                skill_name,
+                &skill_dir,
+                target.clone(),
+            ) else {
+                return ReloadOutcome::Unchanged;
+            };
             let changed = match (&prev, &target) {
                 (None, _) => true,
                 (Some(ActiveTarget::Hidden { .. }), ActiveTarget::Hidden { .. }) => false,
@@ -662,7 +673,6 @@ fn reload_skill_once_into(
                 ) => a != b,
                 _ => true,
             };
-            resolver.set(skill_name.to_string(), target.clone());
             if changed {
                 ReloadOutcome::Updated(target)
             } else {
@@ -671,7 +681,12 @@ fn reload_skill_once_into(
         }
         Err(e) => {
             let hidden = fail_safe_hidden(&e);
-            resolver.set(skill_name.to_string(), hidden);
+            if resolver
+                .set_for_skill_dir_under(source_root, skill_name, &skill_dir, hidden)
+                .is_err()
+            {
+                return ReloadOutcome::Unchanged;
+            }
             ReloadOutcome::FailSafeHidden {
                 reason: e.to_string(),
             }
@@ -5438,5 +5453,69 @@ mod tests {
 
             handle.shutdown();
         }
+    }
+
+    #[test]
+    fn reload_skill_once_into_rejects_symlinked_category_and_guards_store_owner() {
+        use std::sync::Arc;
+
+        use parking_lot::RwLock;
+        use skillfs_core::store::SkillStore;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        // Symlinked category pointing outside source_root must fail-safe hide.
+        let evil_skill = outside.path().join("demo");
+        std::fs::create_dir_all(evil_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(evil_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+        std::os::unix::fs::symlink(outside.path(), source.path().join("cat")).unwrap();
+
+        let resolver = ActiveSkillResolver::new(source.path().to_path_buf());
+        let outcome = reload_skill_once_into(&resolver, source.path(), "cat/demo");
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "symlinked category must fail-safe hide in control socket reload, got {outcome:?}"
+        );
+        assert!(matches!(
+            resolver.get("cat/demo"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+
+        // When the store selects `real-cat/nested-demo` as owner of flat id
+        // `nested-demo`, reloading a non-owning flat directory `source/nested-demo`
+        // must not overwrite the store owner's active target.
+        let nested_skill = source.path().join("real-cat/nested-demo");
+        std::fs::create_dir_all(nested_skill.join(".skill-meta/versions/v000001.snapshot"))
+            .unwrap();
+        let manifest = nested_skill.join("SKILL.md");
+        std::fs::write(
+            &manifest,
+            "---\nname: nested-demo\ndescription: fixture\n---\n",
+        )
+        .unwrap();
+        std::fs::write(nested_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+
+        let store = Arc::new(RwLock::new(SkillStore::new()));
+        store.write().upsert(
+            skillfs_core::parser::parse_skill_file(&manifest).expect("parse real nested skill"),
+        );
+        let store_resolver =
+            ActiveSkillResolver::new(source.path().to_path_buf()).with_store(Arc::clone(&store));
+        let owner_target = ActiveTarget::Snapshot {
+            snapshot_dir: nested_skill.join(".skill-meta/versions/v000001.snapshot"),
+            version: "v000001.snapshot".to_string(),
+        };
+        store_resolver.set("nested-demo", owner_target.clone());
+
+        let outcome = reload_skill_once_into(&store_resolver, source.path(), "nested-demo");
+        assert_eq!(
+            outcome,
+            ReloadOutcome::Unchanged,
+            "non-owning control socket reload must not clobber store owner"
+        );
+        assert_eq!(store_resolver.get("nested-demo"), Some(owner_target));
     }
 }
