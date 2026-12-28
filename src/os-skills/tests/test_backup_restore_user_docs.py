@@ -140,6 +140,50 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
         self.assertEqual((self.home / ".ssh").stat().st_mode & 0o777, 0o700)
         self.assertEqual(list(self.home.glob(".ssh.bak_*")), [])
 
+    def _sync_home(
+        self, owner: str, answer: str, preview_status: int = 0
+    ) -> tuple[subprocess.CompletedProcess, Path]:
+        self._stub("hostname", "echo lab-1")
+        self._stub("id", f'[[ "$1" == -un ]] || exit 1; echo "{owner}"')
+        self._stub(
+            "rsync",
+            'case "$1" in\n'
+            '    --dry-run|-avzn) mode=preview; shift ;;\n'
+            '    *) mode=write ;;\n'
+            'esac\n'
+            'printf "%s\\n" "$@" > "$HOME/$mode"\n'
+            f'if [[ "$mode" == preview ]]; then exit {preview_status}; fi',
+        )
+        home = self.root / "source homes" / owner
+        home.mkdir(parents=True)
+        block = _block("方法五：rsync 同步到远程服务器")
+        result = self._run(
+            f'export BACKUP_REMOTE=backup@fixture.invalid USER=stale\n{{\n{block}\n}} <<< "{answer}"',
+            home=home,
+        )
+        return result, home
+
+    def test_remote_home_sync_uses_the_reviewed_account_directory(self) -> None:
+        for owner in ("alice", "bob"):
+            with self.subTest(owner=owner):
+                result, home = self._sync_home(owner, "yes")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                preview = (home / "preview").read_text().splitlines()
+                self.assertIn("--exclude=.cache", preview)
+                self.assertIn("--exclude=.local/share/Trash", preview)
+                self.assertEqual(preview[-2], f"{home}/")
+                expected = f"backup@fixture.invalid:/backup/home-by-user/lab-1/{owner}/home/"
+                self.assertEqual(preview[-1], expected)
+                self.assertEqual(preview, (home / "write").read_text().splitlines())
+
+    def test_remote_home_sync_stops_after_failed_or_declined_preview(self) -> None:
+        for owner, answer, status in (("alice", "no", 0), ("bob", "yes", 23)):
+            with self.subTest(owner=owner):
+                result, home = self._sync_home(owner, answer, status)
+                self.assertTrue((home / "preview").is_file())
+                self.assertFalse((home / "write").exists())
+                self.assertEqual(result.returncode, status or 1)
+
     def _export_gpg(self, secret: str, encrypt: str) -> subprocess.CompletedProcess:
         self._stub(
             "gpg",
