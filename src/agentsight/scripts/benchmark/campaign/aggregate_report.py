@@ -139,6 +139,63 @@ def write_run_inventory(
             writer.writerow(row)
 
 
+def report_levels(
+    results: Path, campaign_data: dict[str, Any], capacities: dict[str, dict[str, Any]]
+) -> tuple[list[int], str | None]:
+    """Keep the runner's frozen levels even if capacity evidence is lost."""
+    expected = campaign_evidence.matrix_levels(campaign_data, capacities)
+    fallback = expected or campaign_data["matrix"].get("qps") or []
+    path = results / "campaign-resolution.json"
+    if not path.exists():
+        return fallback, None
+    data = read_json(path)
+    levels = data.get("matrix_qps")
+    schema = data.get("schema_version")
+    if (
+        not campaign_evidence.positive_int(schema)
+        or schema != 1
+        or not isinstance(levels, list)
+        or len(levels) != 5
+        or not all(campaign_evidence.positive_int(qps) for qps in levels)
+        or len(set(levels)) != 5
+    ):
+        return fallback, "invalid frozen campaign matrix"
+    if fallback and levels != fallback:
+        return levels, "matrix levels differ from the frozen campaign resolution"
+    return levels, None
+
+
+def planned_matrix_items(
+    items: list[tuple[Path, dict[str, Any]]], levels: list[int], repetitions: int
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Only unambiguous planned slots may contribute to the medians."""
+    # Keep partial measurements if there is no plan. The audit blocks claims.
+    if not levels:
+        return items
+    slots: dict[tuple[str, int, int], list[tuple[Path, dict[str, Any]]]]
+    slots = defaultdict(list)
+    for path, run in items:
+        if run.get("scenario") != "matrix":
+            continue
+        version = run.get("version")
+        qps = run.get("qps")
+        rep = run.get("repetition")
+        if (
+            not isinstance(version, str)
+            or version not in campaign_evidence.VERSIONS
+            or isinstance(qps, bool)
+            or qps not in levels
+            or run.get("label") != f"qps-{int(qps)}"
+            or isinstance(rep, bool)
+            or not isinstance(rep, (int, float))
+            or not 1 <= rep <= repetitions
+            or int(rep) != rep
+        ):
+            continue
+        slots[version, int(qps), int(rep)].append((path, run))
+    return [matches[0] for matches in slots.values() if len(matches) == 1]
+
+
 def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]]:
     """Aggregate matrix repetitions by absolute QPS and version."""
     grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
@@ -797,11 +854,15 @@ def write_final(
     recovery: dict[tuple[str, int], dict[str, Any]],
     faults: dict[str, dict[str, Any]],
     regression: dict[str, Any],
+    *,
+    matrix_issue: str | None = None,
 ) -> dict[str, Any]:
     """Write the campaign-level final verdict and reproducibility pointers."""
     issues = campaign_evidence.audit_campaign(
         campaign_data, items, capacities, recovery, faults, regression
     )
+    if matrix_issue:
+        issues.append(matrix_issue)
     manifest = read_json(results / "manifest.json")
     if manifest.get("_artifact_error"):
         issues.append("manifest could not be read; frozen inputs are unverified")
@@ -994,9 +1055,13 @@ def main() -> int:
     campaign.validate_campaign(campaign_data)
     items = discover(args.results)
     write_run_inventory(args.results, items)
-    rows = matrix_rows(items)
-    write_performance(args.results, rows)
     capacities = write_capacity(args.results)
+    levels, matrix_issue = report_levels(args.results, campaign_data, capacities)
+    planned = planned_matrix_items(
+        items, levels, campaign_data["matrix"]["repetitions"]
+    )
+    rows = matrix_rows(planned)
+    write_performance(args.results, rows)
     write_soak(args.results, items)
     recovery = write_recovery(
         args.results,
@@ -1020,6 +1085,7 @@ def main() -> int:
         recovery,
         faults,
         regression,
+        matrix_issue=matrix_issue,
     )
     print(f"final report: {args.results / 'final-report.md'}")
     return 0
