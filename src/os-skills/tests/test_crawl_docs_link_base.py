@@ -83,6 +83,37 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
             targets[path] += [tag.get("src") for tag in body.find_all("img")]
         return targets, Path(directory.name)
 
+    def test_video_links_and_posters_follow_the_served_page(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify and beautifulsoup4")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for source, clip in (
+            (
+                (
+                    '<video src="a (1).mp4" poster="start.png">'
+                    '<source src="ignored.mp4">Demo</video>'
+                ),
+                "a%20(1).mp4",
+            ),
+            ('<video poster="start.png"><source src="b.mp4">Demo</video>', "b.mp4"),
+        ):
+            with self.subTest(source=source):
+                page = self.crawl_docs.extract_markdown(
+                    '<base href="../media/"><div class="markdown-body"><p>Steps</p>'
+                    + source + "</div>",
+                    "/original",
+                    final_url="https://example.org/docs/v1/start",
+                )
+                rendered = MarkdownIt().render(page["content"])
+                self.assertIn(f'href="https://example.org/docs/media/{clip}"', rendered)
+                self.assertIn(
+                    'src="https://example.org/docs/media/start.png"', rendered
+                )
+
     def test_direct_page_keeps_its_own_url_as_base(self) -> None:
         targets, _ = self._crawl({"/zh/docs/start": (SITE + "/zh/docs/start", BODY)})
         self.assertEqual(targets["/zh/docs/start"], _targets(SITE + "/zh/docs/start"))
