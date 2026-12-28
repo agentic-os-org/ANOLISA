@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from swe_runner.agents.openclaw.adapter import (
     OpenClawAdapter,
     _agent_id_from_model,
@@ -135,7 +134,7 @@ def test_clean_openclaw_workspace_root_unlinks_windows_junction_without_deleting
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
-def test_prepare_rollback_cleans_file_and_symlink_workspace_root(tmp_path: Path) -> None:
+def test_prepare_rollback_does_not_remove_unowned_workspace_paths(tmp_path: Path) -> None:
     instance = SWEInstance(
         instance_id="case-rollback",
         repo="django/django",
@@ -163,7 +162,8 @@ def test_prepare_rollback_cleans_file_and_symlink_workspace_root(tmp_path: Path)
     ):
         OpenClawAdapter().prepare(instance, settings)
 
-    assert not stray_file_root.exists()
+    assert stray_file_root.read_text(encoding="utf-8") == "stray"
+    assert not list(tmp_path.glob("stray-file-root-*"))
 
     real_target = tmp_path / "real-target-rollback"
     real_target.mkdir()
@@ -183,7 +183,8 @@ def test_prepare_rollback_cleans_file_and_symlink_workspace_root(tmp_path: Path)
     ):
         OpenClawAdapter().prepare(instance, settings)
 
-    assert not link_root.is_symlink()
+    assert link_root.is_symlink()
+    assert not list(tmp_path.glob("link-root-*"))
     assert sentinel.read_text(encoding="utf-8") == "preserve"
 
 

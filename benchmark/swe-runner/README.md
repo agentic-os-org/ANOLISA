@@ -504,29 +504,35 @@ it into `preds.json`.
 
 ### `openclaw`
 
-The `openclaw` adapter uses OpenClaw local mode. Each instance gets an isolated
-OpenClaw profile, session, and sandbox agent.
+The `openclaw` adapter uses OpenClaw local mode. Each live attempt gets an
+isolated OpenClaw profile, session, and sandbox agent.
 
 Main behavior:
 
 - Prepares the SWE-bench repository in a temporary workspace.
 - Mounts the repository into the OpenClaw sandbox at `/testbed`.
 - Uses a separate OpenClaw workspace mounted at `/workspace`.
-- Writes per-instance profiles under `<output>/run/openclaw-profiles/<profile_dir>/`.
+- Writes profiles under `<output>/run/openclaw-profiles/<profile_dir>/`.
 - Copies the base OpenClaw config and mutates only the per-instance profile.
 - Runs through `openclaw --profile <profile> agent --local --json ...`.
 - Cleans profile symlinks, temporary workspaces, and sandbox containers after
   execution.
 
+Each attempt owns its temporary repository, preparation container, agent and
+session. An existing profile link reserves that profile slot; an overlapping
+attempt gets another slot rather than replacing the linked profile. Use
+separate output directories for independent summaries, metadata and predictions.
+
 When IDs map to the same directory name, the runner gives each a separate
 profile. It adds a suffix if a file, symlink, or directory without matching
-ownership already occupies the path. Only an exact instance ID match allows
-`--redo` to replace a profile. Find the actual paths in `openclaw_profile_dirs`
-in `run_metadata.json`. Before pulling Docker images or setting up workspaces,
-the adapter validates each `instance_id` with `ValueError`: it rejects untrimmed
-IDs (leading or trailing whitespace), requires at least one letter or digit, and
-rejects control characters and standalone `.` or `..` segments separated by
-either slash or backslash. IDs such as `org/repo__1` and `.v1-test` remain valid.
+ownership already occupies the path. `--redo` can replace a profile only when
+the instance ID matches exactly and its slot is not linked. Find the actual paths
+in `openclaw_profile_dirs` in `run_metadata.json`. Before pulling Docker images
+or setting up workspaces, the adapter validates each `instance_id` with
+`ValueError`: it rejects untrimmed IDs (leading or trailing whitespace), requires
+at least one letter or digit, and rejects control characters and standalone `.`
+or `..` segments separated by either slash or backslash. IDs such as
+`org/repo__1` and `.v1-test` remain valid.
 
 `OpenClawAdapter` also validates `cli_path` on initialization with `ValueError`,
 rejecting blank values, control characters (including Unicode `Cc`), bare `~`,

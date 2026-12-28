@@ -261,9 +261,11 @@ class OpenClawCaseProfileManager:
         instance_id: str,
         *,
         prepare_staged: Callable[[Path], None] | None = None,
+        exclusive_link: bool = False,
     ) -> OpenClawCaseProfile:
+        """Stage and install the profile, skipping linked slots for active runs."""
         validate_profile_instance_id(instance_id)
-        profile = self._install_profile(instance_id, prepare_staged=prepare_staged)
+        profile = self._install_profile(instance_id, prepare_staged=prepare_staged, exclusive_link=exclusive_link)
         logger.info(
             "OPENCLAW_PROFILE_READY instance=%s profile=%s dir=%s link=%s",
             instance_id,
@@ -273,7 +275,9 @@ class OpenClawCaseProfileManager:
         )
         return profile
 
-    def _claim_profile(self, root: Path, instance_id: str) -> tuple[OpenClawCaseProfile, bool, os.stat_result | None]:
+    def _claim_profile(
+        self, root: Path, instance_id: str, *, exclusive_link: bool
+    ) -> tuple[OpenClawCaseProfile, bool, os.stat_result | None]:
         if root.is_symlink() or root.is_junction() or (root.exists() and not root.is_dir()):
             raise AgentEnvironmentError(f"Invalid OpenClaw profile root: {root}")
         root.mkdir(exist_ok=True)
@@ -290,10 +294,16 @@ class OpenClawCaseProfileManager:
             existing = None
             with contextlib.suppress(FileNotFoundError):
                 existing = directory.lstat()
-            # An occupied CLI path cannot belong to a yet-to-be-created profile.
-            if existing is None and profile.link_path.exists(follow_symlinks=False):
+            # For an active run the link is a lease, even if a previous
+            # process left it behind. Allocate another slot instead of resetting it.
+            if (exclusive_link or existing is None) and profile.link_path.exists(follow_symlinks=False):
                 continue
-            created = self._ensure_profile_link(profile, instance_id)
+            try:
+                created = self._ensure_profile_link(profile, instance_id, exclusive_link=exclusive_link)
+            except FileExistsError:
+                if not exclusive_link:
+                    raise
+                continue
             if created is not None:
                 return profile, created, existing
         raise AgentEnvironmentError(f"Cannot allocate OpenClaw profile for {instance_id}")
@@ -312,6 +322,7 @@ class OpenClawCaseProfileManager:
         instance_id: str,
         *,
         prepare_staged: Callable[[Path], None] | None = None,
+        exclusive_link: bool,
     ) -> OpenClawCaseProfile:
         root = self._output_dir / _PROFILE_ROOT_DIRNAME
         self._output_dir.mkdir(parents=True, exist_ok=True)
@@ -332,7 +343,7 @@ class OpenClawCaseProfileManager:
             # Parallel cases stage independently. Serialize the ownership check
             # and swap so another worker never claims the gap during a redo.
             with _INSTALL_LOCK:
-                profile, created_link, existing = self._claim_profile(root, instance_id)
+                profile, created_link, existing = self._claim_profile(root, instance_id, exclusive_link=exclusive_link)
                 profile_dir = profile.directory
                 try:
                     if existing is not None:
@@ -396,7 +407,9 @@ class OpenClawCaseProfileManager:
         target_config_path.write_text(json.dumps({}, indent=2), encoding="utf-8")
         logger.warning("OPENCLAW_BASE_CONFIG_MISSING path=%s using_empty_config=true", source_config_path)
 
-    def _ensure_profile_link(self, profile: OpenClawCaseProfile, instance_id: str) -> bool | None:
+    def _ensure_profile_link(
+        self, profile: OpenClawCaseProfile, instance_id: str, *, exclusive_link: bool
+    ) -> bool | None:
         """Only expose a free or owned target. Return None to try the next candidate."""
         profile_dir, link_path = profile.directory, profile.link_path
         if profile_dir.is_symlink() or profile_dir.is_junction():
@@ -404,6 +417,9 @@ class OpenClawCaseProfileManager:
         if profile_dir.exists() and (not profile_dir.is_dir() or not _owned_by(profile_dir, instance_id)):
             return None
         link_path.parent.mkdir(parents=True, exist_ok=True)
+        if exclusive_link:
+            link_path.symlink_to(profile_dir, target_is_directory=True)
+            return True
         if link_path.is_symlink():
             if link_path.resolve(strict=False) == profile_dir.resolve(strict=False):
                 return False

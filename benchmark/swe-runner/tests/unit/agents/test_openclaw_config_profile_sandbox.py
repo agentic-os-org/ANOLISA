@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.openclaw import config as openclaw_config
 from swe_runner.agents.openclaw.config import (
@@ -191,7 +190,7 @@ def test_profile_manager_uses_empty_config_when_env_base_config_is_blank(
     monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "   ")
     monkeypatch.setenv("OPENCLAW_STATE_DIR", str(tmp_path / "empty-state"))
     manager = OpenClawCaseProfileManager(output_dir=tmp_path / "runs", profile_link_root=tmp_path / "links")
-    monkeypatch.setattr(manager, "_ensure_profile_link", lambda _link, _target: False)
+    monkeypatch.setattr(manager, "_ensure_profile_link", lambda _profile, _instance_id, *, exclusive_link: False)
     profile = manager.prepare("case-blank-env")
     assert json.loads(profile.config_path.read_text(encoding="utf-8")) == {}
 
