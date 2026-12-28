@@ -130,6 +130,37 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
   未知块／字段、间接会话或脱敏失败均中止转发并返回错误。AW Provider 在网关脱敏前看到原文；shell `aggregatedOutput`、
   MCP `item/completed.result`、转录与通知消费者需单独保护。AW 输入检查为 `required` 时拒绝并行凭证 `PreToolUse`。
 
+### 在发送前检查 Responses
+
+网关能控制每次 Responses POST 时，可使用 `createCodexResponsesSender`。
+默认 CLI 和网关 worker 配置不提供此检查。单独配置
+[SDK 模型策略](../deployment/native-sdk.md#在模型发送前检查每次尝试)，设置 `availability: "required"`。
+将 SDK 会话 ID 绑定到已认证的 Codex 线程 ID。拒绝无法确认线程和任务归属的请求。
+
+在重试循环前创建发送器。仅在已知时传入原生 `turnId`。
+在 `payload` 中提供最终模型和显式输入。使用选定的 Responses 地址和当前取消信号发送请求。
+
+```js
+import { createCodexResponsesSender } from "@anolisa/aw-sdk/codex-gateway";
+
+const send = createCodexResponsesSender(session, { turnId, signal });
+const attempt = (payload, url, threadId) => send(
+  payload, text => redactor.text(text),
+  body => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body, redirect: "error", signal,
+  }),
+  { threadId },
+);
+```
+
+每次重试或切换备用模型时调用 `attempt`。工具续轮需创建新发送器。
+发送器先执行现有凭据过滤，再将结果序列化一次，以 `api: "responses"` 调用
+`beforeModelRequest`。只有已检查且返回 `continue` 时，才会发送同一份 UTF-8 字符串。
+凭据过滤或检查失败会终止该发送器。策略显式拒绝时，发送器会终止并抛出
+`@anolisa/aw-sdk/sources` 导出的 `SourceDenied`。关闭传输层的自动重试和协议转换。
+此检查不覆盖 CLI 直连和其他上游路径。
+
 ## 在 app-server 初始化后挂接
 
 使用独立 Node 进程，沿用私有 `CODEX_HOME`、已审查 Hook 定义（即使仅配置生命周期策略，也须审查两个工具 Hook；

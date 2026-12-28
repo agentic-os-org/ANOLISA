@@ -49,10 +49,97 @@ fn turn_stop_retains_native_reply_identity_and_reason() {
 }
 
 #[test]
+fn model_requests_use_the_resident_decision_dialect() -> Result<()> {
+    let binding = NativeContext {
+        target: "app".into(),
+        instance_id: "instance".into(),
+        cwd: "/work".into(),
+    };
+    let event = "model.before_request";
+    let mut native = json!({"event":event,"session_id":"session","turn_id":"reply",
+        "model_request":{"request_id":"logical","attempt":2,"model":"fallback",
+            "api":"chat-completions","body_sha256":"b".repeat(64)}});
+    let normalized = normalize(&binding, event, &native)?;
+    assert_eq!(normalized["agent"]["adapter"], "qwenpaw");
+    assert_eq!(normalized["turn_id"], "reply");
+    assert_eq!(normalized["model_request"], native["model_request"]);
+    assert_eq!(normalized["native"], json!({}));
+    for (effects, expected) in [(json!([]), 0), (json!([{"type":"block"}]), 2)] {
+        let output = crate::callback::response(
+            &QwenPaw,
+            event,
+            "block",
+            json!({"kind":"provider","status":"ok","effects":effects}),
+            "qwenpaw",
+            &native,
+            &mut Vec::new(),
+        )?;
+        assert!(matches!(output.exit, Exit::Code(code) if code == expected));
+        assert!(output.stdout.is_empty());
+    }
+    native["model_request"]["messages"] = json!([]);
+    assert!(normalize(&binding, event, &native).is_err());
+    Ok(())
+}
+
+#[test]
+fn plugin_checks_model_dependencies_only_for_model_routes_before_ready() {
+    let output = std::process::Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
+        .args([
+            "-B",
+            "-S",
+            "-c",
+            r#"
+import json, os, sys
+from unittest.mock import Mock, patch
+from unittest import TestCase
+
+for name in ("agentscope.message", "agentscope.middleware", "agentscope.tool",
+             "qwenpaw.aw_native", "qwenpaw.aw_resident"):
+    sys.modules[name] = Mock(MiddlewareBase=object)
+from qwenpaw.plugin import AwPlugin
+
+def register(event):
+    hook = dict(event=event, step="check", budget_ms=1000, on_error="block")
+    config = dict(executable="aw", binding="file", ready_path="ready", ready_token="token",
+                  resident=True, hooks=[hook])
+    with patch("pathlib.Path.read_text", return_value=json.dumps(config)):
+        AwPlugin().register(api)
+
+os.environ["AW_NATIVE_CONFIG"] = "fixture"
+pins = dict(qwenpaw="2.2.2.post1", agentscope="2.0.10", openai="2.33.0", httpx="0.29.0")
+for package in pins:
+    api = Mock(config={})
+    versions = {**pins, package: "unsupported"}
+    with patch("importlib.metadata.version", side_effect=versions.__getitem__) as version:
+        register("tool.before")
+        version.assert_not_called()
+        api.register_startup_hook.assert_called_once()
+        api.reset_mock()
+        with TestCase().assertRaisesRegex(ValueError, "QwenPaw model stack"):
+            register("model.before_request")
+        api.register_startup_hook.assert_not_called()
+with patch("importlib.metadata.version", side_effect=pins.__getitem__):
+    register("model.before_request")
+    api.register_startup_hook.assert_called_once()
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn withholding_is_limited_to_the_ordinary_resident_launch() {
     for reloadable in [false, true] {
-        let prepared = Prepared {
+        let mut prepared = Prepared {
             version: "2.2.3".into(),
+            model_stack: true,
             input: LaunchInput {
                 document: json!({}),
                 target: "target".into(),
@@ -78,6 +165,23 @@ fn withholding_is_limited_to_the_ordinary_resident_launch() {
                 .contains_key("tool.after"),
             !reloadable
         );
+        assert!(!prepared
+            .capabilities()
+            .events
+            .contains_key("model.before_request"));
+        prepared.version = "2.2.2.post1".into();
+        assert_eq!(
+            prepared
+                .capabilities()
+                .events
+                .contains_key("model.before_request"),
+            !reloadable
+        );
+        prepared.model_stack = false;
+        let events = prepared.capabilities().events;
+        assert!(!events.contains_key("model.before_request"));
+        assert_eq!(events.contains_key("compact.before"), !reloadable);
+        assert!(events.contains_key("tool.before"));
     }
     for profile in super::super::super::adapter::catalog::PROFILES {
         assert!(profile
@@ -141,6 +245,7 @@ fn managed_console_uses_private_registry_and_other_modes_keep_native_plugins() {
                 },
             },
             version: "2.1.1b3".into(),
+            model_stack: false,
             working: working.clone(),
             interpreter: literal.then(|| "/venv/bin/python3".into()),
             plugin: None,

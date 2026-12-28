@@ -302,6 +302,7 @@ class ReviewResidentTests(NativeFixture):
                 self.assertTrue(mw.scope.closed)
 
     async def test_typed_scope_transport_failures_follow_hook_policy(self):
+        payload = {"tool_call": {"name": "tool"}}
         for event, action in [("tool.before", "report"), ("tool.before", "block"),
                               ("tool.after", "report"), ("tool.after", "withhold_result")]:
             with self.subTest(event=event, action=action):
@@ -312,16 +313,16 @@ class ReviewResidentTests(NativeFixture):
                 middleware.scope = SimpleNamespace(invoke_native=invoke)
                 if action == "withhold_result":
                     with self.assertRaises(PLUGIN.CallbackFailure):
-                        await middleware._run({})
+                        await middleware._run(payload)
                 elif action == "block":
-                    self.assertEqual((await middleware._run({})).state.value, "denied")
+                    self.assertEqual((await middleware._run(payload)).state.value, "denied")
                 else:
-                    self.assertIsNone(await middleware._run({}))
+                    self.assertIsNone(await middleware._run(payload))
                 async def unavailable(*_):
                     raise RuntimeError("scope closed")
                 middleware.scope.invoke_native = unavailable
                 with self.assertRaisesRegex(RuntimeError, "scope closed"):
-                    await middleware._run({})
+                    await middleware._run(payload)
         with self.assertRaises(SCOPE.ScopeTransportFailure):
             await SCOPE.command({}, "invoke", {"input": "x" * 1024 * 1024}, 1)
 
