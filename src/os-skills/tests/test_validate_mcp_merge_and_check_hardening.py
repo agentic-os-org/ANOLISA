@@ -90,6 +90,93 @@ class TestValidateMcpHardening(unittest.TestCase):
                         merged["mcpServers"], {"fresh": {"command": "npx"}}
                     )
 
+    def test_merge_keeps_one_original_when_resetting_non_object_sections(self) -> None:
+        incoming = {"mcpServers": {"demo": {"command": "node"}}, "mcp": {"allowed": ["demo"]}}
+        for sections in (
+            {"mcpServers": [{"name": "old"}]},
+            {"mcp": "previous settings"},
+            {"mcpServers": ["old"], "mcp": ["custom"]},
+        ):
+            with self.subTest(sections=sections), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "settings.json"
+                backup = path.with_name("settings.json.bak")
+                original = json.dumps({"theme": "dark", **sections}).encode("utf-8-sig") + b"\r\n"
+                path.write_bytes(original)
+
+                result = _run(json.dumps(incoming), "--merge", str(path))
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Original kept at", result.stderr)
+                self.assertEqual(backup.read_bytes(), original)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+                merged = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(merged, {"theme": "dark", **incoming})
+                self.assertEqual(set(path.parent.iterdir()), {path, backup})
+
+    def test_reset_does_not_overwrite_an_earlier_recovery_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            backup = path.with_name("settings.json.bak")
+            original = b'{"mcpServers": ["old"]}\n'
+            path.write_bytes(original)
+            backup.write_bytes(b"prior copy\n")
+            update = '{"mcpServers":{"demo":{"command":"node"}}}'
+
+            result = _run(update, "--merge", str(path))
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("backup already exists", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(backup.read_bytes(), b"prior copy\n")
+            self.assertEqual(set(path.parent.iterdir()), {path, backup})
+
+    def test_ordinary_merge_does_not_require_a_free_backup_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            backup = path.with_name("settings.json.bak")
+            path.write_bytes(b'{"mcp": null, "mcpServers": {"legacy": {}}}')
+            backup.write_bytes(b"prior copy\n")
+            update = {"mcpServers": {"demo": {"command": "node"}}, "mcp": {"allowed": ["demo"]}}
+
+            result = _run(json.dumps(update), "--merge", str(path))
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            merged = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["mcpServers"], {"legacy": {}, **update["mcpServers"]})
+            self.assertEqual(merged["mcp"], update["mcp"])
+            self.assertEqual(backup.read_bytes(), b"prior copy\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks are required")
+    def test_reset_restores_a_backup_link_used_to_reach_the_config(self) -> None:
+        update = '{"mcpServers":{"demo":{"command":"node"}}}'
+        for directory_link in (False, True):
+            with self.subTest(directory_link=directory_link), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "settings.json"
+                backup = root / "settings.json.bak"
+                folder = root / "profiles"
+                folder.mkdir()
+                target = folder / "active.json"
+                original = b'{"mcpServers": ["legacy"]}\n'
+                target.write_bytes(original)
+                destination = folder if directory_link else target
+                backup.symlink_to(destination, target_is_directory=directory_link)
+                path.symlink_to(Path(backup.name) / target.name if directory_link else backup.name)
+
+                result = _run(update, "--merge", str(path))
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(os.readlink(backup), str(destination))
+                self.assertTrue(path.is_symlink())
+                self.assertTrue(path.samefile(target))
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual(set(root.iterdir()), {path, backup, folder})
+                self.assertEqual(list(folder.iterdir()), [target])
+
     def test_merge_reports_an_unusable_parent_without_a_traceback(self) -> None:
         payload = json.dumps({"mcpServers": {"demo": {"command": "npx"}}})
         with tempfile.TemporaryDirectory() as tmp:
