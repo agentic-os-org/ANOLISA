@@ -442,6 +442,11 @@ class RunOutputStore:
             payload = load_run_metadata(self.run_metadata_path)
         except FileNotFoundError:
             return None
+        except _DuplicateJSONField as exc:
+            # Treating this file as absent would discard every earlier run on the next merge.
+            raise RunResumeError(
+                f"{_RUN_METADATA_FILE} has duplicate keys. Restore it or use a new --output directory."
+            ) from exc
         except ValueError as exc:
             logger.warning("RUN_METADATA_LOAD_EXISTING_FAILED file=%s error=%s", self.run_metadata_path, exc)
             return None

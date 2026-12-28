@@ -30,7 +30,7 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
-from swe_runner.run.io.output_store import RunOutputStore, _write_json_atomic
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, _write_json_atomic
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
@@ -390,6 +390,20 @@ def test_write_run_metadata_is_atomic_and_preserves_existing_on_replace_failure(
 
     assert store.run_metadata_path.read_bytes() == original
     assert [entry.name for entry in tmp_path.iterdir()] == ["run_metadata.json"]
+
+
+def test_write_run_metadata_preserves_history_on_duplicate_session_keys(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    saved = rb'{"instance_ids":["old"],"attempt_count":3,"session_ids":{"old":"s1","\u006fld":"s2"}}'
+    store.run_metadata_path.write_bytes(saved)
+    snapshot = RunMetadataSnapshot(
+        started_at_ns=30, ended_at_ns=40, agent_name="cosh", workers=1, instance_ids=["new"], succeeded=1
+    )
+
+    with pytest.raises(RunResumeError, match="run_metadata.json.*duplicate"):
+        store.write_run_metadata(snapshot)
+
+    assert store.run_metadata_path.read_bytes() == saved
 
 
 def test_write_run_metadata_concurrent_writers_do_not_lose_runs(tmp_path: Path) -> None:

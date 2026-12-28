@@ -141,6 +141,23 @@ def test_cli_rejects_foreign_output_before_truncating_log(tmp_path: Path, encodi
     assert _files(tmp_path) == original
 
 
+@pytest.mark.parametrize("mode", [[], ["--redo"], ["--retry-failed"]])
+def test_cli_preserves_log_on_ambiguous_run_metadata(tmp_path: Path, mode: list[str]) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "run_metadata.json").write_text('{"agent_name":"openclaw","agent_name":"cosh"}', encoding="utf-8-sig")
+    (run / "swe-runner.run.log").write_bytes(b"previous log")
+    original = _files(tmp_path)
+
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(tmp_path), *mode])
+
+    assert result.exit_code == 1
+    assert "run_metadata.json" in result.output and "duplicate" in result.output
+    session.assert_not_called()
+    assert _files(tmp_path) == original
+
+
 def test_cli_preserves_log_when_result_scan_fails(tmp_path: Path) -> None:
     run = tmp_path / "run"
     run.mkdir()
