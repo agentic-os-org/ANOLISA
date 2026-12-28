@@ -99,16 +99,25 @@ def _read_instance_list(path: str | Path) -> list[str]:
         option="--instances-file",
         directory_error=f"Cannot read --instances-file {expanded_path}: path is a directory",
     )
+    instance_ids: dict[str, None] = {}
     try:
-        text = expanded_path.read_text(encoding="utf-8-sig")
+        # Split only on LF so other control characters remain visible in IDs.
+        with expanded_path.open(encoding="utf-8-sig", newline="\n") as lines:
+            for number, raw in enumerate(lines, 1):
+                line = raw.removesuffix("\r\n").removesuffix("\n")
+                value = line.strip()
+                if not value or value.startswith("#"):
+                    continue
+                if _contains_control_chars(line):
+                    raise CommandUsageError(
+                        f"Invalid --instances-file: {expanded_path} line {number} contains control characters"
+                    )
+                instance_ids[value] = None
     except (OSError, UnicodeError) as exc:
         raise CommandUsageError(f"Cannot read --instances-file {expanded_path}: {exc}") from exc
-    instance_ids = list(
-        dict.fromkeys(value for line in text.splitlines() if (value := line.strip()) and not value.startswith("#"))
-    )
     if not instance_ids:
         raise CommandUsageError(f"--instances-file {expanded_path} contains no instance IDs")
-    return instance_ids
+    return list(instance_ids)
 
 
 def run_instances_command(
@@ -233,7 +242,9 @@ def build_run_settings(
     if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
     elif instance_id is not None:
-        instance_ids = [item.strip() for item in instance_id.split(",")]
+        if _contains_control_chars(instance_id):
+            raise CommandUsageError("Invalid --instance-id: instance IDs must not contain control characters")
+        instance_ids = list(dict.fromkeys(item.strip() for item in instance_id.split(",")))
         if not all(instance_ids):
             raise CommandUsageError("--instance-id cannot contain an empty ID")
     try:
@@ -608,13 +619,24 @@ def validate_token_report_inputs(
 
     expanded_profiles_dir = _resolve_cli_path(profiles_dir, option="--profiles-dir")
     expanded_output = _resolve_cli_path(output, option="--output")
+    _validate_directory_target(expanded_profiles_dir, option="--profiles-dir")
     if _is_directory_syntax(os.fspath(output), expanded_output):
         raise CommandUsageError(f"Invalid --output: {expanded_output} must be a file path, not a directory")
-    destination = expanded_output.resolve()
-    if destination.exists() and not destination.is_file():
+    try:
+        output_info = expanded_output.stat()
+    except FileNotFoundError:
+        output_info = None
+    except OSError as exc:
+        raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
+    if output_info is None:
+        try:
+            destination = expanded_output.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
+        for parent in dict.fromkeys((expanded_output.parent, destination.parent)):
+            _validate_directory_target(parent, option="--output")
+    elif not stat.S_ISREG(output_info.st_mode):
         raise OSError(f"report output is not a regular file: {expanded_output}")
-    if not destination.exists() and expanded_output.parent != expanded_output:
-        _validate_directory_target(expanded_output.parent, option="--output")
     return expanded_profiles_dir, validated_arm, expanded_output
 
 

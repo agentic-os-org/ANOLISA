@@ -56,6 +56,33 @@ def test_bom_comments_whitespace_and_duplicates_are_normalized(tmp_path: Path) -
     assert settings.dataset.instance_ids == ["beta", "alpha"]
 
 
+def test_crlf_selection_accepts_comments_and_a_final_unterminated_id(tmp_path: Path) -> None:
+    selection = tmp_path / "ids.txt"
+    selection.write_bytes(b"\xef\xbb\xbf# Comment\r\n\r\n beta \r\nalpha\r\nbeta")
+    assert _settings(tmp_path, selection).dataset.instance_ids == ["beta", "alpha"]
+
+
+@pytest.mark.parametrize(
+    "bad_id", ["case\x00one", "case\x0bone", "case\x1cone", "case\u0085one", "case\rone", "case\t"]
+)
+def test_instances_file_rejects_control_characters_before_splitting_or_trimming(tmp_path: Path, bad_id: str) -> None:
+    selection = tmp_path / "ids.txt"
+    selection.write_bytes(f"alpha\n{bad_id}\nbeta\n".encode())
+    with pytest.raises(CommandUsageError, match=r"Invalid --instances-file:.*line 2.*control characters"):
+        _settings(tmp_path, selection)
+
+
+def test_inline_instance_id_deduplicates_preserving_order(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, None, instance_id="beta, alpha, beta")
+    assert settings.dataset.instance_ids == ["beta", "alpha"]
+
+
+@pytest.mark.parametrize("bad_id", ["case\x00one", "case\x7fone", "case\u0085one", "case\none", "case\t"])
+def test_inline_instance_id_rejects_control_characters(tmp_path: Path, bad_id: str) -> None:
+    with pytest.raises(CommandUsageError, match="Invalid --instance-id:.*control characters"):
+        _settings(tmp_path, None, instance_id=f"alpha,{bad_id}")
+
+
 def test_unicode_ids_are_read_as_utf8(tmp_path: Path) -> None:
     selection = tmp_path / "ids.txt"
     selection.write_text("项目-case\ncase-🌱\n", encoding="utf-8")

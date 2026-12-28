@@ -223,7 +223,8 @@ matplotlib__matplotlib-18869
 swe-runner run --agent cosh --instances-file selected-instances.txt
 ```
 
-文件允许空行、以 `#` 开头的整行注释及 UTF-8 BOM；重复 ID 只保留第一次。
+文件允许空行、以 `#` 开头的整行注释、LF 或 CRLF 换行及 UTF-8 BOM。
+两种选项都拒绝 ID 中的控制字符，重复 ID 只保留第一次。
 `--instances-file` 与 `--instance-id` 互斥，空文件或无法读取的文件会在执行前
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
@@ -901,10 +902,11 @@ swe-runner analyze-traces \
 缺少该列的旧库仍按整个数据库核对。没有计量轮次时也会核对全库，避免漏掉非零用量。
 多个会话都包含计量记录时，命令仍会报错。
 
-`token-report` 会在扫描 SQLite 库或写入 `report.json` 之前校验 `--arm`（非空且不含
-控制字符）、`--profiles-dir` 和 `--output`（非空、不含 NUL 字节，且 `--output` 不能
-指向目录等非常规文件）。以 `~` 开头的路径要求可用的主目录，主目录为空或不可用时会直接
-拒绝；`./~/...` 等相对路径保持在当前工作目录下，路径中的字面空格也会原样保留。
+`token-report` 会在扫描 SQLite 库或写入 `report.json` 之前校验 `--arm`、
+`--profiles-dir` 和 `--output`。profile 路径不能是普通文件，也不能位于普通文件下。
+输出不能指向非常规文件，也不能经过符号链接循环或非目录父路径。
+这些参数必须非空且不含控制字符。以 `~` 开头的路径要求可用的主目录，主目录为空或
+不可用时会直接拒绝；`./~/...` 等相对路径保持在当前工作目录下，路径中的字面空格也会原样保留。
 
 ## 输出目录
 

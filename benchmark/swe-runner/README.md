@@ -231,9 +231,10 @@ matplotlib__matplotlib-18869
 swe-runner run --agent cosh --instances-file selected-instances.txt
 ```
 
-Blank lines, full-line `#` comments and an optional UTF-8 BOM are accepted.
-Duplicate IDs are ignored after their first occurrence. `--instances-file`
-and `--instance-id` are mutually exclusive; empty or unreadable files stop the
+Blank lines, full-line `#` comments, LF or CRLF line endings, and an optional
+UTF-8 BOM are accepted. Both selection options keep the first occurrence of
+an ID and reject control characters in IDs. `--instances-file` and
+`--instance-id` are mutually exclusive; empty or unreadable files stop the
 run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
 IDs absent from the selected dataset do not match any instance.
@@ -1069,13 +1070,14 @@ retain the store-wide check. This check also applies when there are no
 billed turns, so missing turns cannot hide nonzero usage. Multiple billed
 sessions remain an error.
 
-`token-report` validates `--arm` (non-empty and free of control characters),
-`--profiles-dir`, and `--output` (non-empty, free of NUL bytes, and `--output`
-must not point to an existing non-regular file such as a directory) before
-scanning SQLite stores or writing `report.json`. Leading `~` paths require an
-available home directory and are rejected when home is empty or unavailable;
-relative paths such as `./~/...` stay under the current working directory, and
-literal spaces in paths are preserved.
+`token-report` validates `--arm`, `--profiles-dir`, and `--output` before
+scanning SQLite stores or writing `report.json`. The profiles path must not
+name a regular file or sit below one. The output cannot point to a
+non-regular file or traverse a symlink loop or a non-directory parent.
+These arguments must be non-empty and free of control characters.
+Leading `~` paths require an available home directory and are rejected when
+home is empty or unavailable; relative paths such as `./~/...` stay under
+the current working directory, and literal spaces in paths are preserved.
 
 ## Output Layout
 

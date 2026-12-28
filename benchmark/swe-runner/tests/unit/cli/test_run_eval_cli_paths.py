@@ -40,6 +40,52 @@ from swe_runner.run.io.report import RunReport
 runner = CliRunner()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_token_report_rejects_regular_file_in_profiles_path(tmp_path: Path, nested: bool) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    profiles = blocker / "profiles" if nested else blocker
+    output = tmp_path / "report.json"
+    with patch("swe_runner.cli.build_usage_report", side_effect=AssertionError("unexpected scan")) as build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "--output", str(output)]
+        )
+    assert result.exit_code == 1
+    assert "Invalid --profiles-dir:" in result.output
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["loop", "ancestor-loop", "file-parent"])
+def test_token_report_rejects_invalid_output_link_before_scanning(tmp_path: Path, kind: str) -> None:
+    link = tmp_path / "link"
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    target = blocker / "report.json" if kind == "file-parent" else link
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    output = link / "report.json" if kind == "ancestor-loop" else link
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    with patch("swe_runner.cli.build_usage_report", side_effect=AssertionError("unexpected scan")) as build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "--output", str(output)]
+        )
+    assert result.exit_code == 1
+    assert "Invalid --output:" in result.output
+    build.assert_not_called()
+
+
+def test_token_report_accepts_link_to_missing_report_in_valid_directory(tmp_path: Path) -> None:
+    link = tmp_path / "report.json"
+    try:
+        link.symlink_to(tmp_path / "new" / "report.json")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    assert validate_token_report_inputs(profiles_dir=tmp_path, arm="a", output=link) == (tmp_path, "a", link)
+
+
 def _write_preds(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "d"}}), encoding="utf-8")
