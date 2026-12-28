@@ -31,6 +31,36 @@ def write_batch(trace_dir: Path, title: str, *, escaped: bool) -> None:
     )
 
 
+@pytest.mark.parametrize("omit", ["verdicts", "rate"])
+def test_partial_pass_metadata_cannot_hide_a_stale_average(tmp_path: Path, omit: str) -> None:
+    src, out = tmp_path / "batch", tmp_path / "out"
+    src.mkdir()
+    trials = [{"task_score": 0.9}, {"task_score": 0.7}]
+    summary = {
+        "trials_per_task": 2,
+        "trial_score_sum": "fsum",
+        "task_mean_sum": "fsum",
+        "avg_score": 0.8,
+    }
+    if omit == "verdicts":
+        summary["mean_pass_at_1"] = 0.5
+    else:
+        trials[0]["passed"], trials[1]["passed"] = True, False
+    data = [{"task_id": "A", "avg_score": 0.8, "trials": trials}]
+    (src / "batch_results.json").write_text(json.dumps(data))
+    path = src / "batch_summary.json"
+    path.write_text(json.dumps(summary))
+    assert run_analyze(src, out).returncode == 0
+    exported = out / "batch/batch_summary.json"
+    previous = exported.read_bytes()
+
+    path.write_text(json.dumps(dict(summary, avg_score=0.2)))
+    result = run_analyze(src, out)
+    assert result.returncode == 1
+    assert b"avg_score" in result.stderr and b"Traceback" not in result.stderr
+    assert exported.read_bytes() == previous
+
+
 def run_analyze(trace_dir: Path, output_dir: Path) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [

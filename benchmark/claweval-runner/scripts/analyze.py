@@ -354,7 +354,11 @@ def _check_runner_means(
     *, implied_min: int | None = None, implied_max: int | None = None,
 ) -> None:
     """Check the recorded rate against known trials even in a partial archive."""
+    # A runner's score depends on numeric trial scores, not pass flags.
     # Older and native archives can use different score denominators.
+    marked = "trial_score_sum" in summary or "task_mean_sum" in summary
+    if marked and "avg_score" in summary:
+        _check_batch_average(summary, groups, attempts)
     if "mean_pass_at_1" not in summary:
         return
     if implied_min is not None:
@@ -374,8 +378,14 @@ def _check_runner_means(
     if not math.isclose(rate, passes / attempts):
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
 
-    if min_passes != max_passes or "avg_score" not in summary:
-        return
+    if not marked and min_passes == max_passes and "avg_score" in summary:
+        _check_batch_average(summary, groups, attempts)
+
+
+def _check_batch_average(summary: dict, groups: list, attempts: int) -> None:
+    """Reconstruct the unrounded task means only if all scores survive."""
+    if not _finite_number(summary["avg_score"]):
+        raise ValueError("avg_score must be a finite number")
     # Unmarked archives used built-in sum within each task. Choose one
     # rule up front so a stale retry cannot match an alternate average.
     trial_sum = sum
@@ -388,8 +398,6 @@ def _check_runner_means(
     # Pass counters can determine the exact pass rate without revealing
     # a missing task's unrounded score. Never average just the retained tasks.
     if sum(len(group) for group in groups) != attempts:
-        if not _finite_number(summary["avg_score"]):
-            raise ValueError("avg_score must be a finite number")
         return
     task_means = []
     for group in groups:
@@ -407,8 +415,7 @@ def _check_runner_means(
         for mean in task_means:
             score_sum += mean
     expected = round(score_sum / len(task_means), 4) if task_means else 0.0
-    average = summary["avg_score"]
-    if type(average) not in (int, float) or average != expected:
+    if summary["avg_score"] != expected:
         raise ValueError("avg_score disagrees with batch_results.json")
 
 
