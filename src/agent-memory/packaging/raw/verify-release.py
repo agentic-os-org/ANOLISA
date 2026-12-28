@@ -46,6 +46,24 @@ def verify(root: Path) -> str:
     plugin = require_object(packages.get(""), "package-lock.json root package")
     if lock.get("version") != version or plugin.get("version") != version:
         raise ValueError("plugin lockfile version does not match Cargo")
+    cargo_lock_path = root / "Cargo.lock"
+    if not cargo_lock_path.is_file():
+        raise ValueError("Cargo.lock: missing manifest")
+    cargo_lock = read_manifest(cargo_lock_path)
+    locked_packages = cargo_lock.get("package")
+    if not isinstance(locked_packages, list):
+        raise ValueError("Cargo.lock package: expected an array")
+    if not all(isinstance(package, dict) for package in locked_packages):
+        raise ValueError("Cargo.lock package: expected an array of tables")
+    memory_packages = [
+        package for package in locked_packages if package.get("name") == "agent-memory"
+    ]
+    if not memory_packages:
+        raise ValueError("Cargo.lock: missing agent-memory package")
+    if len(memory_packages) > 1:
+        raise ValueError("Cargo.lock: multiple agent-memory packages")
+    if memory_packages[0].get("version") != version:
+        raise ValueError(f"Cargo.lock: agent-memory version does not match Cargo {version}")
     for kind in ("rpm", "raw"):
         path = root / "packaging/anolisa" / kind / "component.toml.in"
         template = path.read_text(encoding="utf-8")

@@ -75,7 +75,9 @@ to check versions before `npm ci --legacy-peer-deps` and emit the esbuild
 dependency manifest. Preview validation does not publish a release.
 
 [packaging/raw/package.py](packaging/raw/package.py) accepts explicit binary and
-plugin output directories, target, epoch and TOML build metadata. It neither
+plugin output directories, target, epoch and TOML build metadata. Its standalone
+verifier also requires the unique `agent-memory` version in `Cargo.lock` to match
+`Cargo.toml` before raw packaging and the CI plugin build. It neither
 builds nor executes the supplied binary. Metadata binds `version`, `target_os`,
 `target_arch`, `binaries.agent-memory` (SHA256) and `plugin.sha256` to the inputs.
 The raw contract comes from [its component template](packaging/anolisa/raw/component.toml.in)

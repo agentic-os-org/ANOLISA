@@ -33,6 +33,7 @@ class RawPackaging(unittest.TestCase):
             )
         shutil.copytree(ROOT / "packaging/systemd", self.source / "packaging/systemd")
         shutil.copy2(ROOT / "Cargo.toml", self.source / "Cargo.toml")
+        shutil.copy2(ROOT / "Cargo.lock", self.source / "Cargo.lock")
         self.version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
         self.bin = self.work / "private-bin"
         self.bin.mkdir()
@@ -183,6 +184,18 @@ class RawPackaging(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), self.version.encode())
 
+    def test_cargo_lock_version_drift_fails(self) -> None:
+        lock = self.source / "Cargo.lock"
+        original = lock.read_text()
+        lock.write_text(
+            original.replace(
+                f'name = "agent-memory"\nversion = "{self.version}"',
+                'name = "agent-memory"\nversion = "0.0.0"',
+                1,
+            )
+        )
+        self.assertIn("Cargo.lock", self.run_package(success=False).stderr)
+
     def test_invalid_release_inputs_fail_through_packager(self) -> None:
         verify = runpy.run_path(str(PACKAGER))["release"].verify
         lock = "adapters/agent-memory/openclaw/package-lock.json"
@@ -279,6 +292,16 @@ class RawPackaging(unittest.TestCase):
         self.run_package()
         (self.bin / "agent-memory").unlink()
         self.run_package(success=False)
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str):
+    tests.addTests(
+        loader.discover(
+            str(Path(__file__).resolve().parent),
+            pattern="test_verify_release_manifests.py",
+        )
+    )
+    return tests
 
 
 if __name__ == "__main__":
