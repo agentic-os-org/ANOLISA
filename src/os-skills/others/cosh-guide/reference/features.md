@@ -338,21 +338,41 @@ Automatic API cost optimization for API key users.
 
 ## Language / i18n
 
-### UI Language
+### UI language in cosh-ng
 
-```bash
-/language ui zh-CN    # Chinese
-/language ui en-US    # English
+In a cosh-ng 0.31.0 session, run `/config language` to open the picker.
+To switch directly to Chinese, enter the following command at the Cosh prompt.
+
+```text
+/config language zh-CN
 ```
 
-### LLM Output Language
+Select **Save** and press Enter. The interface changes immediately and the
+setting persists across sessions. Use `/config language en-US` for English
+or `/config language auto` to restore automatic selection.
 
-```bash
+This setting controls the interface. The agent follows the language of your
+message when replying.
+
+### Language settings in Copilot Shell 2.8.0
+
+Use `/language` to inspect the current settings. To change the interface,
+choose one of these commands (the aliases `zh` and `en` also work).
+
+```text
+/language ui zh-CN
+/language ui en-US
+```
+
+To set the model's output language separately, choose one of these commands.
+
+```text
 /language output Chinese
 /language output English
 ```
 
-Stored at `~/.copilot-shell/output-language.md`. Restart required after change.
+Copilot Shell writes the output language rule to
+`~/.copilot-shell/output-language.md`. Restart Copilot Shell to apply it.
 
 ### Custom Language Packs
 

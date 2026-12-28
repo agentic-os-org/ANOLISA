@@ -27,7 +27,9 @@ description: Copilot Shell (cosh) CLI 用户指南和帮助文档。用于回答
 - Checkpointing (检查点/状态恢复)
 - LSP (语言服务器协议，代码智能)
 - Token 缓存与成本优化
-- 国际化与语言设置
+- 界面语言与回答语言。先确认客户端版本和用户想切换的语言类型。
+  cosh-ng 用 `/config language` 设置界面语言，旧版 Copilot Shell 用 `/language ui`。
+  参见[语言设置](reference/commands.md#13-language-settings)。
 - 参考: [features.md](reference/features.md)
 
 ### 配置
