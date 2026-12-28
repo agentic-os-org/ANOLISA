@@ -99,6 +99,32 @@ class TestGetDatasetName:
 
 
 class TestLoadDataset:
+    @pytest.mark.parametrize("alias", ["lite", "verified", "full", "multilingual"])
+    def test_expanded_alias_shadow(self, alias: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        root = tmp_path / DATASET_MAPPING[alias]
+        root.mkdir(parents=True)
+        pq.write_table(pa.Table.from_pylist(MOCK_DATASET_ROWS[:1]), root / "test.parquet")
+
+        with pytest.raises(ValueError, match="shadows"):
+            load_dataset(DatasetConfig(subset=alias, split="test"))
+
+        local = DatasetConfig(subset=f"./{DATASET_MAPPING[alias]}", split="test")
+        assert load_dataset(local) == [_mock_instances()[0]]
+
+    def test_run_cli_rejects_alias_shadow_before_logging(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / DATASET_MAPPING["lite"]).mkdir(parents=True)
+        with (
+            patch("swe_runner.cli_commands.setup_logging") as setup,
+            patch("swe_runner.cli_commands.RunSession") as session,
+        ):
+            result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--subset", "lite"])
+        assert result.exit_code == 1
+        assert "shadows" in result.output and "--subset" in result.output
+        session.assert_not_called()
+        setup.assert_not_called()
+
     def test_saved_split_uses_literal_name_and_filters(self, tmp_path: Path) -> None:
         root = tmp_path / "local"
         datasets.DatasetDict(
