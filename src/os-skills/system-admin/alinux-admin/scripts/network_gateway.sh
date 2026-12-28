@@ -9,7 +9,13 @@ usage() {
         'Usage: ./network_gateway.sh [-h|--help]' \
         '' \
         'Print the first IPv4 default gateway from `ip route show default` and ping it.' \
-        'Set PING_COUNT to change the ping count (default: 4).'
+        'Set PING_COUNT to a positive integer to change the ping count (default: 4).'
+}
+
+is_valid_ping_count() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[1-9][0-9]*$ ]]
 }
 
 is_ipv4() {
@@ -42,10 +48,16 @@ default_gateway() {
 }
 
 ping_gateway() {
+    local count="${PING_COUNT:-4}"
     local gateway
+    if ! is_valid_ping_count "$count"; then
+        printf 'Error: invalid PING_COUNT: %s (expected a positive integer)\n' "$count" >&2
+        usage >&2
+        return 2
+    fi
     gateway="$(default_gateway)" || return "$?"
     echo "Default gateway: $gateway"
-    ping -c "$PING_COUNT" "$gateway"
+    ping -c "$count" "$gateway"
 }
 
 main() {

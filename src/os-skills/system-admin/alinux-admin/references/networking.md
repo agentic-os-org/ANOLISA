@@ -187,7 +187,7 @@ ip route show
 bash scripts/network_gateway.sh
 ```
 
-> 脚本只选取第一条使用 `via` 形式的 IPv4 默认网关再执行 `ping`，避免多默认路由时把多个网关地址展开成额外参数；找不到有效 IPv4 默认网关时以状态 1 退出。详见 `references/network-gateway-check.md`。
+> 脚本只选取第一条使用 `via` 形式的 IPv4 默认网关再执行 `ping`，避免多默认路由时把多个网关地址展开成额外参数；可通过正整数环境变量 `PING_COUNT` 调整发包次数（默认 `4`，非法值在查询路由前以状态 2 退出）；找不到有效 IPv4 默认网关时以状态 1 退出。详见 `references/network-gateway-check.md`。
 
 ### 4. 测试 DNS 解析
 
