@@ -674,6 +674,53 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(seen["post"].attribution.tool_use_id, "call-2")
 
+    async def test_deeply_nested_pre_tool_rejection_fails_open(self) -> None:
+        """Valid deeply nested arguments rejected by pre_tool must fail open."""
+        nested: object = "leaf"
+        for _ in range(200):
+            nested = {"k": nested}
+        payload = json.dumps({"command": "echo hi", "extra": nested})
+
+        for error in (
+            ValueError("invalid PreTool request: recursion limit exceeded"),
+            RecursionError("maximum recursion depth exceeded"),
+            core.TokenlessError("core rejected pre_tool payload"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                async def pre_tool(_request, _err=error):
+                    raise _err
+
+                seen = []
+
+                async def post_tool(request):
+                    seen.append(request)
+                    return _post_response("short")
+
+                self.sdk.pre_tool = pre_tool
+                self.sdk.post_tool = post_tool
+                call = _Call(id="call-nested", name="execute_shell_command", input=payload)
+                forwarded = []
+
+                async def next_handler(**kwargs):
+                    forwarded.append(kwargs["tool_call"])
+                    yield "stream-chunk"
+                    yield _ToolResponse(content=[_TextBlock(text="big output")])
+
+                with self.assertLogs(plugin.logger, level="WARNING") as logs:
+                    items = await _collect(
+                        self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+                    )
+                self.assertEqual(len(forwarded), 1)
+                self.assertIs(forwarded[0], call)
+                self.assertEqual(forwarded[0].input, payload)
+                self.assertEqual(items[0], "stream-chunk")
+                self.assertEqual(items[1].content, [_TextBlock(text="short")])
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0].output_optimization, core.OutputOptimization.NONE)
+                self.assertEqual(seen[0].capabilities.recovery, core.RecoveryMethod())
+                self.assertIsNone(seen[0].command)
+                self.assertIn("pre_tool failed", logs.output[0])
+
     async def test_block_and_suggest_is_rejected(self) -> None:
         async def pre_tool(_request):
             return core.PreToolResponse(

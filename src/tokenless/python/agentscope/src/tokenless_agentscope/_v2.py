@@ -276,12 +276,14 @@ class TokenlessMiddleware(MiddlewareBase):
             arguments = json.loads(source.input)
             if not isinstance(arguments, dict):
                 raise TypeError("AgentScope tool input must decode to a JSON object")
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             # AgentScope repairs malformed tool arguments upstream, but the
             # raw string still reaches the middleware. Raising here kills
             # the whole agent reply; instead fail open: forward the call
             # untransformed and keep lossless-only output handling.
-            logger.debug("Invalid arguments for %s (%s), using lossless output", source.name, source.id)
+            logger.debug(
+                "Invalid arguments for %s (%s), using lossless output", source.name, source.id
+            )
             async for item in next_handler(**input_kwargs):
                 if isinstance(item, ToolResponse):
                     yield await self._after_response(
@@ -298,34 +300,54 @@ class TokenlessMiddleware(MiddlewareBase):
             return
         optimization = OutputOptimization.NONE
         forwarded = source
+        recovery_allowed = True
         if contract.command_field is not None and self.config.rtk_enabled:
-            transformed = await self.sdk.pre_tool(
-                PreToolRequest(
-                    tool_name=source.name,
-                    arguments=arguments,
-                    command_field=contract.command_field,
-                    capabilities=PreToolCapabilities(
-                        replace_arguments=True,
-                        block_and_suggest=False,
-                    ),
-                    attribution=attribution,
+            try:
+                transformed = await self.sdk.pre_tool(
+                    PreToolRequest(
+                        tool_name=source.name,
+                        arguments=arguments,
+                        command_field=contract.command_field,
+                        capabilities=PreToolCapabilities(
+                            replace_arguments=True,
+                            block_and_suggest=False,
+                        ),
+                        attribution=attribution,
+                    )
                 )
-            )
-            if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
-                raise RuntimeError("Core returned block_and_suggest without host capability")
-            optimization = transformed.output_optimization
-            arguments = transformed.arguments
-            forwarded = source.model_copy(
-                update={
-                    "input": json.dumps(
-                        arguments,
+            except (ValueError, RecursionError, TokenlessError):
+                logger.warning(
+                    "tokenless: pre_tool failed for %s (%s); forwarding call untransformed "
+                    "with lossless-only output",
+                    source.name,
+                    source.id,
+                    exc_info=True,
+                )
+                recovery_allowed = False
+            else:
+                if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
+                    raise RuntimeError("Core returned block_and_suggest without host capability")
+                try:
+                    encoded = json.dumps(
+                        transformed.arguments,
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
-                }
-            )
+                except (TypeError, ValueError, RecursionError):
+                    logger.warning(
+                        "tokenless: pre_tool arguments could not be serialized for %s (%s); "
+                        "forwarding call untransformed with lossless-only output",
+                        source.name,
+                        source.id,
+                        exc_info=True,
+                    )
+                    recovery_allowed = False
+                else:
+                    optimization = transformed.output_optimization
+                    arguments = transformed.arguments
+                    forwarded = source.model_copy(update={"input": encoded})
         command = None
-        if contract.command_field is not None:
+        if recovery_allowed and contract.command_field is not None:
             command = arguments.get(contract.command_field)
         async for item in next_handler(**{**input_kwargs, "tool_call": forwarded}):
             if isinstance(item, ToolResponse):
@@ -336,6 +358,7 @@ class TokenlessMiddleware(MiddlewareBase):
                     optimization,
                     attribution,
                     command if isinstance(command, str) else None,
+                    recovery_allowed=recovery_allowed,
                 )
             else:
                 yield item

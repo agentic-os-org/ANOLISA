@@ -455,6 +455,87 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed[0].attribution.tool_use_id, "call-2")
         self.assertIsNone(observed[0].command)
 
+    async def test_pre_tool_rejection_fails_open_with_lossless_output(self) -> None:
+        """Valid deeply nested tool arguments rejected by pre_tool must fail open."""
+        shell = api.TokenlessMiddleware(
+            _config=api.TokenlessConfig(rtk_enabled=False),
+            tool_contracts={
+                "execute_shell_command": api.ToolContract(
+                    core.ContentOrigin.COMMAND_OUTPUT, "command"
+                )
+            },
+        )
+        shell.config = replace(shell.config, rtk_enabled=True)
+        nested: object = "leaf"
+        for _ in range(200):
+            nested = {"k": nested}
+        payload = json.dumps({"command": "echo hi", "extra": nested})
+
+        for error in (
+            ValueError("invalid PreTool request: recursion limit exceeded"),
+            RecursionError("maximum recursion depth exceeded"),
+            core.TokenlessError("core rejected pre_tool payload"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                async def pre_tool(_request, _err=error):
+                    raise _err
+
+                observed = []
+
+                async def post_tool(request):
+                    observed.append(request)
+                    return _post_response("short")
+
+                shell.sdk.pre_tool = pre_tool
+                shell.sdk.post_tool = post_tool
+                call = _Call("call-nested", "execute_shell_command", payload)
+                chunk = _ToolChunk([_TextBlock("stream")])
+                response = _ToolResponse([_TextBlock("long " * 100)])
+                forwarded = []
+
+                async def next_handler(**kwargs):
+                    forwarded.append(kwargs["tool_call"])
+                    yield chunk
+                    yield response
+
+                with self.assertLogs("tokenless_agentscope._v2", level="WARNING") as logs:
+                    output = await _collect(
+                        shell.on_acting(self.agent, {"tool_call": call}, next_handler)
+                    )
+                self.assertEqual(len(forwarded), 1)
+                self.assertIs(forwarded[0], call)
+                self.assertEqual(forwarded[0].input, payload)
+                self.assertIs(output[0], chunk)
+                self.assertEqual(output[1].content[0].text, "short")
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0].output_optimization, core.OutputOptimization.NONE)
+                self.assertEqual(observed[0].capabilities.recovery, core.RecoveryMethod())
+                self.assertIsNone(observed[0].command)
+                self.assertIn("pre_tool failed", logs.output[0])
+
+    async def test_pre_tool_cancellation_propagates(self) -> None:
+        shell = api.TokenlessMiddleware(
+            _config=api.TokenlessConfig(rtk_enabled=False),
+            tool_contracts={
+                "execute_shell_command": api.ToolContract(
+                    core.ContentOrigin.COMMAND_OUTPUT, "command"
+                )
+            },
+        )
+        shell.config = replace(shell.config, rtk_enabled=True)
+
+        async def pre_tool(_request):
+            raise asyncio.CancelledError()
+
+        shell.sdk.pre_tool = pre_tool
+        call = _Call("call-cancel", "execute_shell_command", '{"command": "echo hi"}')
+
+        async def next_handler(**_kwargs):
+            yield _ToolResponse([_TextBlock("ok")])
+
+        with self.assertRaises(asyncio.CancelledError):
+            await _collect(shell.on_acting(self.agent, {"tool_call": call}, next_handler))
+
     async def test_model_call_keeps_tools_static_while_markers_change(self) -> None:
         marker = "0123456789abcdef01234567"
         marker_sets = iter((frozenset(), frozenset({marker})))

@@ -333,6 +333,7 @@ class TokenlessMiddleware(MiddlewareBase):
             PreToolAction,
             PreToolCapabilities,
             PreToolRequest,
+            TokenlessError,
         )
 
         source = input_kwargs["tool_call"]
@@ -346,18 +347,23 @@ class TokenlessMiddleware(MiddlewareBase):
         optimization = OutputOptimization.NONE
         forwarded = source
         command = None
+        recovery_allowed = True
         if command_field is not None:
             try:
                 arguments = json.loads(source.input)
                 if not isinstance(arguments, dict):
                     raise TypeError(f"{source.name} arguments must be a JSON object")
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 # The host (agentscope 2.x) repairs malformed tool
                 # arguments upstream, but the raw string still reaches the
                 # middleware; raising here kills the whole agent reply.
                 # Fail open: forward the call untransformed and keep
                 # lossless-only output handling.
-                logger.debug("Invalid arguments for %s (%s), using lossless output", source.name, source.id)
+                logger.debug(
+                    "Invalid arguments for %s (%s), using lossless output",
+                    source.name,
+                    source.id,
+                )
                 async for item in next_handler(**input_kwargs):
                     if isinstance(item, ToolResponse):
                         yield await self._after_response(
@@ -372,32 +378,51 @@ class TokenlessMiddleware(MiddlewareBase):
                     else:
                         yield item
                 return
-            transformed = await self.sdk.pre_tool(
-                PreToolRequest(
-                    tool_name=source.name,
-                    arguments=arguments,
-                    command_field=command_field,
-                    capabilities=PreToolCapabilities(
-                        replace_arguments=True, block_and_suggest=False
-                    ),
-                    attribution=attribution,
+            try:
+                transformed = await self.sdk.pre_tool(
+                    PreToolRequest(
+                        tool_name=source.name,
+                        arguments=arguments,
+                        command_field=command_field,
+                        capabilities=PreToolCapabilities(
+                            replace_arguments=True, block_and_suggest=False
+                        ),
+                        attribution=attribution,
+                    )
                 )
-            )
-            if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
-                raise RuntimeError(
-                    "Core returned block_and_suggest without host capability"
+            except (ValueError, RecursionError, TokenlessError):
+                logger.warning(
+                    "tokenless: pre_tool failed for %s (%s); forwarding call untransformed "
+                    "with lossless-only output",
+                    source.name,
+                    source.id,
+                    exc_info=True,
                 )
-            optimization = transformed.output_optimization
-            forwarded = source.model_copy(
-                update={
-                    "input": json.dumps(
+                recovery_allowed = False
+            else:
+                if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
+                    raise RuntimeError(
+                        "Core returned block_and_suggest without host capability"
+                    )
+                try:
+                    encoded = json.dumps(
                         transformed.arguments,
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
-                }
-            )
-            command = transformed.arguments.get(command_field)
+                except (TypeError, ValueError, RecursionError):
+                    logger.warning(
+                        "tokenless: pre_tool arguments could not be serialized for %s (%s); "
+                        "forwarding call untransformed with lossless-only output",
+                        source.name,
+                        source.id,
+                        exc_info=True,
+                    )
+                    recovery_allowed = False
+                else:
+                    optimization = transformed.output_optimization
+                    forwarded = source.model_copy(update={"input": encoded})
+                    command = transformed.arguments.get(command_field)
         async for item in next_handler(**{**input_kwargs, "tool_call": forwarded}):
             if isinstance(item, ToolResponse):
                 yield await self._after_response(
@@ -407,6 +432,7 @@ class TokenlessMiddleware(MiddlewareBase):
                     optimization,
                     attribution,
                     command if isinstance(command, str) else None,
+                    recovery_allowed=recovery_allowed,
                 )
             else:
                 yield item
