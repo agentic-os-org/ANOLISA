@@ -1,0 +1,111 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Recording must preflight sessions without retaining every reconstructed trace."""
+
+import json
+import tracemalloc
+from pathlib import Path
+
+import pytest
+
+from swe_runner.trace_extraction.helpers import ExtractionError
+from swe_runner.trace_extraction.recording import OpenClawJsonlTraceRecorder
+
+
+def _write_session(
+    profiles_root: Path,
+    profile_name: str,
+    session_id: str,
+    *,
+    prompt: str = "Issue ID: owner__repo-1",
+    payload_chars: int = 0,
+    bad_tail: bool = False,
+) -> Path:
+    folder = profiles_root / profile_name / "agents" / "agent" / "sessions"
+    folder.mkdir(parents=True)
+    path = folder / f"{session_id}.jsonl"
+    rows = [
+        {"type": "session", "id": session_id},
+        {"role": "user", "content": prompt},
+        {
+            "role": "assistant",
+            "usage": {"input": 11, "output": 2},
+            "content": [{"type": "text", "text": "x" * payload_chars}],
+        },
+    ]
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    if bad_tail:
+        text += json.dumps({"type": "session", "id": "other"}) + "\n"
+        text += json.dumps({"role": "assistant", "usage": {"input": 1}}) + "\n"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    for index in range(80):
+        _write_session(
+            profiles,
+            f"profile-{index:03d}",
+            f"s{index:03d}",
+            prompt=f"Issue ID: owner__repo-{index:03d}",
+            payload_chars=128 * 1024,
+        )
+    recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
+    trace_root = tmp_path / "traces"
+    tracemalloc.start()
+    try:
+        recorded = recorder.record_window(start_ns=0, end_ns=10**20, trace_root=trace_root)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(recorded) == 80
+    # Retaining all 80 reconstructed step payloads costs well over 10 MiB; a
+    # lightweight preflight plus one live trace should stay near one session.
+    assert peak < 8 * 1024 * 1024
+    assert len(list(trace_root.rglob("trace*.json"))) == 80
+
+
+def test_bad_later_transcript_leaves_no_new_numbered_traces(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_session(profiles, "profile-a", "good", prompt="Issue ID: owner__repo-1")
+    _write_session(profiles, "profile-b", "bad", prompt="Issue ID: owner__repo-2", bad_tail=True)
+    recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
+    trace_root = tmp_path / "traces"
+
+    with pytest.raises(ExtractionError):
+        recorder.record_window(start_ns=0, end_ns=10**20, trace_root=trace_root)
+
+    assert not list(trace_root.rglob("trace*.json"))
+
+
+def test_duplicate_session_binding_leaves_no_new_numbered_traces(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_session(profiles, "profile-a", "same", prompt="Issue ID: owner__repo-1")
+    _write_session(profiles, "profile-b", "same", prompt="Issue ID: owner__repo-2")
+    recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
+    trace_root = tmp_path / "traces"
+
+    with pytest.raises(ExtractionError, match="Multiple transcripts"):
+        recorder.record_window(
+            start_ns=0,
+            end_ns=10**20,
+            trace_root=trace_root,
+            session_ids={"same"},
+            session_instances={"same": "bound-instance"},
+        )
+
+    assert not list(trace_root.rglob("trace*.json"))

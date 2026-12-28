@@ -667,8 +667,14 @@ def reconstruct_openclaw_jsonl_session(
     session_ids: set[str] | None = None,
     instance_ids: set[str] | None = None,
     window: tuple[int, int] | None = None,
+    include_steps: bool = True,
 ) -> dict[str, Any] | None:
-    """Reconstruct one transcript, checking session boundaries only for selected traces."""
+    """Reconstruct one transcript, optionally omitting per-step payloads.
+
+    ``include_steps=False`` performs the same validation and selection but
+    keeps only lightweight session metadata, so a recorder can preflight many
+    transcripts without retaining every reconstructed step in memory.
+    """
     session_id: str | None = None
     header_ns: int | None = None
     selected_header = False
@@ -680,6 +686,8 @@ def reconstruct_openclaw_jsonl_session(
     providers: set[str] = set()
     first_ts: int | None = None
     last_ts: int | None = None
+    first_step_ts: int | None = None
+    step_count = 0
     total_input = 0
     total_output = 0
     total_cache_read = 0
@@ -736,16 +744,18 @@ def reconstruct_openclaw_jsonl_session(
                     first_user_msg = text
             if role == "toolResult":
                 tool_response = _tool_response_from_entry(entry, parts)
-                pending_tool_responses.append(tool_response)
+                if include_steps:
+                    pending_tool_responses.append(tool_response)
                 tool_result_count += 1
                 response_tool_name = _tool_name(tool_response.get("tool_name"))
                 tool_result_counts[response_tool_name] += 1
                 failed = int(_is_failed_tool_response(tool_response))
                 failed_tool_result_count += failed
                 response_text_metrics = _tool_response_text_metrics([tool_response])
-                pending_response_metrics.update(response_text_metrics)
-                pending_response_metrics["tool_response_count"] += 1
-                pending_response_metrics["failed_tool_response_count"] += failed
+                if include_steps:
+                    pending_response_metrics.update(response_text_metrics)
+                    pending_response_metrics["tool_response_count"] += 1
+                    pending_response_metrics["failed_tool_response_count"] += failed
                 tool_result_chars += response_text_metrics["tool_response_chars"]
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
@@ -778,30 +788,33 @@ def reconstruct_openclaw_jsonl_session(
             if provider:
                 providers.add(provider)
 
-            step: dict[str, Any] = {
-                "step_index": len(steps),
-                "event_id": entry.get("id") or f"{path.stem}:{len(steps)}",
-                "trace_id": session_id,
-                "timestamp_ns": timestamp_ns,
-                "model": model,
-                "provider": provider,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "reasoning_tokens": reasoning_tokens,
-                "total_tokens": reported_tokens,
-            }
-            if timestamp_ns is not None:
-                step["timestamp"] = ns_to_iso(timestamp_ns)
-            if cache_read_tokens:
-                step["cache_read_tokens"] = cache_read_tokens
-            if cache_write_tokens:
-                step["cache_write_tokens"] = cache_write_tokens
-            if isinstance(cost, int | float):
-                step["cost"] = float(cost)
+            step: dict[str, Any] | None = None
+            if include_steps:
+                step = {
+                    "step_index": step_count,
+                    "event_id": entry.get("id") or f"{path.stem}:{step_count}",
+                    "trace_id": session_id,
+                    "timestamp_ns": timestamp_ns,
+                    "model": model,
+                    "provider": provider,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                    "total_tokens": reported_tokens,
+                }
+                if timestamp_ns is not None:
+                    step["timestamp"] = ns_to_iso(timestamp_ns)
+                if cache_read_tokens:
+                    step["cache_read_tokens"] = cache_read_tokens
+                if cache_write_tokens:
+                    step["cache_write_tokens"] = cache_write_tokens
+                if isinstance(cost, int | float):
+                    step["cost"] = float(cost)
 
             assistant_parts = [_format_assistant_part(part) for part in parts] if role == "assistant" else []
             tool_calls = _tool_call_parts(assistant_parts)
-            step["tool_call_count"] = len(tool_calls)
+            if step is not None:
+                step["tool_call_count"] = len(tool_calls)
             for tool_call in tool_calls:
                 call_name = _tool_name(tool_call.get("name"))
                 tool_call_counts[call_name] += 1
@@ -821,14 +834,16 @@ def reconstruct_openclaw_jsonl_session(
                     git_diff_command_count += 1
                 if _is_search_command(command):
                     search_command_count += 1
-            _attach_tool_responses(step, pending_tool_responses, pending_response_metrics)
-            pending_tool_responses = []
-            pending_response_metrics.clear()
-
-            if assistant_parts:
-                step["assistant_output"] = assistant_parts
-
-            steps.append(step)
+            if step is not None:
+                _attach_tool_responses(step, pending_tool_responses, pending_response_metrics)
+                pending_tool_responses = []
+                pending_response_metrics.clear()
+                if assistant_parts:
+                    step["assistant_output"] = assistant_parts
+                steps.append(step)
+            if timestamp_ns is not None and first_step_ts is None:
+                first_step_ts = timestamp_ns
+            step_count += 1
             total_input += input_tokens
             total_output += output_tokens
             total_cache_read += cache_read_tokens
@@ -838,9 +853,9 @@ def reconstruct_openclaw_jsonl_session(
             max_step_input = max(max_step_input, input_tokens)
             max_step_output = max(max_step_output, output_tokens)
 
-    if not steps:
+    if not step_count:
         return None
-    if pending_tool_responses:
+    if include_steps and pending_tool_responses:
         _attach_tool_responses(steps[-1], pending_tool_responses, pending_response_metrics)
 
     issue_id = extract_issue_id(first_user_msg) or _local_agent_id_from_session_file(path)
@@ -855,7 +870,10 @@ def reconstruct_openclaw_jsonl_session(
             return None
         if instance_ids is not None and issue_id not in instance_ids:
             return None
-        if not _trace_started_in_window(steps, *window, header_ns=header_ns):
+        if first_step_ts is not None:
+            if not (window[0] <= first_step_ts <= window[1]):
+                return None
+        elif header_ns is not None and not (window[0] <= header_ns <= window[1]):
             return None
     if mixed_sessions:
         raise ExtractionError(f"Found multiple OpenClaw sessions in {path}. Split the file and retry.")
@@ -863,15 +881,15 @@ def reconstruct_openclaw_jsonl_session(
     for step in steps:
         step["trace_id"] = session_id
 
-    return {
+    result = {
         "source": "openclaw-jsonl",
         "session_id": session_id,
         "trace_ids_included": [session_id],
         "session_file": str(path),
         "initial_user_message": first_user_msg,
         "issue_id": issue_id,
-        "total_steps": len(steps),
-        "llm_turn_count": len(steps),
+        "total_steps": step_count,
+        "llm_turn_count": step_count,
         "total_input_tokens": total_input,
         "total_output_tokens": total_output,
         "total_cache_read_tokens": total_cache_read,
@@ -899,8 +917,10 @@ def reconstruct_openclaw_jsonl_session(
         "providers": sorted(providers),
         "first_event_at": ns_to_iso(first_ts) if first_ts is not None else None,
         "last_event_at": ns_to_iso(last_ts) if last_ts is not None else None,
-        "steps": steps,
     }
+    if include_steps:
+        result["steps"] = steps
+    return result
 
 
 def _profile_path_mode(path: Path) -> int:
@@ -1028,8 +1048,13 @@ def iter_openclaw_jsonl_traces(
     end_ns: int,
     instance_ids: set[str] | None = None,
     session_ids: set[str] | None = None,
+    summary_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return OpenClaw JSONL traces matching explicit sessions or a time window."""
+    """Return OpenClaw JSONL traces matching explicit sessions or a time window.
+
+    ``summary_only=True`` validates and selects sessions but omits reconstructed
+    step payloads, keeping only lightweight references for later streaming.
+    """
     traces: list[dict[str, Any]] = []
     root = resolve_trace_path(profiles_root, label="profiles_root") if profiles_root is not None else None
     # Aliases can supply different fallback session or agent IDs. Only a
@@ -1046,10 +1071,16 @@ def iter_openclaw_jsonl_traces(
         if key in seen:
             continue
         trace_data = reconstruct_openclaw_jsonl_session(
-            session_file, session_ids=session_ids, instance_ids=instance_ids, window=(start_ns, end_ns)
+            session_file,
+            session_ids=session_ids,
+            instance_ids=instance_ids,
+            window=(start_ns, end_ns),
+            include_steps=not summary_only,
         )
         if trace_data is None:
             continue
+        if summary_only:
+            trace_data["_recording_summary"] = True
         seen.add(key)
         traces.append(trace_data)
     traces.sort(key=lambda item: item.get("first_event_at") or "")

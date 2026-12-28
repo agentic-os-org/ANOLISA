@@ -28,6 +28,7 @@ from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_i
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
     iter_openclaw_jsonl_traces,
+    reconstruct_openclaw_jsonl_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,7 @@ class OpenClawJsonlTraceRecorder:
             end_ns=end_ns,
             instance_ids=instance_ids,
             session_ids=session_ids,
+            summary_only=True,
         )
         # Check the whole selection before publishing even the first numbered
         # trace. A copied transcript can have its own inode and the same ID.
@@ -159,6 +161,20 @@ class OpenClawJsonlTraceRecorder:
 
         recorded: list[Path] = []
         for trace_data in traces:
+            if trace_data.get("_recording_summary"):
+                session_file = trace_data.get("session_file")
+                if not isinstance(session_file, str):
+                    raise ExtractionError("OpenClaw session reference is missing its session_file")
+                reconstructed = reconstruct_openclaw_jsonl_session(
+                    Path(session_file),
+                    session_ids=session_ids,
+                    instance_ids=instance_ids,
+                    window=(start_ns, end_ns),
+                )
+                if reconstructed is None:
+                    raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
+                reconstructed["issue_id"] = trace_data.get("issue_id")
+                trace_data = reconstructed
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id.strip():
                 continue
