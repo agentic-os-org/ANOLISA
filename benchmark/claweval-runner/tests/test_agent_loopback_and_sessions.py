@@ -61,6 +61,13 @@ def _turn(directory, timeout=30):
     )
 
 
+def test_gateway_credentials_accept_bom_prefixed_config(tmp_path, isolated):
+    isolated.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(_config(), ensure_ascii=False).encode("utf-8")
+    )
+    assert agent._gateway_credentials() == (18789, "offline")
+
+
 @pytest.mark.parametrize("variable", ["HTTP_PROXY", "ALL_PROXY"])
 def test_loopback_post_ignores_proxy_set_after_import(
     tmp_path, isolated, variable, monkeypatch
