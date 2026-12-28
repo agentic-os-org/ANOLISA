@@ -868,7 +868,9 @@ def _convert_guide(html: str) -> str:
         is not None
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
-    has_emphasis_in_alt = "<img" in html and re.search(r'<img\b[^>]*\balt="[^"]*[*_]', html)
+    has_emphasis_in_alt = "<img" in html and re.search(
+        r"""<img\b[^>]*\balt=(?:"[^"]*[*_]|'[^']*[*_]|[^\s"'>]*[*_])""", html
+    )
     has_scripts = "<sup" in html or "<sub" in html
     has_lists = "<ul" in html or "<ol" in html
     # The fast path sees HTML entities, while escape() sees decoded text.
