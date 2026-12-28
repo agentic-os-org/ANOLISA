@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -11,6 +12,21 @@ FORBIDDEN = ("coplit-shell",)
 REQUIRED = {
     "features.md": ("~/.copilot-shell/locales/es.js",),
 }
+
+# A required example only counts as present when the path ends at a token
+# boundary. Otherwise a sibling name such as `es.json` or `es.js.bak` would
+# satisfy the check even though the reference documents a different file. A
+# plain sentence-ending period still terminates the path.
+PATH_CHARACTERS = r"A-Za-z0-9_~/\-\\"
+
+
+def required_path_pattern(example: str) -> re.Pattern[str]:
+    continuation = rf"[{PATH_CHARACTERS}]|\.[{PATH_CHARACTERS}]"
+    return re.compile(re.escape(example) + rf"(?!{continuation})")
+
+
+def has_required_path(text: str, example: str) -> bool:
+    return required_path_pattern(example).search(text) is not None
 
 
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
@@ -28,7 +44,7 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
         if pattern in text:
             errors.append(f"{path.name}: forbidden pattern {pattern!r}")
     for pattern in required:
-        if pattern not in text:
+        if not has_required_path(text, pattern):
             errors.append(f"{path.name}: missing required pattern {pattern!r}")
     return errors
 
