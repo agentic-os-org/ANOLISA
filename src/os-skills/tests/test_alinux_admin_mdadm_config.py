@@ -328,6 +328,60 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertIn("MAILADDR admin@example.com", after_retry)
         self.assertEqual(after_retry.count("ARRAY /dev/md1 metadata=1.2 UUID=def"), 1)
 
+    def test_directory_destinations_stop_before_staging_or_rebuilding(self) -> None:
+        for name in ("mdadm.conf", "mdadm.conf.bak"):
+            with self.subTest(destination=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                config = root / "mdadm.conf"
+                target = root / name
+                target.mkdir()
+                saved = target / config.name
+                write_text_lf(saved, "# previous backup\n")
+                original = "MAILADDR ops@example.com\n"
+                if target != config:
+                    write_text_lf(config, original)
+                scratch = root / "tmp"
+                scratch.mkdir()
+
+                proc, _, dracut, calls = run_mdadm_config(
+                    root,
+                    self.bash,
+                    "--config",
+                    str(config),
+                    uid=1000,
+                    extra_env={"TMPDIR": str(scratch)},
+                )
+
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(str(target), proc.stderr)
+                self.assertIn("directory", proc.stderr)
+                self.assertIn(f"test -d {target}", calls)
+                self.assertFalse(
+                    any(c.startswith(("tee ", "cp ", "mv ")) for c in calls)
+                )
+                self.assertEqual(dracut, [])
+                self.assertEqual(list(scratch.iterdir()), [])
+                self.assertEqual(list(target.iterdir()), [saved])
+                self.assertEqual(saved.read_text(), "# previous backup\n")
+                if target != config:
+                    self.assertEqual(config.read_text(), original)
+
+    def test_unused_backup_directory_allows_first_write_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "mdadm.conf"
+            backup = root / "mdadm.conf.bak"
+            backup.mkdir()
+            for attempt in ("create", "unchanged"):
+                with self.subTest(attempt=attempt):
+                    proc, _, dracut, _ = run_mdadm_config(
+                        root, self.bash, "--config", str(config)
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("ARRAY /dev/md0", config.read_text())
+                    self.assertEqual(list(backup.iterdir()), [])
+                    self.assertEqual(dracut, ["-f"])
+
     def test_unchanged_scan_only_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
