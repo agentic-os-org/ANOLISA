@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import httpx
 import pytest
@@ -295,8 +295,12 @@ services:
 def test_parallel_reset_shifts_all_loopback_hosts_and_handles_null_services(
     tmp_path: Path, monkeypatch
 ) -> None:
+    post = MagicMock(return_value=httpx.Response(200))
+    monkeypatch.setattr(parallel.httpx, "post", post)
+
     null_yaml = _write_yaml(tmp_path, "task_id: T000\nservices: null\n", rel="tasks/T000/task.yaml")
     parallel.reset_services_with_offset(str(null_yaml), 50)
+    post.assert_not_called()
 
     task_yaml = _write_yaml(
         tmp_path,
@@ -310,19 +314,12 @@ services:
     reset_endpoint: http://[::1]:9102/s3/reset
 """,
     )
-    posted: list[tuple[str, dict | None]] = []
-    monkeypatch.setattr(
-        parallel.httpx,
-        "post",
-        lambda url, json=None, timeout=None: (posted.append((url, json)), MagicMock(status_code=200))[1],
-    )
-
     parallel.reset_services_with_offset(str(task_yaml), 100)
 
-    assert posted == [
-        ("http://localhost:9200/s1/reset", {}),
-        ("http://127.0.0.1:9201/s2/reset", {}),
-        ("http://[::1]:9202/s3/reset", {}),
+    assert post.call_args_list == [
+        call("http://localhost:9200/s1/reset", json={}, timeout=5, trust_env=False),
+        call("http://127.0.0.1:9201/s2/reset", json={}, timeout=5, trust_env=False),
+        call("http://[::1]:9202/s3/reset", json={}, timeout=5, trust_env=False),
     ]
 
 
@@ -670,27 +667,25 @@ services:
         {"tool": "t1", "url": "http://127.0.0.1:9159/rss/feeds", "request": {}, "response": {}, "timestamp": now},
         {"tool": "t2", "url": "http://[::1]:9150/gmail/send", "request": {}, "response": {}, "timestamp": now},
     ]
-    posted: list[tuple[str, dict | None]] = []
-    monkeypatch.setattr(
-        mcp_mock_services.httpx,
-        "post",
-        lambda url, json=None, timeout=None, trust_env=None: (posted.append((url, json)), MagicMock(status_code=200))[1],
-    )
+    post = MagicMock(return_value=httpx.Response(200))
+    monkeypatch.setattr(mcp_mock_services.httpx, "post", post)
 
     assert mgr.reset_service("does-not-exist") is False
     assert len(mgr.audit_log) == 2
-    assert posted == []
+    post.assert_not_called()
 
     assert mgr.reset_service("rss") is True
-    assert posted == [("http://127.0.0.1:9159/rss/reset", {})]
+    post.assert_called_once_with(
+        "http://127.0.0.1:9159/rss/reset", json={}, timeout=5, trust_env=False
+    )
     assert [e["tool"] for e in mgr.audit_log] == ["t2"]
 
-    posted.clear()
+    post.reset_mock()
     mgr.reset_all()
     assert mgr.audit_log == []
-    assert posted == [
-        ("http://127.0.0.1:9159/rss/reset", {}),
-        ("http://[::1]:9150/gmail/reset", {}),
+    assert post.call_args_list == [
+        call("http://127.0.0.1:9159/rss/reset", json={}, timeout=5, trust_env=False),
+        call("http://[::1]:9150/gmail/reset", json={}, timeout=5, trust_env=False),
     ]
 
 
