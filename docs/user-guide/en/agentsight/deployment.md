@@ -83,6 +83,12 @@ the cgroup-only profile. A build with `actplane,cgroup-file-guard` also supports
 the profile. The holder and worker stay active. Keep a separate service for
 PID policies and credential-to-network blocking if you need those protections.
 
+To reduce the enforcer binary size, replace `--release` with
+`--profile enforcer-compact` in the Cargo build command for `agentsight-enforcer`.
+Keep the same features. Cargo writes the binary to
+`target/enforcer-compact/agentsight-enforcer` by default. Link-time optimization
+can increase build time.
+
 Before activation, verify that `/sys/kernel/security/lsm` lists `bpf`. The enforcer and
 its target may share either the host's initial PID namespace or a container's default PID
 namespace; `hostPID: true` / `--pid=host` is not required for a same-container target. The

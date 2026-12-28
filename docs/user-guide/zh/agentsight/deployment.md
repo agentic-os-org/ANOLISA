@@ -75,6 +75,11 @@ SecCore 仍会以 `AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE` 拒绝 Apply，不�
 按 `actplane,cgroup-file-guard` 构建也可启用该模式。此模式保留 holder 和 worker。
 如需 PID 策略或凭证到网络的阻断，请保留独立服务。
 
+如需缩小 `agentsight-enforcer` 二进制体积，可在 Cargo 构建命令中将
+`--release` 换成 `--profile enforcer-compact`，保留原有的 feature 选择。
+默认产物路径为 `target/enforcer-compact/agentsight-enforcer`。
+链接时优化可能增加构建耗时。
+
 启用前确认 `/sys/kernel/security/lsm` 包含 `bpf`。enforcer 与目标进程可以共享宿主初始
 PID namespace，也可以共享容器默认 PID namespace；同一容器内的目标无需设置 `hostPID: true` /
 `--pid=host`。`agent-file-guard` 提供文件防护 hook，但切换后不再提供
