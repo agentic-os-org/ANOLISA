@@ -1040,7 +1040,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id（在裁剪首尾空格前拒绝非空值中的首尾或内部 Unicode `Cc`/`Cf`/`Cs` 控制/格式字符） |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置（同时校验 `CE_RESERVE_TOKENS` 不含控制字符与非 ASCII 数字） |
 | `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
-| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用且不含控制字符含 Windows `HOMEDRIVE` 时展开开头 `~`，拒绝未知/裸 POSIX `~user`，保留字面空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、目录型路径语法、损坏符号链接、非普通文件、符号链接循环（`ELOOP`）、非目录父路径或越界路径值）。 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。单任务轨迹查找使用 `task.yaml` 中声明的 `task_id`，清单缺失、不可读或未声明有效 `task_id` 时回退到目录名；批量查找不受影响。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用且不含控制字符含 Windows `HOMEDRIVE` 时展开开头 `~`，拒绝未知/裸 POSIX `~user`，保留字面空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、目录型路径语法、损坏符号链接、非普通文件、符号链接循环（`ELOOP`）、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
@@ -1066,7 +1066,9 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 使用 `scripts/run_task_compare.py` 时，单个任务名作为位置参数传入。
 批量运行时，使用 `--batch` 并指定筛选条件，例如 `--tasks T001 T002`。
 如果同时传入位置参数和 `--batch`，或指定批量筛选条件却未传入 `--batch`，
-脚本会在启动任一后端前报错。
+脚本会在启动任一后端前报错。单任务轨迹查找使用 `task.yaml` 中声明的
+`task_id`，清单缺失、不可读或未声明有效 `task_id` 时回退到目录名；
+批量查找不受影响。
 
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，

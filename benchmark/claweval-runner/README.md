@@ -1317,7 +1317,7 @@ and preserves its metadata/grouping/order.
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id (rejects non-empty values containing leading/trailing or internal Unicode `Cc`/`Cf`/`Cs` characters while trimming outer spaces) |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner (also validates `CE_RESERVE_TOKENS` against control chars and non-ASCII digits) |
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. Validates `--config`, `--report`, and `--tasks-string` (expanding leading `~` when home is available while preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing inputs) before `--cleanup` or task execution. |
-| `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when a control-free home including Windows `HOMEDRIVE` is available, rejecting unknown/bare POSIX `~user`, preserving literal spaces while anchoring `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejecting Unicode `Cc` control characters before blank checks, directory-only syntax, broken symlinks, non-regular files, symlink loops (`ELOOP`), non-directory parents, or path-traversing values). |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Single-task trace lookup uses the `task_id` declared in `task.yaml`, falling back to the directory name when the manifest is missing, unreadable, or declares no valid `task_id`; batch lookup is unchanged. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when a control-free home including Windows `HOMEDRIVE` is available, rejecting unknown/bare POSIX `~user`, preserving literal spaces while anchoring `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejecting Unicode `Cc` control characters before blank checks, directory-only syntax, broken symlinks, non-regular files, symlink loops (`ELOOP`), non-directory parents, or path-traversing values). |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/task_index_map.py` | Print 1-based task index mapping matching `discover_tasks --prefix` + `--range` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
@@ -1345,7 +1345,10 @@ all trials passed. Phase 2 also rejects repeated JSON keys in either file.
 For `scripts/run_task_compare.py`, pass a single task as a positional
 argument. For a batch, use `--batch` with a selector such as `--tasks T001 T002`.
 The script rejects a positional task with `--batch` or a batch selector
-without `--batch` before starting either backend.
+without `--batch` before starting either backend. Single-task trace lookup
+uses the `task_id` declared in `task.yaml`, falling back to the directory
+name when the manifest is missing, unreadable, or declares no valid
+`task_id`; batch lookup is unchanged.
 
 In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
