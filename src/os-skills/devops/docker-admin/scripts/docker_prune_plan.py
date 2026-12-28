@@ -183,8 +183,10 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     system = ["docker system prune"]
     if all_images:
         system.append("-a")
-    if until and volumes:
-        system.extend(["--filter", "until=" + until])
+    split_volumes = bool(volumes and (until or all_images))
+    if split_volumes:
+        if until:
+            system.extend(["--filter", "until=" + until])
         steps.append(" ".join(system))
         steps.append("docker volume prune")
     elif until:
@@ -205,7 +207,7 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
         "steps": steps,
         "until": until,
         "volumes": volumes,
-        "split_volumes": bool(until and volumes),
+        "split_volumes": split_volumes,
     }
 
 
@@ -216,13 +218,12 @@ def render_plan(plan):
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
     for index, command in enumerate(plan["steps"], 1):
+        if plan["split_volumes"] and command == "docker volume prune":
+            lines.append("# `docker volume prune` has no time filter: it prunes every unused")
+            lines.append("# anonymous volume, so confirm the inventory before running it.")
         lines.append("# step %d" % index)
         lines.append(command)
         lines.append("docker system df")
-    if plan["split_volumes"]:
-        lines.append("")
-        lines.append("# `docker volume prune` has no time filter: it prunes every unused")
-        lines.append("# anonymous volume, so confirm the inventory before running it.")
     return "\n".join(lines)
 
 

@@ -61,6 +61,44 @@ class PrunePlanUnitTests(unittest.TestCase):
         plan = self.planner.build_plan(volumes=True)
         self.assertEqual(plan["steps"], ["docker system prune --volumes"])
 
+    def test_all_images_and_volumes_split_without_until(self) -> None:
+        plan = self.planner.build_plan(all_images=True, volumes=True)
+        self.assertEqual(
+            plan["steps"],
+            ["docker system prune -a", "docker volume prune"],
+        )
+        self.assertTrue(plan["split_volumes"])
+
+    def test_volume_split_keeps_builder_cache_last(self) -> None:
+        plan = self.planner.build_plan(all_images=True, volumes=True, build_cache=True)
+        self.assertEqual(
+            plan["steps"],
+            [
+                "docker system prune -a",
+                "docker volume prune",
+                "docker builder prune",
+            ],
+        )
+
+    def test_volume_split_never_combines_all_images_with_volumes(self) -> None:
+        for until in (None, "24h"):
+            with self.subTest(until=until):
+                plan = self.planner.build_plan(
+                    until=until, all_images=True, volumes=True
+                )
+                self.assertNotIn("--volumes", " ".join(plan["steps"]))
+                self.assertEqual(plan["steps"][-1], "docker volume prune")
+
+    def test_render_plan_notes_before_split_volume_step(self) -> None:
+        plan = self.planner.build_plan(all_images=True, volumes=True)
+        lines = self.planner.render_plan(plan).splitlines()
+        step = lines.index("docker volume prune")
+        note = next(
+            index for index, line in enumerate(lines) if "has no time filter" in line
+        )
+        self.assertLess(note, step)
+        self.assertLess(lines.index("docker system prune -a"), step)
+
     def test_all_images_combines_with_until_and_volumes(self) -> None:
         plan = self.planner.build_plan(until="24h", all_images=True, volumes=True)
         self.assertEqual(

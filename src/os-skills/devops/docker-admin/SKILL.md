@@ -218,7 +218,10 @@ separate `docker volume prune` step after confirming the inventory. Do not
 invent filters that will be silently ignored. Execute one category at a time
 (containers, then images, then builder cache) and re-check `docker system df`
 in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
-ordered inventory and prune commands without executing them.
+ordered inventory and prune commands without executing them. `--all --volumes`
+is split the same way: `docker system prune -a` first, then a separate
+`docker volume prune` step, so all-image and volume deletion never share one
+command. Plain `--volumes` keeps `docker system prune --volumes`.
 For microsecond cutoffs, the CLI preserves `µs` and `μs` on UTF-8 output.
 On other or unknown output encodings it prints the equivalent `us`, so a
 redirected command keeps the same duration.
