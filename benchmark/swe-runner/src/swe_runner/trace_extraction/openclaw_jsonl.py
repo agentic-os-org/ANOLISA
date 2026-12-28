@@ -168,8 +168,9 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
-    for key in _TIME_FIELDS:
-        value = entry.get(key)
+    for key in (*_TIME_FIELDS, "message.timestamp"):
+        nested = key == "message.timestamp"
+        value = _entry_message(entry).get("timestamp") if nested else entry.get(key)
         if value is None:
             continue
         try:
@@ -180,8 +181,11 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
                     continue
                 instant = value
             elif isinstance(value, int) and value >= 0:
-                instant = parse_time_value(str(value))
+                # Pi's native message integers are milliseconds even near the epoch.
+                instant = value * 1_000_000 if nested else parse_time_value(str(value))
             elif isinstance(value, str) and value.strip():
+                if nested and value.strip().lower() == "now":
+                    raise ValueError("expected a recorded message timestamp")
                 instant = parse_time_value(value)
             else:
                 continue
