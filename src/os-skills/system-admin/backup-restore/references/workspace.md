@@ -18,6 +18,10 @@ sudo yum install -y rsync mysql git
 
 适合：一次性快照、方便传输
 
+两种 tar 示例都需要项目目录的实际路径。若 `current` 是指向发布目录的符号链接，
+请先确认目标，再将 `SOURCE` 设为该目录。直接打包链接只会保存链接本身。
+项目内部的符号链接仍按链接保存，排除规则只针对项目内的条目。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
@@ -27,6 +31,12 @@ SOURCE="/path/to/project"
 DEST="/path/to/backups"
 BACKUP_FILE="${DEST}/workspace_${TIMESTAMP}.tar.gz"
 
+PARENT=$(dirname -- "$SOURCE")
+PROJECT=$(basename -- "$SOURCE")
+if [[ ! -d "$PARENT/$PROJECT" || -L "$PARENT/$PROJECT" ]]; then
+    echo "[FAIL] 请将 SOURCE 设为实际项目目录" >&2
+    exit 1
+fi
 mkdir -p "$DEST"
 
 umask 077
@@ -35,12 +45,12 @@ trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # 排除依赖目录(node_modules/vendor)、缓存(__pycache__)、日志、Git 历史
 tar -czf "$TMP_BACKUP" \
-    --exclude='node_modules' \
-    --exclude='vendor' \
-    --exclude='__pycache__' \
-    --exclude='*.log' \
-    --exclude='.git' \
-    -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"
+    --exclude='*/node_modules' \
+    --exclude='*/vendor' \
+    --exclude='*/__pycache__' \
+    --exclude='*/*.log' \
+    --exclude='*/.git' \
+    -C "$PARENT" -- "$PROJECT"
 
 mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
 TMP_BACKUP=""
@@ -362,6 +372,11 @@ SOURCE="/path/to/project"
 DEST="/backups/workspace"
 KEEP_DAYS=14
 
+PARENT=$(dirname -- "$SOURCE")
+PROJECT=$(basename -- "$SOURCE")
+if [[ ! -d "$PARENT/$PROJECT" || -L "$PARENT/$PROJECT" ]]; then
+    fail 1 "请将 SOURCE 设为实际项目目录"
+fi
 mkdir -p "$DEST"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_FILE="${DEST}/workspace_${TIMESTAMP}.tar.gz"
@@ -379,10 +394,10 @@ trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # 执行备份
 tar -czf "$TMP_BACKUP" \
-    --exclude='node_modules' \
-    --exclude='__pycache__' \
-    --exclude='*.log' \
-    -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")" \
+    --exclude='*/node_modules' \
+    --exclude='*/__pycache__' \
+    --exclude='*/*.log' \
+    -C "$PARENT" -- "$PROJECT" \
     || fail "$?" "创建归档失败（$BACKUP_FILE）"
 
 verify_archive "$TMP_BACKUP" \
