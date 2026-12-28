@@ -997,6 +997,12 @@ class OpenClawExternalAgent(BaseAgent):
             # ``openai``) tolerate it and benefit from the explicit
             # ``api`` field for OpenAI-compatible endpoints.
             raw_existing_models = prov.get("models")
+            if provider_api_key and provider_name not in providers:
+                # Filtering removed a provider without a host key. The trial
+                # supplies its own credentials, so recover model declarations
+                # without importing the discarded endpoint or provider headers.
+                declared = _dict_or_empty(raw_providers).get(provider_name)
+                raw_existing_models = _dict_or_empty(declared).get("models")
             existing_models = []
             if isinstance(raw_existing_models, list):
                 for entry in raw_existing_models:
