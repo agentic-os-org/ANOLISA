@@ -92,7 +92,7 @@ git bundle verify "$BUNDLE_FILE"
 
 ## 数据库备份
 
-以下压缩示例从 `backup-restore` 技能目录运行，需安装对应数据库客户端、Bash、gzip 和 GNU coreutils。`scripts/dump_sql_gzip.sh` 在目标目录内写入临时文件，导出和压缩都成功后才用硬链接发布权限为 `0600` 的归档。文件系统须支持硬链接；若同名文件已存在，命令失败并保留原文件。请检查退出状态，不能仅凭 gzip 文件可解压判断导出完整。
+以下压缩示例从 `backup-restore` 技能目录运行，需安装对应数据库客户端、Bash、gzip 和 GNU coreutils。`scripts/dump_sql_gzip.sh` 在目标目录内写入临时文件，导出和压缩都成功后才用硬链接发布权限为 `0600` 的归档；收到 `HUP`/`INT`/`TERM` 中断信号时会立即终止并等待活动的导出与 `gzip` 进程退出，删除临时文件且不发布归档，并以 `129`/`130`/`143` 退出。文件系统须支持硬链接；若同名文件已存在，命令失败并保留原文件。请检查退出状态，不能仅凭 gzip 文件可解压判断导出完整。
 
 ### MySQL / MariaDB
 
