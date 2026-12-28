@@ -700,7 +700,10 @@ def _is_pytest_command(command: str) -> bool:
 
 
 def _is_git_diff_command(command: str) -> bool:
-    return _matches_command(command, r"(^|[\s;&|])git\s+diff(\s|$)")
+    # Consume the operand of each global option before looking for the
+    # subcommand. A directory named "diff" is not itself a diff inspection.
+    option = r"(?:-[Cc]\s*\S+|--(?:git-dir|work-tree|config-env)=\S+|--no-pager|--paginate|-[pP])"
+    return _matches_command(command, rf"(^|[\s;&|])git\s+(?:{option}\s+)*diff(\s|$)")
 
 
 def _is_search_command(command: str) -> bool:

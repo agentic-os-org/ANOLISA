@@ -1187,6 +1187,12 @@ def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newlin
     ("command", "expected"),
     [
         ('echo "run pytest here"', (0, 0, 0)),
+        ("git -C /workspace diff --stat", (0, 1, 0)),
+        ('git -C "work tree" --no-pager -c color.ui=false diff', (0, 1, 0)),
+        ("bash -lc 'git -C ../repo -C src diff --cached'", (0, 1, 0)),
+        ("git -C diff status", (0, 0, 0)),
+        ("git -C /repo show -- diff", (0, 0, 0)),
+        ("printf '%s' 'git -C /repo diff'", (0, 0, 0)),
         ("printf '%s' 'example git diff now'", (0, 0, 0)),
         ('echo "use rg foo"', (0, 0, 0)),
         ('echo "example ; pytest -q" && git diff', (0, 1, 0)),

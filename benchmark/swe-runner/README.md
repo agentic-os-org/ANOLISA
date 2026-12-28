@@ -894,6 +894,10 @@ The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
 
+The diff counter recognizes Git global options such as `-C`, `-c` and
+`--no-pager`. For example, `git -C src diff` counts as a diff inspection,
+while `git -C diff status` selects a directory named `diff`.
+
 For pytest, git diff, and search command metrics, the reader ignores literal
 bodies of complete quoted `cat` heredocs so README examples do not count as
 executed checks. Commands after the closing delimiter and scripts passed to
