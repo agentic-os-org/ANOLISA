@@ -289,6 +289,9 @@ AW 会在创建 socket 前检查 `--state-dir` 下的[保留路径](#aw-run)。�
 
 两条命令均返回 JSON，且不会启动服务。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
 
+在 `aw service status` 的输出中，`result.approval_release_audit_gaps` 统计本次服务启动以来，未能完整记录的审批释放通知次数。
+如果计数增加，请检查审计目录的可用空间和写入权限。`result.audit_healthy` 单独报告主审计的健康状态。
+
 ### `aw update`
 
 | 参数 | 必填 / 默认值 | 含义 |

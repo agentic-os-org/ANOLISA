@@ -22,6 +22,9 @@ mod shutdown;
 #[path = "qoder_sdk/submission.rs"]
 mod submission;
 
+#[path = "qoder_sdk/remote_mcp.rs"]
+mod remote_mcp;
+
 fn node_test(script: &str) -> Command {
     let mut command = Command::new("node");
     command.args(["--test", "--test-reporter=tap"]).arg(
@@ -198,7 +201,7 @@ fn callback_composition_preserves_vetoes_isolation_and_cancellation() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 132"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 133"));
 }
 
 #[test]

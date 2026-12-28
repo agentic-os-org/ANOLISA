@@ -12,6 +12,18 @@ export { qoderOptions, qoderProfile, qoderCapabilities, qoderInstallRoutes };
 
 import { hookEnvironment, queryIterator, closeQueries } from "./query.mjs";
 
+/** Bind a connected MCP client to a fresh resident SDK server for one Query. */
+export async function createQoderRemoteMcpServer(bridge, {
+  server, tools, callTool, ...options
+}) {
+  if (typeof bridge?.createRemoteMcpServer !== "function" || typeof callTool !== "function" ||
+      !Array.isArray(tools))
+    throw new Error("Remote MCP requires a resident bridge, tool descriptors and callTool");
+  return bridge.createRemoteMcpServer({
+    ...options, name: server, tools: tools.map(tool => ({ ...tool })),
+  }, (tool, input, signal) => callTool({ server, tool, arguments: input }, { signal }));
+}
+
 /** Select wiring from a trusted descriptor or AW's offline configuration parser. */
 export async function createQoderBridge({
   configFile,

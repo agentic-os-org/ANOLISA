@@ -54,6 +54,7 @@ class ClaudeCodeVerificationTests(unittest.TestCase):
                     executable.resolve(),
                     '[[ "$*" == "--version" ]] || exit 93\n'
                     ': > "$HOME/version-called"\n'
+                    'echo "2.0.30 (Claude Code)"\n'
                     f'exit {status}\n',
                 )
             result = subprocess.run(

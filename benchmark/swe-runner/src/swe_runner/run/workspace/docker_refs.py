@@ -84,7 +84,14 @@ def _is_valid_registry_host(host: str) -> bool:
     if "." not in host:
         return bool(_DOMAIN_LABEL_RE.match(host))
     labels = host.split(".")
-    return all(bool(_DOMAIN_LABEL_RE.match(label)) for label in labels)
+    if not all(bool(_DOMAIN_LABEL_RE.match(label)) for label in labels):
+        return False
+    if len(labels) > 1 and all(label.isdigit() for label in labels):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return True
 
 
 def _is_explicit_registry_component(first_component: str) -> bool:

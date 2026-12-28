@@ -478,9 +478,18 @@ impl Runtime {
                 .lock()
                 .map_err(|_| rejected("state_poisoned"))?
                 .get(&id)
-                .is_some_and(Option::is_some);
+                .and_then(Option::as_ref)
+                .is_some_and(|instance| !instance.maintenance_blocked);
             if ready {
                 match self.release_instance(&id, Instant::now() + Duration::from_millis(5)) {
+                    Err(Error::Rejected(code)) if code == super::CLEANUP_UNCONFIRMED => {
+                        if let Some(instance) = super::lock_state(&self.instances)?
+                            .get_mut(&id)
+                            .and_then(Option::as_mut)
+                        {
+                            instance.maintenance_blocked = true;
+                        }
+                    }
                     Err(Error::Rejected(code))
                         if matches!(
                             code.as_str(),

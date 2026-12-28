@@ -532,7 +532,7 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
                     quote = char
                 elif quote == char:
                     quote = None
-        if quote is None:
+        if quote is None and not escaped:
             marker = m.group(2) or m.group(3) or m.group(4)
             return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
     return None
@@ -649,6 +649,10 @@ def _token_count(value: object) -> int | None:
 def _session_id(agent_meta: Any) -> str | None:
     value = _dict_or_empty(agent_meta).get("sessionId")
     return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _reply_session_id(reply: dict[str, Any] | None) -> str | None:
+    return _session_id(_dict_or_empty((reply or {}).get("meta")).get("agentMeta"))
 
 
 def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None:
@@ -1080,11 +1084,9 @@ class OpenClawExternalAgent(BaseAgent):
             if self.model_name:
                 cmd.extend(["--model", self.model_name])
 
-            # Resume existing session for context continuity.
-            if oc_session_id:
-                cmd.extend(["--session-id", oc_session_id])
-
-            cmd.extend(["--message", current_instruction])
+            def command_for_session(sid: str | None) -> list[str]:
+                resume = ["--session-id", sid] if sid else []
+                return [*cmd, *resume, "--message", current_instruction]
 
             self.logger.info(
                 "%s: iteration %d | prompt=%d chars | session=%s",
@@ -1092,7 +1094,9 @@ class OpenClawExternalAgent(BaseAgent):
                 "new" if not oc_session_id else oc_session_id[:8],
             )
 
-            returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
+            returncode, stdout_text, stderr_text = await self._run_openclaw(
+                command_for_session(oc_session_id), trial_env
+            )
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
@@ -1122,7 +1126,12 @@ class OpenClawExternalAgent(BaseAgent):
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
                 )
-                returncode, stdout_text, stderr_text = await self._run_openclaw(cmd, trial_env)
+                # A metadata-only response on stderr can identify a new
+                # session before the guard interrupts the first attempt.
+                oc_session_id = _reply_session_id(parsed) or oc_session_id
+                returncode, stdout_text, stderr_text = await self._run_openclaw(
+                    command_for_session(oc_session_id), trial_env
+                )
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
                 timed_out = _no_output_timeout(stdout_text, stderr_text)
             # Even if the wrapper exited zero, the guard interrupted output
@@ -1139,17 +1148,14 @@ class OpenClawExternalAgent(BaseAgent):
 
             # The reply identifies the active transcript, even when it
             # changed during continuation or the turn ended in failure.
-            if isinstance(parsed, dict):
-                meta = parsed.get("meta")
-                agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
-                session_id = _session_id(agent_meta)
-                if session_id and session_id != oc_session_id:
-                    oc_session_id = session_id
-                    self.logger.info(
-                        "%s: active session (%s...)",
-                        _LOG_PREFIX,
-                        oc_session_id[:12],
-                    )
+            session_id = _reply_session_id(parsed)
+            if session_id and session_id != oc_session_id:
+                oc_session_id = session_id
+                self.logger.info(
+                    "%s: active session (%s...)",
+                    _LOG_PREFIX,
+                    oc_session_id[:12],
+                )
 
             if returncode != 0 or _turn_failed(parsed):
                 final_result = self._build_result(

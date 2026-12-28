@@ -50,6 +50,11 @@ session-local; Agent Hook state is persisted by the registry.
 | `Stop` | When the Agent stops | Yes |
 | `BeforeModel` / `AfterModel` | Around a model request | No |
 
+`SessionStart` runs before the first prompt is handled: after `initialize` in a
+persistent `cosh-core --headless` session, and in a one-shot
+`cosh-core --headless PROMPT` run. Core does not run it for the one-shot
+transport that `cosh-shell` owns (`--cosh-shell-transport`).
+
 Use `matcher` to limit tool events. Hook commands receive one JSON object on
 stdin. The object includes `hook_event_name`, `session_id`, `cwd`, and event
 data such as `tool_name` and `tool_input`.

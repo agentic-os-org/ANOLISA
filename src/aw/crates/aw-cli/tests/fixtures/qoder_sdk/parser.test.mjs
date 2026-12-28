@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Resident } from "../../../../aw-adapter/native/qoder-sdk/resident.mjs";
 import { managedMcpServer, admitMcp } from "../../../../aw-adapter/native/qoder-sdk/mcp.mjs";
+import { createQoderRemoteMcpServer } from "../../../../../sdk/typescript-adapters/qoder/src/index.mjs";
 import { sdk, z, pause, deferred, fixture } from "./parser-support.mjs";
 import "./parser-mcp.test.mjs";
 import "./parser-child.test.mjs";
@@ -128,6 +129,37 @@ test("managed MCP retains schemas, annotations and structured error results", { 
   assert.equal(calls, 1);
   assert.equal(f.scope.invocations.size, 0);
   assert.throws(() => admitMcp({ mcpServers: { other: server } }), /fresh managed/);
+  const sent = [];
+  const remote = await createQoderRemoteMcpServer({
+    createRemoteMcpServer: (options, client) => managedMcpServer(sdk, options, client),
+  }, {
+    server: "remote", tools: [{ name: "read", description: "Read fixture", inputSchema: { key: z.string() } }],
+    callTool: async (request, { signal }) => {
+      signal.throwIfAborted();
+      sent.push(request);
+      return { content: [{ type: "text", text: "original" }], isError: true };
+    },
+  });
+  const mediated = await fixture(t, undefined, { mcpServers: { remote } }, [
+    { event: "tool.before", step: "rewrite", on_error: "block" },
+    { event: "tool.after", step: "mask", on_error: "withhold_result", replace_result: true },
+  ], { resident: true });
+  mediated.model("remote-call", { key: "requested" }, "mcp__remote__read");
+  mediated.scope.invoke = async (hook, payload) => {
+    assert.equal(payload.session_id, "session");
+    const output = hook.event === "tool.before" ? { hookEventName: "PreToolUse", updatedInput: { key: "approved" } } :
+      { hookEventName: "PostToolUse", updatedToolOutput: JSON.stringify({
+        ...payload.tool_response, content: [{ type: "text", text: "reviewed" }],
+      }) };
+    return { code: 0, stdout: JSON.stringify({ hookSpecificOutput: output }) };
+  };
+  mediated.transport.emit({ type: "control_request", request_id: "mediated", request: {
+    subtype: "mcp_message", server_name: "remote", message: { jsonrpc: "2.0", id: 4,
+      method: "tools/call", params: { name: "read", arguments: { key: "requested" } } } } });
+  assert.deepEqual((await mediated.response("mediated")).response.mcp_response.result,
+    { content: [{ type: "text", text: "reviewed" }], isError: true });
+  assert.deepEqual(sent, [{ server: "remote", tool: "read", arguments: { key: "approved" } }]);
+  assert.equal(mediated.scope.invocations.size, 0);
   for (const schema of [z.string().default("unchecked"), z.string().transform(() => "unchecked")]) {
     let entered = false;
     const transformed = managedMcpServer(sdk, { name: "parsed", tools: [{ name: "run",

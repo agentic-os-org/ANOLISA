@@ -1847,3 +1847,363 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+def test_l4_aggregate_dispute_list_withholds_usage_and_keeps_verdict(tmp_path):
+    from reportgen.l4 import usage
+
+    root = tmp_path / "runs"
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["case"], "attempt_complete": True})
+    save(arm / "run/preds.json", {})
+    save(
+        arm / "report.json",
+        {
+            "totals": {"instances_with_disagreeing_aggregate": ["case"]},
+            "instances": {
+                "case": {
+                    "input_tokens": 12340,
+                    "cache_read_tokens": 5,
+                    "output_tokens": 21,
+                    "requests": 7,
+                }
+            },
+        },
+    )
+    assert usage(arm, {"case"}) == (None, None, "逐回合计量与总量不一致")
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "12,345" not in text
+        assert "| 7 |" not in text
+        assert "| 1 | 0 | 0 | 0.0% |" in text
+        assert "逐回合计量与总量不一致" in text
+        assert "计量不完整" in text
+
+    scored = l4_snapshot(tmp_path / "scored")
+    score_l4_snapshot(scored, ["fixture"])
+    meter = scored / "out/repeat-1/arm-b/report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = {"instances_with_disagreeing_aggregate": ["fixture"]}
+    save(meter, doc)
+    scored_docs = generate(
+        parser().parse_args(["--l4", str(scored), "--out", str(tmp_path / "scored-out")])
+    )
+    for text in scored_docs.values():
+        assert "| 1 | 1 | 1 | 100.0% |" in text
+        assert "官方已评分" in text
+        assert "逐回合计量与总量不一致" in text
+        assert "| 100 |" not in text
+
+
+def test_l4_aggregate_dispute_list_ignores_unselected_instances(tmp_path):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    meter = arm / "report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = {"instances_with_disagreeing_aggregate": ["unselected-case"]}
+    save(meter, doc)
+    tokens, requests, note = usage(arm, {"fixture"})
+    assert tokens == 100 and requests == 1 and "逐回合计量与总量不一致" not in note
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "| 100 | 1 |" in text
+        assert "逐回合计量与总量不一致" not in text
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        None,
+        [],
+        "fixture",
+        1,
+        {"instances_with_disagreeing_aggregate": None},
+        {"instances_with_disagreeing_aggregate": "fixture"},
+        {"instances_with_disagreeing_aggregate": [""]},
+        {"instances_with_disagreeing_aggregate": [123]},
+    ],
+)
+def test_l4_malformed_aggregate_dispute_list_fails_closed(tmp_path, totals):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    meter = arm / "report.json"
+    doc = json.loads(meter.read_text(encoding="utf-8"))
+    doc["totals"] = totals
+    save(meter, doc)
+    assert usage(arm, {"fixture"}) == (None, None, "计量字段缺失或非法，不作为零费用")
+    documents = generate(parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")]))
+    for text in documents.values():
+        assert "| 100 |" not in text
+        assert "计量字段缺失或非法，不作为零费用" in text
+        assert "计量不完整" in text
+
+
+def test_l4_error_ids_keep_repeat_unscored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {
+            "resolved_ids": ["task-one"],
+            "unresolved_ids": ["task-two"],
+            "error_ids": ["task-three"],
+        },
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["selected"] == 3
+    assert rows[0].task["resolved"] is None
+    assert rows[0].task["status"] == "unscored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "33.3%" not in text
+    assert "官方已评分" not in text
+    assert "未完成评分不发布解决率" in text
+
+
+def test_l4_unsubmitted_error_keeps_rate_scored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-a", "task-timeout"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {"task-a": {"model_patch": "patch"}})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {
+            "resolved_ids": ["task-a"],
+            "error_ids": ["task-timeout"],
+            "submitted_instances": 1,
+            "completed_instances": 1,
+        },
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["selected"] == 2
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["status"] == "scored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "50.0%" in text
+    assert "官方已评分" in text
+
+
+def test_l4_empty_error_ids_still_scores(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["fixture"], "error_ids": []},
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["status"] == "scored"
+    assert rows[0].task["resolved"] == 1
+
+
+def test_l4_malformed_error_ids_raise(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    evaluation = root / "eval/repeat-1-arm-b"
+    for error_ids in ("fixture", [1], ["fixture", "fixture"], ["outside"]):
+        save(
+            evaluation / "evaluate/model.run.json",
+            {"resolved_ids": ["fixture"], "error_ids": error_ids},
+        )
+        (evaluation / ".eval-complete").write_text(
+            digest((arm / "run/preds.json").read_text()) + " run\n"
+        )
+        with pytest.raises(ReportError, match="error_ids"):
+            load(root)
+
+
+def test_l4_object_prediction_uses_nested_instance_id_for_error_ids(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-a", "task-b"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(
+        arm / "run/preds.json",
+        {
+            "slot-1": {"instance_id": "task-b", "model_patch": "patch"},
+            "task-a": {"model_patch": "patch"},
+        },
+    )
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["task-a"], "error_ids": ["task-b"]},
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert rows[0].task["resolved"] is None
+    assert rows[0].task["status"] == "unscored"
+
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["task-b"], "error_ids": []},
+    )
+    rows = load(root)
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["status"] == "scored"
+
+
+def test_l4_list_prediction_error_ids_and_null_error_ids(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-a", "task-b"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(
+        arm / "run/preds.json",
+        [
+            {"instance_id": "task-a", "model_patch": "patch"},
+            {"instance_id": "task-b", "model_patch": "patch"},
+        ],
+    )
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["task-a"], "error_ids": ["task-b"]},
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert rows[0].task["resolved"] is None
+    assert rows[0].task["status"] == "unscored"
+
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["task-a"], "error_ids": None},
+    )
+    rows = load(root)
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["status"] == "scored"
+
+
+def test_l4_nested_prediction_identity_outside_selection_is_diagnosed(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["task-a"], "attempt_complete": True})
+    save(
+        arm / "run/preds.json",
+        {"task-a": {"instance_id": "slot-9", "model_patch": "patch"}},
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(evaluation / "evaluate/model.run.json", {"resolved_ids": ["task-a"]})
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+
+    with pytest.raises(ReportError, match="选定任务集之外"):
+        load(root)
+
+
+def test_l4_conflicting_resolved_and_error_ids_raise(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(
+        evaluation / "evaluate/model.run.json",
+        {"resolved_ids": ["fixture"], "error_ids": ["fixture"]},
+    )
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+
+    with pytest.raises(ReportError, match="error_ids 冲突"):
+        load(root)

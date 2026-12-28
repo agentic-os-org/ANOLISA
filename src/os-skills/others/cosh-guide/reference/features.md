@@ -78,9 +78,35 @@ co --resume <session-id> -p "Apply the refactor"
 
 ## MCP (Model Context Protocol)
 
-Connect Copilot Shell to external tools and data sources.
+Both CLIs can be installed as `cosh`. Check `cosh-cli --version` for cosh-ng
+or `co --version` for Copilot Shell. If both are installed, use the section
+for the client where you want the tools to appear.
 
-### Quick Start
+### cosh-ng 0.31.0
+
+Put the server definition in
+`~/.copilot-shell/config.toml` or ask the administrator to configure it in
+`/etc/copilot-shell/config.toml`. Project TOML cannot add servers, and
+cosh-ng does not read MCP entries from `settings.json`.
+
+```toml
+[mcp.servers.pythonTools]
+command = "python"
+args = ["-m", "my_mcp_server"]
+```
+
+Replace the example command and arguments with those for your server.
+Start a new session and run `/mcp list`. If the name is missing, check the
+file location and table name. If a local server needs trust, the entry
+was loaded. Inspect it with `/mcp show pythonTools` before deciding whether
+to trust it. See the [cosh-ng MCP guide](https://github.com/agentic-os-org/ANOLISA/blob/main/docs/user-guide/en/cosh-ng/mcp.md).
+
+### Copilot Shell 2.8.0
+
+The following `co mcp` commands and JSON settings apply to Copilot Shell.
+Listing servers can probe them. A disconnected server is still configured.
+
+#### Quick Start
 
 ```bash
 # Add HTTP server
@@ -96,7 +122,7 @@ co mcp list
 co mcp remove my-server
 ```
 
-### Transport Types
+#### Transport Types
 
 | Transport | When to Use | Config Field |
 |---|---|---|
@@ -104,7 +130,7 @@ co mcp remove my-server
 | `sse` | Legacy SSE servers | `url` |
 | `stdio` | Local processes | `command`, `args` |
 
-### Configuration via settings.json
+#### Configuration via settings.json
 
 ```json
 {
@@ -119,12 +145,12 @@ co mcp remove my-server
 }
 ```
 
-### Scopes
+#### Scopes
 
 - **Project** (default): `.copilot-shell/settings.json`
 - **User**: `~/.copilot-shell/settings.json` (use `--scope user`)
 
-### Safety
+#### Safety
 
 - `trust: true` bypasses confirmations (use sparingly)
 - `includeTools` / `excludeTools` to filter tools per server

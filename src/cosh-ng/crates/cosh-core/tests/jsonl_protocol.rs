@@ -254,6 +254,65 @@ name = "session-start"
 }
 
 #[test]
+fn one_shot_prompt_runs_session_start_hooks_unless_shell_owned() {
+    let home = tempfile::tempdir().expect("temp home");
+    let config_dir = home.path().join(".copilot-shell");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let marker = home.path().join("session-start-ran");
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            r#"[hooks]
+enabled = true
+
+[[hooks.SessionStart]]
+command = "touch '{}'; echo '{{\"system_message\":\"session-start-ran\"}}'"
+name = "session-start"
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let is_session_start = |message: &Value| {
+        message["type"] == "system"
+            && message["subtype"] == "hook_notification"
+            && message["hook_name"] == "session-start"
+    };
+
+    let messages = run_with_input_at_home_args(home.path(), &["hello"], &[]);
+    let hook_position = messages
+        .iter()
+        .position(is_session_start)
+        .expect("one-shot prompt runs SessionStart hooks");
+    assert_eq!(messages[hook_position]["status"], "session-start-ran");
+    assert!(
+        marker.exists(),
+        "SessionStart command must run before the turn"
+    );
+    let first_turn_output = messages
+        .iter()
+        .position(|message| matches!(message["type"].as_str(), Some("stream_event" | "assistant")))
+        .expect("turn output");
+    assert!(
+        hook_position < first_turn_output,
+        "SessionStart must run before the model turn"
+    );
+
+    std::fs::remove_file(&marker).unwrap();
+    let trusted_messages =
+        run_with_input_at_home_args(home.path(), &["--cosh-shell-transport", "hello"], &[]);
+    assert!(trusted_messages
+        .iter()
+        .any(|message| message["type"] == "result"));
+    assert!(!trusted_messages.iter().any(is_session_start));
+    assert!(
+        !marker.exists(),
+        "the shell-owned one-shot transport keeps SessionStart suppressed"
+    );
+}
+
+#[test]
 fn initialize_returns_system_init() {
     let msgs = run_with_input(&[
         r#"{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}"#,

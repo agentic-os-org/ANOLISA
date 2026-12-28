@@ -2,6 +2,22 @@
 # lib-discover.sh — Shared resource discovery helpers for install scripts.
 # Usage: source "$(dirname "$0")/lib-discover.sh"
 
+# find_cli DEFAULT_NAME STATE_DIR [OVERRIDE]
+#   Return an executable path for use with env or timeout.
+find_cli() {
+    local name="${3:-$1}" state_dir="$2"
+    local search_path="${PATH:+$PATH:}${HOME:+$HOME/.local/bin:}${state_dir%/}/bin:/usr/local/bin"
+    local executable
+
+    # Fallback directories always trail the inherited PATH. Parameter
+    # expansion keeps an empty or unset PATH/HOME from adding "." or
+    # aborting under set -u, and limits the extra directories to this lookup
+    # so they cannot shadow utilities used for installation and cleanup.
+    executable="$(PATH="$search_path" type -P -- "$name")" || return 1
+    [ -f "$executable" ] && [ -x "$executable" ] || return 1
+    printf '%s\n' "$executable"
+}
+
 # discover_dir REQUIRED_FILE... -- DIR...
 #   Echoes the first directory containing every required file.
 discover_dir() {
@@ -36,7 +52,7 @@ find_plugin_src() {
     candidates+=("/usr/share/anolisa/plugins/ws-ckpt/${component}")
     candidates+=("/usr/local/share/anolisa/plugins/ws-ckpt/${component}")
     candidates+=("/usr/local/libexec/ws-ckpt/plugins/${component}" "/usr/libexec/ws-ckpt/plugins/${component}")
-    candidates+=("${HOME}/.local/share/anolisa/plugins/ws-ckpt/${component}")
+    [ -n "${HOME:-}" ] && candidates+=("${HOME}/.local/share/anolisa/plugins/ws-ckpt/${component}")
     case "$component" in
         openclaw)
             discover_dir package.json openclaw.plugin.json dist/src/index.js -- "${candidates[@]}"
@@ -59,7 +75,7 @@ find_skill_src() {
     candidates+=("/usr/share/anolisa/skills/ws-ckpt")
     candidates+=("/usr/local/share/anolisa/skills/ws-ckpt")
     candidates+=("/usr/local/share/ws-ckpt/skills" "/usr/share/ws-ckpt/skills")
-    candidates+=("${HOME}/.local/share/anolisa/skills/ws-ckpt")
+    [ -n "${HOME:-}" ] && candidates+=("${HOME}/.local/share/anolisa/skills/ws-ckpt")
     discover_dir SKILL.md -- "${candidates[@]}"
 }
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from typing import Any
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.registry import iter_environment_checks, iter_required_binaries
 from swe_runner.common.commands import run_command
-from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.path_validation import has_control_chars, resolve_filesystem_path
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,14 @@ def _resolve_disk_usage_path(raw_path: str | Path) -> str:
         raise AgentEnvironmentError("Failed to check disk space: path must be non-empty and free of NUL bytes")
 
     try:
-        candidate = expand_home_path(path_text)
-        if candidate.exists():
+        candidate = resolve_filesystem_path(path_text, label="disk space path")
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) and not candidate.exists():
+                raise ValueError("broken symlink")
             return str(candidate)
         resolved = candidate.resolve(strict=False)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -123,7 +130,7 @@ def check_agent_binary(agent_name: str) -> None:
     import shutil
 
     for binary in iter_required_binaries(agent_name):
-        if not isinstance(binary, str) or not binary.strip() or "\x00" in binary:
+        if not isinstance(binary, str) or not binary.strip() or has_control_chars(binary):
             raise AgentEnvironmentError(f"Invalid required binary name {binary!r} for agent '{agent_name}'")
         try:
             resolved = shutil.which(binary)

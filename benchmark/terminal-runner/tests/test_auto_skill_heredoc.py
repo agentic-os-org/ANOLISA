@@ -180,3 +180,10 @@ def test_heredoc_redirect_with_comment_keeps_target_and_body(tmp_path):
     assert "Write /app/file with heredoc:" in skill
     assert "# body" in skill
     assert "`printf done`" in skill
+
+
+def test_escaped_heredoc_operator_does_not_swallow_later_steps(tmp_path):
+    skill = _skill("echo \\<<EOF\necho step2\necho step3\n", tmp_path)
+    assert "heredoc input" not in skill
+    assert "`echo step2`" in skill
+    assert "`echo step3`" in skill

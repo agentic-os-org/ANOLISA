@@ -1326,3 +1326,87 @@ fn root_asset_requires_root_ownership_and_no_shared_write() {
     }
     assert!(read_root_asset(&root.path().join("missing"), 64).is_err());
 }
+
+#[test]
+fn cleanup_created_file_verifies_inode_and_surfaces_cleanup_errors() {
+    use crate::filesystem::{DirectoryAccess, PinnedDirectory, cleanup_created_file};
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::ffi::OsStr;
+    use std::fs::File;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("owner");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = PinnedDirectory::open_existing(&dir, DirectoryAccess::OwnerOnly)
+        .unwrap()
+        .unwrap()
+        .file;
+    let create = |name: &str| -> (File, PathBuf) {
+        let path = dir.join(name);
+        let file = File::from(
+            openat(
+                &parent,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .unwrap(),
+        );
+        (file, path)
+    };
+
+    // Matching inode is unlinked.
+    let (same_file, same_path) = create("same");
+    cleanup_created_file(&same_file, &parent, OsStr::new("same"), &same_path).unwrap();
+    assert!(!same_path.exists());
+
+    // Foreign replacement with a different inode is preserved intact.
+    let (old_file, replaced_path) = create("replaced");
+    fs::remove_file(&replaced_path).unwrap();
+    fs::write(&replaced_path, "foreign").unwrap();
+    cleanup_created_file(&old_file, &parent, OsStr::new("replaced"), &replaced_path).unwrap();
+    assert_eq!(fs::read_to_string(&replaced_path).unwrap(), "foreign");
+
+    // Symlink replacement pointing to our original inode is NOT followed or unlinked.
+    let (linked_file, symlink_path) = create("symlinked");
+    let hardlink_path = dir.join("kept");
+    fs::hard_link(&symlink_path, &hardlink_path).unwrap();
+    fs::remove_file(&symlink_path).unwrap();
+    symlink(&hardlink_path, &symlink_path).unwrap();
+    cleanup_created_file(
+        &linked_file,
+        &parent,
+        OsStr::new("symlinked"),
+        &symlink_path,
+    )
+    .unwrap();
+    assert!(
+        fs::symlink_metadata(&symlink_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(hardlink_path.exists());
+
+    // Already removed file is treated as cleaned up.
+    let (gone_file, gone_path) = create("gone");
+    fs::remove_file(&gone_path).unwrap();
+    cleanup_created_file(&gone_file, &parent, OsStr::new("gone"), &gone_path).unwrap();
+
+    // Non-ENOENT statat failure is surfaced rather than ignored.
+    let err =
+        cleanup_created_file(&gone_file, &gone_file, OsStr::new("gone"), &gone_path).unwrap_err();
+    assert!(matches!(err, CredentialStoreError::Io { .. }));
+
+    // Unlink failure is surfaced rather than ignored (non-root enforces 0500).
+    if !rustix::process::geteuid().is_root() {
+        let (locked_file, locked_path) = create("locked");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = cleanup_created_file(&locked_file, &parent, OsStr::new("locked"), &locked_path)
+            .unwrap_err();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(err, CredentialStoreError::Io { .. }));
+        assert!(locked_path.exists());
+    }
+}

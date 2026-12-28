@@ -407,7 +407,7 @@ install_uv() {
                 uv_ver="${uv_ver//$'\r'/}"
                 uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
                 uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
-                if [ -n "$uv_ver" ]; then
+                if [ -n "$uv_ver" ] && [[ "$uv_ver" =~ ^uv[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*([[:space:]]+\(.*\))?$ ]]; then
                     UV_CMD="$cand"
                     UV_VERSION="$uv_ver"
                     [ "$label" = "PATH" ] && log_success "uv found ($UV_VERSION)" || log_success "uv found at $label ($UV_VERSION)"
@@ -439,7 +439,7 @@ install_uv() {
                     uv_ver="${uv_ver//$'\r'/}"
                     uv_ver="${uv_ver#"${uv_ver%%[![:space:]]*}"}"
                     uv_ver="${uv_ver%"${uv_ver##*[![:space:]]}"}"
-                    if [ -n "$uv_ver" ]; then
+                    if [ -n "$uv_ver" ] && [[ "$uv_ver" =~ ^uv[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*([[:space:]]+\(.*\))?$ ]]; then
                         UV_CMD="$cand"
                         UV_VERSION="$uv_ver"
                         log_success "uv installed ($UV_VERSION)"
@@ -881,7 +881,7 @@ install_system_packages() {
             rg_ver="${rg_ver//$'\r'/}"
             rg_ver="${rg_ver#"${rg_ver%%[![:space:]]*}"}"
             rg_ver="${rg_ver%"${rg_ver##*[![:space:]]}"}"
-            if [ -n "$rg_ver" ]; then
+            if [ -n "$rg_ver" ] && [[ "$rg_ver" =~ ^ripgrep[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*([[:space:]]+\(.*\))?$ ]]; then
                 log_success "$rg_ver found"
                 HAS_RIPGREP=true
             else
@@ -904,7 +904,7 @@ install_system_packages() {
             ffmpeg_line="${ffmpeg_line//$'\r'/}"
             ffmpeg_line="${ffmpeg_line#"${ffmpeg_line%%[![:space:]]*}"}"
             ffmpeg_line="${ffmpeg_line%"${ffmpeg_line##*[![:space:]]}"}"
-            if [ -n "$ffmpeg_line" ]; then
+            if [ -n "$ffmpeg_line" ] && [[ "$ffmpeg_line" =~ ^ffmpeg([[:space:]]+version[[:space:]]+|-)[^[:space:]]*[0-9] ]]; then
                 ffmpeg_ver=""
                 IFS=$' \t' read -r _ _ ffmpeg_ver _ <<< "$ffmpeg_line" || true
                 ffmpeg_ver="${ffmpeg_ver:-$ffmpeg_line}"

@@ -927,3 +927,29 @@ def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) 
     assert [row["command"] for row in result["harbor_executions"]] == [
         "python - <<'PY'\nif True:\n    print('ok')\nPY"
     ]
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("retry_id", [None, "fixture-session"])
+def test_retry_resumes_session_reported_before_timeout(
+    runner: Any, previous: bool, retry_id: str | None
+) -> None:
+    def turn(sid: str | None, text: str) -> tuple[int, str, str]:
+        meta = {"agentMeta": {"sessionId": sid}}
+        return 0, json.dumps({"meta": meta, "payloads": [{"text": text}]}), ""
+
+    command = "```bash\nprintf ok\n```"
+    report = json.dumps({"meta": {"agentMeta": {"sessionId": " next "}}})
+    timeout = (-9, "", report + "\nno stdout for 1s (likely API hang)")
+    replies = [_reply(command)] if previous else []
+    replies.extend([timeout, turn(retry_id, command), turn(None, "TASK_COMPLETE")])
+    result, calls = _run_loop(
+        runner, replies, session_files={"next.jsonl": 7, "fixture-session.jsonl": 91}
+    )
+    original, retry, followup = calls[-3:]
+    assert retry[-2:] == original[-2:]
+    assert retry.count("--session-id") == 1
+    assert retry[retry.index("--session-id") + 1] == "next"
+    expected = retry_id or "next"
+    assert followup[followup.index("--session-id") + 1] == expected
+    assert result["session_tokens"]["session_file"] == f"{expected}.jsonl"

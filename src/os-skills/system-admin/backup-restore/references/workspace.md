@@ -115,21 +115,32 @@ bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" 
 
 ### SQLite
 
+将 `SOURCE` 设为已初始化数据库的绝对路径。用支持 `-readonly` 的 SQLite
+客户端只读打开源库，避免路径拼错时创建空库。`.backup` 会包含已提交到 WAL
+的数据，但也可能复制损坏的数据页。发布前对快照运行
+[`PRAGMA quick_check`](https://sqlite.org/pragma.html#pragma_quick_check)，
+这会额外读取一次快照，不能替代恢复演练。只有校验通过后才会替换同一秒的旧备份。
+
 ```bash
-# 使用 SQLite 内置备份命令（比直接复制文件更安全，不会读到半写状态）
-# 先写入仅当前用户可读的临时文件，备份成功后再原子重命名
 (
     set -eu
-    DEST="/backups/db"
-    mkdir -p "$DEST"
-    BACKUP_FILE="${DEST}/sqlite_$(date +%Y%m%d_%H%M%S).db"
     umask 077
-    TMP_BACKUP=$(mktemp "${BACKUP_FILE}.XXXXXX")
-    trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
-    sqlite3 /path/to/database.db ".backup '$TMP_BACKUP'"
-    mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
-    TMP_BACKUP=""
-    printf '%s\n' "$BACKUP_FILE"
+    SOURCE="/path/to/database.db"
+    DEST="/backups/db"
+    [[ "$SOURCE" = /* && -f "$SOURCE" && -s "$SOURCE" ]] || {
+        echo "请指定非空 SQLite 数据库文件的绝对路径" >&2
+        exit 1
+    }
+    # 只把生成的临时文件名传给 .backup，以免目录名中的引号影响解析。
+    mkdir -p -- "$DEST" && cd -- "$DEST" || exit 1
+    BACKUP_FILE="sqlite_$(date +%Y%m%d_%H%M%S).db" || exit 1
+    TMP_BACKUP=$(mktemp .sqlite_XXXXXXXX) || exit 1
+    trap 'rm -f -- "$TMP_BACKUP" "$TMP_BACKUP-journal" "$TMP_BACKUP-wal" "$TMP_BACKUP-shm"' EXIT
+    sqlite3 -batch -bail -init /dev/null -readonly "$SOURCE" ".backup $TMP_BACKUP" || exit 1
+    check=$(sqlite3 -batch -bail -init /dev/null -readonly "$TMP_BACKUP" 'PRAGMA quick_check;') || exit 1
+    [[ "$check" = ok ]] || { echo "SQLite 快照校验失败" >&2; exit 1; }
+    mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE" || exit 1
+    printf '%s/%s\n' "$PWD" "$BACKUP_FILE"
 )
 ```
 

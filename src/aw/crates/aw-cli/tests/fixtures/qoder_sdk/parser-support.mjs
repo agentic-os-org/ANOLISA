@@ -41,7 +41,8 @@ class Transport {
         return;
       }
       this.emit({ type: "control_response", response: { subtype: "success",
-        request_id: message.request_id, response: { capabilities: ["msg_lifecycle_v1", "host_action"] } } });
+        request_id: message.request_id, response: message.request.type === "get_settings" ?
+          { effective: {} } : { capabilities: ["msg_lifecycle_v1", "host_action"] } } });
     } else if (message.type === "control_response") {
       this.responses.set(message.response.request_id, message.response);
     }

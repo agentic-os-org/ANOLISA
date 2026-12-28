@@ -27,9 +27,19 @@ from typing import TYPE_CHECKING
 
 from ._common import _PYTHON, log
 from .grader_paths import validate_grader_file_path
+from .worker_paths import has_control_chars, validate_file_path
 
 if TYPE_CHECKING:
     from .agent import DialogueProgress
+
+
+def _validate_pipeline_file(value: object, *, label: str) -> Path:
+    """Validate a pipeline file path, checking Unicode Cc before blankness."""
+    if isinstance(value, (str, os.PathLike)) and has_control_chars(
+        os.fsdecode(os.fspath(value))
+    ):
+        raise ValueError(f"{label} must not contain control characters")
+    return validate_file_path(value, label=label, must_exist=False)
 
 
 def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
@@ -40,26 +50,35 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
     Must be called BEFORE :func:`cleanup_session`, otherwise the source is
     already deleted. Returns an empty string on failure.
     """
-    if not session_file or not os.path.exists(session_file):
+    if session_file is None:
         return ""
-    trace_dir = os.path.dirname(trace_file)
+    if isinstance(session_file, str):
+        if has_control_chars(session_file):
+            raise ValueError("session_file must not contain control characters")
+        if session_file == "":
+            return ""
+    resolved_session = _validate_pipeline_file(session_file, label="session_file")
+    resolved_trace = _validate_pipeline_file(trace_file, label="trace_file")
+    if not os.path.lexists(resolved_session):
+        return ""
+    trace_dir = os.path.dirname(str(resolved_trace))
     sessions_dir = os.path.join(trace_dir, "sessions")
     try:
         os.makedirs(sessions_dir, exist_ok=True)
-        stem = Path(trace_file).stem
+        stem = resolved_trace.stem
         dst = os.path.join(sessions_dir, f"{stem}.session.jsonl")
         with tempfile.NamedTemporaryFile(
             prefix=f".{stem}.", suffix=".tmp", dir=sessions_dir, delete=False
         ) as tmp:
             staged = Path(tmp.name)
         try:
-            shutil.copy2(session_file, staged)
+            shutil.copy2(str(resolved_session), staged)
             os.replace(staged, dst)
         finally:
             staged.unlink(missing_ok=True)
         return dst
     except Exception as exc:
-        log(f"  [WARNING] Failed to archive session {session_file}: {exc}")
+        log(f"  [WARNING] Failed to archive session {resolved_session}: {exc}")
         return ""
 
 
@@ -82,14 +101,31 @@ def phase_convert(
     When provided, the converter reads this file instead of fetching live
     mock services, preventing cross-trial audit contamination.
     """
+    resolved_session = str(_validate_pipeline_file(session_file, label="session_file"))
+    resolved_task_yaml = str(_validate_pipeline_file(task_yaml, label="task_yaml"))
+    resolved_output = str(_validate_pipeline_file(output, label="output"))
+    resolved_audit: str | None = None
+    if audit_data_path is not None:
+        if isinstance(audit_data_path, str):
+            if has_control_chars(audit_data_path):
+                raise ValueError("audit_data_path must not contain control characters")
+            if audit_data_path != "":
+                resolved_audit = str(
+                    _validate_pipeline_file(audit_data_path, label="audit_data_path")
+                )
+        else:
+            resolved_audit = str(
+                _validate_pipeline_file(audit_data_path, label="audit_data_path")
+            )
     cmd = [
         _PYTHON, "-m", "ce_runner.session_trace_converter",
-        "--session", session_file, "--task-yaml", task_yaml, "--output", output,
+        "--session", resolved_session, "--task-yaml", resolved_task_yaml,
+        "--output", resolved_output,
     ]
     if mock_port_offset:
         cmd.extend(["--mock-port-offset", str(mock_port_offset)])
-    if audit_data_path:
-        cmd.extend(["--audit-data", audit_data_path])
+    if resolved_audit is not None:
+        cmd.extend(["--audit-data", resolved_audit])
     if env_snapshot_id:
         cmd.append(f"--env-snapshot-id={env_snapshot_id}")
     if dialogue is not None:
@@ -108,7 +144,7 @@ def phase_convert(
         else:
             log(f"  [ERROR] trace converter failed (rc={r.returncode})")
         return False
-    return os.path.exists(output)
+    return os.path.exists(resolved_output)
 
 
 def _grading_source(trace_file: str) -> tuple[tuple[int, int] | None, str | None]:

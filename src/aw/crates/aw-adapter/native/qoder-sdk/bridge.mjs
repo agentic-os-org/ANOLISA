@@ -1,4 +1,5 @@
 /** Register AW on each Query before initialization; the caller owns its daemon and queries. */
+import { diagnostics } from "./transport.mjs";
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -66,11 +67,21 @@ export async function startDaemon(options) {
 
 /** Preserve SDK tool definitions while requiring one managed MCP server per Query. */
 export async function createSdkMcpServer(options) {
+  return createServer(options);
+}
+
+/** The optional Qoder adapter supplies a client bound to this server name. */
+export async function createRemoteMcpServer(options, callTool) {
+  if (typeof callTool !== "function") throw new Error("Remote MCP requires callTool");
+  return createServer(options, callTool);
+}
+
+async function createServer(options, callTool) {
   const config = configuration();
   if (!config.resident) throw new Error("Managed MCP requires an AW resident Query");
   const { awSite, ...nativeOptions } = options;
   const sdk = await import(pathToFileURL(sdkEntry(config, awSite)).href);
-  return managedMcpServer(sdk, nativeOptions);
+  return managedMcpServer(sdk, nativeOptions, callTool);
 }
 
 function compose(config, options) {
@@ -136,7 +147,7 @@ function compose(config, options) {
           if (result.hookSpecificOutput || result.decision === "block") return result;
           await verifySkill?.();
         } catch (error) {
-          process.stderr.write(`AW ${event}/${hook.step} failed: ${error.message}; on_error=${hook.on_error}\n`);
+          diagnostics.write(`AW ${event}/${hook.step} failed: ${error.message}; on_error=${hook.on_error}\n`);
           if (event === "input.submit" && (hook.on_error === "block" || signal?.aborted))
             return { decision: "block", reason: "AW input check failed; submission blocked" };
           if (event === "tool.before" && hook.on_error === "block")

@@ -512,7 +512,19 @@ paths; `OpenClawClient` rejects blank or Unicode `Cc` control characters in
 `profile`, `agent_id`, `session_id`, and `cli_path` and validates path-like
 `cli_path` values while keeping bare command names for `PATH` lookup; and
 `build_openclaw_prompt` validates `instance_id` and `prompts_dir` up front even
-when `use_per_case_prompt=False`. Relative `./~/...` paths stay anchored to the
+when `use_per_case_prompt=False`. Similarly, `check_disk_space`,
+`check_agent_binary`, `OpenClawCaseProfileManager`, `OpenClawSandboxManager`,
+`validate_staged_openclaw_profile`, and `install_repo_exclude_rules` reject
+blank values, Unicode `Cc` control characters, unavailable `~` homes,
+broken symlinks, non-directory ancestors, and file/directory mismatches before
+disk or subprocess side effects. Shared path helpers (`resolve_file_path`,
+`resolve_directory_path`, `resolve_filesystem_path`, and `expand_home_path`),
+OpenClaw host state/config resolution (`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`,
+`OPENCLAW_CONFIG_PATH`, and `load_openclaw_config`), and Headroom `proxyUrl`
+validation likewise reject broken symlinks, directory-only file syntax
+(`.`), non-directory ancestors, control characters in home variables or
+`proxyUrl` (including leading/trailing C0 and C1 `Cc` characters), and
+Windows `~user` home prefixes. Relative `./~/...` paths stay anchored to the
 working directory and literal spaces are preserved.
 
 If the base config file does not exist, runner writes an empty config object for
@@ -574,8 +586,15 @@ For a local directory containing `<split>.parquet`, the runner checks
 the selected file's instance IDs and digest. For example, with
 `--subset ./dataset --split dev`, changing `dev.parquet` requires a new
 run ID, but changing `test.parquet` does not. Keep the file unchanged
-while grading. The digest check does not cover Hub datasets, other
-directory layouts or older runs without a digest.
+while grading.
+
+For a split saved with Hugging Face Datasets in `<split>/`, SWE-bench
+uses that split when there is no `<split>.parquet`. The runner checks
+the selected IDs across shards and records a combined digest of the
+saved state, dataset information and backing Arrow files in load order.
+Changing those files requires a new run ID. Unrelated cache files and
+other splits do not affect the check. It does not cover Hub datasets,
+other directory layouts or older runs without a digest.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.

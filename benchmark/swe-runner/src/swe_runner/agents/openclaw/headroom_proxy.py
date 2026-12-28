@@ -39,7 +39,7 @@ import urllib.request
 from pathlib import Path
 
 from swe_runner.agents.openclaw.evidence_probes import safe_is_file
-from swe_runner.common.path_validation import resolve_file_path
+from swe_runner.common.path_validation import has_control_chars, resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +61,12 @@ def _validate_http_proxy_url(raw_url: object) -> tuple[str | None, str | None]:
     """Validate and normalize an HTTP(S) proxy base URL before opening it."""
     if not isinstance(raw_url, str):
         return None, "proxy_url must be a string"
+    if has_control_chars(raw_url):
+        return None, "proxy_url contains whitespace or control characters"
     cleaned = raw_url.strip().rstrip("/")
     if not cleaned:
         return None, "proxy_url must not be empty"
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    if any(ch.isspace() for ch in cleaned):
         return None, "proxy_url contains whitespace or control characters"
 
     try:

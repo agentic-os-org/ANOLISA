@@ -26,6 +26,7 @@ pub(crate) struct QwenPaw;
 struct Prepared {
     input: LaunchInput,
     version: String,
+    model_stack: bool,
     working: PathBuf,
     interpreter: Option<String>,
     plugin: Option<OwnedPlugin>,
@@ -72,6 +73,14 @@ impl OwnedPlugin {
             (
                 "plugin.py",
                 include_bytes!("../../native/qwenpaw/plugin.py").as_slice(),
+            ),
+            (
+                "version.py",
+                include_bytes!("../../native/qwenpaw/version.py").as_slice(),
+            ),
+            (
+                "aw_model.py",
+                include_bytes!("../../native/agentscope/aw_model.py").as_slice(),
             ),
             (
                 "aw_submission.py",
@@ -186,7 +195,7 @@ impl Adapter for QwenPaw {
                 );
             }
         }
-        let (output, interpreter) = probe::inspect(&input.command, cancelled)?;
+        let (output, interpreter, model_stack) = probe::inspect(&input.command, cancelled)?;
         let version = crate::version::reported(
             output
                 .strip_prefix("QwenPaw, version ")
@@ -196,6 +205,7 @@ impl Adapter for QwenPaw {
         Ok(Box::new(Prepared {
             input,
             version,
+            model_stack,
             working,
             interpreter,
             plugin: None,
@@ -223,8 +233,12 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::QWENPAW.capabilities(&self.version, "app");
-        if self.input.options.reloadable || self.version != "2.2.2.post1" {
+        let pinned = !self.input.options.reloadable && self.version == "2.2.2.post1";
+        if !pinned {
             capabilities.events.remove("compact.before");
+        }
+        if !pinned || !self.model_stack {
+            capabilities.events.remove("model.before_request");
         }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
@@ -444,6 +458,7 @@ pub(crate) const fn route_options(observe: bool) -> aw_core::routes::RouteOption
             "tool.before",
             "session.start",
             "input.submit",
+            "model.before_request",
             "turn.stop",
             "compact.before",
         ],
@@ -495,6 +510,9 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
             || (event == "session.start" && native["seam"] == "on_reply"))
     {
         return super::lifecycle::normalize(binding, "qwenpaw", event, native);
+    }
+    if event == "model.before_request" {
+        return super::agentscope::model_request(binding, "qwenpaw", native);
     }
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "qwenpaw", "input_text");

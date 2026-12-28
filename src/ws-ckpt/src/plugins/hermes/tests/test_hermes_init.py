@@ -1,7 +1,8 @@
 """Tests for hermes plugin __init__ module (hooks + register)."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -300,6 +301,46 @@ class TestOnSessionEnd:
         manager.set_auto_checkpoint.assert_not_called()
         manager.advance_turn.assert_not_called()
         manager.create_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
+def test_unknown_checkpoint_reports_requested_snapshot_id(
+    hook: Callable[..., None], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manager = CheckpointManager(
+        HermesPluginConfig(workspace=str(tmp_path), auto_checkpoint=True)
+    )
+    reply = json.dumps(
+        {
+            "schema": "ws-ckpt.checkpoint.v1",
+            "status": "unknown",
+            "created": None,
+            "code": "IpcError",
+            "message": "failed to read response length",
+        }
+    )
+    with (
+        patch("hermes.get_manager", return_value=manager),
+        patch.object(manager, "init_workspace", return_value=CommandOutput(0, "", "")),
+        patch.object(
+            manager,
+            "_run",
+            side_effect=[
+                CommandOutput(0, "ws-ckpt 0.8.0", ""),
+                CommandOutput(1, reply, ""),
+            ],
+        ) as run,
+    ):
+        hook(session_id="test")
+
+    version, checkpoint = [call.args[0] for call in run.call_args_list]
+    assert version == ["--version"]
+    assert checkpoint[0] == "checkpoint"
+    requested_id = checkpoint[checkpoint.index("--snapshot") + 1]
+    diagnostic = capsys.readouterr().out
+    assert requested_id in diagnostic
+    assert "unknown" in diagnostic and "saved" not in diagnostic
+    assert "ws-ckpt list -w <workspace>" in diagnostic
 
 
 @pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])

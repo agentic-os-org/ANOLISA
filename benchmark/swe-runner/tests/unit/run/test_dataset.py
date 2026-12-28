@@ -346,3 +346,35 @@ class TestDatasetSourceValidationAndExpansion:
             run_evaluation(predictions, tmp_path / "eval_out", subset="~/datasets/tasks.json", run_id="tilde-run")
         backend.assert_not_called()
         assert not (tmp_path / "~").exists()
+
+
+@pytest.mark.parametrize(
+    ("slice_range", "expected"),
+    [
+        ("0:-1", ["repo__pkg-0", "repo__pkg-1", "repo__pkg-2", "repo__pkg-3"]),
+        ("1:-1", ["repo__pkg-1", "repo__pkg-2", "repo__pkg-3"]),
+        (":-1", ["repo__pkg-0", "repo__pkg-1", "repo__pkg-2", "repo__pkg-3"]),
+        ("1:", ["repo__pkg-1", "repo__pkg-2", "repo__pkg-3", "repo__pkg-4"]),
+        ("0:-2", ["repo__pkg-0", "repo__pkg-1", "repo__pkg-2"]),
+    ],
+)
+def test_filter_instances_distinguishes_explicit_neg_one_from_open_ended_slice(
+    slice_range: str, expected: list[str]
+) -> None:
+    from swe_runner.common.models import DatasetConfig, SWEInstance
+    from swe_runner.run.dataset import filter_instances
+
+    instances = [
+        SWEInstance(
+            instance_id=f"repo__pkg-{i}",
+            repo="repo/pkg",
+            version="1.0",
+            base_commit="abc",
+            problem_statement="p",
+            patch="",
+            test_patch="",
+        )
+        for i in range(5)
+    ]
+    filtered = filter_instances(instances, DatasetConfig(slice_range=slice_range))
+    assert [inst.instance_id for inst in filtered] == expected

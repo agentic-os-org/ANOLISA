@@ -225,8 +225,16 @@ serializes concurrent closes. A closing root admits no new scopes. Connection
 loss cancels preparation; an undeliverable successful response releases its slot.
 Maintenance reaps dead launcher/worker scopes and checks start time to reject PID
 reuse. Queued steps recheck both owners after ordered predecessors and again after
-durable audit, immediately before Provider invocation. Failed cleanup
-retains the draining state and returns an error; maintenance retries bounded work.
+durable audit, immediately before Provider invocation. If the wait for cleanup
+times out, the binding stays in `draining`. Maintenance retries bounded work.
+
+An approval notification holds an instance reference through the final audit attempt.
+An executor cleanup error fences its owner and records an unconfirmed result on that reference.
+Once the last worker drops its reference, release checks the result before removing the binding.
+An unconfirmed result blocks release of the instance and its parent with `instance_cleanup_unconfirmed`.
+Maintenance stops retrying those bindings for this Service generation and continues with other owners.
+The Service cannot safely reuse the PID or repeat the notification. A restart frees the slots and requires new registrations.
+It does not verify cleanup of the old process group.
 
 Concurrent budgets live in `spec.daemon.limits`: bindings 64 (including roots),
 event slots 128, Provider calls 64, connections 128 and active invocations per

@@ -101,12 +101,16 @@ aliyun ecs DescribeInstanceAttribute \
 
 ### 查询实例挂载的云盘
 
+在第一步已确认的实例上查询。下列清单使用 [阿里云 CLI 的分页聚合](https://help.aliyun.com/zh/cli/aggregation-of-paging-interface-results)
+获取全部页面。`--MaxResults` 设置单页上限，`--pager` 负责跟进 `NextToken`。
+没有结果时，CLI 可能把聚合字段输出为 `null`，表格查询将其按空数组处理。
+
 ```bash
 aliyun ecs DescribeDisks \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
-    --output cols=DiskId,DiskName,Category,Size,Device,Status \
-    --output rows=Disks.Disk
+    --MaxResults 50 --pager path=Disks.Disk \
+    --output cols=DiskId,DiskName,Category,Size,Device,Status rows='Disks.Disk || `[]`'
 ```
 
 ### 对单块云盘创建快照
@@ -137,39 +141,53 @@ echo "  状态：进行中（快照在后台异步完成，不影响磁盘使用
 
 ### 批量备份实例所有云盘
 
+单独运行脚本时，请先导出第一步确认的 `REGION` 和 `INSTANCE_ID`。清单获取失败或云盘 ID 重复时先重新核对挂载情况。若创建过程中断，请按已返回的快照 ID 核查进度，避免重复创建。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-REGION=$(curl -s http://100.100.100.200/latest/meta-data/region-id)
-INSTANCE_ID=$(curl -s http://100.100.100.200/latest/meta-data/instance-id)
+: "${REGION:?请先确认地域}" "${INSTANCE_ID:?请先确认实例 ID}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 
-# 获取所有云盘 ID
+# 先获取完整清单。管道任一环节失败均在创建快照前退出。
 DISK_IDS=$(aliyun ecs DescribeDisks \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
-    | python3 -c "
-import sys, json
-disks = json.load(sys.stdin)['Disks']['Disk']
-for d in disks:
-    print(d['DiskId'])
-")
+    --MaxResults 50 --pager path=Disks.Disk \
+    | python3 -c '
+import json, re, sys
+disks = json.load(sys.stdin)["Disks"]["Disk"]
+if disks is None:  # CLI 聚合后的空列表
+    disks = []
+ids = [disk["DiskId"] for disk in disks]
+if any(not isinstance(key, str) or not re.fullmatch(r"d-[A-Za-z0-9-]+", key) for key in ids):
+    sys.exit("云盘 ID 无效，请重新核对清单")
+if len(ids) != len(set(ids)):
+    sys.exit("云盘 ID 重复，请重新核对清单")
+for disk_id in ids:
+    print(disk_id)
+')
 
-echo "发现以下云盘，即将全部创建快照："
-echo "$DISK_IDS"
+if [[ -z "$DISK_IDS" ]]; then
+    echo "未找到挂载的云盘，未提交快照请求"
+    exit 0
+fi
+mapfile -t DISKS <<< "$DISK_IDS"
+echo "地域 $REGION，实例 $INSTANCE_ID，以下 ${#DISKS[@]} 块云盘将创建快照并产生存储费用"
+printf '%s\n' "${DISKS[@]}"
 echo "确认执行？[y/N]"
 read -r CONFIRM
 [ "$CONFIRM" != "y" ] && echo "已取消" && exit 0
 
-for DISK_ID in $DISK_IDS; do
+for DISK_ID in "${DISKS[@]}"; do
     SNAP_NAME="batch-${TIMESTAMP}-${DISK_ID}"
     RESULT=$(aliyun ecs CreateSnapshot \
         --region "$REGION" \
         --DiskId "$DISK_ID" \
         --SnapshotName "$SNAP_NAME")
     SNAP_ID=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['SnapshotId'])")
-    echo "[OK] 云盘 $DISK_ID → 快照 $SNAP_ID"
+    echo "[已提交] 云盘 $DISK_ID → 快照 $SNAP_ID"
 done
 ```
 
@@ -187,8 +205,8 @@ aliyun ecs DescribeSnapshots \
 aliyun ecs DescribeSnapshots \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
-    --output cols=SnapshotId,SnapshotName,CreationTime,Status,SourceDiskSize \
-    --output rows=Snapshots.Snapshot
+    --MaxResults 50 --pager path=Snapshots.Snapshot \
+    --output cols=SnapshotId,SnapshotName,CreationTime,Status,SourceDiskSize rows='Snapshots.Snapshot || `[]`'
 ```
 
 ---
@@ -345,14 +363,16 @@ echo "$COPY_RESULT" | python3 -c "import sys,json; d=json.load(sys.stdin); print
 
 ```bash
 # 列出超过 30 天的旧快照
+set -euo pipefail
 aliyun ecs DescribeSnapshots \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
+    --MaxResults 50 --pager path=Snapshots.Snapshot \
     | python3 -c "
 import sys, json
 from datetime import datetime, timedelta
 cutoff = datetime.utcnow() - timedelta(days=30)
-snaps = json.load(sys.stdin)['Snapshots']['Snapshot']
+snaps = json.load(sys.stdin)['Snapshots']['Snapshot'] or []
 for s in snaps:
     ct = datetime.strptime(s['CreationTime'][:19], '%Y-%m-%dT%H:%M:%S')
     if ct < cutoff:

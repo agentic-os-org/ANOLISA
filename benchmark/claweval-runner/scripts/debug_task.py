@@ -51,12 +51,14 @@ from ce_runner._common import (OPENCLAW_CONFIG, _PYTHON, _REPO_DIR,  # noqa: E40
                                 _agent_sessions_dir, load_config,
                                 load_task_yaml, log, resolve_cli_path,
                                 resolve_config_file_path, validate_task_id)
-from ce_runner.infra import (_resolve_config_path, check_gateway,
-                             cleanup_config, cleanup_mock_services,
-                             configure_tools, kill_mcp_bridges,
-                             reset_services, restart_gateway,
+from ce_runner.infra import (check_gateway, cleanup_config,  # noqa: E402
+                             cleanup_mock_services, configure_tools,
+                             kill_mcp_bridges, reset_services, restart_gateway,
                              start_mock_services)
 from ce_runner.run_task import _cli_path_arg, get_model_config  # noqa: E402
+from ce_runner.worker_paths import (has_control_chars,  # noqa: E402
+                                    resolve_openclaw_config_target,
+                                    validate_file_path)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -67,6 +69,11 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
 
     Returns list of tool names on success, None on failure.
     """
+    if isinstance(task_yaml, (str, os.PathLike)) and has_control_chars(
+        os.fsdecode(os.fspath(task_yaml))
+    ):
+        raise ValueError("task_yaml must not contain control characters")
+    resolved_task_yaml = str(validate_file_path(task_yaml, label="task_yaml", must_exist=True))
     try:
         from mcp.client.session import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -81,7 +88,7 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
             command=_PYTHON,
             args=[
                 "-m", "ce_runner.mcp_mock_services",
-                "--task-yaml", task_yaml,
+                "--task-yaml", resolved_task_yaml,
                 "--mcp-only",
                 "--no-start-services",
             ],
@@ -108,8 +115,17 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
 def _resolve_debug_openclaw_config() -> str:
     """Resolve active OpenClaw config path, honoring overrides and env vars."""
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
-    return _resolve_config_path()
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        if isinstance(OPENCLAW_CONFIG, (str, os.PathLike)) and has_control_chars(
+            os.fsdecode(os.fspath(OPENCLAW_CONFIG))
+        ):
+            raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+        return str(validate_file_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG"))
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and has_control_chars(raw_env):
+        raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+    return str(resolve_openclaw_config_target())
 
 
 def _cleanup_debug_resources(state: dict) -> None:
@@ -199,7 +215,11 @@ def run_debug(args):
         sys.exit(1)
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     model_config = get_model_config(cfg)
-    openclaw_config_path = _resolve_debug_openclaw_config()
+    try:
+        openclaw_config_path = _resolve_debug_openclaw_config()
+    except (OSError, RuntimeError, ValueError) as exc:
+        log(f"[ERROR] Invalid OpenClaw config path: {exc}")
+        sys.exit(1)
 
     log("=" * 60)
     log(f"  Debug Mode: {task_id}")

@@ -101,6 +101,35 @@ aw update --agent qwenpaw
 源码构建请用 [wheel 构建脚本](https://github.com/kongche-jbw/QwenPaw/blob/099f645819218256364e7d63ae35dce21e383bda/scripts/wheel_build.sh)
 以保留 Console 静态资源）。未修复版本请在 App 停止后修改 MCP 配置与权限，核验后再重启。
 
+## 检查模型请求
+
+使用 pip 或 uv 生成的标准入口脚本，通过 `aw run` 启动普通常驻 App。
+安装 QwenPaw 2.2.2.post1、AgentScope 2.0.10、OpenAI Python 2.33.0 和 HTTPX 0.29.0。
+如果启动探测无法确认这些版本，AW 会在启动和空闲更新时拒绝 `model.before_request`，
+工具策略仍可用。修正安装版本后，重启 App。
+
+启用模型策略后，插件在发布 Ready 前和每轮回复前复核版本。
+如果版本发生变化，App 会拒绝本轮回复。恢复仅含工具的策略后，同一 Agent 可以继续回复。
+主模型和备用模型均需使用 OpenAI Provider 的
+`OpenAIChatModelCompat` 和默认异步客户端。请直接配置 Chat Completions 端点，
+受检请求会禁用自动重定向。
+
+为该 Agent 启用 `model.before_request`。要强制检查，请在事件上设置 `required: true`，
+并为匹配的 Provider 步骤配置 `effects: [observe, block]` 和 `on_error: block`。
+显式拒绝会停止本次发送和后续回退。采用 `on_error: report` 时，AW 报告 Provider 或回调故障后，
+会在 Scope 有效且尚有剩余时间时执行后续步骤。一次发送的所有回调共用一个截止时间。
+超时后，AW 直接按剩余步骤的 `on_error` 处理，停止启动新回调。
+强制检查失败会停止发送。清理完成后，同一 Agent 可开始下一轮回复。
+
+每次发送都会提供 API、实际模型、请求 ID、尝试序号和序列化请求体的 SHA-256，
+正文保留在原生客户端。QwenPaw 保留原生用量统计、重试和备用模型切换机制。
+首个 Token 到达前发生断流时，每次重试或切换备用模型都会重新检查，保持请求 ID
+并递增尝试序号。停用事件后，下一次回复恢复原生发送。
+
+此入口只覆盖常驻 Agent 经 `_call_model` 发送的主回复请求及其重试和备用模型。
+绕开该路径的压缩摘要、标题生成和独立后台请求，以及 `--reloadable`、SDK 挂载、
+自定义客户端和其他 API 均在覆盖范围外。
+
 ## 在宿主中审批单次工具调用
 
 自行构造 QwenPaw `2.2.2.post1` / AgentScope `2.0.10` Agent 的应用可从 `anolisa-aw-sdk-qwenpaw` 安装

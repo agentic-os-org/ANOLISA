@@ -80,11 +80,16 @@ unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
 task continues without the ClawEval defaults. When resolving runtime OpenClaw
-config or state directories in `ce_runner.infra` and `ce_runner.skill_generator`,
-explicit blank paths, Unicode control characters, directory or non-directory-ancestor
-targets, and `~` / default-home fallback under a blank or unavailable home
-directory are rejected before gateway probes or writes, while literal spaces and
-`./~/...` paths (anchored to the current directory) are preserved. Likewise,
+config, session, or shared CLI paths in `ce_runner._common`, `ce_runner.infra`,
+and `ce_runner.skill_generator`, explicit blank paths, Unicode `Cc` control
+characters (including tabs, newlines, and `U+0085`, checked before blank
+fallback), trailing platform path separators, directories, broken symlinks,
+non-regular files, non-directory ancestors, and leading `~` / default-home
+fallback under a blank, control-containing, or unavailable home directory are
+rejected before gateway probes, subprocesses, directory creation, or
+config/backup writes, while literal spaces are preserved and `./~/...` (plus
+Windows `~user` and POSIX `~\...`) paths stay anchored under the current
+directory. Likewise,
 `ce_runner.tool_injector`, `ce_runner.parallel`, and `ce_runner.sandbox` validate
 `config_path` (including `OPENCLAW_CONFIG` and default `~/.openclaw/openclaw.json`),
 `task_yaml`/`task_yamls`, `task_dir`, `trace_path`, `trace_dir`, and
@@ -97,13 +102,26 @@ non-directory ancestors, and existing broken symlinks are rejected. As fallback
 exceptions, an empty `preserve_session_file` (`""`) still skips session
 preservation (like `None`, whereas whitespace-only `preserve_session_file` is
 rejected), and an empty or whitespace-only `OPENCLAW_CONFIG` (without other `Cc`
-control characters) still falls back to `~/.openclaw/openclaw.json`. When
-`OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
-requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
-UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank;
-in `ce_runner.infra`, control-whitespace-only `OPENCLAW_CONFIG` values (such as
-`\n`, `\r`, `\t`, or `\x85`) are rejected instead of falling back to the default
-path. During cleanup, orphan-agent reaping matches parsed `openclaw agent`
+control characters) still falls back to `~/.openclaw/openclaw.json`. The same
+path validation rules apply to `ce_runner.pipeline`
+(`archive_session_alongside_trace` and `phase_convert`),
+`ce_runner.mcp_mock_services` (`MockServiceManager` and `--task-yaml`),
+`ce_runner.mcp_sandbox_tools` (`--task-yaml`), and `scripts/debug_task.py`
+(`OPENCLAW_CONFIG` resolution and `verify_mcp_tools`) before creating archive
+directories, reading YAML files, or starting gateway checks or MCP bridges:
+Unicode `Cc` control characters are rejected ahead of blank/empty fallbacks,
+while `None`/`""` remain no-op fallbacks for `session_file` in
+`archive_session_alongside_trace` and `audit_data_path` in `phase_convert`,
+an omitted or missing regular `--task-yaml` in `mcp_sandbox_tools` still falls
+back to `"sandbox"` (whereas existing broken symlinks are rejected), and an
+empty or ASCII-space-only `OPENCLAW_CONFIG` environment variable in
+`scripts/debug_task.py` falls back to `~/.openclaw/openclaw.json`.
+`OPENCLAW_CONFIG` and `OPENCLAW_SESSIONS_DIR` fall back to `~/.openclaw/...`
+only when unset, empty, or ASCII spaces (control-whitespace-only values such as
+`\n`, `\r`, `\t`, or `\x85` are rejected instead of falling back to the default
+path), and both `ce-runner run` (including multimodal gateway requests) and
+`ce-runner batch` read the resolved OpenClaw config as UTF-8. During cleanup,
+orphan-agent reaping matches parsed `openclaw agent`
 invocations (including `env` and `node` / `--eval ... --` launchers) carrying a
 non-blank marker as well as MCP bridge processes, while sparing `openclaw
 gateway` and unrelated host tools, editors, or test runners; gateway stop
@@ -520,6 +538,8 @@ failed grades retained by `--retry-failed`, keep that ID or start a new batch.
 You can rotate credentials or switch models when only errors remain. The
 check cannot detect a different deployment behind the same ID. For older
 checkpoints without an ID, verify the judge yourself before resuming.
+If a retry keeps such grades, only the newly graded trials record their
+judge ID. Further resumes check those IDs and leave old grades unidentified.
 
 For a retained dialogue grade, keep the same simulated user model as well.
 The checkpoint records the resolved `user_agent_model.model_id` on each
@@ -1430,6 +1450,10 @@ built-in `sum` for summaries without this field.
 
 With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
 reported `avg_score` and `avg_passed` against its own non-error trials.
+If a task has trial rows and every trial reports an error, the runner
+records `avg_score` as `0.0` and `avg_passed` as `false`. The analyzer
+rejects a conflicting value before export.
+
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
 check the other tasks.

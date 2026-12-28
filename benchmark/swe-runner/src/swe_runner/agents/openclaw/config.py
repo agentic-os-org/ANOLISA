@@ -20,6 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.path_validation import (
+    _is_directory_syntax,
+    resolve_directory_path,
+    resolve_filesystem_path,
+)
 
 # ---------------------------------------------------------------------------
 # Raw config loading
@@ -29,6 +34,11 @@ from swe_runner.common.dataset_registry import expand_home_path
 def _has_control_char(value: str) -> bool:
     """Return True when *value* contains a Unicode control character (category Cc)."""
     return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _has_non_whitespace_control_char(value: str) -> bool:
+    """Return True for Unicode Cc characters outside ASCII blank-env whitespace."""
+    return any(ch not in " \t\r\n" and unicodedata.category(ch) == "Cc" for ch in value)
 
 
 def _validate_path_text(raw: str, label: str) -> str:
@@ -48,24 +58,49 @@ def resolve_openclaw_home_dir() -> Path:
     return home
 
 
-def _expand_openclaw_path(raw: str, label: str) -> Path:
-    """Expand a leading '~' only when home is available and keep './~/...' under cwd."""
+def _resolve_openclaw_dir(raw: str | Path, label: str) -> Path:
+    """Validate and expand a directory path while preserving RuntimeError contracts."""
     try:
-        expanded = expand_home_path(raw)
+        resolved = resolve_directory_path(raw, label=label)
     except ValueError as exc:
         raise RuntimeError(f"Invalid {label}: {exc}") from exc
-    _validate_path_text(str(expanded), label)
-    return expanded
+    _validate_path_text(str(resolved), label)
+    return resolved
+
+
+def _resolve_openclaw_config_target(raw: str | Path, label: str) -> Path:
+    """Validate an OpenClaw config path against syntax, broken-symlink, and ancestor errors."""
+    raw_text = os.fspath(raw)
+    if not isinstance(raw_text, str):
+        raise RuntimeError(f"Invalid {label}: path must be non-empty and free of control characters")
+    _validate_path_text(raw_text, label)
+    if not raw_text.strip():
+        raise RuntimeError(f"Invalid {label}: path must be non-empty and free of control characters")
+    if _is_directory_syntax(raw_text):
+        raise RuntimeError(f"Invalid {label}: must be a file path, not a directory path: {raw_text!r}")
+    try:
+        resolved = resolve_filesystem_path(raw_text, label=label)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid {label}: {exc}") from exc
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 123:
+            resolved = expand_home_path(raw_text)
+        else:
+            raise RuntimeError(f"Invalid {label}: {exc}") from exc
+    _validate_path_text(str(resolved), label)
+    return resolved
 
 
 def resolve_openclaw_state_dir_from_env() -> Path | None:
     """Return the OpenClaw state dir selected by env vars, or None for the default."""
     for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
         original = os.getenv(env_name) or ""
+        if _has_non_whitespace_control_char(original):
+            _validate_path_text(original, env_name)
         if not original.strip():
             continue
         _validate_path_text(original, env_name)
-        return _expand_openclaw_path(original, env_name)
+        return _resolve_openclaw_dir(original, env_name)
     return None
 
 
@@ -74,30 +109,28 @@ def resolve_openclaw_state_dir() -> Path:
     override = resolve_openclaw_state_dir_from_env()
     if override is not None:
         return override
-    return resolve_openclaw_home_dir() / ".openclaw"
+    return _resolve_openclaw_dir(resolve_openclaw_home_dir() / ".openclaw", "OpenClaw state directory")
 
 
 def resolve_openclaw_config_path_from_env() -> Path | None:
     """Return the OpenClaw config path selected by OPENCLAW_CONFIG_PATH, or None."""
     original = os.getenv("OPENCLAW_CONFIG_PATH") or ""
+    if _has_non_whitespace_control_char(original):
+        _validate_path_text(original, "OPENCLAW_CONFIG_PATH")
     if not original.strip():
         return None
     _validate_path_text(original, "OPENCLAW_CONFIG_PATH")
-    return _expand_openclaw_path(original, "OPENCLAW_CONFIG_PATH")
+    return _resolve_openclaw_config_target(original, "OPENCLAW_CONFIG_PATH")
 
 
 def resolve_openclaw_config_path(config_path: Path | str | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     if config_path is not None:
-        raw_path = os.fspath(config_path)
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            raise RuntimeError("Invalid OpenClaw config path: path must be non-empty and free of control characters")
-        _validate_path_text(raw_path, "OpenClaw config path")
-        return _expand_openclaw_path(raw_path, "OpenClaw config path")
+        return _resolve_openclaw_config_target(config_path, "OpenClaw config path")
     env_config_path = resolve_openclaw_config_path_from_env()
     if env_config_path is not None:
         return env_config_path
-    return resolve_openclaw_state_dir() / "openclaw.json"
+    return _resolve_openclaw_config_target(resolve_openclaw_state_dir() / "openclaw.json", "OpenClaw config path")
 
 
 def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
