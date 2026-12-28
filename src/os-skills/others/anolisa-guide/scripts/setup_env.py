@@ -316,6 +316,8 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
         rel = cache_dir.relative_to(base_dir)
         current = base_dir
         candidates.append(current)
+        if base_dir.parent != base_dir:
+            candidates.append(base_dir.parent)
         for part in rel.parts:
             current = current / part
             candidates.append(current)
