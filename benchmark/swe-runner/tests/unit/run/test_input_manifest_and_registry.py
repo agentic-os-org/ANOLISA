@@ -227,6 +227,37 @@ def test_openclaw_collector_ignores_blank_and_nul_paths_without_scanning_cwd_and
     assert oc_collected.sections["openclaw"]["config_redacted"] is None
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    ["prof\x85ile", "prof\u200bile", "prof\ufeffile", "prof\u2028ile", "prof\u202eile", "\tprofile", "profile\n"],
+)
+def test_openclaw_manifest_rejects_controls_before_collecting_paths(tmp_path: Path, bad_value: str) -> None:
+    metadata = dict.fromkeys(
+        (
+            "openclaw_profile",
+            "openclaw_injection_mode",
+            "openclaw_profile_dir",
+            "openclaw_config_path",
+            "openclaw_workspace_root",
+            "openclaw_agents_path",
+        ),
+        bad_value,
+    )
+    prepared = _make_prepared(tmp_path, agent_name="openclaw", metadata=metadata)
+    collected = collect_openclaw_input_manifest(prepared, prepared.metadata)
+    assert all(value is None for value in collected.sections["openclaw"].values())
+    assert collected.files == dict.fromkeys(
+        ("openclaw_agents", "openclaw_config", "openclaw_profile_dir"), {"path": None, "exists": False}
+    )
+
+
+def test_non_openclaw_control_only_metadata_does_not_emit_manifest(tmp_path: Path) -> None:
+    prepared = _make_prepared(tmp_path, agent_name="cosh", metadata={"openclaw_profile": "\x01"})
+    collected = collect_openclaw_input_manifest(prepared, prepared.metadata)
+    assert collected.files == {}
+    assert collected.sections == {}
+
+
 def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_atomic_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

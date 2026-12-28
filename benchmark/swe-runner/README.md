@@ -947,6 +947,11 @@ directories are removed automatically.
 | `analyze-traces/trace_model_summary.csv` | Token budgets and case coverage grouped by model |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
 
+OpenClaw input manifests treat profile, injection mode, and resource paths
+containing Unicode controls, format characters, or line and paragraph
+separators as missing. `run_metadata.json` omits invalid OpenClaw profile
+paths and preserves valid recorded paths verbatim for trace collection.
+
 ## Project Structure
 
 ```text
