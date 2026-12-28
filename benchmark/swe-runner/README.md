@@ -779,8 +779,13 @@ with the affected path. Over-nested run metadata is reported the same way with
 the metadata path.
 
 Malformed timestamps in session entries emit a warning and use another supported
-timestamp field when available. Messages and token usage are retained even when
-an entry has no usable timestamp; explicit analysis time bounds remain validated.
+timestamp field when available. Envelope fields keep priority over the nested
+`message.timestamp` fallback. Native numeric message timestamps are interpreted
+as milliseconds, including numeric strings, while ISO-8601 strings retain their
+fractional nanoseconds. Explicit `session_ids` selection is unchanged. Messages
+and token usage are retained even when an entry has no usable timestamp; explicit
+analysis time bounds remain validated. This behavior is covered by the verified
+fix in commit [`994f3dc`](https://github.com/gracelei1001-beep/ANOLISA/commit/994f3dc51a5c0fdbda3d0b869d21b26ed8f6d6bb).
 
 Analyze existing traces:
 
