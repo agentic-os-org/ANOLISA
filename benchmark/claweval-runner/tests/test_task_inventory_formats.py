@@ -147,6 +147,31 @@ def test_json_inventory_preserves_literal_quotes(
     assert row[field] == expected
 
 
+@pytest.mark.parametrize("padding", ["", "  ", "    "])
+def test_inventory_uses_the_root_mapping_indent(tmp_path: Path, padding: str) -> None:
+    task = tmp_path / "directory-alpha"
+    task.mkdir()
+    fields = [
+        "prompt:",
+        "  task_id: ignored",
+        "  difficulty: easy",
+        '"task_id": T002',
+        "difficulty: hard",
+        "task_name: Review",
+        "details:",
+        "  task_name: nested",
+        "  difficulty: easy",
+    ]
+    text = "# header\n---\n\n  # task\n" + "".join(padding + field + "\n" for field in fields)
+    (task / "task.yaml").write_text(text, encoding="utf-8-sig")
+
+    rows = MODULE.scan_tasks(prefix_filter="T", difficulty_filter="hard", tasks_dir=tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["directory_name"] == task.name
+    assert rows[0]["task_id"] == "T002"
+    assert rows[0]["task_name"] == "Review"
+
+
 @pytest.mark.parametrize("first_key", ["task_id", "difficulty"])
 def test_bom_does_not_hide_first_inventory_field(
     tmp_path: Path, first_key: str

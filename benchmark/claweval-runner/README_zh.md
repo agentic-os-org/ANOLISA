@@ -83,7 +83,12 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `None` 一样表示不保留会话（仅空白字符的 `preserve_session_file` 会被拒绝），空或仅含空白的
 `OPENCLAW_CONFIG`（不含其他 `Cc` 控制字符时）仍回退到 `~/.openclaw/openclaw.json`。设置 `OPENCLAW_CONFIG`
 时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
-按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
+按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`；在
+`ce_runner.infra` 中，仅含控制空白字符的 `OPENCLAW_CONFIG`（如 `\n`、`\r`、`\t` 或 `\x85`）
+会被直接拒绝而不会静默回退到默认路径。清理阶段回收孤儿 Agent 进程时，仅匹配经参数解析确认的
+`openclaw agent` 进程（含 `env` 与 `node` / `--eval ... --` 启动包装）及带有非空标记的调用和
+MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具、编辑器或测试运行器；停止网关
+遇到超时或命令/系统错误时仅记录警告并返回，确保批次 chunk 清理流程继续执行。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
@@ -1004,7 +1009,9 @@ CSV 仍保留可读记录的计数。
 如果批次在第二次归档失败后保留了工作进程的首份副本，请将 `session_map.json`
 与批次目录一起保存。`scripts/compare_session_trace_tokens.py` 优先匹配同名文件，
 再根据映射中的相对路径配对同一任务、同一次试验剩余的会话和轨迹。映射有歧义时
-仍会分别报告缺失。
+仍会分别报告缺失。配对不同文件名时，若开头的 `trace_start` 声明了任务 ID，
+它必须与映射中的任务 ID 一致。冲突时两个文件保持未配对状态。旧版轨迹头未
+提供任务 ID 时仍可使用映射。
 
 使用 `--csv` 时，请指定单独的输出文件。
 如果目标是选中的会话、轨迹或会话映射文件，即使通过硬链接或符号链接指向该文件，
@@ -1052,6 +1059,12 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 未指定主维度时，两条命令都考虑所有非效率维度。重新分析指定了主维度的失败轨迹时，
 旧版缓存的解释会刷新一次，原始得分和判定保持不变。
 
+原生试次超时或执行失败时，即使归档中有通过的评分，只要
+`trace_end.failure_modes` 非空，两个报告命令都会将该试次标为错误，
+跳过分类并清除报告中的分数。请重新运行该试次以获取完整轨迹。
+`grading_result.failure_modes` 描述评分结果，不影响已完成试次的有效性。
+原始轨迹和批次汇总保持不变。
+
 读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
@@ -1077,6 +1090,7 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
+`task.yaml` 顶层字段可以统一缩进，嵌套的同名字段不会覆盖清单中的任务元数据。
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
 目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
 或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。

@@ -810,7 +810,7 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
     import json as _json
     try:
         return _json.loads(result.stdout)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         log_verbose(f"fixture scan produced invalid JSON: {result.stdout[:200]}")
         return None
 
@@ -1178,7 +1178,7 @@ def _residual_artifact_errors(
         try:
             with open(resolved_config, encoding="utf-8") as f:
                 oc_config = json.load(f)
-        except (json.JSONDecodeError, OSError, UnicodeError):
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError):
             oc_config = None
         if isinstance(oc_config, dict):
             agents_section = oc_config.get("agents")
@@ -1427,7 +1427,7 @@ def run_check_mode(config_path: str | Path | None = None):
             errors.extend(cfg_errors)
             if not cfg_errors:
                 log("  ✅ openclaw config well-formed")
-        except (json.JSONDecodeError, OSError, UnicodeError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError) as e:
             errors.append(f"openclaw config unreadable: {e}")
     print()
 
@@ -1516,7 +1516,7 @@ def run_check_mode(config_path: str | Path | None = None):
                             f"Gateway unreachable at 127.0.0.1:{port}: {e}. "
                             f"Fix: openclaw gateway start"
                         )
-        except (json.JSONDecodeError, OSError, UnicodeError):
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError):
             pass  # already reported above
     print()
 

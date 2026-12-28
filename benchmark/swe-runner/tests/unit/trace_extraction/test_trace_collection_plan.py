@@ -86,6 +86,20 @@ class TestResolveWithMetadata:
         assert plan.instance_ids == {"inst-1"}
         assert plan.session_ids == {"sess-1"}
 
+    @pytest.mark.parametrize("end", ["now", "NOW", "  Now\t"])
+    def test_now_uses_the_recorded_end_and_checks_window_order(self, tmp_path, end):
+        path = tmp_path / "run_metadata.json"
+        metadata = {"started_at_ns": 100, "ended_at_ns": 200, "session_ids": {"a": "s1"}}
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        plan = TraceCollectionPlan.resolve(end=end, run_metadata_path=path)
+        assert plan.end_ns == 200 + 10_000_000_000
+
+        metadata["ended_at_ns"] = 99
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+        with pytest.raises(ExtractionError, match="Trace window end"):
+            TraceCollectionPlan.resolve(end=end, run_metadata_path=path)
+
     def test_metadata_with_profile_dirs(self, tmp_path):
         metadata_path = tmp_path / "run_metadata.json"
         metadata_path.write_text(json.dumps({

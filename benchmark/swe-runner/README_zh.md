@@ -485,6 +485,10 @@ Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留�
 字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
 跳过的空补丁不参与此检查。
 
+如果 `evaluate/swe-runner.evaluate.log` 指向 `--predictions` 或本地 `--subset`
+文件，请更换 `--output`。运行器会在打开日志前检查冲突，包括两个路径是同一文件的
+硬链接的情况。
+
 SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
 `/` 会替换为 `__`。如果报告会覆盖预测文件或本地数据集，请更换
 `--run-id` 或 `--output`。运行器保留 `predictions.normalized.json` 这一文件名，
@@ -705,6 +709,9 @@ swe-runner analyze-traces \
   --run-metadata ./output/run/run_metadata.json \
   --output ./output
 ```
+
+有运行元数据时，默认的 `--end now` 会在已记录的结束时间上加十秒（如有）。
+`now` 的大小写和首尾空格不影响这一行为。可指定时间戳来覆盖记录的结束时间。
 
 显式指定 OpenClaw profiles：
 

@@ -95,6 +95,21 @@ def test_only_assistant_and_legacy_usage_count(
     assert _collect(runner, tmp_path / "only", other) is None
 
 
+@pytest.mark.parametrize("event_id", ["", " \t", "\u3000"])
+def test_blank_event_ids_do_not_collapse_distinct_rounds(
+    runner: Any, tmp_path: Path, event_id: str
+) -> None:
+    def event(inputs: int) -> bytes:
+        row = json.loads(_message(input=inputs, output=1, totalTokens=inputs + 1))
+        return json.dumps({**row, "id": event_id}).encode()
+
+    report = _collect(runner, tmp_path, event(7), event(13))
+    assert report is not None
+    assert report["num_rounds"] == 2
+    assert report["total_tokens"] == 22
+    assert report["rounds"][1]["input_delta"] == 6
+
+
 def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
     runner: Any, tmp_path: Path
 ) -> None:

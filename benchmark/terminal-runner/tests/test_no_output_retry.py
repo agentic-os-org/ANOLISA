@@ -302,11 +302,15 @@ def test_empty_payloads_preserve_explicit_failure(
         {"payloads": [{"content": [{"type": "toolCall"}]}]},
         {"payloads": [{"content": [{"type": "thinking", "text": "still working"}]}]},
         {"payloads": [{"content": [{"type": "toolResult", "text": "done"}]}]},
+        {
+            "payloads": [{"isError": True, "text": "retry failed"}],
+            "meta": {"finalAssistantVisibleText": "retry failed"},
+        },
         {"meta": {"toolCalls": [{"id": "c1", "name": None}]}},
         {"meta": {"tool_calls": [{"id": "c1", "function": {}}]}},
     ],
 )
-def test_empty_envelope_does_not_hide_stderr_abort(
+def test_unusable_envelope_does_not_hide_stderr_abort(
     runner: Any, envelope: dict[str, Any]
 ) -> None:
     abort = {"meta": {"aborted": True}}
@@ -339,6 +343,29 @@ def test_blank_text_keeps_payload_tool_call(runner: Any, call: dict[str, Any]) -
     result, _ = _run_loop(runner, [(0, output, ""), _reply("TASK_COMPLETE")])
     assert result["returncode"] == 0
     assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
+
+
+@pytest.mark.parametrize("layout", ["payloads", "toolCalls", "tool_calls"])
+def test_blank_outer_name_keeps_the_nested_function(runner: Any, layout: str) -> None:
+    call = {
+        "type": "function",
+        "name": " \t",
+        "arguments": {"command": "printf placeholder"},
+        "function": {"name": "exec", "arguments": '{"command":"printf nested"}'},
+    }
+    if layout == "payloads":
+        reply = {"payloads": [{"content": [call]}]}
+    else:
+        reply = {"meta": {layout: [call]}}
+    result, _ = _run_loop(runner, [(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf nested"]
+
+
+def test_nonblank_outer_name_keeps_precedence(runner: Any) -> None:
+    call = {"name": "read", "function": {"name": "exec", "arguments": {"command": "printf nested"}}}
+    reply = {"meta": {"tool_calls": [call]}}
+    assert runner.OpenClawExternalAgent._extract_toolcall_commands(reply) == []
 
 
 @pytest.mark.parametrize("call", [{"name": "read"}, {"function": {"name": "read"}}])
@@ -602,7 +629,20 @@ def test_quoted_hang_reason_on_retry_keeps_stderr_reply(runner: Any) -> None:
     assert len(result["harbor_executions"]) == 1
 
 
-def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
+def test_diagnostic_does_not_hide_a_later_reply_on_the_same_stream(runner: Any) -> None:
+    warning = {"payloads": [{"isError": True, "text": "TASK_COMPLETE"}]}
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    result, calls = _run_loop(
+        runner,
+        [(0, json.dumps(warning) + "\n" + reply, ""), _reply("TASK_COMPLETE")],
+    )
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+    assert calls[1][calls[1].index("--session-id") + 1] == "fixture-session"
+    assert result["returncode"] == 0
+
+
+@pytest.mark.parametrize("stderr", ["", '{"meta":{"agentMeta":{}}}'])
+def test_commandless_warning_can_still_reprompt(runner: Any, stderr: str) -> None:
     warning = {
         "meta": {"aborted": False, "stopReason": "stop", "error": None},
         "payloads": [{"isError": True, "text": "A tool was unavailable"}],
@@ -610,7 +650,7 @@ def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
     result, commands = _run_loop(
         runner,
         [
-            (0, json.dumps(warning), ""),
+            (0, json.dumps(warning), stderr),
             _reply("```bash\nprintf ok\n```"),
             _reply("TASK_COMPLETE"),
         ],
@@ -872,3 +912,18 @@ def test_visible_content_blocks_drive_the_trial(runner: Any) -> None:
 def test_content_does_not_repeat_flat_text(runner: Any) -> None:
     item = {"text": "ok", "content": [{"type": "text", "text": "ok"}]}
     assert runner.OpenClawExternalAgent._extract_final_text({"payloads": [item]}) == "ok"
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) -> None:
+    lines = ["```bash\npython - <<'PY'\nif True:", "    print('ok')", "PY\n```"]
+    if structured:
+        payloads = [{"content": [{"type": "text", "text": line} for line in lines]}]
+    else:
+        payloads = [{"text": line} for line in lines]
+    result, _ = _run_loop(
+        runner, [(0, json.dumps({"payloads": payloads}), ""), _reply("TASK_COMPLETE")]
+    )
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        "python - <<'PY'\nif True:\n    print('ok')\nPY"
+    ]

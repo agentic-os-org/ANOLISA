@@ -264,6 +264,10 @@ def _read_json_file(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8-sig") as handle:
             return json.load(handle, object_pairs_hook=_unique_fields)
+    except RecursionError as exc:
+        raise ValueError(
+            f"Failed to read {path}: JSON nesting exceeds the decoder limit"
+        ) from exc
     except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
 

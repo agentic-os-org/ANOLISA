@@ -123,6 +123,10 @@ def load_env_snapshot_file(raw_path: str | os.PathLike[str], *, label: str = "--
     try:
         with open(snapshot_path, encoding="utf-8-sig") as handle:
             payload = json.load(handle)
+    except RecursionError as exc:
+        raise ValueError(
+            f"Failed to read {label} {snapshot_path}: JSON nesting exceeds the decoder limit"
+        ) from exc
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Failed to read {label} {snapshot_path}: {exc}") from exc
     if not isinstance(payload, dict):

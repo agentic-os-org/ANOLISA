@@ -53,6 +53,11 @@ check_warn() {
     ((WARN++))
 }
 
+contains_control_char() {
+    local value="$1"
+    [[ "$value" == *[[:cntrl:]]* ]]
+}
+
 fail_build_dir() {
     BUILD_DIR_VALID=0
     check_fail "$1"
@@ -76,9 +81,9 @@ print_log_excerpt() {
     done < "$log_file"
     [ "${#lines[@]}" -gt 0 ] || return 0
     [ "${#lines[@]}" -gt "$max_lines" ] && start=$(( ${#lines[@]} - max_lines ))
-    echo "    Compilation log (last $(( ${#lines[@]} - start )) lines):"
+    printf '    Compilation log (last %s lines):\n' "$(( ${#lines[@]} - start ))"
     for (( i = start; i < ${#lines[@]}; i++ )); do
-        echo "      ${lines[$i]}"
+        printf '      %s\n' "${lines[$i]}"
     done
 }
 
@@ -121,8 +126,8 @@ if KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
     KERNEL_VER="${KERNEL_VER%$'\r'}"
     is_valid_kernel_ver "$KERNEL_VER" && KERNEL_VER_VALID=1
 fi
-echo "  Architecture: ${ARCH:-unknown}"
-echo "  Kernel:       ${KERNEL_VER:-unknown}"
+printf '  Architecture: %s\n' "${ARCH:-unknown}"
+printf '  Kernel:       %s\n' "${KERNEL_VER:-unknown}"
 
 if [ "$ARCH_OK" -ne 1 ]; then
     check_fail "Failed to detect host architecture (uname -m failed)"
@@ -225,8 +230,8 @@ ABS_BUILD_DIR="$BUILD_DIR"
 BUILD_DIR_VALID=1
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     fail_build_dir "Build directory unavailable (running kernel version invalid)"
-elif [[ "$BUILD_DIR" == *$'\n'* ]]; then
-    fail_build_dir "Build directory path must not contain newlines"
+elif contains_control_char "$BUILD_DIR"; then
+    fail_build_dir "Build directory path must not contain newlines or control characters"
 elif [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
     if [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
@@ -292,10 +297,15 @@ if command -v gcc &>/dev/null; then
     if PLUGIN_DIR=$(LC_ALL=C gcc -print-file-name=plugin 2>/dev/null); then
         PLUGIN_DIR="${PLUGIN_DIR%%$'\n'*}"
         PLUGIN_DIR="${PLUGIN_DIR%$'\r'}"
-        if [ -n "$PLUGIN_DIR" ] && [ "$PLUGIN_DIR" != "plugin" ] && [[ "$PLUGIN_DIR" = /* ]] && [ -d "$PLUGIN_DIR" ]; then
-            check_pass "GCC plugins available"
-        else
+        # A runtime-only GCC can ship libcc1plugin.so without the headers
+        # included by the kernel's scripts/gcc-plugins/gcc-common.h.
+        if [[ "$PLUGIN_DIR" != /* || ! -d "$PLUGIN_DIR" ]]; then
             check_warn "GCC plugins not found (optional)"
+        elif [[ -f "$PLUGIN_DIR/include/gcc-plugin.h" && -r "$PLUGIN_DIR/include/gcc-plugin.h" &&
+                -f "$PLUGIN_DIR/include/plugin-version.h" && -r "$PLUGIN_DIR/include/plugin-version.h" ]]; then
+            check_pass "GCC plugin headers available"
+        else
+            check_warn "GCC plugin headers not found (optional)"
         fi
     else
         check_warn "GCC plugins probe failed (optional)"

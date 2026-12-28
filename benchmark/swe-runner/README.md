@@ -529,6 +529,10 @@ it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
 
+Choose a different `--output` if `evaluate/swe-runner.evaluate.log` points to
+`--predictions` or a local `--subset` file. The runner checks this before
+opening the log, including when two paths are hard links to the same file.
+
 SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
 `/` in the model name with `__`. Choose a different `--run-id` or `--output` if
 the report would overwrite the predictions or a local dataset. The runner
@@ -797,6 +801,10 @@ swe-runner analyze-traces \
   --run-metadata ./output/run/run_metadata.json \
   --output ./output
 ```
+
+With run metadata, the default `--end now` uses the recorded end plus ten
+seconds when available. Letter case and surrounding spaces do not change
+that choice. Pass an explicit timestamp to override the recorded end.
 
 Specify OpenClaw profiles explicitly:
 

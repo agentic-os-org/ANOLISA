@@ -347,7 +347,9 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
     return out
 
 
-def _join_worker_copies(run_dir: Path, pairs: list[tuple]) -> list[tuple]:
+def _join_worker_copies(
+    run_dir: Path, pairs: list[tuple], header_tasks: dict[str, Any]
+) -> list[tuple]:
     """Recover a batch's saved worker copy when the same-stem archive failed."""
     sessions = {
         f"sessions/{session.name}": (stem, session)
@@ -396,6 +398,7 @@ def _join_worker_copies(run_dir: Path, pairs: list[tuple]) -> list[tuple]:
         if (
             sessions[source][0].rsplit("_", 1)[0] == f"{task}_t{trial}"
             and traces[target][0].rsplit("_", 1)[0] == task
+            and header_tasks.get(target, task) == task
         ):
             candidates.append((source, target))
 
@@ -422,6 +425,7 @@ def find_pairs(run_dir: Path):
     for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
         pairs.append((stem, session, trace if trace.is_file() else None))
+    header_tasks = {}
     # Conversion writes trace_start first. Other JSONL files at the run
     # root (logs, timers) do not represent trials with a missing archive.
     for trace in run_dir.glob("*.jsonl"):
@@ -433,8 +437,12 @@ def find_pairs(run_dir: Path):
                     continue
                 if record.get("type") == "trace_start":
                     pairs.append((trace.stem, None, trace))
+                    # Legacy headers can omit the task. An explicit ID must
+                    # agree with the map before joining two different names.
+                    if "task_id" in record:
+                        header_tasks[trace.name] = record["task_id"]
                 break
-    pairs = _join_worker_copies(run_dir, pairs)
+    pairs = _join_worker_copies(run_dir, pairs, header_tasks)
     pairs.sort(key=lambda pair: pair[0])
     return pairs
 

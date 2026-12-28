@@ -172,6 +172,31 @@ def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     assert results["T001_t1_saved"]["status"] == "missing_trace"
 
 
+@pytest.mark.parametrize("declared", ["T002", None, 1])
+def test_map_cannot_override_a_conflicting_trace_header(tmp_path, declared):
+    run = _mapped(tmp_path)
+    trace = run / "T001_converted.jsonl"
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    lines[0] = json.dumps({"type": "trace_start", "task_id": declared})
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rows = {row["trial"]: row for row in _rows(run)}
+    assert rows["T001_converted"]["status"] == "missing_session"
+    assert rows["T001_converted"]["trace_input"] == "11"
+    assert rows["T001_t1_saved"]["status"] == "missing_trace"
+    assert rows["T001_t1_saved"]["session_input"] == "11"
+
+
+def test_map_still_pairs_legacy_trace_without_header_task_id(tmp_path):
+    run = _mapped(tmp_path)
+    trace = run / "T001_converted.jsonl"
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    lines[0] = json.dumps({"type": "trace_start"})
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (row,) = _rows(run)
+    assert row["status"] == "ok"
+
+
 def test_mapped_pair_does_not_hide_unrelated_evidence(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T002_session.session.jsonl")

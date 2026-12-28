@@ -128,6 +128,29 @@ def test_ambiguous_usage_cannot_corroborate_billing(tmp_path: Path, aggregate: b
     assert repr(key) in str(error.value)
 
 
+@pytest.mark.parametrize("as_blob", [False, True])
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_bom_prefixed_usage_matches_across_sqlite_storage_classes(
+    tmp_path: Path, as_blob: bool, aggregate: bool
+) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 2}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            raw = json.dumps({"type": "model.completed", "data": {"usage": counters}})
+            query = "UPDATE trajectory_runtime_events SET event_json = ?"
+        else:
+            raw = _turn_event(input_tokens=12, output_tokens=3, cache_read=2)
+            query = "UPDATE transcript_events SET event_json = ? WHERE seq = 1"
+        prefixed = "\ufeff" + raw
+        connection.execute(query, (prefixed.encode() if as_blob else prefixed,))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.billing_totals == counters
+    assert usage.aggregate_agrees is True
+
+
 def test_duplicate_tool_fields_do_not_invalidate_usage(tmp_path: Path) -> None:
     counters = {"input": 12, "output": 3, "cacheRead": 0}
     store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)

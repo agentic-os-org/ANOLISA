@@ -100,7 +100,14 @@ rejected), and an empty or whitespace-only `OPENCLAW_CONFIG` (without other `Cc`
 control characters) still falls back to `~/.openclaw/openclaw.json`. When
 `OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
 requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
-UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.
+UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank;
+in `ce_runner.infra`, control-whitespace-only `OPENCLAW_CONFIG` values (such as
+`\n`, `\r`, `\t`, or `\x85`) are rejected instead of falling back to the default
+path. During cleanup, orphan-agent reaping matches parsed `openclaw agent`
+invocations (including `env` and `node` / `--eval ... --` launchers) carrying a
+non-blank marker as well as MCP bridge processes, while sparing `openclaw
+gateway` and unrelated host tools, editors, or test runners; gateway stop
+timeouts or command errors log a warning so chunk teardown still completes.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
@@ -1223,6 +1230,9 @@ If a batch keeps the worker's original copy after the second archive copy
 fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
 uses its relative paths to match otherwise unpaired files for the same task
 and trial. Same-stem pairs take precedence. Ambiguous links stay unpaired.
+When pairing different filenames, a task ID in the opening `trace_start`
+must agree with the map. A conflict leaves both files unpaired. Older
+headers without a task ID can still use the map.
 
 For `--csv`, choose a separate output file. If the destination is a selected
 session, trace or session map, even through a hard link or symlink, the
@@ -1297,6 +1307,13 @@ boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip
 classification for that trial and continue processing the remaining traces.
 
+If a native run timed out or otherwise failed, a nonempty
+`trace_end.failure_modes` makes the trial report an error, even if the archive
+contains a passing grade. Both commands skip classification and discard the
+score in the report. Rerun the trial to collect a complete trace.
+`grading_result.failure_modes` describes the evaluation and does not invalidate
+a completed run. The original trace and batch totals stay unchanged.
+
 When present, `trace_start.task_id` must match the task ID in the filename.
 For example, `calendar_week_ab12.jsonl` expects `calendar_week`. A mismatch
 marks that trial as an error before either script reuses a score or requests
@@ -1323,6 +1340,8 @@ classification for that trial.
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
 grouped display stays unchanged. JSON includes task metadata and `directory_name`.
+Top-level fields can share a common indentation in `task.yaml`. Nested fields
+with the same names do not override the inventory metadata.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
 `task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
 names stream. Both machine formats write UTF-8, including when the console's default

@@ -432,18 +432,22 @@ def _has_affirmative_task_complete(text: str) -> bool:
     return False
 
 
+def _tool_request(entry: dict[str, Any]) -> dict[str, Any]:
+    """Select the name and arguments from the same tool call representation."""
+    name = entry.get("name")
+    if not name or (isinstance(name, str) and not name.strip()):
+        return _dict_or_empty(entry.get("function"))
+    return entry
+
+
 def _command_from_tool_entry(entry: Any) -> str | None:
     """Extract a non-empty command string from an OpenClaw or OpenAI-style exec toolCall."""
     if not isinstance(entry, dict):
         return None
-    name = entry.get("name")
-    raw_args: Any = entry.get("arguments")
-    func = entry.get("function")
-    if not name and isinstance(func, dict):
-        name = func.get("name")
-        raw_args = func.get("arguments")
-    if name != "exec":
+    request = _tool_request(entry)
+    if request.get("name") != "exec":
         return None
+    raw_args: Any = request.get("arguments")
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args)
@@ -554,7 +558,7 @@ def _has_tool_name(call: Any) -> bool:
     """An ID or partial arguments alone cannot identify a tool call."""
     if not isinstance(call, dict):
         return False
-    name = call.get("name") or _dict_or_empty(call.get("function")).get("name")
+    name = _tool_request(call).get("name")
     return isinstance(name, str) and bool(name.strip())
 
 
@@ -709,7 +713,7 @@ def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     event_id = event.get("id")
     if event_id is _DUPLICATE_FIELD:
         return None
-    if not isinstance(event_id, str) or not event_id:
+    if not isinstance(event_id, str) or not event_id.strip():
         event_id = None
     return inp, out, event_id
 
@@ -2280,11 +2284,15 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Prefer reply fields over generic log metadata on either stream."""
+        """Prefer explicit failures and usable replies over diagnostics."""
         for data in candidates:
-            # An aborted CLI turn may omit payloads altogether. Preserve
-            # its explicit failure ahead of a stale reply on stderr.
-            if _turn_failed(data) or _has_reply_fields(data):
+            # Check failure on the original envelope. Routing drops metadata
+            # that may echo an error payload, including its text and tools.
+            if _turn_failed(data) or _has_reply_fields(_routing_reply(data)):
+                return data
+        # A warning alone still counts as a reply for the no-output guard.
+        for data in candidates:
+            if _has_reply_fields(data):
                 return data
         for data in candidates:
             if "agentMeta" in _dict_or_empty(data.get("meta")):
@@ -2365,12 +2373,14 @@ class OpenClawExternalAgent(BaseAgent):
 
         payloads = data.get("payloads")
         if isinstance(payloads, list):
+            # A fenced command may span blocks. Keep indentation inside
+            # the reply and trim outer whitespace only after joining.
             texts = []
             for item in payloads:
                 if isinstance(item, dict):
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
-                        texts.append(text.strip())
+                        texts.append(text.strip("\r\n"))
                         continue
                     # Some replies carry only structured content. Read
                     # visible text once, excluding reasoning and tool data.
@@ -2381,9 +2391,9 @@ class OpenClawExternalAgent(BaseAgent):
                                 continue
                             value = block.get("text")
                             if isinstance(value, str) and value.strip():
-                                texts.append(value.strip())
+                                texts.append(value.strip("\r\n"))
             if texts:
-                return "\n".join(texts)
+                return "\n".join(texts).strip()
         return None
 
     @staticmethod
