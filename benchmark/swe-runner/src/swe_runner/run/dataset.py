@@ -26,29 +26,57 @@ import datasets as hf_datasets
 
 from swe_runner.common.dataset_registry import DATASET_MAPPING, resolve_dataset_source
 from swe_runner.common.models import DatasetConfig, SWEInstance
-from swe_runner.common.path_validation import has_control_chars, resolve_filesystem_path
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_filesystem_path
 
 logger = logging.getLogger(__name__)
 _LOCAL_DATASET_SUFFIXES = frozenset({".json", ".jsonl", ".parquet"})
 
 
+def _lexists(path: str) -> bool:
+    try:
+        os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _dot_suffix_base(subset: str, dot_suffixes: tuple[str, ...]) -> str | None:
+    for suffix in dot_suffixes:
+        if subset.endswith(suffix):
+            return subset[: -len(suffix)]
+    return None
+
+
 def _resolve_dataset_load_path(subset: str) -> str:
-    if not isinstance(subset, str) or not subset.strip() or has_control_chars(subset):
+    if not isinstance(subset, str):
+        raise ValueError("Dataset subset must be a non-empty string without control characters")
+    if has_control_chars(subset):
+        raise ValueError(f"Dataset subset must not contain control characters: {subset!r}")
+    if not subset.strip():
         raise ValueError("Dataset subset must be a non-empty string without control characters")
     if subset in DATASET_MAPPING:
         return resolve_dataset_source(subset)
     seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
     local_prefixes = tuple(f"{dot}{sep}" for dot in (".", "..") for sep in seps)
+    dot_suffixes = tuple(f"{sep}{dot}" for dot in (".", "..") for sep in seps)
+    dot_base = _dot_suffix_base(subset, dot_suffixes)
     raw_path = Path(subset)
     is_local = (
         subset.startswith("~")
+        or subset in {".", ".."}
         or subset.startswith(local_prefixes)
         or raw_path.is_absolute()
         or subset.endswith(seps)
+        or dot_base is not None
         or raw_path.suffix in _LOCAL_DATASET_SUFFIXES
+        or _lexists(subset)
     )
     if not is_local:
         return resolve_dataset_source(subset)
+    if dot_base is not None:
+        if dot_base:
+            resolve_directory_path(dot_base, label="dataset subset")
+        return str(resolve_directory_path(subset, label="dataset subset"))
     return str(resolve_filesystem_path(subset, label="dataset subset"))
 
 
@@ -71,7 +99,11 @@ def _load_split(path: str, split: str) -> hf_datasets.Dataset:
 
 
 def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
-    if not isinstance(config.split, str) or not config.split.strip() or has_control_chars(config.split):
+    if not isinstance(config.split, str):
+        raise ValueError("Dataset split must be a non-empty string without control characters")
+    if has_control_chars(config.split):
+        raise ValueError(f"Dataset split must not contain control characters: {config.split!r}")
+    if not config.split.strip():
         raise ValueError("Dataset split must be a non-empty string without control characters")
     path = _resolve_dataset_load_path(config.subset)
     logger.info(

@@ -21,7 +21,6 @@ import shutil
 import subprocess
 import threading
 import time
-import unicodedata
 from pathlib import Path
 
 from swe_runner.agents import (
@@ -35,7 +34,7 @@ from swe_runner.agents import (
 from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
-from swe_runner.common.path_validation import NonDirectoryPathError
+from swe_runner.common.path_validation import NonDirectoryPathError, has_control_chars
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.prompting.prompt_resources import validate_instance_id, validate_prompt_resources
 from swe_runner.run.prompting.prompts import build_prompt
@@ -53,12 +52,24 @@ CONTAINER_SLEEP_HEADROOM_SECONDS = 600
 
 
 def _resolve_cosh_executable(cosh_path: str | Path) -> str:
-    """Validate *cosh_path* and expand a leading ``~`` without trimming literal spaces."""
+    """Validate *cosh_path* syntax and expand leading ``~`` without trimming literal spaces."""
     if not isinstance(cosh_path, (str, os.PathLike)):
         raise ValueError(f"cosh_path must be a path string or Path, got {type(cosh_path).__name__}")
     raw = os.fspath(cosh_path)
-    if not isinstance(raw, str) or not raw.strip() or any(unicodedata.category(ch) == "Cc" for ch in raw):
+    if not isinstance(raw, str):
         raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
+    if has_control_chars(raw):
+        raise ValueError(f"cosh_path must not contain control characters: {raw!r}")
+    if not raw.strip():
+        raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if (
+        raw == "~"
+        or raw in {".", ".."}
+        or raw.endswith(seps)
+        or any(raw.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+    ):
+        raise ValueError(f"cosh_path must be a file path, not a directory path: {raw!r}")
     if raw.startswith("~"):
         return str(expand_home_path(raw))
     path = Path(raw)

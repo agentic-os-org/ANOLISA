@@ -534,8 +534,17 @@ OpenClaw host state/config resolution (`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`,
 validation likewise reject broken symlinks, directory-only file syntax
 (`.`), non-directory ancestors, control characters in home variables or
 `proxyUrl` (including leading/trailing C0 and C1 `Cc` characters), and
-Windows `~user` home prefixes. Relative `./~/...` paths stay anchored to the
-working directory and literal spaces are preserved.
+Windows `~user` home prefixes. Likewise, `CoshAdapter` rejects control
+characters and directory-only `cosh_path` syntax (`.`, `..`, `~`, `*/.`, `*/..`,
+and trailing separators) up front while preserving bare `PATH` commands and
+launch-time error classification, prompt and skill resource resolution
+(`resolve_builtin_skill_path`, `resolve_custom_prompt_path`, and
+`validate_prompt_resources`) rejects non-directory skill subdirectories,
+directory file targets, and in-bounds broken symlinks, `write_input_manifest`
+rejects file/directory collisions under `input-manifests` before running git
+metadata probes, and `load_dataset` validates local broken symlinks and `*/.` /
+`*/..` subset paths before calling HuggingFace `datasets`. Relative `./~/...`
+paths stay anchored to the working directory and literal spaces are preserved.
 
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.

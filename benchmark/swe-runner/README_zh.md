@@ -487,8 +487,15 @@ Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留�
 `OPENCLAW_HOME`、`OPENCLAW_CONFIG_PATH` 与 `load_openclaw_config`）以及
 Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件路径（如 `.` / `..` /
 尾随分隔符）、非目录祖先路径、主目录环境变量或 `proxyUrl` 中的控制字符（含首尾 C0/C1
-`Cc` 字符）以及 Windows 下的 `~user` 前缀。相对路径 `./~/...` 仍锚定到当前
-工作目录，合法路径中的字面空格会原样保留。
+`Cc` 字符）以及 Windows 下的 `~user` 前缀。同样地，`CoshAdapter` 会在初始化时
+前置拒绝控制字符及目录语法的 `cosh_path`（`.`、`..`、`~`、`*/.`、`*/..` 与尾随
+分隔符），同时保留裸命令名用于 `PATH` 查找和启动期错误分类；提示词与技能资源解析
+（`resolve_builtin_skill_path`、`resolve_custom_prompt_path` 与
+`validate_prompt_resources`）会拒绝非目录技能子目录、目录形态的目标文件以及目录内
+悬空符号链接；`write_input_manifest` 会在执行 git 元数据采集前拒绝
+`input-manifests` 下的文件/目录路径冲突；`load_dataset` 也会在调用 HuggingFace
+`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径。相对路径
+`./~/...` 仍锚定到当前工作目录，合法路径中的字面空格会原样保留。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。
