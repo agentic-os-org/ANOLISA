@@ -522,6 +522,12 @@ def _normalize_inline_code(body: Any) -> None:
     inline = ("code", "kbd", "samp")
     if body.find(inline) is None:
         return
+    # Editors often wrap one key or fragment in a span. Markdown drops the
+    # span, so unwrap it first or touching delimiters merge into one span.
+    for span in reversed(body.find_all("span")):
+        children = [child for child in span.children if str(child).strip()]
+        if len(children) == 1 and getattr(children[0], "name", None) in inline:
+            span.unwrap()
     parents = [body]
     while parents:
         previous = None
