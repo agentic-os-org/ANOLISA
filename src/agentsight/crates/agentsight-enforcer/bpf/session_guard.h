@@ -183,7 +183,7 @@ static __always_inline __u64 session_name_exclusion(struct dentry *entry, const 
     return excluded ? *excluded : 0;
 }
 
-static __noinline bool session_restricted(struct dentry *entry, struct grant_key *key,
+static __always_inline bool session_restricted(struct dentry *entry, struct grant_key *key,
                                            __u32 operation, __u64 requested)
 {
     __u64 excluded = requested ? session_name_exclusion(entry, key) : 0;
@@ -204,6 +204,47 @@ static __noinline bool session_restricted(struct dentry *entry, struct grant_key
         entry = parent;
     }
     return true;
+}
+
+enum scope_result {
+    SCOPE_OUTSIDE = 0,
+    SCOPE_PRIVATE = 1,
+    SCOPE_TOO_DEEP = 4,
+    SCOPE_UNREADABLE = 5,
+};
+
+static __always_inline int session_scope_entry(struct dentry **current, struct scope_key *scope)
+{
+    struct dentry *entry = *current;
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    if (!inode) {
+        entry = BPF_CORE_READ(entry, d_parent);
+        *current = entry;
+        inode = entry ? BPF_CORE_READ(entry, d_inode) : NULL;
+    }
+    if (!inode || !entry) { session_error(); return SCOPE_UNREADABLE; }
+    if (BPF_CORE_READ_INTO(&scope->ino, inode, i_ino) || BPF_CORE_READ_INTO(&scope->dev, inode, i_sb, s_dev)
+        || BPF_CORE_READ_INTO(&scope->generation, inode, i_generation)) return SCOPE_UNREADABLE;
+    return bpf_map_lookup_elem(&private_scopes, scope) ? SCOPE_PRIVATE : SCOPE_OUTSIDE;
+}
+
+// Keep the first lookup in the caller so audit events use the same inode
+// snapshot. A global function bounds verifier state for the remaining walk.
+__noinline int session_ancestor_scope(__u64 address, __u32 domain)
+{
+    struct dentry *entry = (void *)address;
+#pragma clang loop unroll(disable)
+    for (int depth = 1; depth <= 64; depth++) {
+        struct dentry *parent = BPF_CORE_READ(entry, d_parent);
+        if (!parent) return SCOPE_UNREADABLE;
+        if (parent == entry) return SCOPE_OUTSIDE;
+        if (depth == 64) break;
+        entry = parent;
+        struct scope_key scope = { .domain = domain };
+        int result = session_scope_entry(&entry, &scope);
+        if (result != SCOPE_OUTSIDE) return result;
+    }
+    return SCOPE_TOO_DEEP;
 }
 
 // Verify the two bounded walks once per program. In particular, rename checks
@@ -227,45 +268,30 @@ __noinline int session_check_path(__u64 address, __u32 operation, __u32 anchor, 
     bool authorized = active && active->active
         && (!active->deadline || active->deadline > bpf_ktime_get_boot_ns());
     struct grant_key grant = { .authorization = auth_key, .version = version };
-    __u64 original_ino = 0;
-#pragma clang loop unroll(disable)
-    for (int depth = 0; depth < 64; depth++) {
-        struct inode *inode = BPF_CORE_READ(entry, d_inode);
-        if (!inode) {
-            entry = BPF_CORE_READ(entry, d_parent);
-            inode = entry ? BPF_CORE_READ(entry, d_inode) : NULL;
-        }
-        if (!inode || !entry) { session_error(); return session_denied(tag, operation, 5, original_ino, version); }
-        struct scope_key scope = { .domain = domain };
-        if (BPF_CORE_READ_INTO(&scope.ino, inode, i_ino) || BPF_CORE_READ_INTO(&scope.dev, inode, i_sb, s_dev)
-            || BPF_CORE_READ_INTO(&scope.generation, inode, i_generation)) return session_denied(tag, operation, 5, original_ino, version);
-        if (!depth) original_ino = scope.ino;
-        __u32 *boundary = bpf_map_lookup_elem(&private_scopes, &scope);
-        if (boundary) {
-            if (anchor) return session_denied(tag, operation, 6, original_ino, version);
-            if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
-            if (!live) return session_denied(tag, operation, 2, original_ino, version);
-            if (!active) {
-                __u32 *enabled = bpf_map_lookup_elem(&default_access, &tag.instance);
-                if (enabled && *(volatile __u32 *)enabled) return 0;
-                return session_denied(tag, operation, 2, original_ino, version);
-            }
-            if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
-            if (active->restricted) {
-                __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
-                    | ((restrict_op & 2) ? active->tree_write : 0)
-                    | ((restrict_op & 4) ? active->tree_delete : 0);
-                if (session_restricted(original, &grant, restrict_op, requested))
-                    return session_denied(tag, operation, 3, original_ino, version);
-            }
-            return 0;
-        }
-        struct dentry *parent = BPF_CORE_READ(entry, d_parent);
-        if (!parent) return session_denied(tag, operation, 5, original_ino, version);
-        if (parent == entry) return 0;
-        entry = parent;
+    struct scope_key scope = { .domain = domain };
+    int match = session_scope_entry(&entry, &scope);
+    __u64 original_ino = match == SCOPE_UNREADABLE ? 0 : scope.ino;
+    if (match == SCOPE_OUTSIDE)
+        match = session_ancestor_scope((__u64)entry, domain);
+    if (match == SCOPE_OUTSIDE) return 0;
+    if (match != SCOPE_PRIVATE) return session_denied(tag, operation, match, original_ino, version);
+    if (anchor) return session_denied(tag, operation, 6, original_ino, version);
+    if (!tag.valid) return session_denied(tag, operation, 1, original_ino, version);
+    if (!live) return session_denied(tag, operation, 2, original_ino, version);
+    if (!active) {
+        __u32 *enabled = bpf_map_lookup_elem(&default_access, &tag.instance);
+        if (enabled && *(volatile __u32 *)enabled) return 0;
+        return session_denied(tag, operation, 2, original_ino, version);
     }
-    return session_denied(tag, operation, 4, original_ino, version);
+    if (!authorized) return session_denied(tag, operation, 2, original_ino, version);
+    if (active->restricted) {
+        __u64 requested = ((restrict_op & 1) ? active->tree_read : 0)
+            | ((restrict_op & 2) ? active->tree_write : 0)
+            | ((restrict_op & 4) ? active->tree_delete : 0);
+        if (session_restricted(original, &grant, restrict_op, requested))
+            return session_denied(tag, operation, 3, original_ino, version);
+    }
+    return 0;
 }
 
 static __always_inline int session_check(struct dentry *entry, __u32 operation, bool anchor)

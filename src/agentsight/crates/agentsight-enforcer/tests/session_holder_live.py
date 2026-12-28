@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import struct
@@ -276,6 +277,19 @@ def run(harness_binary, enforcer_binary, direct=False, aw_python_src=None, aw_no
             session('get', {'authorization_id': policy_b['authorization_id']}, expected_error='not_found')
             check('same_thread_can_read_b_after_switch', control(peer, 'read', path=str(view / 'b/file')).get('value') == 'b')
             check('no_implicit_workspace_isolation', control(peer, 'read', path=str(view / 'a/file')).get('value') == 'a')
+            # Add descendants after admission to exercise the kernel walk independently
+            # of the policy compiler's own depth limit.
+            last_parent = view / 'a' / Path(*(['d'] * 62))
+            (last_parent / 'next').mkdir(parents=True)
+            try:
+                (last_parent / 'last').write_text('allowed')
+                (last_parent / 'next/file').write_text('too deep')
+                check('scope_at_last_lookup_allowed',
+                      control(peer, 'read', path=str(last_parent / 'last')).get('value') == 'allowed')
+                check('scope_beyond_lookup_limit_denied',
+                      control(peer, 'read', path=str(last_parent / 'next/file')).get('errno') == errno.EPERM)
+            finally:
+                shutil.rmtree(view / 'a/d')
             if aw_node_module:
                 check('node_writer_closed', control(peer, 'stop') == {'closed': True})
                 print(output / 'result.json')
