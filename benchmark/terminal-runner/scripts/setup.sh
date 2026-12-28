@@ -19,12 +19,78 @@
 # Environment variables (all optional):
 #   HARBOR_URL     Harbor upstream Git URL
 #                  (default: https://github.com/harbor-framework/harbor.git)
-#   HARBOR_REF     Harbor branch/tag (default: main)
+#   HARBOR_REF     Harbor branch/tag (default: v0.15.0)
 #   DATASET_URL    Dataset Git URL
 #                  (default: https://huggingface.co/datasets/harborframework/terminal-bench-2.0)
 #   DATASET_REF    Dataset branch/tag (default: main)
+#   CONDA_ENV_NAME Conda env created when Python < 3.12
+#                  (default: terminal-runner-py312)
 # ---------------------------------------------------------------------------
 set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: ./scripts/setup.sh [-h|--help]
+
+Clone harbor + the terminal-bench dataset next to this script, create .venv,
+and install harbor in editable mode.
+
+Environment variables (all optional):
+  HARBOR_URL     Harbor upstream Git URL
+  HARBOR_REF     Harbor branch/tag (default: v0.15.0)
+  DATASET_URL    Dataset Git URL
+  DATASET_REF    Dataset branch/tag (default: main)
+  CONDA_ENV_NAME Conda env created when Python < 3.12 (default: terminal-runner-py312)
+USAGE
+}
+
+parse_args() {
+    local help=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                help=1
+                ;;
+            --)
+                shift
+                if [ $# -ne 0 ]; then
+                    printf 'ERROR: unexpected argument: %s\n' "$1" >&2
+                    usage >&2
+                    exit 2
+                fi
+                break
+                ;;
+            *)
+                printf 'ERROR: unexpected argument: %s\n' "$1" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+        shift
+    done
+    if [ "$help" -eq 1 ]; then
+        usage
+        exit 0
+    fi
+}
+
+validate_ref() {
+    local name="$1" value="$2"
+    if [ -z "$value" ]; then
+        printf 'ERROR: %s must not be empty.\n' "$name" >&2
+        exit 2
+    fi
+    if [[ "$value" == -* ]]; then
+        printf "ERROR: %s: could not select ref '%s' (must not start with a dash).\n" "$name" "$value" >&2
+        exit 2
+    fi
+    if [[ "$value" =~ [[:space:][:cntrl:]] ]]; then
+        printf 'ERROR: %s must not contain whitespace or control characters.\n' "$name" >&2
+        exit 2
+    fi
+}
+
+parse_args "$@"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -34,6 +100,9 @@ HARBOR_URL="${HARBOR_URL:-https://github.com/harbor-framework/harbor.git}"
 HARBOR_REF="${HARBOR_REF:-v0.15.0}"
 DATASET_URL="${DATASET_URL:-https://huggingface.co/datasets/harborframework/terminal-bench-2.0}"
 DATASET_REF="${DATASET_REF:-main}"
+
+validate_ref HARBOR_REF "$HARBOR_REF"
+validate_ref DATASET_REF "$DATASET_REF"
 
 echo "==> terminal-runner setup"
 echo "    Harbor:   $HARBOR_URL  ($HARBOR_REF)"
