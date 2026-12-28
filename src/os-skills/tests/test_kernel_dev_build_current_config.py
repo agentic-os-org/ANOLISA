@@ -18,14 +18,15 @@ REAL_TOOLS = (
 # Mimic Linux certs/Makefile: fail if CONFIG_SYSTEM_TRUSTED_KEYS or
 # CONFIG_SYSTEM_REVOCATION_KEYS names a PEM file that does not exist.
 KBUILD_CERT_MAKEFILE = (
+    "EXPECTED_CONFIG ?= .config\n"
     ".PHONY: defconfig olddefconfig bzImage Image modules\n"
     "defconfig olddefconfig:\n"
     '\t@echo "target:$@" >> "$(MAKE_LOG)"\n'
-    '\t@if [ -f .config ]; then cp .config "$(CONFIG_SNAPSHOT)"; fi\n'
+    '\t@if [ -f "$(EXPECTED_CONFIG)" ]; then cp "$(EXPECTED_CONFIG)" "$(CONFIG_SNAPSHOT)"; fi\n'
     "bzImage Image:\n"
     '\t@echo "target:$@" >> "$(MAKE_LOG)"\n'
     "\t@for k in CONFIG_SYSTEM_TRUSTED_KEYS CONFIG_SYSTEM_REVOCATION_KEYS; do \\\n"
-    "\t  val=$$(awk -v k=\"$$k\" 'index($$0, k \"=\") == 1 { v = substr($$0, length(k) + 2) } END { print v }' .config 2>/dev/null); \\\n"
+    "\t  val=$$(awk -v k=\"$$k\" 'index($$0, k \"=\") == 1 { v = substr($$0, length(k) + 2) } END { print v }' \"$(EXPECTED_CONFIG)\" 2>/dev/null); \\\n"
     '\t  val=$${val#\\"}; val=$${val%\\"}; \\\n'
     '\t  if [ -n "$$val" ] && [ ! -f "$$val" ]; then \\\n'
     "\t    echo \"No rule to make target '$$val', needed by 'certs/x509_list'. Stop.\" >&2; exit 2; \\\n"
@@ -168,6 +169,59 @@ class KernelDevBuildCurrentConfigTests(unittest.TestCase):
         self.assertIn('CONFIG_SYSTEM_TRUSTED_KEYS="certs/custom-trusted.pem"', cfg)
         self.assertIn(f'CONFIG_SYSTEM_REVOCATION_KEYS="{abs_revoked}"', cfg)
         self.assertNotIn("Clearing missing certificate path", proc.stdout)
+
+    def test_current_seeds_the_config_read_by_kbuild(self) -> None:
+        boot = (
+            'CONFIG_LOCALVERSION="-from-boot"\n'
+            'CONFIG_SYSTEM_TRUSTED_KEYS="distro/not-shipped.pem"\n'
+            "# CONFIG_MODULES is not set\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            for index, (output, name) in enumerate((
+                ("", "board.config"),
+                ("../out", ""),
+                ("out", "board.config"),
+                (str(base / "output"), str(base / "configs" / "board.config")),
+            )):
+                with self.subTest(output=output, name=name):
+                    root = base / str(index)
+                    env, log, snapshot = _prepare_env(root, boot_config=boot)
+                    src = Path(env["WORK_DIR"]) / "linux-6.12.9"
+                    if output:
+                        env["KBUILD_OUTPUT"] = output
+                    if name:
+                        env["KCONFIG_CONFIG"] = name
+                    env["EXPECTED_CONFIG"] = str((src / output / (name or ".config")).resolve())
+
+                    proc = _run(self.bash, root, env, "upstream", "6.12.9", "2", "current")
+
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertFalse((src / ".config").exists())
+                    config = snapshot.read_text(encoding="utf-8")
+                    self.assertIn('CONFIG_LOCALVERSION="-from-boot"', config)
+                    self.assertIn('CONFIG_SYSTEM_TRUSTED_KEYS=""', config)
+                    self.assertIn(f"Kernel image: {src / output}/arch/x86/boot/bzImage", proc.stdout)
+                    self.assertEqual(
+                        log.read_text(encoding="utf-8").splitlines(),
+                        ["target:olddefconfig", "target:bzImage"],
+                    )
+
+    def test_current_rejects_a_link_instead_of_overwriting_its_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env, log, _ = _prepare_env(root, boot_config="CONFIG_NET=y\n")
+            saved = root / "saved"
+            saved.write_bytes(b"original")
+            link = root / "board.config"
+            link.symlink_to(saved)
+            env["KCONFIG_CONFIG"] = str(link)
+
+            proc = _run(self.bash, root, env, "upstream", "6.12.9", "2", "current")
+
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(saved.read_bytes(), b"original")
+            self.assertEqual(log.read_bytes(), b"")
 
     def test_current_config_missing_boot_config_falls_back_to_defconfig(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

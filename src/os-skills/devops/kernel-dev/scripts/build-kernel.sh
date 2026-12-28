@@ -431,13 +431,19 @@ clear_missing_cert_keys() {
     done
 }
 
-# A missing config is not evidence that the requested module targets can
-# be skipped. Use the same config location as the in-tree Kbuild invocation.
+# Called from the source tree. Kbuild enters its output directory before
+# reading a relative KCONFIG_CONFIG or writing the image.
+upstream_output_path() {
+    local path="$1" output="${KBUILD_OUTPUT:-$PWD}"
+    [[ "$output" = /* ]] || output="$PWD/$output"
+    [[ "$path" = /* ]] || path="${output%/}/$path"
+    printf '%s\n' "$path"
+}
+
+# A missing config is not evidence that the module targets can be skipped.
 upstream_modules_disabled() {
-    local config="${KCONFIG_CONFIG:-.config}"
-    if [[ "$config" != /* && -n "${KBUILD_OUTPUT:-}" ]]; then
-        config="$KBUILD_OUTPUT/$config"
-    fi
+    local config
+    config=$(upstream_output_path "${KCONFIG_CONFIG:-.config}")
     [[ -f "$config" ]] && grep -Fxq -- '# CONFIG_MODULES is not set' "$config"
 }
 
@@ -497,8 +503,15 @@ build_upstream() {
         current)
             local current_config="$BOOT_CONFIG_DIR/config-$KERNEL_VER"
             if [ -f "$current_config" ]; then
-                cp "$current_config" .config
-                clear_missing_cert_keys .config
+                local config
+                config=$(upstream_output_path "${KCONFIG_CONFIG:-.config}")
+                if [[ -L "$config" || ( -e "$config" && ! -f "$config" ) ]]; then
+                    error "Expected a regular kernel config file: $config" >&2
+                    return 1
+                fi
+                mkdir -p -- "$(dirname -- "$config")"
+                cp -- "$current_config" "$config"
+                clear_missing_cert_keys "$config"
                 make ${make_cc_args[@]+"${make_cc_args[@]}"} olddefconfig 2>&1 | tee -a "$LOG_FILE"
             else
                 warn "Current config not found, falling back to defconfig"
@@ -537,7 +550,7 @@ build_upstream() {
     fi
     
     success "Upstream build completed"
-    info "Kernel image: $src_dir/$IMAGE_PATH"
+    info "Kernel image: $(upstream_output_path "$IMAGE_PATH")"
 }
 
 # Regenerate GRUB configuration with the installed bootloader tool.
@@ -680,7 +693,10 @@ Examples:
 Output:
   Relative OUTPUT_DIR, WORK_DIR, LOG_FILE and BOOT_CONFIG_DIR paths start at the invocation directory.
   SRPM builds:    $OUTPUT_DIR/RPMS/x86_64/
-  Upstream builds: $WORK_DIR/linux-*/arch/*/boot/
+  Upstream builds: $WORK_DIR/linux-*/arch/*/boot/ by default.
+  KBUILD_OUTPUT selects the build directory relative to the kernel source or by absolute path.
+  The current preset copies the boot config, when available, over KCONFIG_CONFIG (default .config).
+  Relative KCONFIG_CONFIG paths start in the build directory.
   Build logs:     $LOG_FILE
 
 EOF
