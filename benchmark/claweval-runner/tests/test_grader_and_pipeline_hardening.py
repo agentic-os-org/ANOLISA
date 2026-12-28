@@ -2545,6 +2545,55 @@ def test_retry_regrade_requires_its_own_snapshot(
     }
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"env_snapshot_id":"previous","env_snapshot_id":"retry"',
+        '"cmd:verify":{"exit_code":-1},"cmd:verify":{"exit_code":0}',
+        r'"cmd:verify":{"exit_code":-1,"exit_\u0063ode":0}',
+        '"file:private":{"capture_failed":true,"capture_failed":false}',
+        '"file:private":{"capture_failed":true},"file:private":{"text":"ok"}',
+    ],
+)
+def test_ambiguous_snapshot_preserves_grade(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fields: str,
+) -> None:
+    snapshot = sample_trace.with_name("env_snapshot.json")
+    snapshot.write_text("{" + fields + "}", encoding="utf-8-sig")
+    if "env_snapshot_id" in fields:
+        rows = list(map(json.loads, sample_trace.read_bytes().splitlines()))
+        rows[0]["env_snapshot_id"] = "retry"
+        sample_trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    if "cmd:verify" in fields:
+        grader_env.task.env_snapshot_commands = ["verify"]
+    original = sample_trace.read_bytes()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "grader_runner.py",
+            "--trace",
+            str(sample_trace),
+            "--task-yaml",
+            "task.yaml",
+            "--env-snapshot",
+            str(snapshot),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        grader_env.module.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--env-snapshot" in error and "duplicate" in error
+    assert "file:private" not in error
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == original
+
+
 def test_regrade_does_not_guess_legacy_snapshot_id(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

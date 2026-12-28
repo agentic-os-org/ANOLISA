@@ -818,6 +818,10 @@ keeps the trace tied to that attempt even if the first grade fails.
 Use the matching `env_snapshot.json` for regrading. Copying the file keeps
 its ID. A missing or different ID stops regrading before trace replacement.
 
+If `--env-snapshot` reports a duplicate JSON field, restore the original
+snapshot for that trial. A repeated command or a second `exit_code` can
+hide a timeout. The grader leaves the previous trace and score intact.
+
 For standalone conversion, pass `--env-snapshot-id ID` only when you know
 the ID from that attempt's `env_snapshot.json`. For older traces without an
 ID, verify the attempt manually before grading.
