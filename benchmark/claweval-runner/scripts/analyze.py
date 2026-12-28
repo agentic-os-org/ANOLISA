@@ -72,9 +72,11 @@ from report_formatting import (
 )
 
 from report_paths import (
+    ExportBusyError,
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    reserve_export_directory,
     validate_dir_target,
     validate_file_target,
 )
@@ -924,135 +926,140 @@ Examples:
     # Setup output directory: use trace directory name under output_base
     output_dir = os.path.join(output_base, trace_name)
 
-    # Different archives can share a trace name. Without a source summary
-    # we can neither replace an existing one nor assume it belongs to us.
-    batch_summary_dst = Path(output_dir) / "batch_summary.json"
-    if summary_bytes is None:
-        try:
-            batch_summary_dst.lstat()
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            sys.exit(f"Error: cannot check {batch_summary_dst}: {error}")
-        else:
-            sys.exit(
-                f"Error: no input batch_summary.json to replace {batch_summary_dst}. "
-                "Choose a fresh --output-dir."
-            )
-
-    # Check all destinations before generating any trial reports.
-    txt_path = Path(output_dir) / "summary.txt"
-    csv_path = Path(output_dir) / "summary.csv"
-    json_path = Path(output_dir) / "report.json"
-    targets = [txt_path, csv_path, json_path]
-    modes = {}
-    for target in targets:
-        try:
-            info = target.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            sys.exit(f"Error: cannot check {target}: {error}")
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-            sys.exit(
-                f"Error: expected a regular file without links at {target}. "
-                "Choose a fresh --output-dir."
-            )
-
-        if not os.access(target, os.W_OK):
-            sys.exit(f"Error: cannot write {target}. Choose a fresh --output-dir.")
-        modes[target] = info.st_mode & 0o777
-
-    if summary_bytes is not None and batch_summary_dst.is_dir():
-        sys.exit(
-            f"Error: expected a file at {batch_summary_dst}. Choose a fresh --output-dir."
-        )
-
-    report_dir = Path(output_dir) / "reports"
-    sources = [Path(batch_results_path), *trace_files]
-    if args.config is not None:
-        sources.append(Path(args.config))
-    planned = targets + [_trial_report_path(report_dir, trace) for trace in trace_files]
     try:
-        copy_summary = summary_bytes is not None and (
-            not batch_summary_dst.exists() or not batch_summary_src.samefile(batch_summary_dst)
-        )
-        if summary_bytes is not None:
-            sources.append(batch_summary_src)
-        if copy_summary:
-            planned.append(batch_summary_dst)
-        _check_report_inputs(sources, planned)
-    except (OSError, ValueError) as error:
-        sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
+        with reserve_export_directory(Path(output_dir)):
+            # Different archives can share a trace name. Without a source summary
+            # we can neither replace an existing one nor assume it belongs to us.
+            batch_summary_dst = Path(output_dir) / "batch_summary.json"
+            if summary_bytes is None:
+                try:
+                    batch_summary_dst.lstat()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    sys.exit(f"Error: cannot check {batch_summary_dst}: {error}")
+                else:
+                    sys.exit(
+                        f"Error: no input batch_summary.json to replace {batch_summary_dst}. "
+                        "Choose a fresh --output-dir."
+                    )
 
-    report_dir.mkdir(parents=True, exist_ok=True)
-    if trace_files:
-        generate_reports(
-            trace_dir,
-            settings["tasks_dir"],
-            str(report_dir),
-            settings["judge_api_key"],
-            settings["judge_base_url"],
-            settings["judge_model_id"],
-            trace_files=trace_files,
-        )
-    elif any(report_dir.glob("*.json")):
-        # Archived batches can retain their own reports after removing raw traces.
-        print("Found existing reports, skipping generation.", file=sys.stderr)
+            # Check all destinations before generating any trial reports.
+            txt_path = Path(output_dir) / "summary.txt"
+            csv_path = Path(output_dir) / "summary.csv"
+            json_path = Path(output_dir) / "report.json"
+            targets = [txt_path, csv_path, json_path]
+            modes = {}
+            for target in targets:
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    sys.exit(f"Error: cannot check {target}: {error}")
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                    sys.exit(
+                        f"Error: expected a regular file without links at {target}. "
+                        "Choose a fresh --output-dir."
+                    )
 
-    # Step 3: Load reports and build summary
-    print(f"Step 3: Building summary table...", file=sys.stderr)
-    reports = load_reports(report_dir)
-    rows = build_summary_table(data, reports)
+                if not os.access(target, os.W_OK):
+                    sys.exit(f"Error: cannot write {target}. Choose a fresh --output-dir.")
+                modes[target] = info.st_mode & 0o777
 
-    # Render output — always generate both txt and csv
-    table_txt = render_table(rows)
-    total_tasks = len(data)
-    passed_tasks = count_passed_tasks(data)
-    total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
-    # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
-    # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
-    # 及 batch_runner 的既有写法一致
-    task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
-    trial_pct = passed_trials / total_trials * 100 if total_trials else 0.0
-    summary_text = (
-        table_txt
-        + f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
-        + f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
-    )
-    summary_csv = render_csv(rows)
+            if summary_bytes is not None and batch_summary_dst.is_dir():
+                sys.exit(
+                    f"Error: expected a file at {batch_summary_dst}. Choose a fresh --output-dir."
+                )
 
-    # Build structured JSON for AI consumption
-    structured = build_structured_data(
-        data, reports, trace_name, verified_time=verified_time, totals=totals
-    )
+            report_dir = Path(output_dir) / "reports"
+            sources = [Path(batch_results_path), *trace_files]
+            if args.config is not None:
+                sources.append(Path(args.config))
+            planned = targets + [_trial_report_path(report_dir, trace) for trace in trace_files]
+            try:
+                copy_summary = summary_bytes is not None and (
+                    not batch_summary_dst.exists() or not batch_summary_src.samefile(batch_summary_dst)
+                )
+                if summary_bytes is not None:
+                    sources.append(batch_summary_src)
+                if copy_summary:
+                    planned.append(batch_summary_dst)
+                _check_report_inputs(sources, planned)
+            except (OSError, ValueError) as error:
+                sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
 
-    # Finish every write (including buffered close) before replacing any
-    # aggregate. Each rename publishes one complete file on the same filesystem.
-    try:
-        stage = Path(tempfile.mkdtemp(dir=output_dir))
-        try:
-            (stage / txt_path.name).write_text(summary_text, encoding="utf-8")
-            (stage / csv_path.name).write_text(
-                summary_csv, encoding="utf-8", newline=""
+            report_dir.mkdir(parents=True, exist_ok=True)
+            if trace_files:
+                generate_reports(
+                    trace_dir,
+                    settings["tasks_dir"],
+                    str(report_dir),
+                    settings["judge_api_key"],
+                    settings["judge_base_url"],
+                    settings["judge_model_id"],
+                    trace_files=trace_files,
+                )
+            elif any(report_dir.glob("*.json")):
+                # Archived batches can retain their own reports after removing raw traces.
+                print("Found existing reports, skipping generation.", file=sys.stderr)
+
+            # Step 3: Load reports and build summary
+            print(f"Step 3: Building summary table...", file=sys.stderr)
+            reports = load_reports(report_dir)
+            rows = build_summary_table(data, reports)
+
+            # Render output — always generate both txt and csv
+            table_txt = render_table(rows)
+            total_tasks = len(data)
+            passed_tasks = count_passed_tasks(data)
+            total_trials = sum(len(t.get("trials", [])) for t in data)
+            passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
+            # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
+            # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
+            # 及 batch_runner 的既有写法一致
+            task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
+            trial_pct = passed_trials / total_trials * 100 if total_trials else 0.0
+            summary_text = (
+                table_txt
+                + f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
+                + f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
             )
-            with (stage / json_path.name).open("w", encoding="utf-8") as stream:
-                json.dump(structured, stream, indent=2, ensure_ascii=False)
+            summary_csv = render_csv(rows)
 
-            # Keep in-place inputs untouched. Copy the verified bytes even
-            # when a resume has changed the source since we read it.
-            if copy_summary:
-                (stage / batch_summary_dst.name).write_bytes(summary_bytes)
-                targets.append(batch_summary_dst)
-                modes[batch_summary_dst] = 0o600
+            # Build structured JSON for AI consumption
+            structured = build_structured_data(
+                data, reports, trace_name, verified_time=verified_time, totals=totals
+            )
 
-            for target, mode in modes.items():
-                (stage / target.name).chmod(mode)
-            _publish_aggregates(stage, targets)
-        finally:
-            _cleanup_export_dir(stage)
-    except (OSError, ValueError) as error:
+            # Finish every write (including buffered close) before replacing any
+            # aggregate. Each rename publishes one complete file on the same filesystem.
+            try:
+                stage = Path(tempfile.mkdtemp(dir=output_dir))
+                try:
+                    (stage / txt_path.name).write_text(summary_text, encoding="utf-8")
+                    (stage / csv_path.name).write_text(
+                        summary_csv, encoding="utf-8", newline=""
+                    )
+                    with (stage / json_path.name).open("w", encoding="utf-8") as stream:
+                        json.dump(structured, stream, indent=2, ensure_ascii=False)
+
+                    # Keep in-place inputs untouched. Copy the verified bytes even
+                    # when a resume has changed the source since we read it.
+                    if copy_summary:
+                        (stage / batch_summary_dst.name).write_bytes(summary_bytes)
+                        targets.append(batch_summary_dst)
+                        modes[batch_summary_dst] = 0o600
+
+                    for target, mode in modes.items():
+                        (stage / target.name).chmod(mode)
+                    _publish_aggregates(stage, targets)
+                finally:
+                    _cleanup_export_dir(stage)
+            except (OSError, ValueError) as error:
+                sys.exit(f"Error: cannot export batch reports to {output_dir}: {error}")
+
+    except ExportBusyError as error:
         sys.exit(f"Error: cannot export batch reports to {output_dir}: {error}")
 
     print(f"\nResults saved to: {output_dir}/")
