@@ -94,6 +94,18 @@ def test_analyze_and_export_validate_paths_before_disk_io(tmp_path: Path, monkey
     assert rel_details == tmp_path / "~" / "rel-out" / "trace_details" and rel_summary.is_file()
 
 
+def test_analyze_trace_files_accepts_bom_prefixed_trace_json(tmp_path: Path) -> None:
+    trace_root = tmp_path / "traces"
+    path = trace_root / "case-1" / "trace1.json"
+    path.parent.mkdir(parents=True)
+    payload = {"session_id": "s1", "total_input_tokens": 10, "total_output_tokens": 5}
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+
+    rows, _summary = analyze_trace_files(trace_root)
+
+    assert len(rows) == 1
+
+
 def test_recording_and_plan_validate_paths_before_side_effects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     blocker = tmp_path / "blocker"
     blocker.write_text("file", encoding="utf-8")

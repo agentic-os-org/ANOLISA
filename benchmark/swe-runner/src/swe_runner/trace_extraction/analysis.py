@@ -183,7 +183,7 @@ def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Pa
 def _read_trace_object(trace_file: Path) -> dict[str, Any]:
     """Read a trace JSON object with input failures attributed to its path."""
     try:
-        trace_data = _read_unique_json(trace_file, kind="trace")
+        trace_data = _read_unique_json(trace_file, kind="trace", encoding="utf-8-sig")
     except (OSError, ValueError, RecursionError) as exc:
         raise ExtractionError(f"Failed to read trace file {trace_file}: {exc}") from exc
     if not isinstance(trace_data, dict):
