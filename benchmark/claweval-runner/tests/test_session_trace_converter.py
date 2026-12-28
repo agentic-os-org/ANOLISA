@@ -396,6 +396,72 @@ class TestUserAgentMessages:
         assert len(user_events) == 2  # Initial + follow-up
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "[Wed 2026-05-27 11:09 GMT+8] ",
+        "[Thu 2026-01-15 12:00 UTC] ",
+        "[Thu 2026-01-15 07:00 PST] ",
+        "[Thu 2026-01-15 12:00 GMT] ",
+        "[Thu 2026-01-15 17:45 GMT+5:45] ",
+        "[Thu 2026-01-15 12:00 BST] ",
+    ],
+)
+def test_strip_compact_gateway_timestamp_prefixes(prefix):
+    from ce_runner.session_trace_converter import strip_timestamp_prefix
+
+    assert strip_timestamp_prefix(prefix + "[user_agent]\nUse the second one.") == (
+        "[user_agent]\nUse the second one."
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Thu 2026-01-15 12:00 Meeting]\nKeep this label",
+        "[Thu 2026-01-15 12:00 UTC-ish]\nKeep this label",
+        "[Note 2026-01-15 12:00 UTC]\nKeep this label",
+    ],
+)
+def test_strip_timestamp_prefix_preserves_other_bracketed_text(text):
+    from ce_runner.session_trace_converter import strip_timestamp_prefix
+
+    assert strip_timestamp_prefix(text) == text
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["[Thu 2026-01-15 20:00 GMT+8] ", "[Thu 2026-01-15 12:00 UTC] "],
+)
+def test_compact_timezone_prefix_keeps_the_dialogue_round(tmp_path, prefix):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    rows = [
+        {"type": "message", "timestamp": "2026-01-15T12:00:00Z", "message": {"role": "user", "content": "Start"}},
+        {"type": "message", "timestamp": "2026-01-15T12:00:01Z", "message": {"role": "assistant", "content": "Which one?"}},
+        {"type": "message", "timestamp": "2026-01-15T12:00:02Z", "message": {"role": "user", "content": prefix + "[user_agent]\nUse the second one."}},
+        {"type": "message", "timestamp": "2026-01-15T12:00:03Z", "message": {"role": "assistant", "content": "Done"}},
+    ]
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    trace = tmp_path / "trace.jsonl"
+    task = {"task_id": "C11", "user_agent": {"enabled": True, "max_rounds": 2}}
+
+    convert_session_to_trace(str(session), task, str(trace))
+
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    end = events[-1]
+    assert end["user_agent_rounds"] == 1
+    user_texts = [
+        block["text"]
+        for event in events
+        if event.get("message", {}).get("role") == "user"
+        for block in event["message"].get("content", [])
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
+    assert "[user_agent]\nUse the second one." in user_texts
+
+
 class TestEdgeCases:
     """Test edge cases and error handling."""
 
