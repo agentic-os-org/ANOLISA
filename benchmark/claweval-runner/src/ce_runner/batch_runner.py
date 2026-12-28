@@ -1157,7 +1157,8 @@ def _run_batch(
     _sweep_thread = threading.Thread(
         target=_orphan_sweep_loop, name="orphan-sweep", daemon=True)
 
-    def _run_chunk(chunk_idx: int, exec_pool: ThreadPoolExecutor) -> None:
+    def _run_chunk(chunk_idx: int, exec_pool: ThreadPoolExecutor) -> bool:
+        """Return whether all three checkpoint files were published."""
         nonlocal finished_count
         chunk_start = chunk_idx * chunk_size
         chunk_end = min(chunk_start + chunk_size, len(pending_task_yamls))
@@ -1311,8 +1312,10 @@ def _run_batch(
         # Persist chunk progress atomically before tearing down services
         try:
             ckpt_path = _save_checkpoint()
+            checkpoint_saved = True
             log(f"[chunk {chunk_idx + 1}/{n_chunks}] Saved batch checkpoint -> {ckpt_path}")
         except Exception as e:
+            checkpoint_saved = False
             log(f"[WARN] Failed to save batch checkpoint: {e}")
 
         # ── Phase 3: Cleanup this chunk ───────────────────────────────────
@@ -1337,15 +1340,17 @@ def _run_batch(
 
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Chunk complete.\n")
         time.sleep(3)
+        return checkpoint_saved
 
     # Drain workers and stop the sweep before the batch lifetime runs
     # emergency cleanup and releases the directory lock on failure.
+    checkpoint_saved = False
     try:
         _sweep_thread.start()
         with ThreadPoolExecutor(max_workers=grade_parallel) as grade_pool:
             for chunk_idx in range(n_chunks):
                 with ThreadPoolExecutor(max_workers=parallel) as exec_pool:
-                    _run_chunk(chunk_idx, exec_pool)
+                    checkpoint_saved = _run_chunk(chunk_idx, exec_pool)
     finally:
         _sweep_stop.set()
         if _sweep_thread.ident is not None:
@@ -1369,7 +1374,9 @@ def _run_batch(
         n_chunks=n_chunks,
         parallel=parallel,
         trace_dir=trace_dir,
-        save_checkpoint=_save_checkpoint,
+        # No grade can arrive after the last chunk drains. A failed save
+        # or a resume with no pending chunks still needs a full publication.
+        save_checkpoint=None if checkpoint_saved else _save_checkpoint,
     )
 
 
@@ -1382,7 +1389,7 @@ def _finish_batch(
     n_chunks: int,
     parallel: int,
     trace_dir: str,
-    save_checkpoint: Callable[..., str],
+    save_checkpoint: Callable[..., str] | None,
 ) -> None:
     """Publish the final reports after all grading has completed."""
     scores = aggregate_trials(batch_results, task_meta=task_meta, pass_at_k_fn=pass_at_k)
@@ -1420,7 +1427,8 @@ def _finish_batch(
     # Reopening those files in place can truncate valid results on failure.
     summary_file = os.path.join(trace_dir, "batch_summary.json")
     try:
-        save_checkpoint(final_results=final_results)
+        if save_checkpoint is not None:
+            save_checkpoint(final_results=final_results)
         atomic_write_json(
             summary_file,
             {

@@ -89,6 +89,29 @@ def test_atomic_write_json_writes_utf8_and_leaves_no_temp_files(tmp_path: Path) 
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
+def test_checkpoint_json_batches_writes_without_changing_bytes(tmp_path, monkeypatch):
+    target = tmp_path / "report.json"
+    payload = [{"name": "中文\n🚀", "scores": [0.25, None, True]}] * 1500
+    payload.insert(700, {"detail": "大" * 40000})
+    expected = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    dump = json.dump
+    lengths = []
+
+    def track(payload, stream, **options):
+        def write(part):
+            lengths.append(len(part))
+            return stream.write(part)
+
+        dump(payload, types.SimpleNamespace(write=write), **options)
+
+    monkeypatch.setattr(json, "dump", track)
+    batch_resume.atomic_write_json(target, payload)
+    assert target.read_bytes() == expected.replace("\n", os.linesep).encode("utf-8")
+    # Neither one write per punctuation mark nor the whole report at once.
+    assert 1 < len(lengths) < len(payload)
+    assert max(lengths) < len(expected) // 2
+
+
 def test_atomic_write_json_cleans_up_temp_file_on_serialization_error(tmp_path: Path) -> None:
     target = tmp_path / "broken.json"
     with pytest.raises(TypeError):
@@ -930,6 +953,46 @@ def test_incomplete_checkpoint_cannot_replace_a_published_grade(tmp_path, monkey
     assert "completed_runs" in capsys.readouterr().out
     assert calls == []
     assert {p: p.read_bytes() for p in trace.glob("*.json")} == saved
+
+
+@pytest.mark.parametrize("fail_last_map", [False, True])
+def test_batch_only_republishes_an_incomplete_final_checkpoint(tmp_path, monkeypatch, fail_last_map):
+    tasks = tmp_path / "tasks"
+    trace = tmp_path / "run"
+    trace.mkdir()
+    for task_id in ("T001", "T002"):
+        _make_task_dir(tasks, task_id, task_id)
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(trace))
+    _patch_batch_env(
+        monkeypatch, executed_calls=[], setup_chunks=[], gateway_calls=[], score_by_call={},
+    )
+    publish = batch_resume.atomic_write_json
+    files = [batch_resume.CHECKPOINT_FILENAME, "batch_results.json", "session_map.json"]
+    writes = []
+
+    def record(path, payload, **kwargs):
+        name = Path(path).name
+        if name in files or name == "batch_summary.json":
+            writes.append(name)
+        if fail_last_map and name == "session_map.json" and writes.count(name) == 2:
+            raise OSError("interrupted final map")
+        publish(path, payload, **kwargs)
+
+    monkeypatch.setattr(batch_resume, "atomic_write_json", record)
+    monkeypatch.setattr(batch_runner, "atomic_write_json", record)
+    batch_runner.run_batch(
+        _make_batch_args(tasks, trials=2),
+        get_judge_config=lambda _: {"model": "m", "base_url": "u"},
+        get_model_config=lambda _: {"model_id": "m", "base_url": "u"},
+        get_user_agent_config=lambda _: {},
+        discover_tasks=run_task.discover_tasks,
+    )
+
+    assert writes == files * (3 if fail_last_map else 2) + ["batch_summary.json"]
+    assert json.loads((trace / files[0]).read_bytes())["completed_runs"] == 4
+    assert len(json.loads((trace / files[1]).read_bytes())) == 2
+    assert len(json.loads((trace / files[2]).read_bytes())["entries"]) == 4
+    assert json.loads((trace / "batch_summary.json").read_bytes())["tasks"] == 2
 
 
 def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(

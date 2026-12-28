@@ -24,7 +24,7 @@ import stat
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -43,6 +43,28 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
+class _CheckpointEncoder(json.JSONEncoder):
+    """Batch small JSON fragments without building a second copy of a report."""
+
+    def iterencode(self, o: Any, _one_shot: bool = False) -> Iterator[str]:
+        # json.dump writes each token separately through NamedTemporaryFile.
+        # Bound the extra buffer in characters and pass large strings through.
+        parts: list[str] = []
+        size = 0
+        for part in super().iterencode(o, _one_shot):
+            if size + len(part) > 16 * 1024:
+                if parts:
+                    yield "".join(parts)
+                    parts.clear()
+                    size = 0
+                yield part
+            else:
+                parts.append(part)
+                size += len(part)
+        if parts:
+            yield "".join(parts)
+
+
 def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> None:
     """Atomically write UTF-8 JSON to *path* via a sibling temp file + os.replace."""
     target = Path(path)
@@ -58,7 +80,7 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
             delete=False,
         ) as handle:
             tmp_path = handle.name
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            json.dump(payload, handle, indent=2, ensure_ascii=False, cls=_CheckpointEncoder)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
