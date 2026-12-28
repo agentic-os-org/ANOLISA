@@ -10,8 +10,10 @@ tested without host privileges or kernel-devel packages.
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -458,6 +460,84 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
                 self.assertIn(f"{tool} --version failed (optional)", proc.stdout)
                 if banner:
                     self.assertNotIn(banner, proc.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_sigterm_stops_the_test_compilation_make(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bindir = build_env(root, build_dir_mode="valid_symlink")
+            include = root / "gcc-plugin" / "include"
+            include.mkdir()
+            for header in ("gcc-plugin.h", "plugin-version.h"):
+                (include / header).write_text("/* plugin header */\n", encoding="utf-8")
+            pidfile = root / "make.pid"
+            ready = root / "make.ready"
+            make = bindir / "make"
+            make.write_text(
+                "#!/bin/sh\n"
+                "PATH=/usr/bin:/bin:$PATH\n"
+                'if [ "$1" = "--version" ]; then\n'
+                '  echo "GNU Make 4.3"\n'
+                "  exit 0\n"
+                "fi\n"
+                f'printf "%s\\n" "$$" > "{pidfile}.tmp" || exit 1\n'
+                f'mv "{pidfile}.tmp" "{pidfile}" || exit 1\n'
+                f'touch "{ready}" || exit 1\n'
+                "exec sleep 60\n",
+                encoding="utf-8",
+            )
+            make.chmod(0o755)
+            source = VERIFY_ENV_SH.read_text(encoding="utf-8")
+            source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))
+            source = source.replace("/lib/modules/", str(root / "lib" / "modules") + os.sep)
+            source = source.replace(
+                "/usr/include/linux", str(root / "usr" / "include" / "linux")
+            )
+            script = root / "verify-env-under-test.sh"
+            script.write_text(source, encoding="utf-8")
+            script.chmod(0o755)
+            shutil.copy(VERIFY_ENV_SH.with_name("packages.sh"), root)
+            env = {
+                "PATH": str(bindir),
+                "HOME": str(root),
+                "TMPDIR": str(root),
+                "LC_ALL": "C",
+                "TERM": "dumb",
+            }
+            proc = subprocess.Popen(
+                [self.bash, str(script)],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "stub make did not start")
+                make_pid = int(pidfile.read_text(encoding="utf-8").strip())
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 143, stdout + stderr)
+            deadline = time.monotonic() + 5
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(make_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            if alive:
+                os.kill(make_pid, signal.SIGKILL)
+            self.assertFalse(alive, "test compilation make survived verify-env.sh TERM")
 
 
 if __name__ == "__main__":

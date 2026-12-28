@@ -435,7 +435,14 @@ clean:
 	$(MAKE) -C "$$KERNEL_DIR" M="$$MODULE_DIR" clean
 EOF
 
-        make -s > "build.log" 2>&1 &
+        # Resolve the make binary and exec it in the background subshell so
+        # make_pid is the compiler driver itself; killing a wrapper shell
+        # would leave the real make running after TEST_DIR is removed.
+        make_bin=$(type -P make) || exit 2
+        (
+            clear_make_env
+            exec "$make_bin" -s > "build.log" 2>&1
+        ) &
         make_pid=$!
         wait "$make_pid" || exit 2
         make_pid=""
