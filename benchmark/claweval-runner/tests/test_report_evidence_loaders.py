@@ -14,6 +14,7 @@
 
 """Characterize the evidence consumed by both standalone report entry points."""
 
+import codecs
 import importlib.util
 import json
 import os
@@ -137,6 +138,87 @@ def test_invalid_trace_propagates_json_error(reporter, tmp_path, content):
     trace.write_text(content, encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         reporter.load_grading_result(str(trace))
+
+
+def test_leading_utf8_bom_preserves_grading_result(reporter, tmp_path):
+    grading = {"type": "grading_result", "task_id": "t1", "passed": True}
+    trace_end = {"type": "trace_end", "total_turns": 2}
+    body = "".join(json.dumps(event) + "\n" for event in (grading, trace_end))
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(codecs.BOM_UTF8 + body.encode("utf-8"))
+    assert reporter.load_grading_result(str(trace)) == (grading, trace_end)
+
+
+def test_interior_utf8_bom_propagates_json_error(reporter, tmp_path):
+    first = json.dumps({"type": "trace_start"}) + "\n"
+    second = json.dumps({"type": "grading_result", "passed": True}) + "\n"
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(
+        first.encode("utf-8") + codecs.BOM_UTF8 + second.encode("utf-8")
+    )
+    with pytest.raises(json.JSONDecodeError):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize("entry", ["analyze.py", "generate_trial_reports.py"])
+@pytest.mark.parametrize("with_bom", [False, True])
+def test_report_commands_accept_leading_utf8_bom(
+    tmp_path: Path, entry: str, with_bom: bool
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    config = tmp_path / "config.yaml"
+    config.write_text("defaults: {}\n", encoding="utf-8")
+    trial = {"trace": "T001_a.jsonl", "passed": True, "task_score": 1}
+    (traces / "batch_results.json").write_text(
+        json.dumps(
+            [{"task_id": "T001", "avg_score": 1, "avg_passed": True, "trials": [trial]}]
+        ),
+        encoding="utf-8",
+    )
+    events = [
+        {"type": "trace_start", "task_id": "T001", "trace_id": "a"},
+        {"type": "trace_end", "trace_id": "a"},
+        {
+            "type": "grading_result",
+            "task_id": "T001",
+            "trace_id": "a",
+            "passed": True,
+            "task_score": 1,
+        },
+    ]
+    raw = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+    (traces / "T001_a.jsonl").write_bytes(
+        (codecs.BOM_UTF8 if with_bom else b"") + raw
+    )
+    output = tmp_path / "output"
+    command = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--config",
+        str(config),
+        "--tasks-dir",
+        str(tasks),
+        "--trace-dir",
+        str(traces),
+        "--output-dir",
+        str(output),
+    ]
+    if entry == "generate_trial_reports.py":
+        command.append("--no-llm")
+    else:
+        command.extend(["--judge-model", "fixture", "--judge-api-key", "fixture"])
+
+    run = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+
+    assert run.returncode == 0, run.stderr
+    reports = list(output.rglob("T001_a.json"))
+    assert len(reports) == 1
+    report = json.loads(reports[0].read_text(encoding="utf-8"))
+    assert report["status"] == "succ"
+    assert report["trace_file"] == "T001_a.jsonl"
 
 
 def test_missing_trace_propagates_file_error(reporter, tmp_path):

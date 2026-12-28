@@ -519,6 +519,11 @@ UTF-8. This applies to individual files. A failed save can leave them at
 different stages of the run. If final publication fails, check the error
 and resume from the same trace directory after fixing the write problem.
 
+The report commands also accept a trace JSONL file that starts with a UTF-8
+byte order mark (BOM), matching session conversion: only a BOM at the very
+start of the file is optional, and a BOM inside the record stream remains
+invalid.
+
 Session JSONL files can start with a UTF-8 byte order mark (BOM). Trace
 conversion, dialogue history and prompt output ignore it only at the start
 of the file. If an older trace lacks the first message or its token counts,
