@@ -101,3 +101,9 @@ builds or Rust checks.
 
 `mem_snapshot_list` audits the serialized snapshot response length rather than
 the number of snapshots; `mem_snapshot` audits the archive size.
+
+## Read cap convention
+
+`mem_read` and `mem_diff` enforce `max_read_bytes` on the bytes actually read
+through `tools::read::read_limited`, so a file that grows after the metadata
+check cannot bypass the response cap.

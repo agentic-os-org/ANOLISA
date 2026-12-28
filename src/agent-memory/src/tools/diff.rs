@@ -6,6 +6,7 @@ use crate::error::{MemoryError, Result};
 use crate::ns::paths::{relative_to_mount, resolve_path};
 use crate::safe_fs;
 use crate::service::MemoryService;
+use crate::tools::read::read_limited;
 
 const TOOL: &str = "mem_diff";
 
@@ -116,7 +117,9 @@ fn read_diff_input(svc: &MemoryService, rel: &str, audit_path: &str) -> Result<S
         return Err(err);
     }
 
-    match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
+    let result = safe_fs::open_read(svc.mount.root_fd.as_fd(), rel_path)
+        .and_then(|file| read_limited(file, cap, rel));
+    match result {
         Ok(b) => Ok(b),
         Err(e) => {
             svc.audit_log(AuditEntry::new(TOOL).path(audit_path).error(e.to_string()));
