@@ -423,7 +423,12 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Wed Dec 23 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Mon Dec 28 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Match DeepSeek Harness retries to the original RTK receipts
+- Recognize built-in AgentScope tools and retain serialized tool errors
+- Preserve source code, JSON diagnostics and ambiguous Playwright references
+
+* Wed Dec 23 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.11-1
 - Preserve pytest skip reasons and tool descriptions within their limits
 - Keep Hermes JSON valid and preserve native shell and MCP results
 - Back up QwenPaw plugins on upgrade and protect local files on removal

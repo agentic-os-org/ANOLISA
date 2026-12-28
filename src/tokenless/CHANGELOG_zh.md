@@ -9,6 +9,23 @@ Tokenless 的所有重要变更都会记录在此文件中。
 
 ## [未发布]
 
+## [0.9.12] - 2026-12-28
+
+### 修复
+
+- 启用 RTK 建议后，如果同一 Agent 在 DeepSeek Harness 中原样重试建议命令，且所有 RTK 回执都确认输出未变，Tokenless 可再次对输出做无损压缩（[#16964](https://github.com/agentic-os-org/ANOLISA/pull/16964)）。
+- AgentScope 2.x 使用内置的 `Write` 和 `Edit` 时无需手动提供 `ToolContract`。AgentScope 1.x 也能识别内置的 Shell、Python 和文件工具（[#15763](https://github.com/agentic-os-org/ANOLISA/pull/15763)）。
+- Codex、Copilot Shell、Cosh-NG 和通用适配器能识别含 `llmContent` 或 `returnDisplay` 的序列化工具结果中的 `isError` 标记。Tokenless 会保留嵌套或双重编码 JSON 错误中的诊断行（[#12362](https://github.com/agentic-os-org/ANOLISA/pull/12362)、[#12704](https://github.com/agentic-os-org/ANOLISA/pull/12704)）。
+- 按需启用混合内容压缩后，Tokenless 会保留识别出的源代码，包括形似 JSON 数组的 Python 列表（[#12746](https://github.com/agentic-os-org/ANOLISA/pull/12746)）。
+- 当同一元素带有多个引用时，Tokenless 原样保留 Playwright 快照和 `browser_find` 结果。`browser_find` 摘要前后的空行不再阻止压缩（[#12686](https://github.com/agentic-os-org/ANOLISA/pull/12686)、[#12706](https://github.com/agentic-os-org/ANOLISA/pull/12706)）。
+- HTML 压缩会保留结束标签之后的缩进和空行。JSON 字符串开头的 `<!doctype html5>` 等相似声明会保留为原文（[#12700](https://github.com/agentic-os-org/ANOLISA/pull/12700)、[#12756](https://github.com/agentic-os-org/ANOLISA/pull/12756)）。
+- Selective Claw 在缩短备用预览时保留完整的 emoji 和组合字符（[#12701](https://github.com/agentic-os-org/ANOLISA/pull/12701)）。
+- L2 基准测试采用最后指定的 `--categories` 和 `--n` 值。L4 求解率分析会指出分片间的重复任务，报告生成器会拒绝将未提交预测的任务计为已解决的评分（[#12149](https://github.com/agentic-os-org/ANOLISA/pull/12149)、[#12462](https://github.com/agentic-os-org/ANOLISA/pull/12462)、[#12624](https://github.com/agentic-os-org/ANOLISA/pull/12624)）。
+
+### 变更
+
+- L4 分析和配对报告会跳过重复计算，比较口径保持不变（[#13692](https://github.com/agentic-os-org/ANOLISA/pull/13692)、[#13659](https://github.com/agentic-os-org/ANOLISA/pull/13659)）。
+
 ## [0.9.11] - 2026-12-23
 
 ### 升级说明

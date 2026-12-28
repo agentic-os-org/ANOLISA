@@ -9,6 +9,23 @@ Releases from 0.7.2 onward follow
 
 ## [Unreleased]
 
+## [0.9.12] - 2026-12-28
+
+### Fixed
+
+- With RTK suggestions enabled, DeepSeek Harness can again compress output losslessly when the same agent retries the exact suggested command and all RTK receipts confirm unchanged output ([#16964](https://github.com/agentic-os-org/ANOLISA/pull/16964)).
+- AgentScope 2.x can use the built-in `Write` and `Edit` tools without a manual `ToolContract`. AgentScope 1.x also recognizes its built-in shell, Python and file tools ([#15763](https://github.com/agentic-os-org/ANOLISA/pull/15763)).
+- Codex, Copilot Shell, Cosh-NG and the generic adapter recognize `isError` in serialized tool results containing `llmContent` or `returnDisplay`. Tokenless keeps diagnostic lines visible in nested or double-encoded JSON errors ([#12362](https://github.com/agentic-os-org/ANOLISA/pull/12362), [#12704](https://github.com/agentic-os-org/ANOLISA/pull/12704)).
+- Opt-in mixed-content compression leaves recognized source code intact, including Python lists that resemble JSON arrays ([#12746](https://github.com/agentic-os-org/ANOLISA/pull/12746)).
+- Playwright snapshots and `browser_find` results stay intact when an element has multiple references. Blank lines around a `browser_find` summary no longer prevent compression ([#12686](https://github.com/agentic-os-org/ANOLISA/pull/12686), [#12706](https://github.com/agentic-os-org/ANOLISA/pull/12706)).
+- HTML compression preserves indentation and blank lines after the closing tag. JSON strings beginning with lookalike declarations such as `<!doctype html5>` remain literal text ([#12700](https://github.com/agentic-os-org/ANOLISA/pull/12700), [#12756](https://github.com/agentic-os-org/ANOLISA/pull/12756)).
+- Selective Claw keeps emoji and combining characters intact when shortening fallback previews ([#12701](https://github.com/agentic-os-org/ANOLISA/pull/12701)).
+- The L2 benchmark honors the last `--categories` and `--n` settings. L4 solve-rate analysis flags overlapping shards, and reports reject scores that credit tasks missing from the submitted predictions ([#12149](https://github.com/agentic-os-org/ANOLISA/pull/12149), [#12462](https://github.com/agentic-os-org/ANOLISA/pull/12462), [#12624](https://github.com/agentic-os-org/ANOLISA/pull/12624)).
+
+### Changed
+
+- L4 analysis and paired reports skip redundant calculations while keeping the same comparison criteria ([#13692](https://github.com/agentic-os-org/ANOLISA/pull/13692), [#13659](https://github.com/agentic-os-org/ANOLISA/pull/13659)).
+
 ## [0.9.11] - 2026-12-23
 
 ### Upgrade note
