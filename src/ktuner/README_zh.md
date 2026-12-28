@@ -37,6 +37,9 @@ sudo ktuner tune --only vm.swappiness   # 只应用点名的参数
 # 修正单个参数（需要 root 权限）
 sudo ktuner fix <param>        # 例如 sudo ktuner fix vm.swappiness
 
+# 只列出磁盘及队列读数，跳过系统诊断
+ktuner disks
+
 # 解释一个或多个参数为何需要修改（一次运行共用一份诊断）
 ktuner why <param> [<param>…]  # 例如 ktuner why net.core.somaxconn vm.swappiness
 
@@ -242,6 +245,18 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 提供 `before` 和 `after`。三个对象均为空时返回 `0`，有差异时返回 `1`，
 读文件或解析失败时返回 `2`。请使用相同的筛选条件。
 [查看报告采集步骤与比较字段](../../docs/user-guide/zh/ktuner/index.md)。
+
+### disks 输出
+
+普通用户可运行 `ktuner disks` 单独采集磁盘清单。命令跳过进程扫描、规则评估和回滚记录，
+输出一个仅含 `disks` 数组的 JSON 对象。数组按设备名排序，每项沿用 `check` 报告中
+`system.disks` 的字段名。
+
+对 `nr_requests`、`read_ahead_kb` 和 `rq_affinity`，实测为零时输出 `0`。
+字段缺失、无法读取或格式错误时输出 `null`。原有的 `check` 报告在这些情况下仍输出 `0`。
+
+能读取块设备目录但没有符合条件的设备时，命令输出 `{"disks":[]}` 并以退出码 0 结束。
+无法完整列出目录时，命令将 JSON 错误写入 stderr 并以退出码 2 结束。
 
 ### why 输出
 

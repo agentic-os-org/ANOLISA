@@ -71,6 +71,8 @@ enum Commands {
         #[arg(required = true)]
         params: Vec<String>,
     },
+    /// List disks and queue readings without running a diagnosis
+    Disks,
     /// Roll back all applied changes, one or more recorded parameters, or
     /// the recorded entries of a category
     Rollback {
@@ -146,6 +148,7 @@ fn main() {
         } => cmd_tune(dry_run, conservative, cats, exclude, only),
         Commands::Fix { param, dry_run } => cmd_fix(&param, dry_run),
         Commands::Why { params } => cmd_why(&params),
+        Commands::Disks => cmd_disks(),
         Commands::Rollback {
             params,
             category,
@@ -312,6 +315,32 @@ fn cmd_check(
     Ok(code)
 }
 
+fn cmd_disks() -> Result<i32> {
+    let disks = detect::disk_inventory()?;
+    print_json(&json!({ "disks": disk_rows(&disks, None) }))?;
+    Ok(0)
+}
+
+// Only the legacy check report substitutes 0 for an unavailable reading.
+fn disk_rows(disks: &[detect::DiskInfo], missing: Option<u64>) -> Vec<serde_json::Value> {
+    disks
+        .iter()
+        .map(|disk| {
+            json!({
+                "name": disk.name,
+                "type": disk.disk_type.to_string(),
+                "scheduler": disk.scheduler,
+                "available_schedulers": disk.available_schedulers,
+                "nr_requests": disk.nr_requests.or(missing),
+                "read_ahead_kb": disk.read_ahead_kb.or(missing),
+                "rq_affinity": disk.rq_affinity.or(missing),
+                "hidden": disk.hidden,
+                "holders": disk.holders,
+            })
+        })
+        .collect()
+}
+
 /// The `system` section of the check report: the machine as the engine saw
 /// it, so a caller can identify the host behind the findings without
 /// re-reading it. The disk entries carry the fields the disk rules gate on
@@ -328,23 +357,7 @@ fn cmd_check(
 /// `memory_gb_host` are the host's own readings, so a report tells whether
 /// and from what those values were clamped.
 fn system_json(info: &detect::SystemInfo) -> serde_json::Value {
-    let disks: Vec<serde_json::Value> = info
-        .disks
-        .iter()
-        .map(|disk| {
-            json!({
-                "name": disk.name,
-                "type": disk.disk_type.to_string(),
-                "scheduler": disk.scheduler,
-                "available_schedulers": disk.available_schedulers,
-                "nr_requests": disk.nr_requests.unwrap_or(0),
-                "read_ahead_kb": disk.read_ahead_kb.unwrap_or(0),
-                "rq_affinity": disk.rq_affinity.unwrap_or(0),
-                "hidden": disk.hidden,
-                "holders": disk.holders,
-            })
-        })
-        .collect();
+    let disks = disk_rows(&info.disks, Some(0));
     let network: Vec<serde_json::Value> = info
         .network
         .iter()
@@ -5119,6 +5132,28 @@ mod tests {
             ]
         );
         assert!(normalize_params(&[]).is_empty());
+    }
+
+    #[test]
+    fn disk_rows_preserve_measured_zero_and_the_legacy_check_shape() {
+        let disk = detect::DiskInfo {
+            name: "sda".into(),
+            disk_type: detect::DiskType::SSD,
+            scheduler: "none".into(),
+            available_schedulers: vec!["none".into()],
+            nr_requests: Some(0),
+            read_ahead_kb: None,
+            rq_affinity: Some(1),
+            hidden: false,
+            holders: vec!["md0".into()],
+        };
+        let disks = [disk];
+        let mut rows = disk_rows(&disks, None);
+        assert_eq!(rows[0]["nr_requests"], 0);
+        assert_eq!(rows[0].get("read_ahead_kb"), Some(&serde_json::Value::Null));
+        assert_eq!(rows[0]["rq_affinity"], 1);
+        rows[0]["read_ahead_kb"] = json!(0);
+        assert_eq!(disk_rows(&disks, Some(0)), rows);
     }
 
     #[test]
