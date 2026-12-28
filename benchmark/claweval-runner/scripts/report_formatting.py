@@ -176,7 +176,7 @@ def extract_trial_hash(trace_field: str | None) -> str:
     E.g. 'traces/.../M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     Or 'M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     """
-    base = trace_filename(trace_field).replace(".jsonl", "")
+    base = trace_filename(trace_field).removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[1] if len(parts) == 2 else ""
 
