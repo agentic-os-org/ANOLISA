@@ -31,6 +31,7 @@ Usage:
 import argparse
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -50,9 +51,11 @@ from ce_runner.infra import (configure_tools, cleanup_mock_services,
                               kill_mcp_bridges, reset_services,
                               start_mock_services, restart_gateway,
                               cleanup_config, check_gateway)
+from ce_runner.sandbox_helpers import validate_sandbox_image  # noqa: E402
 from ce_runner.skill_generator import (  # noqa: E402
     _expand_openclaw_path as _expand_path,
     _has_available_home,
+    _has_control_chars,
     _validate_config_target,
 )
 
@@ -72,8 +75,11 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
             raise ValueError("OPENCLAW_CONFIG must not be empty")
         return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
     raw_env = os.environ.get("OPENCLAW_CONFIG")
-    if raw_env is not None and raw_env.strip():
-        return _expand_path(raw_env, label="OPENCLAW_CONFIG")
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+        if raw_env.strip():
+            return _expand_path(raw_env, label="OPENCLAW_CONFIG")
     if not _has_available_home():
         raise ValueError(
             "Cannot resolve default openclaw config path: home directory is unavailable or blank"
@@ -105,6 +111,8 @@ def _resolve_sessions_dir(
 ) -> Path:
     """Resolve the agent sessions directory, honoring explicit/patched/env config isolation."""
     raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and _has_control_chars(raw_env):
+        raise ValueError("OPENCLAW_CONFIG must not contain control characters")
     if (
         (config_path is not None and os.fsdecode(os.fspath(config_path)).strip())
         or OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG
@@ -114,6 +122,67 @@ def _resolve_sessions_dir(
     from ce_runner._common import _agent_sessions_dir
 
     return Path(_agent_sessions_dir(agent_id))
+
+
+def _stat_task_entry(path: Path) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Task path has a non-directory ancestor: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid task path {path}: {exc}") from exc
+    if not stat.S_ISLNK(st.st_mode):
+        return st
+    try:
+        return os.stat(path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Task path is a broken symlink: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid task path {path}: {exc}") from exc
+
+
+def _resolve_manifest(path: Path, st: os.stat_result, raw: str) -> tuple[str, str]:
+    seps = tuple(s for s in (os.sep, os.altsep) if s)
+    if stat.S_ISDIR(st.st_mode):
+        manifest = path / "task.yaml"
+        mst = _stat_task_entry(manifest)
+        if mst is None or not stat.S_ISREG(mst.st_mode):
+            raise ValueError(f"task.yaml not found: {manifest}")
+        return str(manifest), str(path)
+    if stat.S_ISREG(st.st_mode):
+        if raw.endswith(seps):
+            raise ValueError(f"Task path is a file, not a directory: {raw}")
+        return str(path), str(path.parent)
+    raise ValueError(f"Task path must be a regular file or directory: {path}")
+
+
+def _resolve_prompt_task_yaml(task_path: str) -> tuple[str, str]:
+    """Validate and resolve a task path or bare task name under claw-eval/tasks/."""
+    candidate = _expand_path(task_path, label="task")
+    st = _stat_task_entry(candidate)
+    if st is not None:
+        return _resolve_manifest(candidate, st, task_path)
+    seps = tuple(s for s in (os.sep, os.altsep) if s)
+    if (
+        not task_path.startswith("~")
+        and task_path not in (".", "..")
+        and ":" not in task_path
+        and not any(s in task_path for s in seps)
+    ):
+        tasks_root = _REPO_DIR / "claw-eval" / "tasks"
+        root_resolved = tasks_root.resolve(strict=False)
+        bare = tasks_root / task_path
+        bst = _stat_task_entry(bare)
+        if bst is not None:
+            if not bare.resolve(strict=True).is_relative_to(root_resolved):
+                raise ValueError(f"Task path escapes tasks directory: {task_path}")
+            manifest_str, dir_str = _resolve_manifest(bare, bst, task_path)
+            if not Path(manifest_str).resolve(strict=True).is_relative_to(root_resolved):
+                raise ValueError(f"task.yaml escapes tasks directory: {manifest_str}")
+            return manifest_str, dir_str
+    raise ValueError(f"Task not found: {task_path}")
 
 
 def _send_prompt(
@@ -204,28 +273,26 @@ def main():
     resolved_config_str = str(resolved_config)
 
     task_path = args.task
-    sandbox_image = args.sandbox_image
+    try:
+        sandbox_image = (
+            None
+            if args.sandbox_image is None
+            else validate_sandbox_image(args.sandbox_image)
+        )
+    except ValueError as exc:
+        log(f"[ERROR] Invalid --sandbox-image: {exc}")
+        sys.exit(1)
     prompt = args.prompt
     timeout = args.timeout
 
-    # Resolve task
-    task_yaml = str(Path(task_path))
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path / "task.yaml")
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path)
-    if not Path(task_yaml).exists():
-        log(f"[ERROR] Task not found: {task_path}")
-        sys.exit(1)
-    if Path(task_yaml).is_dir():
-        task_yaml = os.path.join(task_yaml, "task.yaml")
-    if not Path(task_yaml).is_file():
-        log(f"[ERROR] task.yaml not found: {task_yaml}")
+    try:
+        task_yaml, task_dir = _resolve_prompt_task_yaml(task_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log(f"[ERROR] {exc}")
         sys.exit(1)
 
     task = load_task_yaml(task_yaml)
     task_id = task["task_id"]
-    task_dir = str(Path(task_yaml).parent)
 
     log("=" * 60)
     log(f"  Prompt Task: {task_id}")

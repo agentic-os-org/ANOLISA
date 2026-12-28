@@ -36,6 +36,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from .worker_paths import has_control_chars, validate_dir_path
+
 # Matches a per-plugin failure line from ``openclaw plugins doctor``, e.g.
 #   - lmstudio [load]: No "exports" main defined in .../package.json
 #     - foo [init]: boom
@@ -176,7 +178,7 @@ def _resolve_fixture_path(base: Path, rel_path: str, allowed_root: Path) -> Path
     read and the containment/regular-file rules used by the local grader
     file loader.
     """
-    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+    if not isinstance(rel_path, str) or not rel_path or has_control_chars(rel_path):
         return None
     try:
         rel = Path(rel_path)
@@ -282,7 +284,7 @@ def find_missing_fixtures_in_tasks_dir(tasks_dir: Path | str) -> dict[str, list[
     """
     from ._common import resolve_task_paths_within_root
 
-    root = Path(tasks_dir)
+    root = validate_dir_path(tasks_dir, label="tasks_dir", must_exist=False)
     try:
         manifests = sorted(root.glob("*/task.yaml"))
     except (OSError, ValueError):

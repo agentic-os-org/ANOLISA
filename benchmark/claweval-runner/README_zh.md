@@ -296,15 +296,19 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 检查点条目中的 `web_real_warned` 若存在，必须为布尔值。旧条目缺少该字段时，仍可从 `batch_results.json` 中匹配的试验恢复搜索警告。
 
 省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
-`--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
-非空白字符。使用 `--dry-run` 预览时也会检查。
+`--prefix`、`--filter`、`--tag` 或 `--range` 时，会先拒绝 Unicode `Cc` 控制字符，
+且参数值必须包含至少一个非空白字符。使用 `--dry-run` 预览时也会检查。
 `--tag` 与 YAML `tags` 列表中的标签逐字匹配，区分大小写，并保留首尾空白。
 使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
 `task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
 报错退出，不会只运行或预览剩余的任务。`--tasks-dir` 与 `--tasks-file`
-自动去首尾空白并展开 `~`；`--tasks-file` 按 UTF-8（兼容 BOM）读取且禁止目录，
-精确任务名须为 `--tasks-dir` 下的单段目录名（禁止路径分隔符、盘符及 `.`/`..`），
-且解析后的任务目录与 `task.yaml` 均须位于 `--tasks-dir` 之内（禁止符号链接越界）。
+保留字面空格并在主目录可用时展开 `~`（将 `./~/...`、Windows `~user` 与 POSIX
+`~\...` 锚定到当前目录）；`--tasks-dir` 要求已有目录（拒绝断链、非目录、
+非目录父路径及 `ELOOP` 符号链接循环，`preflight.find_missing_fixtures_in_tasks_dir`
+亦执行相同校验并拒绝夹具路径中的控制字符）；`--tasks-file` 按 UTF-8（兼容 BOM）
+读取且禁止目录，精确任务名须为 `--tasks-dir` 下的单段目录名（禁止路径分隔符、
+盘符及 `.`/`..`），且解析后的任务目录与 `task.yaml` 均须位于 `--tasks-dir`
+之内（禁止符号链接越界）。
 
 使用 `ce-runner batch --range N-N` 前，可用相同的任务目录和前缀运行
 `python scripts/task_index_map.py` 查询序号。两个命令在编号前都会跳过
@@ -317,8 +321,10 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 控制字符或以 `.` 开头，以确保轨迹目录始终位于 `claw-eval/traces/` 下。
 无效的限制参数或目录前缀会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
-`--timeout` 取值范围和默认值相同。任务路径参数会去除首尾空白、展开 `~`、拒绝空白或含
-NUL 字节的输入，并要求 `task.yaml` 为常规文件，避免空参数静默回退到当前目录。
+`--timeout` 取值范围和默认值相同。任务路径参数保留字面空格、展开 `~`（将
+`./~/...`、Windows `~user` 与 POSIX `~\...` 锚定到当前目录）、拒绝空白值、
+Unicode `Cc` 控制字符、断链、非常规文件与 `ELOOP` 符号链接循环，要求 `task.yaml`
+为常规文件而不静默回退到当前目录，并在创建轨迹目录前校验 `OPENCLAW_CONFIG`。
 
 运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
 `1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
@@ -504,9 +510,10 @@ token 计数，请用原始会话文件重新转换。
 `--session`、`--task-yaml` 和 `--audit-data` 指向不同文件。命令行会在读取文件、
 请求 HTTP 审计或创建目录前校验全部传入路径（包括显式传入空白 `--audit-data ""`），
 遇到空白值、Unicode `Cc` 控制字符、尾随平台路径分隔符（保留 POSIX 字面尾随 `\`）、
-主目录不可用或为空白时的前导 `~`、目录、断链、非常规文件、非目录父路径、
-不可读或非映射 `--task-yaml`、不可读或非 JSON 对象 `--audit-data`，或 `--output`
-指向输入文件别名时以状态码 2 退出；字面空格会被保留，且 `./~/...` 锚定在当前目录。
+主目录不可用或为空白时的前导 `~`、未知或裸 POSIX `~user`、目录、断链、非常规文件、
+非目录父路径、`ELOOP` 符号链接循环、不可读或非映射 `--task-yaml`、不可读或非 JSON 对象
+`--audit-data`，或 `--output` 指向输入文件别名时以状态码 2 退出；字面空格会被保留，
+且 `./~/...`、Windows `~user` 与 POSIX `~\...` 锚定在当前目录。
 转换器完整写入 JSONL 后才替换旧 trace。输出路径若是指向独立文件的符号链接，
 转换器会更新其目标文件并保留链接。
 
@@ -1035,7 +1042,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（主目录可用时对 `--config` 与目录参数展开 `~` 并将 `./~/...` 锚定到当前目录，在扫描轨迹或写入报告前拒绝空白、Unicode `Cc` 控制字符、目录、非目录父路径及无效 `--config`/`--trace-dir`/`--tasks-dir`/`--output-dir`） |
-| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`、任务路径与 `--sandbox-image`，先于空白回退拒绝 Unicode `Cc` 控制字符，并拒绝空白、目录、断链、非常规文件、非目录父路径、`ELOOP`、越界裸任务名及主目录不可用时的 `~` 展开，同时保留字面空格并将 `./~/...`、Windows `~user` 与 POSIX `~\...` 锚定到当前目录） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
