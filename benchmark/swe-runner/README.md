@@ -1067,6 +1067,11 @@ normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
 
+If the runner cannot list the agents or check a possible SQLite store in
+an active profile, it stops before creating or replacing the report.
+Check directory permissions and symbolic links, then retry. An agent
+without a store still contributes no usage.
+
 Choose a separate report path such as `--output report.json`. The report
 cannot replace the run's `run_metadata.json` or write a profile's
 `.swe-runner-instance-id`, even in a legacy profile without a marker.

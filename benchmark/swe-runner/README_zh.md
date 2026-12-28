@@ -901,6 +901,9 @@ swe-runner analyze-traces \
 未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
 其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
 
+如果无法列出当前 profile 的 agent 或检查候选 SQLite 库，命令会停止，不会创建或覆盖报告。
+请检查目录权限和符号链接后重试。没有 SQLite 库的 agent 仍不计入用量。
+
 请用 `--output report.json` 等单独的路径保存报告。命令会拒绝覆盖本次运行的
 `run_metadata.json`，也会拒绝写入 profile 的 `.swe-runner-instance-id`，
 即使旧 profile 原本没有这个标记。SQLite 会在数据库文件名后附加 `-wal`、

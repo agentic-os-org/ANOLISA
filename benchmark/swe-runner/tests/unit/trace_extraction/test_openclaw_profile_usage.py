@@ -256,3 +256,37 @@ def test_multiple_jsonl_sessions_remain_separate_from_sqlite_usage(tmp_path: Pat
     assert {trace["session_id"] for trace in traces} == {"first", "second"}
     assert sum(trace["total_input_tokens"] for trace in traces) == 100
     assert read_profiles_usage(profile.parent)["org/case"].input_tokens == 10
+
+
+def test_token_report_requires_a_complete_agent_scan(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    profile = root / "case"
+    store = _store(profile, 10)
+    original = store.read_bytes()
+    agents = profile / "agents"
+    other = agents / "other" / "agent"
+    other.parent.mkdir()
+    try:
+        other.symlink_to("agent", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    runner = CliRunner()
+    args = ["token-report", "--profiles-dir", str(root), "--arm", "local", "-o"]
+    report = tmp_path / "report.json"
+    report.write_bytes(b"previous")
+    fresh = tmp_path / "new" / "report.json"
+    for output in (report, fresh):
+        result = runner.invoke(app, [*args, str(output)])
+        assert result.exit_code == 1, result.output
+        assert "cannot scan profile" in result.output
+    assert report.read_bytes() == b"previous"
+    assert not fresh.parent.exists()
+    assert store.read_bytes() == original
+
+    other.unlink()
+    other.mkdir()
+    (agents / "notes").write_text("not an agent", encoding="utf-8")
+    retry = runner.invoke(app, [*args, str(report)])
+    assert retry.exit_code == 0, retry.output
+    assert json.loads(report.read_bytes())["totals"]["prompt_tokens"] == 13
