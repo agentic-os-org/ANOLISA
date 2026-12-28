@@ -412,6 +412,11 @@ starting the batch. This also applies to `--redo` and `--retry-failed` because
 predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
 
+If `run/preds.json` repeats an instance ID or a field within a prediction,
+the runner stops before replacing the log or the predictions. Restore a
+copy with unique keys or use a new `--output` directory. This also applies
+to `--redo` and `--retry-failed`.
+
 By default, resume skips instances with readable results. Each new result
 stores the dataset row hash (`row_sha256`) alongside the outcome. An
 interrupted `--redo` can replace the input manifest while the previous

@@ -29,7 +29,7 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.common.models import Prediction
-from swe_runner.run.io.output_store import RunOutputStore, _read_predictions
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, _read_predictions
 
 
 def _prediction(instance_id: str, patch: str = "diff") -> Prediction:
@@ -109,7 +109,34 @@ def test_prediction_update_preserves_nonstandard_layouts_and_nested_values(store
     assert store._load_predictions() == {**rows, "next": _prediction("next").model_dump()}
 
 
-@pytest.mark.parametrize("tail", ["", "}", '  "broken": {', '  "x": {}\n} trailing'])
+@pytest.mark.parametrize(
+    "document",
+    [
+        r'{"case":{"model_patch":"one"},"\u0063ase":{"model_patch":"two"}}',
+        '{"case":{"model_patch":"one","model_patch":"two"}}',
+        '{"case":{"metadata":[{"key":1,"key":2}]}}',
+    ],
+)
+def test_prediction_update_preserves_ambiguous_map(store, document: str) -> None:
+    store.output_dir.mkdir()
+    original = document.encode("utf-8-sig")
+    store.predictions_path.write_bytes(original)
+
+    with pytest.raises(RunResumeError, match="preds.json.*duplicate"):
+        store.write_prediction(_prediction("next"))
+
+    assert store.predictions_path.read_bytes() == original
+    assert list(store.output_dir.iterdir()) == [store.predictions_path]
+
+
+def test_duplicate_key_crossing_the_read_boundary_is_not_a_new_instance() -> None:
+    prefix = '{"case":{},'
+    padding = " " * (64 * 1024 - len(prefix) - 4)
+    with pytest.raises(RunResumeError, match="duplicate"):
+        _read_predictions(StringIO(prefix + padding + r'"\u0063ase":{}}'))
+
+
+@pytest.mark.parametrize("tail", ["", "}", '  "broken": {', '  "old": {', '  "x": {}\n} trailing'])
 def test_truncated_prediction_suffix_does_not_publish_a_partial_map(store, tail):
     store.output_dir.mkdir(parents=True)
     text = '{\n  "old": {\n    "model_patch": "abc"\n  },\n'

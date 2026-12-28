@@ -56,7 +56,16 @@ def _check_agent(saved: object, requested: str, path: Path) -> None:
 
 def _read_predictions(source: TextIO) -> Any:
     """Keep the decoded map, buffering only a window of the escaped JSON."""
-    decoder = json.JSONDecoder()
+    duplicates = False
+
+    def checked_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicates
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            duplicates = True
+        return fields
+
+    decoder = json.JSONDecoder(object_pairs_hook=checked_fields)
     chunk_size = 64 * 1024
     buffer = ""
     pos = 0
@@ -107,6 +116,9 @@ def _read_predictions(source: TextIO) -> Any:
                 if peek() != ":":
                     raise ValueError("Expected ':' after prediction key")
                 pos += 1
+                # The outer map is streamed, outside the decoder's object hook.
+                if key in result:
+                    duplicates = True
                 result[key] = value()
                 if peek() != ",":
                     break
@@ -116,6 +128,9 @@ def _read_predictions(source: TextIO) -> Any:
         pos += 1
     if peek():
         raise ValueError("Trailing data after predictions")
+    # Finish parsing first so truncated files still follow the recovery path.
+    if duplicates and isinstance(result, dict):
+        raise RunResumeError(f"{_PREDICTIONS_FILE} has duplicate keys. Restore it or use a new --output directory.")
     return result
 
 
@@ -217,6 +232,9 @@ class RunOutputStore:
                 loaded = _read_predictions(source)
         except FileNotFoundError:
             return {}
+        except RunResumeError:
+            # Rebuilding from an empty map would discard completed predictions.
+            raise
         except ValueError as exc:
             logger.warning("OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc)
             return {}
