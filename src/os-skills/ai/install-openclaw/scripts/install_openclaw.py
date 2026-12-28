@@ -2682,31 +2682,32 @@ def _plain_smoke_text(text: str) -> str:
     return " ".join(_ANSI_SGR_SEQUENCE.sub("", text or "").split())
 
 
+def _smoke_has_marker(result: subprocess.CompletedProcess, *markers: str) -> bool:
+    # Joining unrelated stdout and stderr fragments can trigger a pairing reset.
+    for stream in (result.stdout, result.stderr):
+        text = _plain_smoke_text(stream).lower()
+        if any(marker in text for marker in markers):
+            return True
+    return False
+
+
 def gateway_smoke_succeeded(result):
-    output = completed_output(result).lower()
-    blocked_markers = [
+    return result.returncode == 0 and not _smoke_has_marker(
+        result,
+        "embedded fallback",
         "missing scope",
         "pairing required",
         "scope upgrade pending approval",
         "gateway disconnected",
-    ]
-    if result.returncode != 0:
-        return False
-    for stream in (getattr(result, "stdout", ""), getattr(result, "stderr", "")):
-        if "embedded fallback" in _plain_smoke_text(stream).lower():
-            return False
-    return not any(marker in output for marker in blocked_markers)
+    )
 
 
 def gateway_scope_blocked(result):
-    output = completed_output(result).lower()
-    return any(
-        marker in output
-        for marker in [
-            "missing scope: operator.write",
-            "pairing required",
-            "scope upgrade pending approval",
-        ]
+    return _smoke_has_marker(
+        result,
+        "missing scope: operator.write",
+        "pairing required",
+        "scope upgrade pending approval",
     )
 
 
