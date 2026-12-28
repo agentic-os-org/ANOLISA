@@ -2455,7 +2455,7 @@ def is_openclaw_listener_command(command):
                         extra = split_value.split()
                     tokens = tokens[:idx] + extra + tokens[idx + 1 :]
                     continue
-            if tok in ("-u", "--unset", "-C", "--chdir", "-P"):
+            if tok in ("-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"):
                 idx += 2
                 continue
             if tok.startswith("-"):
