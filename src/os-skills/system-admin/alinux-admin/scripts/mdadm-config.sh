@@ -110,6 +110,41 @@ print_dry_run() {
   printf '%s%s\n' "$(cmd_prefix)" "$INITRAMFS_CMD"
 }
 
+check_array_names() {
+  # mdadm rejects duplicate device names even when ARRAY options differ.
+  # Read words without expanding them. A quoted part can contain spaces.
+  LC_ALL=C awk '
+    function next_word(    value, part) {
+      sub(/^[ \t]+/, "")
+      if (/^#/) return ""
+      while (match($0, /^([^ \t"\047]+|"[^"]*"|\047[^\047]*\047)/)) {
+        part = substr($0, 1, RLENGTH)
+        $0 = substr($0, RLENGTH + 1)
+        if (part ~ /^["\047]/) part = substr(part, 2, length(part) - 2)
+        value = value part
+      }
+      return value
+    }
+
+    # Whitespace continues the preceding directive. ARR and ARRA are valid.
+    /^[ \t]*($|#)/ { next }
+    /^[^ \t]/ { need_name = (toupper(next_word()) ~ /^ARR(AY?)?$/) }
+    need_name {
+      while ((name = next_word()) != "") {
+        if (name !~ /^\// && index(name, "=")) continue
+        need_name = 0
+        if (tolower(name) == "<ignore>") break
+        if (name in seen) {
+          print "Conflicting ARRAY entries for " name ". Check the config and scan before retrying."
+          exit 1
+        }
+        seen[name] = 1
+        break
+      }
+    }
+  ' "$1" >&2
+}
+
 write_config() {
   local config_file="$1"
   local scan
@@ -147,6 +182,8 @@ write_config() {
       added=1
     fi
   done <<< "$scan"
+
+  check_array_names "$merged"
 
   # Retrying a failed dracut must not replace the pre-merge backup
   # with the merged file. Clean up the merged temp file before dracut runs.
