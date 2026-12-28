@@ -16,6 +16,8 @@ echo "$JSON" | python3 scripts/json_get.py 'Disks.Disk'
 - 路径为空、包含空段、字段缺失，或中间值不是 JSON 对象时，向 stderr 输出 `json_get: ...` 并以状态 1 退出。
 - JSON 解析失败时输出 `json_get: invalid JSON: ...` 并以状态 1 退出。
 - 参数数量错误时输出用法并以状态 2 退出。
+- 脚本强制以 UTF-8 解码标准输入、以 UTF-8 输出标准输出，不受 `LANG`、`LC_ALL` 或 `PYTHONIOENCODING` 等调用方设置影响：字段值包含中文或 emoji 时，即使外层环境把 stdio 设为 `ascii`/GBK，也能正常读取并原样输出。
+- 标准输入不是合法 UTF-8 时输出 `json_get: invalid JSON: ...`（解码错误）并以状态 1 退出，不打印 Traceback。
 
 ## 示例
 
