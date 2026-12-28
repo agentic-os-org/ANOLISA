@@ -401,6 +401,8 @@ def _join_worker_copies(
         source, target = item.get("session_file"), item.get("trace_file")
         if not isinstance(source, str) or not isinstance(target, str):
             continue
+        if source.startswith("sessions\\"):
+            source = "sessions/" + source.removeprefix("sessions\\")
         by_session[source] += 1
         by_trace[target] += 1
         if source not in sessions or target not in traces:
