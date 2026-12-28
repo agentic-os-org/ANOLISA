@@ -2322,7 +2322,14 @@ fn eval_zone_reclaim_mode(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> 
 }
 
 fn eval_vfs_cache_pressure(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
-    let path = "/proc/sys/vm/vfs_cache_pressure";
+    eval_vfs_cache_pressure_at(info, recs, "/proc/sys/vm/vfs_cache_pressure")
+}
+
+fn eval_vfs_cache_pressure_at(
+    info: &SystemInfo,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !info.param_exists(path) {
         return 1;
     }
@@ -2371,11 +2378,23 @@ fn eval_vfs_cache_pressure(info: &SystemInfo, recs: &mut Vec<Recommendation>) ->
         return 1;
     }
     let current = read_sysctl_u64(path);
-    if current > 60 {
+    // Older kernels use a fixed scale of 100. An unreadable or invalid
+    // scale is not evidence for a particular pressure. Never suggest zero.
+    let denom = Path::new(path).with_file_name("vfs_cache_pressure_denom");
+    let scale = match std::fs::read_to_string(denom) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(n) if n >= 2 => n,
+            _ => return 1,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 100,
+        Err(_) => return 1,
+    };
+    // Compare against 60% without truncating the ratio or overflowing u64.
+    if u128::from(current) * 5 > u128::from(scale) * 3 {
         recs.push(Recommendation {
             param: "vm.vfs_cache_pressure".to_string(),
             current_value: current.to_string(),
-            recommended_value: "50".to_string(),
+            recommended_value: (scale / 2).to_string(),
             reason: "数据库/缓存场景降低 VFS 缓存回收压力，保留更多 dentry/inode 缓存减少查找开销"
                 .to_string(),
             confidence: Confidence::Medium,
@@ -14320,6 +14339,36 @@ mod tests {
     }
 
     #[test]
+    fn vfs_cache_pressure_tracks_the_kernel_scale() {
+        let (_, path, _) = zero_switch_paths("vfs_scale", b"100\n");
+        let denom = path.with_file_name("vfs_cache_pressure_denom");
+        let info = info_with_processes(&["postgres"]);
+        let advice = |value: u64| {
+            std::fs::write(&path, value.to_string()).unwrap();
+            let mut recs = Vec::new();
+            eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
+            recs.pop().map(|r| r.recommended_value)
+        };
+        assert_eq!(advice(100).as_deref(), Some("50"));
+        for scale in [100u64, 1000, 101, u64::MAX] {
+            std::fs::write(&denom, scale.to_string()).unwrap();
+            assert_eq!(advice(scale / 2), None);
+            let cutoff = (u128::from(scale) * 3 / 5) as u64;
+            assert_eq!(advice(cutoff), None);
+            assert_eq!(advice(cutoff + 1), Some((scale / 2).to_string()));
+            assert_eq!(advice(scale), Some((scale / 2).to_string()));
+        }
+        for invalid in ["0", "1", "invalid", ""] {
+            std::fs::write(&denom, invalid).unwrap();
+            assert_eq!(advice(100), None);
+        }
+        std::fs::remove_file(&denom).unwrap();
+        std::fs::create_dir(&denom).unwrap();
+        assert_eq!(advice(100), None);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn test_vfs_cache_pressure_covers_the_whole_service_gate() {
         // The whole gate list, not only the names a fix touched: the gate
         // forgot mongod (in every sibling db list), mariadbd (added to the
@@ -14334,6 +14383,7 @@ mod tests {
         // OLTP database the sibling gates count that this list skipped, the
         // gap issue #7426 names. Every service the rule accepts must trigger
         // the recommendation, and a build job must not.
+        let (_, path, _) = zero_switch_paths("vfs_services", b"100\n");
         for name in [
             "postgres",
             "mysqld",
@@ -14357,7 +14407,8 @@ mod tests {
             info.processes = vec![ProcessInfo {
                 name: name.to_string(),
             }];
-            let recs = evaluate(&info).unwrap().recommendations;
+            let mut recs = Vec::new();
+            eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
             let rec = recs
                 .iter()
                 .find(|r| r.param == "vm.vfs_cache_pressure")
@@ -14368,11 +14419,13 @@ mod tests {
         info.processes = vec![ProcessInfo {
             name: "make".to_string(),
         }];
-        let recs = evaluate(&info).unwrap().recommendations;
+        let mut recs = Vec::new();
+        eval_vfs_cache_pressure_at(&info, &mut recs, path.to_str().unwrap());
         assert!(
             recs.iter().all(|r| r.param != "vm.vfs_cache_pressure"),
             "a build job is not a database or cache"
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
