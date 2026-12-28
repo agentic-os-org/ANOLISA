@@ -229,7 +229,7 @@ def load_grading_result(
     trace_id = missing
     started = False
     task_id = resolve_task_id(Path(trace_path).name)
-    with open(trace_path, encoding="utf-8") as file:
+    with open(trace_path, encoding="utf-8-sig") as file:
         for number, line in enumerate(file, 1):
             try:
                 event = json.loads(line, object_pairs_hook=_unique_trace_fields)
