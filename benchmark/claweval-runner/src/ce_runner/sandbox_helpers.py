@@ -29,6 +29,8 @@ Usage (inside _execute_one):
 
 from __future__ import annotations
 
+import math
+import re
 import time
 import unicodedata
 from typing import Any
@@ -38,6 +40,54 @@ import httpx
 from ._common import log
 
 DEFAULT_SANDBOX_IMAGE = "claw-eval-agent:latest"
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _validate_run_id(run_id: object) -> str:
+    if not isinstance(run_id, str):
+        raise ValueError(f"run_id must be a non-empty string, got {type(run_id).__name__}")
+    if any(unicodedata.category(ch) == "Cc" for ch in run_id):
+        raise ValueError(f"Invalid run_id {run_id!r}: control characters are not allowed")
+    if not run_id.strip():
+        raise ValueError("run_id must not be blank")
+    if not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"Invalid run_id {run_id!r}: only [A-Za-z0-9_.-] characters are allowed")
+    return run_id
+
+
+def _validate_port(port: object, *, label: str) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"{label} must be an integer between 1 and 65535, got {port!r}")
+    return port
+
+
+def _validate_mem_limit(mem_limit: object) -> str | int:
+    if isinstance(mem_limit, bool):
+        raise ValueError(f"mem_limit must be a positive integer or non-blank string, got {mem_limit!r}")
+    if isinstance(mem_limit, int):
+        if mem_limit <= 0:
+            raise ValueError(f"mem_limit must be positive, got {mem_limit!r}")
+        return mem_limit
+    if not isinstance(mem_limit, str):
+        raise ValueError(f"mem_limit must be a positive integer or non-blank string, got {type(mem_limit).__name__}")
+    if any(unicodedata.category(ch) == "Cc" for ch in mem_limit):
+        raise ValueError(f"Invalid mem_limit {mem_limit!r}: control characters are not allowed")
+    if not mem_limit.strip():
+        raise ValueError("mem_limit must not be blank")
+    if any(ch.isspace() for ch in mem_limit):
+        raise ValueError(f"Invalid mem_limit {mem_limit!r}: whitespace is not allowed")
+    return mem_limit
+
+
+def _validate_cpu_limit(cpu_limit: object) -> int:
+    if isinstance(cpu_limit, bool) or not isinstance(cpu_limit, (int, float)):
+        raise ValueError(f"cpu_limit must be a positive finite number, got {cpu_limit!r}")
+    if not math.isfinite(cpu_limit) or cpu_limit <= 0:
+        raise ValueError(f"cpu_limit must be a positive finite number, got {cpu_limit!r}")
+    nano_cpus = int(cpu_limit * 1e9)
+    if nano_cpus < 1:
+        raise ValueError(f"cpu_limit is too small for Docker nano_cpus: {cpu_limit!r}")
+    return nano_cpus
 
 
 def validate_sandbox_image(image: object) -> str:
@@ -82,7 +132,7 @@ def start_sandbox_container(
     run_id: str,
     host_port: int,
     sandbox_port: int = 8080,
-    mem_limit: str = "2g",
+    mem_limit: str | int = "2g",
     cpu_limit: float = 2.0,
 ):
     """Start sandbox container bound to a KNOWN host port.
@@ -90,6 +140,11 @@ def start_sandbox_container(
     Returns a ContainerHandle (from claw_eval.runner.sandbox_runner).
     """
     image = validate_sandbox_image(image)
+    run_id = _validate_run_id(run_id)
+    host_port = _validate_port(host_port, label="host_port")
+    sandbox_port = _validate_port(sandbox_port, label="sandbox_port")
+    mem_limit = _validate_mem_limit(mem_limit)
+    nano_cpus = _validate_cpu_limit(cpu_limit)
     from claw_eval.runner.sandbox_runner import ContainerHandle
 
     import docker
@@ -100,7 +155,7 @@ def start_sandbox_container(
         detach=True,
         name=f"claw-agent-{run_id}",
         mem_limit=mem_limit,
-        nano_cpus=int(cpu_limit * 1e9),
+        nano_cpus=nano_cpus,
         ports={f"{sandbox_port}/tcp": host_port},  # FIXED port
         labels={"app": "claw-eval", "role": "agent", "run_id": run_id},
     )

@@ -109,9 +109,17 @@ def _ensure_dict(mapping: dict, key: str) -> dict:
 
 
 def _parse_reserve_tokens(raw: str | None) -> int:
-    if raw is None or not raw.strip():
+    if raw is None:
+        return _DEFAULT_RESERVE_TOKENS
+    if _has_control_chars(raw):
+        raise ValueError(
+            f"CE_RESERVE_TOKENS must not contain control characters, got {raw!r}"
+        )
+    if not raw.strip():
         return _DEFAULT_RESERVE_TOKENS
     cleaned = raw.strip()
+    if not cleaned.isascii() or "_" in cleaned:
+        raise ValueError(f"CE_RESERVE_TOKENS must be a positive integer, got {raw!r}")
     try:
         value = int(cleaned)
     except ValueError as exc:

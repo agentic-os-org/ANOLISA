@@ -68,6 +68,9 @@ the script rejects blank explicit paths, Unicode `Cc` control characters, traili
 platform path separators, directories, non-directory ancestors, and leading `~`
 expansion when no non-blank, control-free home directory is available, while preserving
 literal spaces and `./~/...` paths (anchored to the current directory).
+`CE_RESERVE_TOKENS` likewise rejects Unicode `Cc` control characters (including
+leading/trailing newlines, tabs, and `U+0085`), underscores, and non-ASCII digits
+before blank fallback, requiring a positive ASCII integer when set.
 
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
@@ -351,7 +354,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--parallel N` | 4 | Number of parallel agent workers |
 | `--trials N` | 1 | Trials per task (for pass@k) |
 | `--timeout N` | 600 | Agent timeout in seconds |
-| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox (when supplied, must be non-blank with no whitespace, control characters, or leading `-`; validated before `--dry-run`, config writes, or container startup) |
+| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox (when supplied, must be non-blank with no whitespace, control characters, or leading `-`; validated along with `run_id`, ports, `mem_limit`, and finite positive `cpu_limit` before `--dry-run`, config writes, or container startup) |
 | `--tasks-file` | — | UTF-8 file (optional BOM) with exact task directory names (one per line; path is trimmed, `~`-expanded, and must be a file) |
 | `--tasks-string` | — | Comma-separated exact single-segment task directory names under `--tasks-dir` (mutually exclusive with `--tasks-file`) |
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
@@ -1246,8 +1249,8 @@ and preserves its metadata/grouping/order.
 | Script | Description |
 |---|---|
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
-| `scripts/configure_model.py` | Configure model API key / base-url / model-id |
-| `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
+| `scripts/configure_model.py` | Configure model API key / base-url / model-id (rejects non-empty values containing leading/trailing or internal Unicode `Cc`/`Cf`/`Cs` characters while trimming outer spaces) |
+| `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner (also validates `CE_RESERVE_TOKENS` against control chars and non-ASCII digits) |
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. Validates `--config`, `--report`, and `--tasks-string` (expanding leading `~` when home is available while preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing inputs) before `--cleanup` or task execution. |
 | `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when home is available, preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing values). |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |

@@ -62,6 +62,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 处理，因为重写后只会留下最后一项。请合并这些内容，或删除不需要的一项。报错不会显示
 键名，许多编辑器会标出 JSON 中的重复键。解析 `--config`、`OPENCLAW_CONFIG` 或默认
 `~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径目标，以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格并将 `./~/...` 锚定在当前目录。
+设置 `CE_RESERVE_TOKENS` 时，同样会先于空白回退拒绝 Unicode `Cc` 控制字符（含首尾换行符、制表符和 `U+0085`）、下划线与非 ASCII 数字，仅接受正 ASCII 整数。
 
 `ce-runner` 注册或移除任务工具时遵循同样的规则：配置含有这类内容时不会启动任务；
 清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
@@ -272,7 +273,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--parallel N` | 4 | 并行 agent worker 数 |
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
-| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像（指定时不可为空白，且禁止空白字符、控制字符或以 `-` 开头；会在 `--dry-run`、配置写入与容器启动前校验） |
+| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像（指定时不可为空白，且禁止空白字符、控制字符或以 `-` 开头；会与 `run_id`、端口、`mem_limit` 及有限正数 `cpu_limit` 一并在 `--dry-run`、配置写入与容器启动前校验） |
 | `--tasks-file` | — | UTF-8 文本文件（兼容 BOM），每行一个精确任务目录名（路径自动去首尾空白并展开 `~`，禁止目录） |
 | `--tasks-string` | — | 逗号分隔的单段精确任务目录名（限定在 `--tasks-dir` 下，与 `--tasks-file` 互斥） |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
@@ -993,8 +994,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | 脚本 | 描述 |
 |---|---|
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
-| `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
-| `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
+| `scripts/configure_model.py` | 配置模型 API key / base-url / model-id（在裁剪首尾空格前拒绝非空值中的首尾或内部 Unicode `Cc`/`Cf`/`Cs` 控制/格式字符） |
+| `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置（同时校验 `CE_RESERVE_TOKENS` 不含控制字符与非 ASCII 数字） |
 | `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
 | `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |

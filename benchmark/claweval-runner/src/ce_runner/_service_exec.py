@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import unicodedata
 
 try:
     import resource
@@ -26,11 +27,21 @@ except ImportError:  # pragma: no cover - Windows
     resource = None  # type: ignore[assignment]
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
 def main() -> None:
     """Apply the existing limit and replace this process with the service."""
     command = sys.argv[1:]
-    if not command or not command[0].strip() or "\x00" in command[0]:
-        print("_service_exec: expected a non-empty command to execute", file=sys.stderr)
+    if not command or _has_control_chars(command[0]) or not command[0].strip():
+        print(
+            "_service_exec: expected a non-empty command to execute without control characters",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if any("\x00" in arg for arg in command[1:]):
+        print("_service_exec: command arguments must not contain NUL bytes", file=sys.stderr)
         sys.exit(2)
 
     limit = 512 * 1024 * 1024
@@ -59,6 +70,9 @@ def main() -> None:
 
     try:
         os.execvp(command[0], command)
+    except ValueError as exc:
+        print(f"_service_exec: invalid command arguments for {command[0]}: {exc}", file=sys.stderr)
+        sys.exit(2)
     except FileNotFoundError:
         print(f"_service_exec: command not found: {command[0]}", file=sys.stderr)
         sys.exit(127)
