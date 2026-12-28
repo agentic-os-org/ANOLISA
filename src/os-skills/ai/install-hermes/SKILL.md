@@ -337,7 +337,7 @@ hermes gateway status  # 6. 检查网关
 
 默认最小安装会复用通过检查的 venv。脚本用 Python 隔离模式检查 `import hermes_cli` 和 `pip check`，避免源码目录或 `PYTHONPATH` 掩盖损坏的安装。若只在源码目录内能运行，请在安装目录执行 `venv/bin/python -I -c "import hermes_cli"` 复查。
 
-更新仓库时，如果 `pyproject.toml` 发生变化，脚本会在原环境中重新安装依赖。Termux 还会检查 `constraints-termux.txt` 的变化。若依赖声明已更新，但拉取分支、恢复本地修改或安装依赖时出错，解决问题后重新运行脚本即可补装。依赖声明未变且没有待重试的安装时，会跳过依赖安装。
+更新仓库时，如果 `pyproject.toml` 发生变化，脚本会在原环境中重新安装依赖。Termux 还会检查 `constraints-termux.txt` 的变化。若依赖声明已更新，但拉取分支、恢复本地修改或安装依赖时出错，解决问题后重新运行脚本即可补装。Termux 上 `.[termux]` 安装失败而回退核心包时，脚本保留待重试标记且不记录依赖输入，重新运行会重试完整依赖。依赖声明未变且没有待重试的安装时，会跳过依赖安装。
 
 自动恢复的本地依赖修改也会参与检查。成功安装后，脚本在 `venv/.hermes-deps-inputs` 中记录依赖文件的 Git 对象 ID。下次运行时，保持相同的本地修改会复用环境，修改或撤销这些内容会重新安装依赖。`--no-venv` 不读写该记录。
 
