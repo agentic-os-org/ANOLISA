@@ -542,6 +542,32 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
     return None
 
 
+def _heredoc_write_target(command: str) -> str | None:
+    """Recognize simple writes without dropping a command that processes stdin."""
+    # A short write hint would turn an append into an overwrite.
+    redirect = re.fullmatch(r"cat\s*>\s*([^\s<>&|;]+)", command)
+    if redirect:
+        return redirect.group(1)
+
+    # Keep pipelines and extra redirections, including those on tee itself.
+    if re.search(r"[<>&|;]", command):
+        return None
+
+    words = command.split()
+    j = 0
+    while j < len(words) and (
+        words[j] in ("sudo", "nohup", "nice", "command")
+        or (words[j] == "env" and j + 1 < len(words))
+    ):
+        j += 1
+        while j < len(words) and "=" in words[j] and not words[j].startswith("-"):
+            j += 1
+    # Only a single, unflagged tee target has plain write semantics.
+    if j + 2 == len(words) and words[j] == "tee" and not words[j + 1].startswith("-"):
+        return words[j + 1]
+    return None
+
+
 def _dict_or_empty(value: Any) -> dict[str, Any]:
     """Ignore malformed optional metadata without losing the rest of the reply."""
     return value if isinstance(value, dict) else {}
@@ -1629,67 +1655,18 @@ class OpenClawExternalAgent(BaseAgent):
                 i += 1
                 continue
 
-            # Detect heredoc in its legal forms — but only when the
-            # operator sits OUTSIDE quotes (an operator inside a quoted
-            # string, echo "<<'EOF'", is data and would swallow the next
-            # commands as body):
-            #   "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
-            #   "<cmd> [>>] file <<'MARK'"           (redirect before)
-            #   "<cmd ...> <<'MARK'"                  (bare; tee and friends
-            #                                          write the file
-            #                                          themselves)
-            # Before this, only the first form was recognized: ">>"
-            # captured the target file as literally ">", and the other
-            # forms let every body line leak into the steps as a
-            # standalone command.
-            target_file: str | None = None
-            cmd_text: str | None = None
             # A comment may contain an example operator or follow a
             # redirect. Strip it only on the command line, never in the body.
             line = _strip_trailing_shell_comment(line)
             heredoc = _find_unquoted_heredoc(line)
             if heredoc:
                 marker, before, after, strip_tabs = heredoc
-                m = re.match(r"\s*(>>?)\s*(\S+)\s*$", after)
-                if m:
-                    # "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
-                    target_file = m.group(2)
-                else:
-                    m = re.match(r"(.+?)\s+(>>?)\s+(\S+)\s*$", before)
-                    if m:
-                        # "<cmd> [>>] file <<'MARK'"       (redirect before)
-                        target_file = m.group(3)
-                    else:
-                        # Bare form: only known writers infer a target.
-                        # tee writes the file named on its command line;
-                        # an interpreter reading stdin (python3 -) writes
-                        # nothing, let alone a file named "-".
-                        cmd_text = before.strip()
-                        words = before.split()
-                        j = 0
-                        while j < len(words) and (
-                            words[j] in ("sudo", "nohup", "nice", "command")
-                            or (words[j] == "env" and j + 1 < len(words))
-                        ):
-                            j += 1
-                            while (
-                                j < len(words)
-                                and "=" in words[j]
-                                and not words[j].startswith("-")
-                            ):
-                                j += 1
-                        if j < len(words) and words[j] == "tee":
-                            args = [
-                                w for w in words[j + 1 :] if not w.startswith("-")
-                            ]
-                            if args:
-                                target_file = args[-1]
-
+                # Redirections and arguments can occur on either side of <<MARK.
+                cmd_text = f"{before.rstrip()} {after.lstrip()}".strip()
+                target_file = _heredoc_write_target(cmd_text)
                 if target_file:
                     label = f"Write {target_file} with heredoc:"
                 else:
-                    # keep the receiving command in the step: an
-                    # interpreter's stdin heredoc is a run step, not a write
                     label = f"Provide heredoc input to `{cmd_text}`:"
                 block = [label]
                 i += 1
