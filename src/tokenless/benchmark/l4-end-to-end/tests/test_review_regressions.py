@@ -265,6 +265,175 @@ def test_failed_report_is_not_an_instance_only_exclusion(
         assert repro.read_cell(str(tmp_path), "host1", 2, "b") is None
 
 
+def test_analyze_runs_tolerates_missing_report_only_for_refused_arms(
+    tmp_path: Path,
+) -> None:
+    def write_host(
+        runs_root: Path,
+        host_name: str,
+        *,
+        refused_arm: str | None,
+        durations: dict[str, int],
+        drop_report_arm: str | None = None,
+    ) -> Path:
+        repeat = runs_root / host_name / "out" / "repeat-1"
+        repeat.mkdir(parents=True)
+        lines = ["[sweep] sweep repeat=1 arms=a,b instances=1"]
+        for arm in ("a", "b"):
+            lines.append(f"[sweep] --- arm {arm} ---")
+            if arm == refused_arm:
+                lines.append(
+                    f"[sweep] token-report refused arm {arm}; see arm-{arm}/report.json"
+                )
+            else:
+                lines.append("[sweep] runner rc=0")
+        if refused_arm is not None:
+            lines.append(f"[sweep] arms whose evidence did not hold: {refused_arm}")
+        else:
+            lines.append("[sweep] all arms produced evidence-backed results")
+        (repeat / "sweep-summary.txt").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+        for arm, tokens in (("a", 100), ("b", 50)):
+            arm_root = repeat / f"arm-{arm}"
+            (arm_root / "run" / "results").mkdir(parents=True)
+            (arm_root / "run" / "results" / "case.json").write_text(
+                json.dumps(
+                    {
+                        "instance_id": "case",
+                        "success": True,
+                        "patch_produced": True,
+                        "openclaw_returncode": 0,
+                        "duration_seconds": durations[arm],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (arm_root / "run" / "run_metadata.json").write_text(
+                json.dumps(
+                    {
+                        "started_at": "2026-12-28T00:00:00Z",
+                        "ended_at": "2026-12-28T00:01:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            if arm != drop_report_arm:
+                (arm_root / "report.json").write_text(
+                    json.dumps(
+                        {
+                            "instances": {
+                                "case": {
+                                    "requests": 1,
+                                    "prompt_tokens": tokens,
+                                    "input_tokens": tokens,
+                                    "cache_read_tokens": 0,
+                                    "output_tokens": 10,
+                                    "aggregate_agrees": True,
+                                }
+                            },
+                            "totals": {
+                                "instances": 1,
+                                "requests": 1,
+                                "prompt_tokens": tokens,
+                                "input_tokens": tokens,
+                                "cache_read_tokens": 0,
+                                "output_tokens": 10,
+                                "instances_with_disagreeing_aggregate": [],
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        return repeat
+
+    def run_analyze(runs_root: Path, out_path: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "analyze_runs.py"),
+                "--runs",
+                str(runs_root),
+                "--out",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Single host: refused arm b lacks report.json -> succeeds with null token totals.
+    runs_b = tmp_path / "refused-b"
+    repeat_b = write_host(
+        runs_b, "host1", refused_arm="b", durations={"a": 10, "b": 15}, drop_report_arm="b"
+    )
+    out_b = tmp_path / "report-b.json"
+    res_b = run_analyze(runs_b, out_b)
+    assert res_b.returncode == 0, res_b.stderr
+    doc_b = json.loads(out_b.read_text(encoding="utf-8"))
+    assert doc_b["guard_clean_map"]["host1"] == {"a": 1, "b": 0}
+    assert doc_b["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 0
+    assert doc_b["paired_prompt_tokens"]["salvage_all_hosts_pool"]["b"]["n"] == 0
+    assert doc_b["totals_by_arm"]["a"]["prompt_tokens"] == 100
+    assert doc_b["totals_by_arm"]["a"]["host_cells_without_report"] == []
+    assert doc_b["totals_by_arm"]["b"]["instances"] is None
+    assert doc_b["totals_by_arm"]["b"]["prompt_tokens"] is None
+    assert doc_b["totals_by_arm"]["b"]["fresh_input_share"] is None
+    assert doc_b["totals_by_arm"]["b"]["cache_read_share"] is None
+    assert doc_b["totals_by_arm"]["b"]["host_cells_without_report"] == ["host1"]
+    assert doc_b["totals_by_arm"]["b"]["median_duration_seconds"] == 15
+    assert doc_b["agent_self_report_only_not_solve_rate"]["b"]["instances"] == 1
+
+    # 2. Negative control: clean arm a missing report.json still fails loudly.
+    (repeat_b / "arm-a" / "report.json").unlink()
+    failed_out = tmp_path / "failed-report.json"
+    failed = run_analyze(runs_b, failed_out)
+    assert failed.returncode != 0
+    assert "report.json" in failed.stderr
+    assert "FileNotFoundError" in failed.stderr
+    assert not failed_out.exists()
+
+    # 3. Baseline arm a refused without report.json -> arep is None branch covered.
+    runs_a = tmp_path / "refused-a"
+    write_host(
+        runs_a, "host1", refused_arm="a", durations={"a": 10, "b": 15}, drop_report_arm="a"
+    )
+    out_a = tmp_path / "report-a.json"
+    res_a = run_analyze(runs_a, out_a)
+    assert res_a.returncode == 0, res_a.stderr
+    doc_a = json.loads(out_a.read_text(encoding="utf-8"))
+    assert doc_a["guard_clean_map"]["host1"] == {"a": 0, "b": 1}
+    assert doc_a["totals_by_arm"]["a"]["prompt_tokens"] is None
+    assert doc_a["totals_by_arm"]["a"]["host_cells_without_report"] == ["host1"]
+    assert doc_a["totals_by_arm"]["a"]["median_duration_seconds"] == 10.0
+    assert doc_a["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 0
+    assert doc_a["paired_prompt_tokens"]["salvage_all_hosts_pool"]["b"]["n"] == 0
+
+    # 4. Two-host fleet: arm b refused on host1 (no report), clean on host2 -> partial totals + host_cells_without_report.
+    runs_two = tmp_path / "two-hosts"
+    write_host(
+        runs_two, "host1", refused_arm="b", durations={"a": 10, "b": 15}, drop_report_arm="b"
+    )
+    write_host(
+        runs_two, "host2", refused_arm=None, durations={"a": 12, "b": 20}, drop_report_arm=None
+    )
+    out_two = tmp_path / "report-two.json"
+    res_two = run_analyze(runs_two, out_two)
+    assert res_two.returncode == 0, res_two.stderr
+    doc_two = json.loads(out_two.read_text(encoding="utf-8"))
+    assert doc_two["guard_clean_map"] == {
+        "host1": {"a": 1, "b": 0},
+        "host2": {"a": 1, "b": 1},
+    }
+    assert doc_two["totals_by_arm"]["b"]["instances"] == 1
+    assert doc_two["totals_by_arm"]["b"]["prompt_tokens"] == 50
+    assert doc_two["totals_by_arm"]["b"]["host_cells_without_report"] == ["host1"]
+    assert doc_two["totals_by_arm"]["b"]["median_duration_seconds"] == 17.5
+    assert doc_two["agent_self_report_only_not_solve_rate"]["b"]["instances"] == 2
+    assert doc_two["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
+    assert doc_two["paired_prompt_tokens"]["salvage_all_hosts_pool"]["b"]["n"] == 1
+
+
 def test_provisioned_tokenless_binary_is_rebuilt_incrementally(tmp_path: Path) -> None:
     work = tmp_path / "work"
     binary = work / "tokenless" / "target" / "release" / "tokenless"

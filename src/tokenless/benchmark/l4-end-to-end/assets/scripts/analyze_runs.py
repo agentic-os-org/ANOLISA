@@ -98,10 +98,19 @@ def discover_arms(runs: str, hosts_map: dict[str, str]) -> list[str]:
     return sorted(found)
 
 
-def load_arm(runs, hosts_map, host, arm):
-    """Return the arm's token report and its per-instance result documents."""
+def _allow_missing_report(clean, host, arm) -> bool:
+    return clean is not None and not clean[host][arm]
+
+
+def load_arm(runs, hosts_map, host, arm, *, allow_missing_report=False):
+    """Return the arm's token report (or None if absent and allowed) and its
+    per-instance result documents."""
     d = arm_dir(runs, hosts_map, host, arm)
-    rep = json.load(open(f"{d}/report.json"))
+    report_path = f"{d}/report.json"
+    if allow_missing_report and not os.path.lexists(report_path):
+        rep = None
+    else:
+        rep = json.load(open(report_path))
     res = {}
     for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))
@@ -228,8 +237,14 @@ def paired(runs, hosts_map, clean, target, clean_only):
     for host in hosts_map:
         if clean_only and not _pair_is_clean(clean, host, target):
             continue
-        arep, ares = load_arm(runs, hosts_map, host, "a")
-        brep, bres = load_arm(runs, hosts_map, host, target)
+        arep, ares = load_arm(
+            runs, hosts_map, host, "a", allow_missing_report=_allow_missing_report(clean, host, "a")
+        )
+        brep, bres = load_arm(
+            runs, hosts_map, host, target, allow_missing_report=_allow_missing_report(clean, host, target)
+        )
+        if arep is None or brep is None:
+            continue
         ainst, binst = arep["instances"], brep["instances"]
         # Sorted: set iteration order varies with per-process string hash
         # randomization and the bootstrap draws indices positionally, so an
@@ -276,28 +291,39 @@ def paired_pools(runs, hosts_map, clean, targets):
     return {"guard_clean_pool": guarded, "salvage_all_hosts_pool": salvage}
 
 
-def totals(runs, hosts_map):
-    """Absolute per-arm aggregates. Bases differ per arm, so only the within-arm
-    cache composition is cross-comparable."""
+def totals(runs, hosts_map, clean=None):
+    """Absolute per-arm aggregates across every host cell that produced a
+    report.json (regardless of guard_clean_map). Bases differ per arm, so only
+    the within-arm cache composition is cross-comparable; guard-refused cells
+    without a report.json are listed in ``host_cells_without_report``, and
+    token totals are ``None`` when no host cell produced a report."""
     out = {}
     metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
     for a in ARMS:
         g = dict.fromkeys(("instances", *metrics), 0)
         durations = []
         excluded = 0
+        measured_cells = 0
+        unmeasured_hosts = []
         for host in hosts_map:
-            rep, res = load_arm(runs, hosts_map, host, a)
-            totals = rep.get("totals", {})
-            # token-report keeps disputed turns in its raw totals for diagnosis.
-            # Pool the remaining instances when a cell contains exclusions.
-            rejected = set(totals.get("instances_with_disagreeing_aggregate", []))
-            if rejected:
-                excluded += len(rejected)
-                retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
-                totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
-                totals["instances"] = len(retained)
-            for metric in g:
-                g[metric] += totals.get(metric, 0)
+            rep, res = load_arm(
+                runs, hosts_map, host, a, allow_missing_report=_allow_missing_report(clean, host, a)
+            )
+            if rep is not None:
+                measured_cells += 1
+                cell_totals = rep.get("totals", {})
+                # token-report keeps disputed turns in its raw totals for diagnosis.
+                # Pool the remaining instances when a cell contains exclusions.
+                rejected = set(cell_totals.get("instances_with_disagreeing_aggregate", []))
+                if rejected:
+                    excluded += len(rejected)
+                    retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
+                    cell_totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
+                    cell_totals["instances"] = len(retained)
+                for metric in g:
+                    g[metric] += cell_totals.get(metric, 0)
+            else:
+                unmeasured_hosts.append(host)
             durations += [
                 o["duration_seconds"]
                 for o in res.values()
@@ -305,10 +331,11 @@ def totals(runs, hosts_map):
             ]
         pt = g["prompt_tokens"]
         out[a] = dict(
-            g,
+            {k: (v if measured_cells else None) for k, v in g.items()},
             excluded_billing_instances=excluded,
-            fresh_input_share=round(g["input_tokens"] / pt, 4) if pt else None,
-            cache_read_share=round(g["cache_read_tokens"] / pt, 4) if pt else None,
+            host_cells_without_report=unmeasured_hosts,
+            fresh_input_share=round(g["input_tokens"] / pt, 4) if measured_cells and pt else None,
+            cache_read_share=round(g["cache_read_tokens"] / pt, 4) if measured_cells and pt else None,
             median_duration_seconds=round(st.median(durations), 1)
             if durations
             else None,
@@ -700,14 +727,16 @@ def gates(runs, hosts_map, aliases):
     return out
 
 
-def self_report(runs, hosts_map):
+def self_report(runs, hosts_map, clean=None):
     """Agent self-reported completion. NOT a solve rate: the dataset's own tests
     were never run, so this is harness liveness only."""
     out = {}
     for a in ARMS:
         n = s = p = 0
         for host in hosts_map:
-            _, res = load_arm(runs, hosts_map, host, a)
+            _, res = load_arm(
+                runs, hosts_map, host, a, allow_missing_report=_allow_missing_report(clean, host, a)
+            )
             for o in res.values():
                 n += 1
                 s += bool(o.get("success"))
@@ -1137,10 +1166,10 @@ def main():
         "prompt_guidance": prompt_guidance(args.runs, hosts_map),
         "validity_gates": gates(args.runs, hosts_map, aliases),
         "run_integrity": run_integrity(args.runs, hosts_map),
-        "totals_by_arm": totals(args.runs, hosts_map),
+        "totals_by_arm": totals(args.runs, hosts_map, clean),
         "reference_proxy_activation": proxy(args.runs, hosts_map),
         "tokenless_activation_by_host": tokenless_activation(args.runs, hosts_map),
-        "agent_self_report_only_not_solve_rate": self_report(args.runs, hosts_map),
+        "agent_self_report_only_not_solve_rate": self_report(args.runs, hosts_map, clean),
         "paired_prompt_tokens": {
             "method": "target/baseline per-instance ratio; "
             f"{BOOTSTRAP_REPS}-sample bootstrap median CI (seed {BOOTSTRAP_SEED}); "
