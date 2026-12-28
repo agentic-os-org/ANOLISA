@@ -13,7 +13,7 @@ import {
   fetchSecurityCases,
   fetchLatencyMetrics,
 } from '../utils/apiClient';
-import type { InterruptionRecord, InterruptionSeverity, LatencyMetricsSummary, MetricPercentiles } from '../utils/apiClient';
+import type { InterruptionPage, InterruptionRecord, InterruptionSeverity, LatencyMetricsSummary, MetricPercentiles } from '../utils/apiClient';
 import type { AgentActivitySummary, AgentHealthStatus } from '../types';
 import { useI18n, useLocaleTag, INTERRUPTION_TYPES, interruptionTypeKey } from '../i18n';
 import type { MessageKey } from '../i18n';
@@ -1475,16 +1475,17 @@ const PAGE_SIZES = [15, 30, 50];
 
 const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ addToast }) => {
   const { t } = useI18n();
-  const [events, setEvents] = useState<InterruptionRecord[]>([]);
+  const [result, setResult] = useState<InterruptionPage | null>(null);
+  const windowEnd = useRef(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [hours, setHours] = useState(24);
   const [typeFilter, setTypeFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
   const [unresolvedOnly, setUnresolvedOnly] = useState(true);
-  const [page, setPage] = useState(1);
+  const activePage = useRef(1);
   const [pageSize, setPageSize] = useState(15);
-  const hasDataRef = useRef(false);
+  const visiblePage = useRef<InterruptionPage | null>(null);
   // The 30 s poll and filter changes both re-issue `load`; only the newest
   // request may touch the state, or a slow older response lands last and the
   // table shows rows that violate the active filters (resolved events under
@@ -1493,30 +1494,50 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   const loadRequestIdRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (background = false) => {
+  const load = useCallback(async (background = false, page = activePage.current) => {
+    if (!background) {
+      activePage.current = page;
+      visiblePage.current = null;
+      setLoading(true);
+      setError(null);
+    }
     const requestId = ++loadRequestIdRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
     try {
-      const endNs = Date.now() * 1_000_000;
+      // Page through one window. Polls and fresh filters advance it.
+      const endNs = background || !windowEnd.current
+        ? Date.now() * 1_000_000 : windowEnd.current;
       const startNs = endNs - hours * 3600 * 1_000_000_000;
-      const data = await fetchInterruptions({
+      let data = await fetchInterruptions({
         startNs,
         endNs,
         interruptionType: typeFilter || undefined,
         severity: severityFilter || undefined,
         resolved: unresolvedOnly ? false : undefined,
-        limit: 200,
+        limit: pageSize,
+        page,
         signal: controller.signal,
       });
       if (requestId !== loadRequestIdRef.current) return;
-      setEvents(data);
+      if (Array.isArray(data)) {
+        // The macOS local viewer returns []. A nonempty legacy array may be truncated.
+        if (data.length > 0) {
+          visiblePage.current = null;
+          throw new Error(t('ah.pagingUnavailable'));
+        }
+        data = { events: [], page: 1, total: 0, unresolved: 0 };
+      }
+      windowEnd.current = endNs;
+      // Resolving the last row can shrink the list. Keep polling the visible page.
+      activePage.current = data.page;
+      visiblePage.current = data;
+      setResult(data);
       setError(null);
-      hasDataRef.current = true;
     } catch (e: unknown) {
-      if (requestId === loadRequestIdRef.current && (!background || !hasDataRef.current)) {
-        setEvents([]);
+      if (requestId === loadRequestIdRef.current && !visiblePage.current) {
+        setResult(null);
         setError(e instanceof Error && e.message ? e.message : t('ah.failedToLoad'));
       }
     } finally {
@@ -1527,16 +1548,20 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
         setLoading(false);
       }
     }
-  }, [hours, typeFilter, severityFilter, unresolvedOnly, t]);
+  }, [hours, typeFilter, severityFilter, unresolvedOnly, pageSize, t]);
 
   const latestLoadRef = useRef({ load, unresolvedOnly });
   useEffect(() => {
     latestLoadRef.current = { load, unresolvedOnly };
-    hasDataRef.current = false;
-    setLoading(true);
-    setError(null);
-    void load(false);
+    windowEnd.current = 0;
+    void load(false, 1);
+    let pendingRequest = 0;
     const timer = setInterval(() => {
+      // Let a page load span one poll. Retry if the same request is still pending on the next tick.
+      if (loadAbortRef.current && pendingRequest !== loadRequestIdRef.current) {
+        pendingRequest = loadRequestIdRef.current;
+        return;
+      }
       void load(true);
     }, 30_000);
     return () => {
@@ -1547,25 +1572,33 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
     };
   }, [load, unresolvedOnly]);
 
-  // Reset to page 1 when filters change to avoid staying on an empty page
-  useEffect(() => {
-    setPage(1);
-  }, [hours, typeFilter, severityFilter, unresolvedOnly]);
-
   const handleResolved = (id: string) => {
     // Retire pre-resolve reads and refresh the current filters, even if this row's
     // callback was captured before a filter change while the resolve was pending.
-    void latestLoadRef.current.load(hasDataRef.current);
-    if (latestLoadRef.current.unresolvedOnly) {
-      setEvents(prev => prev.filter(e => e.interruption_id !== id));
-    } else {
-      setEvents(prev =>
-        prev.map(e => (e.interruption_id === id ? { ...e, resolved: true } : e))
-      );
+    const { load: refresh, unresolvedOnly: hide } = latestLoadRef.current;
+    const prev = visiblePage.current;
+    if (prev?.events.some(e => e.interruption_id === id && !e.resolved)) {
+      // Removing the last row on a later page requires rows from the preceding page.
+      if (hide && prev.page > 1 && prev.events.length === 1) {
+        void refresh(false);
+        return;
+      }
+      const next = {
+        ...prev,
+        total: hide ? prev.total - 1 : prev.total,
+        unresolved: prev.unresolved - 1,
+        events: hide
+          ? prev.events.filter(e => e.interruption_id !== id)
+          : prev.events.map(e => e.interruption_id === id ? { ...e, resolved: true } : e),
+      };
+      visiblePage.current = next;
+      setResult(next);
     }
+    void refresh(!!prev);
   };
 
-  const unresolvedCount = events.filter(e => !e.resolved).length;
+  const totalPages = Math.max(1, Math.ceil((result?.total ?? 0) / pageSize));
+  const current = result?.page ?? 1;
 
   const selectClass =
     'text-xs border border-gray-300 rounded px-2 py-1 bg-white text-gray-700 focus:outline-none focus:ring-1 focus:ring-blue-400';
@@ -1575,8 +1608,8 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
       <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold text-gray-800">{t('ah.interruptionEvents')}</h2>
-          {!loading && (
-            <span className="text-xs text-gray-400">{t('ah.unresolvedCount', { n: unresolvedCount })}</span>
+          {!loading && result && (
+            <span className="text-xs text-gray-400">{t('ah.unresolvedCount', { n: result.unresolved })}</span>
           )}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -1626,7 +1659,7 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
           <div className="py-8 text-center text-sm text-gray-400 animate-pulse">{t('common.loading')}</div>
         ) : error ? (
           <div className="py-8 text-center text-sm text-red-400">{error}</div>
-        ) : events.length === 0 ? (
+        ) : !result || result.total === 0 ? (
           <div className="py-8 text-center text-sm text-gray-400">{t('ah.noInterruptionEvents')}</div>
         ) : (
           <>
@@ -1644,83 +1677,70 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
                 </tr>
               </thead>
               <tbody>
-                {(() => {
-                  const totalPages = Math.max(1, Math.ceil(events.length / pageSize));
-                  const cur = Math.min(page, totalPages);
-                  return events.slice((cur - 1) * pageSize, cur * pageSize).map(e => (
-                    <InterruptionEventRow
-                      key={e.interruption_id}
-                      event={e}
-                      onResolved={handleResolved}
-                      addToast={addToast}
-                    />
-                  ));
-                })()}
+                {result.events.map(e => (
+                  <InterruptionEventRow
+                    key={e.interruption_id}
+                    event={e}
+                    onResolved={handleResolved}
+                    addToast={addToast}
+                  />
+                ))}
               </tbody>
             </table>
-            {(() => {
-              const totalPages = Math.max(1, Math.ceil(events.length / pageSize));
-              const clamped = Math.min(page, totalPages);
-              return (
-                <div className="flex items-center justify-between px-3 py-2 border-t border-gray-200 text-xs text-gray-600">
-                  <div className="flex items-center gap-2">
-                    <span>{t('common.events', { n: events.length })}</span>
-                    <span className="text-gray-400">·</span>
-                    <span>
-                      {t('common.page', { cur: clamped, total: totalPages })}
-                    </span>
-                    <span className="text-gray-400">·</span>
-                    <label className="flex items-center gap-1">
-                      {t('common.perPage')}
-                      <select
-                        value={pageSize}
-                        onChange={e => {
-                          setPageSize(Number(e.target.value));
-                          setPage(1);
-                        }}
-                        className="text-xs border border-gray-300 rounded px-1 py-0.5 bg-white"
-                      >
-                        {PAGE_SIZES.map(s => (
-                          <option key={s} value={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setPage(1)}
-                      disabled={clamped <= 1}
-                      className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
-                    >
-                      {t('common.first')}
-                    </button>
-                    <button
-                      onClick={() => setPage(p => Math.max(1, Math.min(p, totalPages) - 1))}
-                      disabled={clamped <= 1}
-                      className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
-                    >
-                      {t('common.prev')}
-                    </button>
-                    <button
-                      onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                      disabled={clamped >= totalPages}
-                      className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
-                    >
-                      {t('common.next')}
-                    </button>
-                    <button
-                      onClick={() => setPage(totalPages)}
-                      disabled={clamped >= totalPages}
-                      className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
-                    >
-                      {t('common.last')}
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
+            <div className="flex items-center justify-between px-3 py-2 border-t border-gray-200 text-xs text-gray-600">
+              <div className="flex items-center gap-2">
+                <span>{t('common.events', { n: result.total })}</span>
+                <span className="text-gray-400">·</span>
+                <span>
+                  {t('common.page', { cur: current, total: totalPages })}
+                </span>
+                <span className="text-gray-400">·</span>
+                <label className="flex items-center gap-1">
+                  {t('common.perPage')}
+                  <select
+                    value={pageSize}
+                    onChange={e => setPageSize(Number(e.target.value))}
+                    className="text-xs border border-gray-300 rounded px-1 py-0.5 bg-white"
+                  >
+                    {PAGE_SIZES.map(s => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => void load(false, 1)}
+                  disabled={current <= 1}
+                  className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
+                >
+                  {t('common.first')}
+                </button>
+                <button
+                  onClick={() => void load(false, current - 1)}
+                  disabled={current <= 1}
+                  className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
+                >
+                  {t('common.prev')}
+                </button>
+                <button
+                  onClick={() => void load(false, current + 1)}
+                  disabled={current >= totalPages}
+                  className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
+                >
+                  {t('common.next')}
+                </button>
+                <button
+                  onClick={() => void load(false, totalPages)}
+                  disabled={current >= totalPages}
+                  className="px-2 py-1 rounded border border-gray-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-50"
+                >
+                  {t('common.last')}
+                </button>
+              </div>
+            </div>
           </>
         )}
       </div>

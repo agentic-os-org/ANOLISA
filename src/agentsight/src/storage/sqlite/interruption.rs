@@ -44,6 +44,15 @@ pub struct InterruptionRecord {
     pub resolved: bool,
 }
 
+/// One page and the counts for the entire filtered window.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct InterruptionPage {
+    pub events: Vec<InterruptionRecord>,
+    pub page: i64,
+    pub total: i64,
+    pub unresolved: i64,
+}
+
 /// Per-type count for stats endpoint
 #[derive(Debug, serde::Serialize)]
 pub struct InterruptionTypeStat {
@@ -361,7 +370,26 @@ impl InterruptionStore {
         resolved: Option<bool>,
         limit: i64,
     ) -> Result<Vec<InterruptionRecord>, Box<dyn std::error::Error>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self
+            .list_page(
+                start_ns, end_ns, agent_name, itype, severity, resolved, limit, None,
+            )?
+            .events)
+    }
+
+    /// A missing page preserves the legacy list without counting the full window.
+    pub(crate) fn list_page(
+        &self,
+        start_ns: i64,
+        end_ns: i64,
+        agent_name: Option<&str>,
+        itype: Option<&str>,
+        severity: Option<&str>,
+        resolved: Option<bool>,
+        limit: i64,
+        page: Option<i64>,
+    ) -> Result<InterruptionPage, Box<dyn std::error::Error>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         // Build dynamic WHERE clause
         let mut conditions = vec!["occurred_at_ns BETWEEN ?1 AND ?2".to_string()];
@@ -392,21 +420,48 @@ impl InterruptionStore {
         let _ = idx;
 
         let conversation_col = Self::conversation_id_projection(self.has_conversation_id(&conn)?);
+        let filters = conditions.join(" AND ");
+        // Keep the count and rows in one snapshot even if another process
+        // resolves an event between the two queries.
+        let tx = conn.transaction()?;
+        let counts = if page.is_some() {
+            let sql = format!(
+                "SELECT COUNT(*), COUNT(CASE WHEN resolved = 0 THEN 1 END)
+                 FROM interruption_events WHERE {filters}"
+            );
+            Some(tx.query_row(
+                &sql,
+                rusqlite::params_from_iter(args.iter().map(Box::as_ref)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        } else {
+            None
+        };
+        let (page, offset) = match (page, counts) {
+            (Some(requested), Some((total, _))) if limit > 0 => {
+                let last = (total - 1).max(0) / limit + 1;
+                let current = requested.clamp(1, last);
+                (current, (current - 1) * limit)
+            }
+            _ => (1, 0),
+        };
+        // A timestamp alone does not define a stable page boundary.
         let sql = format!(
             "SELECT id, interruption_id, session_id, trace_id, {conversation_col}, call_id, pid, agent_name,
                     interruption_type, severity, occurred_at_ns, detail, resolved
              FROM interruption_events
-             WHERE {}
-             ORDER BY occurred_at_ns DESC
-             LIMIT ?{}",
-            conditions.join(" AND "),
+             WHERE {filters}
+             ORDER BY occurred_at_ns DESC, id DESC
+             LIMIT ?{} OFFSET ?{}",
             args.len() + 1,
+            args.len() + 2,
         );
         args.push(Box::new(limit));
+        args.push(Box::new(offset));
 
         let params_refs: Vec<&dyn rusqlite::types::ToSql> =
             args.iter().map(|b| b.as_ref()).collect();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = tx.prepare(&sql)?;
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
             Ok(InterruptionRecord {
                 id: row.get(0)?,
@@ -428,7 +483,20 @@ impl InterruptionStore {
         for row in rows {
             result.push(row?);
         }
-        Ok(result)
+        drop(stmt);
+        tx.commit()?;
+        let (total, unresolved) = counts.unwrap_or_else(|| {
+            (
+                result.len() as i64,
+                result.iter().filter(|row| !row.resolved).count() as i64,
+            )
+        });
+        Ok(InterruptionPage {
+            events: result,
+            page,
+            total,
+            unresolved,
+        })
     }
 
     /// Get a single interruption by ID.

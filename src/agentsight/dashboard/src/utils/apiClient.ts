@@ -1115,6 +1115,13 @@ export interface InterruptionRecord {
   resolved: boolean;
 }
 
+export interface InterruptionPage {
+  events: InterruptionRecord[];
+  page: number;
+  total: number;
+  unresolved: number;
+}
+
 export interface InterruptionCountResponse {
   total: number;
   by_severity: {
@@ -1154,11 +1161,7 @@ export async function fetchInterruptionStats(
   );
 }
 
-/**
- * Fetch interruption events across all sessions within a time range.
- * Omitted params fall back to server defaults (last 24 h, limit 200).
- */
-export async function fetchInterruptions(opts?: {
+interface InterruptionFilters {
   startNs?: number;
   endNs?: number;
   agentName?: string;
@@ -1167,7 +1170,16 @@ export async function fetchInterruptions(opts?: {
   resolved?: boolean;
   limit?: number;
   signal?: AbortSignal;
-}): Promise<InterruptionRecord[]> {
+}
+
+/** Omit page for the legacy list (last 24 h, limit 200 by default). */
+export function fetchInterruptions(
+  opts: InterruptionFilters & { page: number },
+): Promise<InterruptionPage | InterruptionRecord[]>;
+export function fetchInterruptions(opts?: InterruptionFilters): Promise<InterruptionRecord[]>;
+export async function fetchInterruptions(
+  opts?: InterruptionFilters & { page?: number },
+): Promise<InterruptionRecord[] | InterruptionPage> {
   const params = new URLSearchParams();
   if (opts?.startNs !== undefined) params.set('start_ns', String(opts.startNs));
   if (opts?.endNs !== undefined) params.set('end_ns', String(opts.endNs));
@@ -1176,8 +1188,9 @@ export async function fetchInterruptions(opts?: {
   if (opts?.severity) params.set('severity', opts.severity);
   if (opts?.resolved !== undefined) params.set('resolved', String(opts.resolved));
   if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
+  if (opts?.page !== undefined) params.set('page', String(opts.page));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch<InterruptionRecord[]>(
+  return apiFetch<InterruptionRecord[] | InterruptionPage>(
     `${API_BASE}/api/interruptions${qs}`,
     opts?.signal ? { signal: opts.signal } : undefined
   );

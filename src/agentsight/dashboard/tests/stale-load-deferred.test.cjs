@@ -3000,6 +3000,14 @@ test('optimization history: one previous click moves back from the displayed pag
   assert.equal(summary().page, 1, 'one previous click must move the displayed page back by one');
 });
 
+function inboxPage(events, page = 1, size = 15) {
+  const current = Math.max(1, Math.min(page, Math.ceil(events.length / size)));
+  return {
+    page: current, total: events.length, unresolved: events.filter(e => !e.resolved).length,
+    events: events.slice((current - 1) * size, current * size),
+  };
+}
+
 test('agent health interruptions: one previous click moves back from the displayed page after a refresh shrinks the list', async () => {
   const t = (key, args) => (args ? `${key}:${JSON.stringify(args)}` : key);
   const { calls, stubs } = deferredFetchStubs(['fetchInterruptions']);
@@ -3052,11 +3060,11 @@ test('agent health interruptions: one previous click moves back from the display
       const deps = fn.__deps;
       const prev = mounted[index];
       if (prev && sameDeps(prev.deps, deps)) return;
-      if (prev && typeof prev.cleanup === 'function') prev.cleanup();
       global.setInterval = (cb) => { intervals.push(cb); return intervals.length; };
-      global.clearInterval = () => {};
+      global.clearInterval = (id) => { delete intervals[id - 1]; };
       let cleanup;
       try {
+        if (prev && typeof prev.cleanup === 'function') prev.cleanup();
         cleanup = fn();
       } finally {
         global.setInterval = realSetInterval;
@@ -3096,23 +3104,38 @@ test('agent health interruptions: one previous click moves back from the display
     const before = calls.fetchInterruptions.length;
     intervals.forEach((cb) => cb());
     assert.equal(calls.fetchInterruptions.length, before + 1, 'the poll must re-issue the query');
-    calls.fetchInterruptions.at(-1).resolve(rows(count));
+    const request = calls.fetchInterruptions.at(-1);
+    request.resolve(inboxPage(rows(count), request.args[0].page));
     await settle();
     await settle();
   };
 
   render();
-  calls.fetchInterruptions.at(-1).resolve(rows(40));
+  calls.fetchInterruptions.at(-1).resolve(inboxPage(rows(40)));
   await settle();
   await settle();
   assert.equal(summary().cur, 1, 'sanity: the section opens on page 1');
   button('common.last').props.onClick();
+  render();
+  assert.equal(calls.fetchInterruptions.at(-1).args[0].page, 3);
+  calls.fetchInterruptions.at(-1).resolve(inboxPage(rows(40), 3));
+  await settle();
   assert.equal(summary().cur, 3, 'sanity: 40 rows at 15 a page put the last page at 3');
   await refresh(20);
   assert.equal(summary().cur, 2, 'the shrink clamps the displayed page');
+  await refresh(40);
+  assert.equal(calls.fetchInterruptions.at(-1).args[0].page, 2, 'poll the page returned by the server');
+  assert.equal(summary().cur, 2, 'new arrivals must not jump back to the old page');
+  await refresh(20);
   const previous = button('common.prev');
   assert.equal(previous.props.disabled, false, 'Previous must be enabled on page 2 of 2');
+  const endNs = calls.fetchInterruptions.at(-1).args[0].endNs;
   previous.props.onClick();
+  render();
+  assert.equal(calls.fetchInterruptions.at(-1).args[0].page, 1);
+  assert.equal(calls.fetchInterruptions.at(-1).args[0].endNs, endNs, 'Previous must keep the displayed window');
+  calls.fetchInterruptions.at(-1).resolve(inboxPage(rows(20)));
+  await settle();
   assert.equal(summary().cur, 1, 'one previous click must move the displayed page back by one');
 });
 
@@ -3639,7 +3662,7 @@ for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success',
       checkbox.props.onChange({ target: { checked: false } });
       render();
     }
-    calls.fetchInterruptions.at(-1).resolve([event('resolved-locally'), event('unrelated')]);
+    calls.fetchInterruptions.at(-1).resolve(inboxPage([event('resolved-locally'), event('unrelated')]));
     await settle();
     const row = rows().find((el) => el.props.event.interruption_id === 'resolved-locally');
     assert.ok(row);
@@ -3693,14 +3716,14 @@ for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success',
           !activeUnresolvedOnly, 'all-events view must retain the resolved row immediately');
       }
       if (replacementFirst) {
-        replacement.resolve(freshEvents);
+        replacement.resolve(inboxPage(freshEvents));
         await settle();
       }
     } else {
       assert.equal(replacement, oldPoll, 'failed resolve must not replace a valid read');
     }
     if (readOutcome === 'error') oldPoll.reject(new Error('fixture stale read error'));
-    else oldPoll.resolve([event('resolved-locally'), event('unrelated'), event('from-old-poll')]);
+    else oldPoll.resolve(inboxPage([event('resolved-locally'), event('unrelated'), event('from-old-poll')]));
     await settle();
     if (actionOutcome === 'success' && !replacementFirst) {
       if (refresh === 'filter') {
@@ -3709,7 +3732,7 @@ for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success',
       } else {
         assert.ok(!rows().some((el) => el.props.event.interruption_id === 'from-old-poll'));
       }
-      replacement.resolve(freshEvents);
+      replacement.resolve(inboxPage(freshEvents));
       await settle();
     }
     const after = rows().map((el) => el.props.event);
@@ -3730,7 +3753,7 @@ for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success',
     }
     assert.ok(after.some((e) => e.interruption_id === 'unrelated'));
     intervals.at(-1)();
-    calls.fetchInterruptions.at(-1).resolve([event('new-arrival')]);
+    calls.fetchInterruptions.at(-1).resolve(inboxPage([event('new-arrival')]));
     await settle();
     assert.deepEqual(rows().map((el) => el.props.event.interruption_id), ['new-arrival']);
   });
@@ -3745,7 +3768,7 @@ function mountAgentHealthSection(sectionName, deferredApiNames) {
     fetchAgentProcessHealth: async () => ({ agents: [], last_scan_time: 0 }),
     deleteAgentHealth: async () => {},
     restartAgentHealth: async () => ({ ok: true, new_pid: 0, cmd: [] }),
-    fetchInterruptions: async () => [],
+    fetchInterruptions: async () => inboxPage([]),
     resolveInterruption: async () => {},
     createCredentialBinding: async () => ({}),
     fetchAgentProtectionPreview: async () => ({ workspace_path: '', source_paths: [] }),
@@ -3824,6 +3847,112 @@ function mountAgentHealthSection(sectionName, deferredApiNames) {
   return { calls, driver, intervals, render, peek, unmount };
 }
 
+test('health interruptions: the last page includes older crashes and shows filtered totals', async (t) => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  const calls = ctx.calls.fetchInterruptions;
+  const event = (id) => ({
+    interruption_id: String(id), resolved: false, occurred_at_ns: 1,
+    severity: id === 0 ? 'critical' : 'medium',
+    interruption_type: id === 0 ? 'agent_crash' : 'rate_limit',
+  });
+  const rows = (tree) => collectElements(tree)
+    .filter((el) => el.type?.name === 'InterruptionEventRow')
+    .map((el) => el.props.event.interruption_id);
+
+  ctx.render();
+  const first = calls[0].args[0];
+  assert.equal(first.page, 1);
+  assert.equal(first.limit, 15);
+  calls[0].resolve({ page: 1, total: 201, unresolved: 201,
+    events: Array.from({ length: 15 }, (_, i) => event(200 - i)) });
+  await settle();
+  const tree = ctx.render();
+  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":201}'));
+  assert.ok(elementText(tree).includes('common.events:{"n":201}'));
+  findElement(tree, (el) => el.type === 'button' && elementText(el).includes('common.last')).props.onClick();
+  ctx.render();
+  assert.equal(calls[1].args[0].page, 14);
+  calls[1].resolve({ page: 14, total: 201, unresolved: 201,
+    events: Array.from({ length: 6 }, (_, i) => event(5 - i)) });
+  await settle();
+  const last = ctx.render();
+  assert.deepEqual(rows(last), ['5', '4', '3', '2', '1', '0']);
+  const severity = findElement(last, (el) => el.type === 'select'
+    && elementText(el).includes('common.allSeverities'));
+  severity.props.onChange({ target: { value: 'critical' } });
+  ctx.render();
+  assert.equal(calls[2].args[0].page, 1);
+  assert.equal(calls[2].args[0].severity, 'critical');
+  calls[2].resolve({ page: 1, total: 1, unresolved: 1, events: [event(0)] });
+  await settle();
+  assert.deepEqual(rows(ctx.render()), ['0']);
+});
+
+test('health interruptions: an empty local array is valid but a legacy list has no page totals', async (t) => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  ctx.render();
+  ctx.calls.fetchInterruptions[0].resolve([]);
+  await settle();
+  const empty = elementText(ctx.render());
+  assert.ok(empty.includes('ah.noInterruptionEvents'));
+  assert.ok(empty.includes('ah.unresolvedCount:{"n":0}'));
+  ctx.intervals.at(-1)();
+  ctx.calls.fetchInterruptions[1].resolve([{ interruption_id: 'legacy' }]);
+  await settle();
+  const unsupported = elementText(ctx.render());
+  assert.ok(unsupported.includes('ah.pagingUnavailable'));
+  assert.ok(!unsupported.some(text => text.startsWith('ah.unresolvedCount:')));
+});
+
+async function requestSecondInboxPage(t) {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  const calls = ctx.calls.fetchInterruptions;
+  const rows = Array.from({ length: 16 }, (_, i) => ({ interruption_id: String(i), resolved: false }));
+  ctx.render();
+  calls[0].resolve(inboxPage(rows));
+  await settle();
+  findElement(ctx.render(), el => el.type === 'button' && elementText(el).includes('common.next')).props.onClick();
+  assert.equal(calls[1].args[0].page, 2);
+  assert.equal(calls[1].args[0].endNs, calls[0].args[0].endNs);
+  return { ctx, calls, rows };
+}
+
+test('health interruptions: a pending page survives one poll and a stalled page can recover', async (t) => {
+  const { ctx, calls, rows } = await requestSecondInboxPage(t);
+  const poll = ctx.intervals.at(-1);
+  poll();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args[0].signal.aborted, false);
+  poll();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].args[0].signal.aborted, true);
+  assert.equal(calls[2].args[0].page, 2);
+  calls[2].resolve(inboxPage(rows, 2));
+  await settle();
+  calls[1].resolve(inboxPage([]));
+  await settle();
+  const row = findElement(ctx.render(), el => el.type?.name === 'InterruptionEventRow');
+  assert.equal(row?.props.event.interruption_id, '15');
+});
+
+test('health interruptions: resolving the only row on page 2 must not leave page 2 of 1', async (t) => {
+  const { ctx, calls, rows } = await requestSecondInboxPage(t);
+  calls[1].resolve(inboxPage(rows, 2));
+  await settle();
+  findElement(ctx.render(), el => el.type?.name === 'InterruptionEventRow').props.onResolved('15');
+  assert.ok(elementText(ctx.render()).includes('common.loading'));
+  calls[2].reject(new Error('refresh failed'));
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('refresh failed'));
+  ctx.intervals.at(-1)();
+  calls[3].resolve(inboxPage(rows.slice(0, 15), calls[3].args[0].page));
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('common.page:{"cur":1,"total":1}'));
+});
+
 test('health interruptions: filter-change error clears stale rows while background poll error preserves them', async () => {
   const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
   const event = (id) => ({
@@ -3841,7 +3970,7 @@ test('health interruptions: filter-change error clears stale rows while backgrou
 
   ctx.render();
   assert.equal(ctx.calls.fetchInterruptions.length, 1);
-  ctx.calls.fetchInterruptions[0].resolve([event('initial-24h')]);
+  ctx.calls.fetchInterruptions[0].resolve(inboxPage([event('initial-24h')]));
   await settle();
   let tree = ctx.render();
   assert.deepEqual(rowIds(tree), ['initial-24h']);
@@ -3869,7 +3998,7 @@ test('health interruptions: filter-change error clears stale rows while backgrou
   tree = ctx.render();
   assert.deepEqual(rowIds(tree), [], 'failed filter change must clear stale rows from the previous filter');
   assert.ok(elementText(tree).includes('1h query failed'), 'failed filter change must surface the error');
-  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":0}'), 'header count must clear alongside stale rows');
+  assert.ok(!elementText(tree).some(text => text.startsWith('ah.unresolvedCount:')), 'failed queries have no count to display');
 
   // Switching to another filter clears the old error and recovers cleanly on success.
   const severitySelect = findElement(
@@ -3882,7 +4011,7 @@ test('health interruptions: filter-change error clears stale rows while backgrou
   tree = ctx.render();
   assert.equal(ctx.calls.fetchInterruptions.length, 4);
   assert.ok(!elementText(tree).includes('1h query failed'), 'filter change must clear the prior error');
-  ctx.calls.fetchInterruptions[3].resolve([event('critical-1h')]);
+  ctx.calls.fetchInterruptions[3].resolve(inboxPage([event('critical-1h')]));
   await settle();
   tree = ctx.render();
   assert.deepEqual(rowIds(tree), ['critical-1h']);

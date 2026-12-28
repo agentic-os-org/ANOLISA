@@ -3223,6 +3223,60 @@ mod tests {
         cleanup_db(&interruption_path);
     }
 
+    #[actix_web::test]
+    async fn interruption_pages_count_filtered_rows_and_break_time_ties() {
+        let path = unique_handler_db("interruptions-page");
+        let store =
+            Arc::new(crate::storage::sqlite::InterruptionStore::new_with_path(&path).unwrap());
+        for id in ["old", "middle", "new", "other"] {
+            let mut event = make_interruption_event(
+                id,
+                "session",
+                "conversation",
+                crate::interruption::InterruptionType::RateLimit,
+            );
+            if id == "other" {
+                event.severity = crate::interruption::types::Severity::Medium;
+            }
+            store.insert(&event).unwrap();
+        }
+        store.resolve("middle").unwrap();
+        let app = awtest::init_service(
+            App::new()
+                .app_data(test_app_state_with_interruption_store(store))
+                .service(list_interruptions),
+        )
+        .await;
+        let base = "/interruptions?start_ns=0&end_ns=9223372036854775807&limit=2&severity=high";
+        for (query, page, total, open, ids) in [
+            ("page=1", 1, 3, 2, vec!["new", "middle"]),
+            ("page=2", 2, 3, 2, vec!["old"]),
+            ("page=0&resolved=true", 1, 1, 0, vec!["middle"]),
+            ("page=9223372036854775807", 2, 3, 2, vec!["old"]),
+            ("page=999&resolved=false", 1, 2, 2, vec!["new", "old"]),
+            ("page=2&agent_name=absent", 1, 0, 0, vec![]),
+        ] {
+            let body: serde_json::Value = awtest::call_and_read_body_json(
+                &app,
+                awtest::TestRequest::get()
+                    .uri(&format!("{base}&{query}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(body["page"], page);
+            assert_eq!(body["total"], total);
+            assert_eq!(body["unresolved"], open);
+            let actual: Vec<_> = body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["interruption_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, ids);
+        }
+        cleanup_db(&path);
+    }
+
     /// `limit` is passed straight into SQLite, where a negative LIMIT means
     /// "no upper bound" and zero means "no rows". `/api/trajectories` and
     /// `/api/trajectories/steps` already normalize the same parameter (<= 0
@@ -3283,6 +3337,23 @@ mod tests {
         .await;
         let bounded_rows: serde_json::Value = awtest::read_body_json(bounded).await;
         assert_eq!(bounded_rows.as_array().unwrap().len(), 7);
+
+        // The second page must reach every event beyond the default 200-row limit.
+        let second: serde_json::Value = awtest::call_and_read_body_json(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/interruptions?start_ns=0&end_ns=9223372036854775807&page=2")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(second["total"], 250);
+        assert_eq!(second["unresolved"], 250);
+        assert_eq!(second["page"], 2);
+        let rows = second["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["interruption_id"], format!("int-limit-{}", 49 - i));
+        }
 
         cleanup_db(&interruption_path);
     }
@@ -3425,6 +3496,7 @@ mod tests {
             format!("/interruptions/conversation-counts?{window}&resolved=true"),
             // `limit` pages the event list, not a whole-window aggregate: an
             // accepted value used to answer the unbounded aggregate with 200.
+            format!("/interruptions/count?{window}&page=1"),
             format!("/interruptions/count?{window}&limit=5"),
             format!("/interruptions/stats?{window}&limit=5"),
             format!("/interruptions/session-counts?{window}&limit=5"),
@@ -5790,6 +5862,8 @@ pub struct InterruptionQuery {
     pub severity: Option<String>,
     pub resolved: Option<bool>,
     pub limit: Option<i64>,
+    /// Opt into a one-based page with filtered totals instead of a bare array.
+    pub page: Option<i64>,
 }
 
 /// Default and hard-cap for the interruption list `limit` parameter.
@@ -5864,6 +5938,9 @@ fn reject_unsupported_interruption_filters(
     if query.limit.is_some() {
         unsupported.push("limit");
     }
+    if query.page.is_some() {
+        unsupported.push("page");
+    }
     if unsupported.is_empty() {
         return None;
     }
@@ -5912,7 +5989,7 @@ pub async fn list_interruptions(
         _ => INTERRUPTION_DEFAULT_LIMIT,
     };
 
-    match istore.list(
+    match istore.list_page(
         start_ns,
         end_ns,
         query.agent_name.as_deref(),
@@ -5920,8 +5997,10 @@ pub async fn list_interruptions(
         query.severity.as_deref(),
         query.resolved,
         limit,
+        query.page,
     ) {
-        Ok(rows) => HttpResponse::Ok().json(rows),
+        Ok(page) if query.page.is_some() => HttpResponse::Ok().json(page),
+        Ok(page) => HttpResponse::Ok().json(page.events),
         Err(e) => {
             HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
         }
