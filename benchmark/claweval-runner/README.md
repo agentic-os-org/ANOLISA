@@ -1480,6 +1480,12 @@ named `run-01` writes to `results/run-01/`. With `--trace-dir ..`,
 the name comes from the parent directory. A filesystem root has no batch name
 and is rejected.
 
+Before generating reports, the command checks whether any planned file would
+overwrite the selected config, batch results, batch summary or a trial trace.
+If it finds a conflict, choose a different `--output-dir` and retry. You can
+still export alongside the inputs when the paths are distinct. An in-place
+`batch_summary.json` stays where it is.
+
 After a resume or retry, `scripts/analyze.py` checks `batch_summary.json` against
 `batch_results.json` before generating reports. If the task count, tasks with
 errors, or tasks passing any or all trials disagree, the command exits with

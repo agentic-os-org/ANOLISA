@@ -288,6 +288,72 @@ def test_analysis_names_output_after_selected_batch(
     assert report["trace_name"] == batch.name
 
 
+@pytest.mark.parametrize("name", ["summary.txt", "summary.csv", "report.json", "batch_summary.json"])
+def test_analysis_keeps_config_out_of_the_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    (batch / "batch_summary.json").write_bytes(b'{"tasks":0}')
+    output = tmp_path / "results" / batch.name
+    output.mkdir(parents=True)
+    config = output / name
+    config.write_bytes(b'{"defaults":{"tasks_dir":"tasks"}}')
+    previous = {config: config.read_bytes()}
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "-t", str(batch), "-c", str(config), "-o", str(output.parent)]
+    )
+
+    with pytest.raises(SystemExit, match="--output-dir") as error:
+        module.main()
+    assert name in str(error.value)
+    assert {p: p.read_bytes() for p in output.iterdir()} == previous
+
+
+def test_analysis_rejects_trial_output_over_batch_before_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    # <output-base>/reports/reports is both the trial output and this input.
+    batch = _batch(tmp_path / "reports", "reports", 100)
+    for name in ("a_first.jsonl", "batch_results.jsonl"):
+        (batch / name).write_bytes(b'{"type":"trace_start"}\n')
+    saved = {p: p.read_bytes() for p in batch.iterdir()}
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "analyze.py", "-t", str(batch), "-o", str(tmp_path),
+            "--judge-model", "offline", "--judge-api-key", "fixture",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="batch_results.json") as error:
+        module.main()
+    assert "--output-dir" in str(error.value)
+    assert {p: p.read_bytes() for p in batch.iterdir()} == saved
+    assert not (batch.parent / "report.json").exists()
+
+
+def test_analysis_preserves_input_pointing_to_a_regular_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = tmp_path / "run"
+    batch.mkdir()
+    data = batch / "report.json"
+    data.write_bytes(b"[]")
+    try:
+        (batch / "batch_results.json").symlink_to(data.name)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(tmp_path)])
+
+    with pytest.raises(SystemExit, match="--output-dir"):
+        module.main()
+    assert data.read_bytes() == b"[]"
+    assert not (batch / "reports").exists()
+
+
 @pytest.mark.parametrize("name", ["summary.txt", "summary.csv", "report.json"])
 @pytest.mark.parametrize("kind", ["hardlink", "symlink", "directory"])
 def test_analysis_checks_all_summary_targets_before_writing(
