@@ -489,6 +489,10 @@ check_python() {
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
                 if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
+                    # Relative PATH entries must still resolve after cd.
+                    if [[ "$cand" == */* && "$cand" != /* ]]; then
+                        cand="$PWD/$cand"
+                    fi
                     PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                     log_success "Python found: $PYTHON_FOUND_VERSION"
                     return 0
@@ -511,6 +515,10 @@ check_python() {
             py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
             py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
             if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
+                # Relative PATH entries must still resolve after cd.
+                if [[ "$cand" == */* && "$cand" != /* ]]; then
+                    cand="$PWD/$cand"
+                fi
                 PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                 log_success "Python installed: $PYTHON_FOUND_VERSION"
                 return 0
