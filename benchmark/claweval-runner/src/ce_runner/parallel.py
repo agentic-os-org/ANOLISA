@@ -131,7 +131,15 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                     continue
                 v_str = str(v)
                 if v_str.startswith("tasks/"):
-                    v_str = _resolve_task_env_path(project_root, v_str, name, str(k))
+                    task_id = task.get("task_id")
+                    v_str = _resolve_task_env_path(
+                        project_root,
+                        v_str,
+                        name,
+                        str(k),
+                        task_dir=str(resolved_task_dir),
+                        task_id=task_id if isinstance(task_id, str) else None,
+                    )
                 env[str(k)] = v_str
             env["no_proxy"] = "localhost,127.0.0.1,::1"
             env["NO_PROXY"] = "localhost,127.0.0.1,::1"

@@ -127,6 +127,84 @@ def test_manager_start_resolves_contained_tasks_env_path(tmp_path: Path) -> None
     assert popen.call_args.kwargs["env"]["DATA"] == os.path.realpath(str(data_file))
 
 
+def _write_relocated_task(tmp_path: Path, *, fixtures: bool) -> tuple[Path, Path]:
+    tasks = tmp_path / "tasks"
+    selected = tasks / "T080_relocated"
+    selected.mkdir(parents=True, exist_ok=True)
+    if fixtures:
+        (selected / "fixtures" / "ocr").mkdir(parents=True)
+        (selected / "fixtures" / "ocr" / "document.txt").write_text(
+            "selected document", encoding="utf-8"
+        )
+    shared = tasks / "T072" / "fixtures"
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "menu.json").write_text("{}", encoding="utf-8")
+    task = selected / "task.yaml"
+    task.write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "T080",
+                "services": [
+                    _base_service(
+                        env={
+                            "OCR_FIXTURES": "tasks/T080/fixtures",
+                            "MENU": "tasks/T072/fixtures/menu.json",
+                        }
+                    )
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return task, selected
+
+
+def test_manager_uses_selected_fixtures_for_renamed_task(tmp_path: Path) -> None:
+    task, selected = _write_relocated_task(tmp_path, fixtures=True)
+    manager = MockServiceManager(task)
+    proc = MagicMock()
+    proc.poll.return_value = None
+    with patch(
+        "ce_runner.mcp_mock_services.subprocess.Popen", return_value=proc
+    ) as popen:
+        manager.start_all()
+    env = popen.call_args.kwargs["env"]
+    assert env["OCR_FIXTURES"] == os.path.realpath(str(selected / "fixtures"))
+    assert env["MENU"] == os.path.realpath(
+        str(tmp_path / "tasks" / "T072" / "fixtures" / "menu.json")
+    )
+
+
+def test_parallel_uses_selected_fixtures_for_renamed_task(tmp_path: Path) -> None:
+    task, selected = _write_relocated_task(tmp_path, fixtures=True)
+    proc = MagicMock()
+    proc.poll.return_value = None
+    with patch("subprocess.Popen", return_value=proc) as popen:
+        parallel.start_mock_services_with_offset(str(task), str(selected), 0)
+    env = popen.call_args.kwargs["env"]
+    assert env["OCR_FIXTURES"] == os.path.realpath(str(selected / "fixtures"))
+    assert env["MENU"] == os.path.realpath(
+        str(tmp_path / "tasks" / "T072" / "fixtures" / "menu.json")
+    )
+
+
+@pytest.mark.parametrize("launcher", ["manager", "parallel"])
+def test_renamed_task_reports_missing_self_fixtures_before_spawn(
+    tmp_path: Path, launcher: str
+) -> None:
+    task, selected = _write_relocated_task(tmp_path, fixtures=False)
+    with patch(
+        "ce_runner.mcp_mock_services.subprocess.Popen"
+    ) as manager_popen, patch("subprocess.Popen") as parallel_popen:
+        with pytest.raises(ValueError, match="configured input is unavailable"):
+            if launcher == "manager":
+                MockServiceManager(task).start_all()
+            else:
+                parallel.start_mock_services_with_offset(str(task), str(selected), 0)
+    manager_popen.assert_not_called()
+    parallel_popen.assert_not_called()
+
+
 # ── 2. Config validation before spawn in MockServiceManager ──────────────────
 
 

@@ -282,10 +282,44 @@ def _validate_service_env(svc: dict, name: str) -> dict:
 
 
 def _resolve_task_env_path(
-    project_root: str, raw_value: str, name: str, key: str
+    project_root: str,
+    raw_value: str,
+    name: str,
+    key: str,
+    *,
+    task_dir: str | None = None,
+    task_id: str | None = None,
 ) -> str:
     tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
     candidate = os.path.realpath(os.path.join(project_root, raw_value))
+    selected = os.path.realpath(task_dir) if task_dir else None
+    if selected and isinstance(task_id, str) and task_id:
+        prefix = f"tasks/{task_id}"
+        if raw_value == prefix or raw_value.startswith(prefix + "/"):
+            rest = raw_value[len(prefix):].lstrip("/")
+            target = os.path.realpath(
+                os.path.join(selected, rest) if rest else selected
+            )
+            try:
+                in_task = os.path.commonpath([selected, target]) == selected
+            except ValueError:
+                in_task = False
+            if in_task:
+                try:
+                    inside = os.path.commonpath([tasks_root, target]) == tasks_root
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise ValueError(
+                        f"mock service '{name}' env '{key}' escapes tasks directory: "
+                        f"{raw_value!r}"
+                    )
+                if not os.path.exists(target):
+                    raise ValueError(
+                        f"mock service '{name}' env '{key}' configured input is "
+                        f"unavailable: {raw_value!r}"
+                    )
+                return target
     try:
         inside = os.path.commonpath([tasks_root, candidate]) == tasks_root
     except ValueError:
@@ -384,7 +418,15 @@ class MockServiceManager:
                 continue
             v_str = str(v)
             if v_str.startswith("tasks/"):
-                v_str = _resolve_task_env_path(str(self.project_root), v_str, name, str(k))
+                task_id = self.task.get("task_id")
+                v_str = _resolve_task_env_path(
+                    str(self.project_root),
+                    v_str,
+                    name,
+                    str(k),
+                    task_dir=str(self.task_dir),
+                    task_id=task_id if isinstance(task_id, str) else None,
+                )
             env[str(k)] = v_str
         env["no_proxy"] = "localhost,127.0.0.1,::1"
         env["NO_PROXY"] = "localhost,127.0.0.1,::1"
