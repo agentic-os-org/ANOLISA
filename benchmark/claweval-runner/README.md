@@ -1445,9 +1445,10 @@ traces with a primary list refreshes older cached explanations once. Scores
 and verdicts stay unchanged.
 
 When generating reports from traces, `analyze.py` checks the saved task and
-trial IDs, total score and dimension scores even on a cache hit. It rebuilds
-inconsistent fields without requesting another classification when the trace
-evidence and judge settings still match and the classification is valid.
+trial IDs, total score, dimension scores and grade-derived failure reasons
+even on a cache hit. It rebuilds inconsistent fields without requesting
+another classification when the trace evidence and judge settings still
+match and the classification is valid.
 
 When reading traces, `generate_trial_reports.py` and `analyze.py` require a JSON
 boolean in `grading_result.passed`. A missing value or a value of another type

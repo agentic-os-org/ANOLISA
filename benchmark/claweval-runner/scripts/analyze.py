@@ -64,6 +64,7 @@ from report_formatting import (
     render_csv as render_csv,
     render_table as render_table,
     reported_trial_pass,
+    same_report_value,
     trace_filename as archived_trace_filename,
     trial_numbers,
     trial_totals as _trial_totals,
@@ -233,6 +234,11 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         out_path = _trial_report_path(Path(report_dir), trace_path)
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
         projected_score = task_score if _finite_number(task_score) else 0
+        # Reasons come from the grade. A valid cached classification does
+        # not establish that the saved explanation still matches it.
+        reasons = None
+        if not error and not grading["passed"]:
+            reasons = infer_failure_reason(grading, scores, task_info.get("primary_dimensions"))
         migrated_classification = None
         if not error and out_path.is_file():
             try:
@@ -250,9 +256,15 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                     and (grading["passed"] or _valid_classification(classification))
                 ):
                     # The digest describes the inputs, not the saved report.
-                    # Repair stale scores without repeating a valid judgment.
+                    # A passing report should carry no failure reasons.
+                    reasons_match = (
+                        "failure_reason" not in cached
+                        if grading["passed"]
+                        else same_report_value(cached.get("failure_reason"), reasons)
+                    )
                     if (
-                        cached.get("task_id") == task_id
+                        reasons_match
+                        and cached.get("task_id") == task_id
                         and cached.get("trial_id") == trial_id
                         and _finite_number(cached.get("task_score"))
                         and cached["task_score"] == projected_score
@@ -289,9 +301,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             report["status"] = "error"
             report["failure_reason"] = [{"message": error}]
         elif not passed:
-            report["failure_reason"] = infer_failure_reason(
-                grading, scores, task_info.get("primary_dimensions")
-            )
+            report["failure_reason"] = reasons
             report["task_scoring_components"] = task_info.get("scoring_components", [])
             report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
             report["task_primary_dimensions"] = task_info.get("primary_dimensions", [])

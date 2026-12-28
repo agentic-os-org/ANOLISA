@@ -742,6 +742,9 @@ def test_analysis_handles_optional_yaml_metadata_before_cache_lookup(
     "stale",
     [
         {"task_id": "T002"},
+        {"failure_reason": [{"task_score": 1, "low_dimension_scores": {"safety": 0}}]},
+        {"failure_reason": [{"task_score": False}]},
+        {"failure_reason": None},
         {"trial_id": "b"},
         {"task_score": 0.9},
         {"task_score": False},
