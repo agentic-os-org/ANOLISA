@@ -39,6 +39,17 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
         self.assertIn(r'![](https://example.com/pic.png "say \"hi\"")', markdown)
         self.assertNotIn("%22", markdown)
 
+    def test_literal_character_references_survive_link_and_image_titles(self) -> None:
+        for literal in ("&copy;", "&#47;", "&#x22;"):
+            with self.subTest(literal=literal):
+                title = "Type " + literal.replace("&", "&amp;") + " then A &amp; B"
+                markdown = self._markdown(
+                    f'<a href="/page" title="{title}">link</a>'
+                    f'<img src="/pic" title="{title}" alt="picture">'
+                )
+                expected = "Type &amp;" + literal[1:] + " then A & B"
+                self.assertEqual(markdown.count(f'"{expected}"'), 2, markdown)
+
     def test_multiline_titles_are_flattened_before_conversion(self) -> None:
         for raw_title, expected_title in (
             ("line one&#10;line two", "line one line two"),

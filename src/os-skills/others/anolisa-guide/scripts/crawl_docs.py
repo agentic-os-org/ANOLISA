@@ -729,7 +729,9 @@ def extract_markdown(html, url, final_url=None):
             tag[attribute] = resolved
             link_title = tag.get("title")
             if isinstance(link_title, str):
-                tag["title"] = _sanitize_link_title(link_title)
+                tag["title"] = _escape_literal_references(
+                    _sanitize_link_title(link_title)
+                )
 
     # Markdown has no disclosure widget. Preserve both block boundaries so
     # the summary, instructions and next alternative cannot become one line.
