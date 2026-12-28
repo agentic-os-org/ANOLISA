@@ -125,6 +125,10 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         })?;
         self.refresh_audit();
         let result = match request.operation {
+            CgroupOperation::Session(_) => Err(failure(
+                "unsupported_environment",
+                "session execution is unavailable",
+            )),
             CgroupOperation::GetCapabilities => {
                 Ok(CgroupResponse::Capabilities(CgroupCapabilities {
                     cgroup: CgroupFileCapabilities {
