@@ -10,7 +10,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from generate_release_notes import version_key
+from generate_release_notes import changelog_entry, release_links, version_key
 
 GITHUB = Path(__file__).resolve().parents[1]
 WORKFLOW = GITHUB / "workflows/release.yaml"
@@ -44,6 +44,23 @@ class VersionPrecedenceTest(unittest.TestCase):
         for version in ("1.0", "01.0.0", "1.0.0-01", "1.0.0-rc..1", "1.0.0+"):
             with self.subTest(version=version):
                 self.assertIsNone(version_key(version))
+
+
+class InlineFenceTest(unittest.TestCase):
+    def test_inline_code_span_at_line_start_is_not_a_fence(self) -> None:
+        ticks = "`" * 3
+        line = f"{ticks}[example](demo.md){ticks} and [guide](guide.md)"
+        log = f"## 1.2.3\n\n{line}\n\n## 1.2.2\n\n- Older changes.\n"
+        body = changelog_entry(log, "1.2.3")
+        self.assertEqual(body, line)
+        self.assertNotIn("Older changes.", body)
+        linked = release_links(
+            body, "src/agent-sec-core/CHANGELOG.md", "abc", "https://example.org"
+        )
+        self.assertIn(f"{ticks}[example](demo.md){ticks}", linked)
+        self.assertIn(
+            "https://example.org/blob/abc/src/agent-sec-core/guide.md", linked
+        )
 
 
 class ReleaseNotesTest(unittest.TestCase):
