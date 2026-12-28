@@ -3,6 +3,43 @@
 # Publish a private SQL archive only when both sides of the pipeline succeed.
 set -euo pipefail
 
+tmp=""
+pipe_dir=""
+dump_pid=""
+gzip_pid=""
+
+stop_active_pipeline() {
+    # Signal both stages before waiting so neither stays blocked on the FIFO
+    # while the other shuts down. Send TERM (not INT, which POSIX ignores for
+    # backgrounded commands).
+    [ -n "$dump_pid" ] && kill -TERM "$dump_pid" 2>/dev/null || true
+    [ -n "$gzip_pid" ] && kill -TERM "$gzip_pid" 2>/dev/null || true
+    if [ -n "$dump_pid" ]; then
+        wait "$dump_pid" 2>/dev/null || true
+        dump_pid=""
+    fi
+    if [ -n "$gzip_pid" ]; then
+        wait "$gzip_pid" 2>/dev/null || true
+        gzip_pid=""
+    fi
+}
+
+handle_signal() {
+    trap '' HUP INT TERM
+    exit "$1"
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    stop_active_pipeline
+    [ -n "$tmp" ] && rm -f -- "$tmp" && tmp=""
+    [ -n "$pipe_dir" ] && rm -rf -- "$pipe_dir" && pipe_dir=""
+    exit "$rc"
+}
+
 if (( $# < 2 )); then
     echo 'Usage: dump_sql_gzip.sh OUTPUT.sql.gz DUMP_COMMAND [ARG ...]' >&2
     exit 2
@@ -31,11 +68,33 @@ publish_dump() {
 }
 
 umask 077
-tmp=$(mktemp -- "${output}.XXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
+trap cleanup EXIT
+trap 'handle_signal 129' HUP
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
 
-"$@" | gzip > "$tmp"
+tmp=$(mktemp -- "${output}.XXXXXX")
+pipe_dir=$(mktemp -d)
+pipe_path="$pipe_dir/sql.pipe"
+mkfifo -- "$pipe_path"
+
+# Connect dump and gzip via a private FIFO and wait explicitly so HUP/INT/TERM
+# traps fire immediately instead of deferring until a foreground pipeline exits.
+gzip < "$pipe_path" > "$tmp" &
+gzip_pid=$!
+"$@" > "$pipe_path" &
+dump_pid=$!
+
+dump_rc=0
+wait "$dump_pid" || dump_rc=$?
+dump_pid=""
+gzip_rc=0
+wait "$gzip_pid" || gzip_rc=$?
+gzip_pid=""
+
+if (( gzip_rc != 0 )); then exit "$gzip_rc"; fi
+if (( dump_rc != 0 )); then exit "$dump_rc"; fi
+
 # Link within the same directory. A concurrent backup or a same-second
 # retry must not overwrite an existing archive or write into a directory.
 publish_dump "$tmp" "$output"

@@ -3,8 +3,10 @@
 
 import gzip
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -72,7 +74,7 @@ class WorkspaceDumpTests(unittest.TestCase):
         for section in (MYSQL, "PostgreSQL"):
             with self.subTest(section=section):
                 result = self.run_example(section, 19)
-                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, 19, result.stderr)
                 self.assertEqual(list(self.out.iterdir()), [])
 
     def test_failed_safety_dump_stops_restore(self):
@@ -86,7 +88,7 @@ class WorkspaceDumpTests(unittest.TestCase):
     def test_compressor_failure_leaves_no_archive(self):
         self.stub("gzip", "cat; exit 17")
         result = self.run_example(MYSQL)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual(list(self.out.iterdir()), [])
 
     def test_successful_safety_dump_allows_restore(self):
@@ -111,3 +113,38 @@ class WorkspaceDumpTests(unittest.TestCase):
         self.assertEqual(sorted(self.out.iterdir()), files)
         for archive in files:
             self.assertEqual(gzip.decompress(archive.read_bytes()), b"sample SQL\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_sigterm_stops_workspace_example_and_cleans_up(self):
+        ready, log = self.root / "dump_ready", self.root / "calls.log"
+        self.stub(
+            "mysqldump",
+            'printf "call %s\\n" "$*" >> "$CALL_LOG"\n'
+            'printf "%s\\n" "$PPID" > "$READY_FILE.tmp"\n'
+            'mv "$READY_FILE.tmp" "$READY_FILE"\n'
+            'exec sleep 30',
+        )
+        block = GUIDE.split(f"### {MYSQL}\n", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+        block = block.replace("/backups/db", str(self.out))
+        env = dict(
+            os.environ, HOME=str(self.root), PATH=f"{self.root}:/usr/bin:/bin",
+            DB_NAME="myapp", READY_FILE=str(ready), CALL_LOG=str(log),
+        )
+        proc = subprocess.Popen(
+            ["bash", "-c", block], cwd=SKILL, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "mysqldump stub did not start")
+            os.kill(int(ready.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 143, stdout + stderr)
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(list(self.out.iterdir()), [])
