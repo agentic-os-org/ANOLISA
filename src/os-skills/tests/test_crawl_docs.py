@@ -1405,6 +1405,20 @@ class CrawlDocsNestedListTailTests(unittest.TestCase):
             "- a\n  - b\n    - c\n\n    tail2\n\n  tail1",
         )
 
+    def test_inline_wrapped_nested_list_tail_stays_in_parent_item(self) -> None:
+        crawler = self._crawler()
+        for fragment in (
+            "<ul><li>a<span><ul><li>b</li></ul></span>tail</li></ul>",
+            "<ul><li>a<span><span><ul><li>b</li></ul></span></span>tail</li></ul>",
+            "<ul><li>a<span><ul><li>b</li></ul> </span>tail</li></ul>",
+            "<ol><li>a<span><ol><li>b</li></ol></span>tail</li></ol>",
+        ):
+            with self.subTest(fragment=fragment):
+                content = self._content(crawler, fragment)
+                self.assertIn("\n\n", content)
+                self.assertTrue(content.endswith("tail"), content)
+                self.assertNotIn("btail", content)
+
     def test_list_layout_without_inline_tail_is_unchanged(self) -> None:
         crawler = self._crawler()
         for fragment, expected in (
