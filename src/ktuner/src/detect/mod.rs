@@ -1209,8 +1209,7 @@ pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
 
             let dir = entry.path();
             let disk_type = detect_disk_type(&dir, &name);
-            let scheduler = read_current_scheduler(&dir);
-            let available_schedulers = read_available_schedulers(&dir);
+            let (scheduler, available_schedulers) = read_scheduler_info(&dir);
             let nr_requests = read_nr_requests(&dir);
             let read_ahead_kb = read_read_ahead_kb(&dir);
             let rq_affinity = read_rq_affinity(&dir);
@@ -1377,13 +1376,20 @@ fn is_emulated_virtual_disk(dir: &Path) -> bool {
     IDENTITIES.contains(&(vendor.as_str(), model.as_str()))
 }
 
-fn read_current_scheduler(dir: &Path) -> String {
+fn read_scheduler_info(dir: &Path) -> (String, Vec<String>) {
     let path = dir.join("queue/scheduler");
     // Current scheduler is enclosed in brackets: "none [mq-deadline] bfq"
-    fs::read_to_string(&path).map_or_else(
-        |_| "unknown".to_string(),
-        |c| active_option(&c).unwrap_or_else(|| c.trim().to_string()),
-    )
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            let scheduler = active_option(&content).unwrap_or_else(|| content.trim().to_string());
+            let available_schedulers = content
+                .split_whitespace()
+                .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
+                .collect();
+            (scheduler, available_schedulers)
+        }
+        Err(_) => ("unknown".to_string(), Vec::new()),
+    }
 }
 
 /// The ACTIVE option of a sysfs list file: the token in brackets, wherever it
@@ -1399,16 +1405,14 @@ fn active_option(content: &str) -> Option<String> {
         .map(|t| t[1..t.len() - 1].to_string())
 }
 
+#[allow(dead_code)]
+fn read_current_scheduler(dir: &Path) -> String {
+    read_scheduler_info(dir).0
+}
+
+#[allow(dead_code)]
 fn read_available_schedulers(dir: &Path) -> Vec<String> {
-    let path = dir.join("queue/scheduler");
-    if let Ok(content) = fs::read_to_string(&path) {
-        content
-            .split_whitespace()
-            .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
-            .collect()
-    } else {
-        Vec::new()
-    }
+    read_scheduler_info(dir).1
 }
 
 fn read_nr_requests(dir: &Path) -> Option<u64> {
@@ -3498,6 +3502,43 @@ mod tests {
         } else {
             assert_eq!(read_thp_enabled(), "unknown");
         }
+    }
+
+    #[test]
+    fn scheduler_and_choices_come_from_one_read() -> Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        // A pipe supplies a complete scheduler line exactly once. Reopening
+        // the path sees EOF, like a queue that disappeared between reads.
+        let (reader, mut writer) = std::io::pipe()?;
+        writer.write_all(b"[mq-deadline] kyber bfq none\n")?;
+        drop(writer);
+
+        let root = std::env::temp_dir().join(format!(
+            "ktuner_scheduler_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root)?;
+        let queue = root.join("nvme0n1/queue");
+        fs::create_dir_all(&queue)?;
+        symlink(
+            format!("/proc/self/fd/{}", reader.as_raw_fd()),
+            queue.join("scheduler"),
+        )?;
+        let disks = read_disk_info_from(&root);
+        fs::remove_dir_all(&root)?;
+
+        let disks = disks?;
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].scheduler, "mq-deadline");
+        assert_eq!(
+            disks[0].available_schedulers,
+            ["mq-deadline", "kyber", "bfq", "none"]
+        );
+        Ok(())
     }
 
     #[test]
