@@ -11,6 +11,36 @@ def reject_constant(token: str):
     raise ValueError(f"non-standard number {token}")
 
 
+def configure_streams():
+    """Force UTF-8 on inherited stdio so the caller's locale cannot corrupt JSON."""
+    for stream, errors in (
+        (sys.stdin, "strict"),
+        (sys.stdout, "strict"),
+        (sys.stderr, "backslashreplace"),
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors=errors)
+        except (ValueError, OSError, AttributeError):
+            continue
+
+
+def write_output(output):
+    """Write one line as UTF-8 even if stdout still uses a legacy codec."""
+    text = output + "\n"
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        buffer.write(text.encode("utf-8"))
+    finally:
+        sys.stdout.flush()
+
+
 def load_json(stream):
     try:
         return json.load(stream, parse_constant=reject_constant)
@@ -41,8 +71,9 @@ def format_value(value):
 
 
 def main(argv):
+    configure_streams()
     if len(argv) == 2 and argv[1] in ("-h", "--help"):
-        print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)")
+        write_output("Usage: json_get.py <dotted.path>  (reads JSON from stdin)")
         return 0
     if len(argv) != 2:
         print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)", file=sys.stderr)
@@ -54,7 +85,7 @@ def main(argv):
         # stdout may allow surrogateescape, silently producing invalid UTF-8.
         if re.search(r"[\ud800-\udfff]", output):
             raise ValueError("unpaired surrogate in field value")
-        print(output)
+        write_output(output)
     except (ValueError, RecursionError) as exc:
         print(f"json_get: {exc}", file=sys.stderr)
         return 1

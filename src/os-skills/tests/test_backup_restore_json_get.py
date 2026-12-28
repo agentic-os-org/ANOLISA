@@ -2,6 +2,7 @@
 """Regression tests for the backup-restore JSON field helper."""
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -117,6 +118,34 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
         self.assertIn("Usage:", missing_arg.stderr)
         extra_arg = self._run("{}", "a", "b")
         self.assertEqual(extra_arg.returncode, 2)
+
+    def _run_raw(self, payload: bytes, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            input=payload,
+            capture_output=True,
+            timeout=15,
+            check=False,
+            env=env,
+        )
+
+    def test_legacy_stdio_encoding_still_reads_and_writes_utf8(self) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        payload = json.dumps({"field": "中文", "emoji": "📦"}, ensure_ascii=False)
+        result = self._run_raw(payload.encode("utf-8"), "field", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout.decode("utf-8").strip(), "中文")
+        structured = self._run_raw(payload.encode("utf-8"), "emoji", env=env)
+        self.assertEqual(structured.returncode, 0, structured.stderr.decode("utf-8", "replace"))
+        self.assertEqual(structured.stdout.decode("utf-8").strip(), "📦")
+
+    def test_invalid_utf8_stdin_reports_invalid_json_without_traceback(self) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        result = self._run_raw(b'{"field":"\xff"}', "field", env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"json_get: invalid JSON", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
 
 
 if __name__ == "__main__":
