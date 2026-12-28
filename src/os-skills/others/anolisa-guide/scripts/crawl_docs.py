@@ -3,6 +3,8 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
+from __future__ import annotations
+
 import copy
 import json
 import os
