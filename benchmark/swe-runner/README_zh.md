@@ -729,6 +729,10 @@ CSV 统计。没有父子关系的会话仍按文件顺序读取。对于带有�
 JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
 按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
 
+统计 pytest、git diff 和搜索命令时，读取器会忽略完整且带引号的 `cat` heredoc
+正文，避免把 README 示例计为已执行的检查。结束符之后的命令以及传给 shell 的
+脚本仍会计数；不完整或会展开变量的 heredoc 沿用原有启发式行为。
+
 对于 OpenClaw 的 `exec` 和 `process` 结果，如果 `details.exitSignal` 记录了信号名
 或正整数信号编号，即使进程没有返回退出码，也会计为失败。同一条结果在会话和
 对应步骤中各最多计一次失败。读取器会忽略 `exitCode` 中的布尔值。
