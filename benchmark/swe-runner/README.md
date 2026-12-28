@@ -241,6 +241,13 @@ exiting so a resume can skip them without losing their trace bindings.
 Queued cases that never started do not count as attempts. A hard process
 kill or an unwritable metadata file can still leave the record incomplete.
 
+Before a resumed batch schedules pending work, it validates each retained trial's
+required fields, including non-negative integer input and output token counts.
+Missing counts remain compatible with legacy checkpoints, while fractional,
+negative, or non-numeric counts stop recovery before new work or checkpoint
+rewrites. This validation extends the retained-trial recovery introduced by
+[`3d92de5`](https://github.com/agentic-os-org/ANOLISA/commit/3d92de54d8e14510271abdecdecfd201ec121672).
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
