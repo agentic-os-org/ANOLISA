@@ -37,6 +37,16 @@ def _check(tmp_path: Path, module, data: list, summary: dict):
     return module.checked_batch_summary(path, data)
 
 
+@pytest.mark.parametrize("other", [{"trial": 3}, {"trial": True}, {"trial": 0}, {}])
+def test_numbered_runner_trials_must_cover_the_declared_slots(tmp_path, monkeypatch, other):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"trial": 2}, other]}]
+    summary = {"trials_per_task": 2}
+    _check(tmp_path, module, data, summary)  # Legacy positional fallback.
+    with pytest.raises(ValueError, match="trial.*'A'"):
+        _check(tmp_path, module, data, dict(summary, trial_score_sum="fsum"))
+
+
 def test_check_uses_the_recorded_trial_sum_without_accepting_stale_scores(
     tmp_path, monkeypatch
 ):

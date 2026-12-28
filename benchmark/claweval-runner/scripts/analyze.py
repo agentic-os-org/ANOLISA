@@ -330,6 +330,21 @@ def _check_task_grades(data: list) -> None:
         trials = task.get("trials")
         if not trials:
             continue
+        # The summary already fixes the row count. A repeated pass can
+        # still hide a missing trial when both scores are identical.
+        if any("trial" in trial for trial in trials):
+            seen = set()
+            for trial in trials:
+                number = trial.get("trial")
+                if (
+                    type(number) is not int
+                    or not 1 <= number <= len(trials)
+                    or number in seen
+                ):
+                    raise ValueError(
+                        f"invalid or repeated trial {number!r} for task {task['task_id']!r}"
+                    )
+                seen.add(number)
         scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
         if any(type(score) not in (int, float) for score in scores):
             continue  # Other tasks may still have complete evidence.
