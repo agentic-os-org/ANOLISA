@@ -638,7 +638,7 @@ git commit -m "Initial kernel module"
 
 - [编译新内核](examples/build-kernel.md) — **双方法编译指南**（SRPM/Upstream），包含配置优化、编译加速、安装流程
 - [编译示例内核 Module](examples/build-module.md) — Hello World 内核模块的创建、编译、加载、卸载
-- [示例模块集合](examples/README.md) — 包含 hello_module、param_module、proc_module、char_device；char_device 的 write 会替换消息并把读位置重置到开头，随后 read 返回新消息
+- [示例模块集合](examples/README.md) — 包含 hello_module、param_module、proc_module、char_device；char_device 的 write 会替换消息并把读位置重置到开头，随后 read 返回新消息，并按内核版本兼容 Linux < 6.4 与 >= 6.4 的 class_create 接口
 
 ---
 
