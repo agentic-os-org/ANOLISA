@@ -51,6 +51,60 @@ case "$1" in
     *) echo "Unsupported SQL dump command: $1" >&2; exit 2 ;;
 esac
 
+validate_output_name() {
+    local LC_ALL=C
+    # Never echo a malformed path into a line-oriented backup log.
+    case "$1" in
+        ''|*/|.|..|*/.|*/..)
+            echo 'dump_sql_gzip: output must include an archive filename' >&2
+            return 2 ;;
+        -*)
+            echo 'dump_sql_gzip: output starts with a dash, use an explicit path such as ./-db.sql.gz' >&2
+            return 2 ;;
+        *[[:cntrl:]]*)
+            echo 'dump_sql_gzip: output contains a control character' >&2
+            return 2 ;;
+    esac
+}
+
+validate_output_parent() {
+    local parent=$1 name=$2 limit LC_ALL=C
+    if [[ ! -d $parent ]]; then
+        echo 'dump_sql_gzip: output parent must be an existing directory' >&2
+        return 2
+    fi
+    if [[ ! -w $parent || ! -x $parent ]]; then
+        echo 'dump_sql_gzip: output directory requires write and search access' >&2
+        return 2
+    fi
+    # NAME_MAX counts bytes. Some filesystems report an indeterminate limit.
+    if limit=$(getconf NAME_MAX "$parent" 2>/dev/null) &&
+        [[ $limit =~ ^[0-9]+$ ]] && (( ${#name} > limit )); then
+        echo 'dump_sql_gzip: output filename exceeds the directory name limit' >&2
+        return 2
+    fi
+}
+
+stage_archive() {
+    local destination=$1 parent=./ template=.sql.XXXXXX
+    validate_output_name "$destination"
+    if [[ $destination == */* ]]; then
+        parent=${destination%/*}/
+    fi
+    validate_output_parent "$parent" "${destination##*/}"
+    if [[ -L $destination || ( -e $destination && ! -f $destination ) ]]; then
+        echo 'dump_sql_gzip: output cannot be a symlink, directory or special file' >&2
+        return 2
+    fi
+
+    # Keep the temporary name short and distinct from the requested name
+    # even if the caller picked a name that matches our template.
+    if [[ ${destination##*/} == .sql.* ]]; then
+        template=.dump.XXXXXX
+    fi
+    tmp=$(mktemp -- "${parent}$template")
+}
+
 publish_dump() {
     local archive=$1 destination=$2 bytes
 
@@ -73,7 +127,7 @@ trap 'handle_signal 129' HUP
 trap 'handle_signal 130' INT
 trap 'handle_signal 143' TERM
 
-tmp=$(mktemp -- "${output}.XXXXXX")
+stage_archive "$output"
 pipe_dir=$(mktemp -d)
 pipe_path="$pipe_dir/sql.pipe"
 mkfifo -- "$pipe_path"

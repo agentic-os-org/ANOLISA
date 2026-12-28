@@ -145,6 +145,59 @@ class DumpSqlGzipSignalTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
                 self.assertEqual((list(out_dir.iterdir()), list(tmp_dir.iterdir())), ([], []))
 
+    def test_invalid_output_precedes_signalling_exporter(self) -> None:
+        for sig, name in (("HUP", ""), ("INT", "bad\nname"), ("TERM", "out/")):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                out = root / "out"
+                out.mkdir()
+                _write_stub(root, "pg_dump", f': > started\nkill -{sig} "$PPID"\n')
+                result = subprocess.run(
+                    [BASH, str(SCRIPT), name, "pg_dump"], cwd=str(root),
+                    env={"PATH": f"{root}:/usr/bin:/bin", "TMPDIR": tmpdir},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(b"dump_sql_gzip: output", result.stderr)
+                self.assertEqual(set(root.iterdir()), {out, root / "pg_dump"})
+                self.assertEqual(list(out.iterdir()), [])
+
+    def test_signal_after_staging_before_export_cleans_up(self) -> None:
+        for sig, code in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                out = root / "db backups"
+                out.mkdir()
+                _write_stub(root, "mkfifo", f'kill -{sig} "$PPID"\nexit 1\n')
+                _write_stub(root, "mysqldump", ": > started\n")
+                result = subprocess.run(
+                    [BASH, str(SCRIPT), "db backups/new.sql.gz", "mysqldump"],
+                    cwd=str(root), env={"PATH": f"{root}:/usr/bin:/bin", "TMPDIR": tmpdir},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=10,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(list(out.iterdir()), [])
+                self.assertEqual(set(root.iterdir()), {out, root / "mkfifo", root / "mysqldump"})
+
+    def test_signal_in_linked_parent_preserves_other_dumps(self) -> None:
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                store = root / "archive store"
+                store.mkdir()
+                (root / "out").symlink_to(store)
+                other = store / ".sql.abcdef"
+                other.write_bytes(b"concurrent dump")
+                rc, stdout, stderr, events, out, fifo = self._run_and_signal(root, sig)
+                self.assertEqual(rc, 128 + sig, stdout + stderr)
+                self.assertTrue({"dump_stopped", "gzip_stopped"}.issubset(events), events)
+                self.assertTrue(out.is_symlink())
+                self.assertEqual(list(store.iterdir()), [other])
+                self.assertEqual(other.read_bytes(), b"concurrent dump")
+                self.assertEqual(list(fifo.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

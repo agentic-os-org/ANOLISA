@@ -172,3 +172,12 @@ lsblk
 - **`references/user.md`** — 家目录、dotfiles、应用设置、SSH/GPG 密钥
 - **`references/os.md`** — 完整系统备份、磁盘镜像、LVM 快照、裸机恢复
 - **`references/aliyun-snapshot.md`** — 阿里云云盘快照、自动快照策略、跨地域复制、镜像备份
+
+## 工作区 SQL 归档路径
+
+调用 `scripts/dump_sql_gzip.sh` 时，第一个参数要写到文件名。
+例如，用 `./-daily.sql.gz` 指定以短横线开头的本地文件。
+路径检查报错并返回 `2` 时，导出尚未开始。先修正路径，再重试备份。
+如果这是恢复前的保护性备份，失败时必须停止恢复。
+
+参见 [SQL 归档路径与发布检查](references/sql-dump-archive.md)。
