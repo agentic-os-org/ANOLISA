@@ -914,6 +914,8 @@ do not override an otherwise completed task outcome.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
+If JSON nesting in `--baseline` or `--candidate` exceeds Python's decoder limit,
+the command names that file and exits with status 1 without replacing any CSV.
 Nonzero scores must fit the range of a Python float without rounding to zero.
 All three paths must name files, expand leading `~` only when a usable home
 directory is available (keeping literal spaces and `./~/...`), and reject blank,
