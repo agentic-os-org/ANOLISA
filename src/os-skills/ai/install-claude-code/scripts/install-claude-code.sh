@@ -1416,8 +1416,16 @@ main() {
   fi
   if [[ -n "$claude_path" ]]; then
     ok "claude found at: $claude_path"
-    if "$claude_path" --version 2>/dev/null; then
-      ok "Version check passed."
+    local claude_version=""
+    if claude_version="$("$claude_path" --version 2>/dev/null)"; then
+      claude_version="${claude_version%%$'\n'*}"
+      claude_version="${claude_version%$'\r'}"
+      if [[ "$claude_version" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*([[:space:]]+\(.*\))?$ ]]; then
+        printf '%s\n' "$claude_version"
+        ok "Version check passed."
+      else
+        warn "Version check failed (unexpected output: $claude_version); recheck after restarting your shell."
+      fi
     else
       warn "Version check failed (exit $?); recheck after restarting your shell."
     fi

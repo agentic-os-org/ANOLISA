@@ -47,10 +47,13 @@ def _prompts(root: Path, need_ripgrep: bool, need_ffmpeg: bool) -> list[str]:
         if found:
             (bindir / tool).symlink_to(found)
     # Present-but-unwanted tools are fake executables, so the check skips them.
-    for tool, wanted in (("rg", need_ripgrep), ("ffmpeg", need_ffmpeg)):
+    for tool, wanted, banner in (
+        ("rg", need_ripgrep, "ripgrep 14.1.0"),
+        ("ffmpeg", need_ffmpeg, "ffmpeg version 6.1.1"),
+    ):
         if not wanted:
             fake = bindir / tool
-            fake.write_text("#!/bin/sh\necho fake 1.0\n", encoding="utf-8")
+            fake.write_text(f"#!/bin/sh\necho '{banner}'\n", encoding="utf-8")
             fake.chmod(0o755)
 
     harness = root / "run_install_system_packages.sh"
