@@ -498,3 +498,52 @@ def test_write_headroom_evidence_preserves_dns_absolute_name_distinction(tmp_pat
     assert matched_updates["openclaw_headroom_proxy_compression_observed"] == "true"
     assert matched_evidence["proxy"]["attribution_scope"] == "instance"
     assert matched_evidence["proxy"]["requests_compressed"] == 5
+
+
+@pytest.mark.parametrize(
+    ("declaration", "requested", "neighbor"),
+    [
+        ("TEXT COLLATE NOCASE", "session-1", "SESSION-1"),
+        ("TEXT COLLATE RTRIM", "session-1", "session-1 "),
+        ("NUMERIC", "001", 1),
+    ],
+)
+def test_headroom_scopes_sqlite_to_exact_session(
+    tmp_path: Path, declaration: str, requested: str, neighbor: str | int
+) -> None:
+    metadata = _prepare_profile(tmp_path, context_engine="headroom")
+    metadata["session_id"] = requested
+    agent = Path(metadata["openclaw_profile_dir"]) / "agents/case-1"
+    (agent / "sessions/session-1.jsonl").unlink()
+    store = agent / "agent/openclaw-agent.sqlite"
+    store.parent.mkdir()
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(f"CREATE TABLE transcript_events (session_id {declaration}, event_json TEXT)")
+        event = json.dumps({"message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]}})
+        connection.execute("INSERT INTO transcript_events VALUES (?, ?)", (neighbor, event))
+        if isinstance(neighbor, str):
+            connection.execute("INSERT INTO transcript_events VALUES (?, '{}')", (requested,))
+    updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="case-1", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_bytes())
+    assert evidence["reasons"]["headroom_tool_call_count"] == (0 if isinstance(neighbor, str) else None)
+    assert evidence["session"]["source"] == ("sqlite" if isinstance(neighbor, str) else "unobservable")
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 31), reason="SQLite generated columns")
+def test_headroom_scopes_sqlite_to_generated_metadata(tmp_path: Path) -> None:
+    metadata = _prepare_profile(tmp_path, context_engine="headroom")
+    agent = Path(metadata["openclaw_profile_dir"]) / "agents/case-1"
+    (agent / "sessions/session-1.jsonl").unlink()
+    store = agent / "agent/openclaw-agent.sqlite"
+    store.parent.mkdir()
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, owner TEXT, "
+            "INSTANCE_ID TEXT AS (owner) VIRTUAL)"
+        )
+        event = json.dumps({"message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]}})
+        for owner in ("case-1", "case-2"):
+            connection.execute("INSERT INTO transcript_events VALUES ('session-1', ?, ?)", (event, owner))
+    updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="case-1", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_bytes())
+    assert evidence["session"]["line_count"] == evidence["reasons"]["headroom_tool_call_count"] == 1
