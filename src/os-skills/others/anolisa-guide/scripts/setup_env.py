@@ -268,7 +268,9 @@ def _cleanup_venv_backup(backup_dir: Path | None) -> None:
 
 
 def _has_safe_venv_dirs() -> bool:
-    """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
+    """Return True when the cache ancestor and VENV_DIR, its parent, and bin are safe directories."""
+    if _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR):
+        return False
     try:
         return all(
             not _is_link_or_junction(p) and p.is_dir()
@@ -496,6 +498,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
     _ensure_safe_parent_dir(VENV_DIR.parent)
+    if _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR):
+        _report_error(f"缓存路径不安全: {CACHE_DIR}")
+        sys.exit(1)
     try:
         VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         lock_fd, _ = acquire_dir_lock(VENV_DIR.parent)
