@@ -2326,7 +2326,7 @@ class OpenClawExternalAgent(BaseAgent):
         return candidates[0] if candidates else None
 
     @staticmethod
-    def _skip_oversized_record(text: str, start: int) -> int:
+    def _skip_invalid_record(text: str, start: int) -> int:
         """Find the end of a log value without decoding it or recursing."""
         depth = 0
         quoted = False
@@ -2365,14 +2365,14 @@ class OpenClawExternalAgent(BaseAgent):
                 # Consume a complete array as one log value. Its entries
                 # can contain previous turns that look like fresh replies.
                 parsed, end = decoder.raw_decode(cleaned, start)
-            except json.JSONDecodeError:
-                # A bracketed log prefix such as [info] is not JSON.
-                pos = start + 1
-                continue
-            except (ValueError, RecursionError):
-                # Decoder limits (integer digits or nesting) can reject a
-                # whole log record. Do not promote its nested objects.
-                pos = OpenClawExternalAgent._skip_oversized_record(cleaned, start)
+            except (ValueError, RecursionError) as exc:
+                # Keep scanning after a non-JSON prefix such as [info].
+                # Once decoding has begun, a syntax error (e.g. a trailing
+                # comma) must not turn nested history into a fresh reply.
+                if isinstance(exc, json.JSONDecodeError) and exc.pos == start + 1:
+                    pos = start + 1
+                else:
+                    pos = OpenClawExternalAgent._skip_invalid_record(cleaned, start)
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
