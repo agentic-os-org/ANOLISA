@@ -164,6 +164,29 @@ def validate_dir_target(path: Path, *, flag: str) -> None:
         raise NotADirectoryError(f"{flag} is not a directory: {path}")
 
 
+def trial_report_path(directory: Path, trace: Path) -> Path:
+    return directory / trace.with_suffix(".json").name
+
+
+def check_report_inputs(sources: list[Path], targets: list[Path]) -> None:
+    """Reject a collision before the first report can replace an input."""
+    # Index file identities once. An input can point at a regular output
+    # even when the output itself has no links and a different name.
+    inputs = {}
+    for source in sources:
+        info = source.stat()
+        inputs[info.st_dev, info.st_ino] = source
+
+    for target in targets:
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            continue
+        source = inputs.get((info.st_dev, info.st_ino))
+        if source is not None:
+            raise ValueError(f"{target} would overwrite input {source}")
+
+
 def find_latest_batch_dir(trace_root: Path) -> Path | None:
     """Accept a batch directory or find the child with the newest batch results."""
     try:

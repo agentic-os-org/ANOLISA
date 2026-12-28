@@ -125,6 +125,70 @@ def test_offline_cli_works_without_sdk_or_credentials(tmp_path: Path) -> None:
     assert "LLM classification: disabled (--no-llm)" in result.stdout
 
 
+@pytest.mark.parametrize("source", ["config", "trace"])
+def test_report_collision_keeps_all_inputs_and_prior_reports(tmp_path: Path, source: str) -> None:
+    tasks, traces = _inputs(tmp_path)
+    output = tmp_path / "reports"
+    output.mkdir()
+    first = output / "T001_example_failed.json"
+    first.write_bytes(b"prior report")
+    extra = []
+    if source == "config":
+        config = output / "T001_example_passed.json"
+        config.write_text('{"defaults": {}}', encoding="utf-8")
+        extra = ["--config", f"~/reports/{config.name}"]
+    else:
+        # Publishing the first report would change a later trace before it is read.
+        trace = traces / "T001_example_passed.jsonl"
+        trace.replace(first)
+        try:
+            trace.symlink_to(first)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            trace.hardlink_to(first)
+    before = {p: p.read_bytes() for p in output.iterdir()}
+    inputs = {p: p.read_bytes() for p in traces.iterdir()}
+
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--no-llm", "--trace-dir", str(traces),
+            "--tasks-dir", str(tasks), "--output-dir", str(output), *extra,
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 1
+    assert "would overwrite input" in result.stderr
+    assert "--output-dir" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert {p: p.read_bytes() for p in output.iterdir()} == before
+    assert {p: p.read_bytes() for p in traces.iterdir()} == inputs
+
+
+def test_unselected_report_name_does_not_block_export(tmp_path: Path) -> None:
+    tasks, traces = _inputs(tmp_path)
+    output = tmp_path / "reports"
+    output.mkdir()
+    config = output / "T002_other_trial.json"
+    config.write_bytes(b"{}")
+    (traces / "T002_other_trial.jsonl").write_bytes(b"{}")
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--no-llm", "--config", str(config),
+            "--task-id", "T001_example", "--trace-dir", str(traces),
+            "--tasks-dir", str(tasks), "--output-dir", str(output),
+        ],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    assert config.read_bytes() == b"{}"
+    assert {p.stem for p in output.glob("T001_*.json")} == {
+        "T001_example_passed", "T001_example_failed", "T001_example_missing",
+    }
+
+
 def test_unknown_offline_selection_stops_before_output(
     tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -69,6 +69,7 @@ REPO_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
 from report_formatting import unique_batch_fields
+from report_paths import check_report_inputs, trial_report_path  # noqa: E402
 from task_paths import (  # noqa: E402
     expand_script_path,
     has_control_chars,
@@ -469,6 +470,15 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
+    sources = [Path(trace) for trace in trace_files]
+    planned = [trial_report_path(output_dir_path, trace) for trace in sources]
+    try:
+        if args.config is not None:
+            sources.append(expand_script_path(args.config, label="Report configuration path"))
+        check_report_inputs(sources, planned)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
+
     try:
         os.makedirs(output_dir_path, exist_ok=True)
     except OSError as error:
@@ -494,9 +504,9 @@ def main():
             file=sys.stderr,
         )
         sys.exit(1)
-    for i, trace_path in enumerate(trace_files, 1):
+    for i, (trace_path, out_path) in enumerate(zip(trace_files, planned, strict=True), 1):
         try:
-            trace_filename, report = process_one_trace(trace_path, settings, task_info_by_id)
+            _, report = process_one_trace(trace_path, settings, task_info_by_id)
         except OSError as error:
             print(f"Error: failed to read trace {trace_path}: {error}", file=sys.stderr)
             sys.exit(1)
@@ -513,8 +523,6 @@ def main():
         else:
             error_count += 1
 
-        out_name = Path(trace_filename).with_suffix(".json").name
-        out_path = os.path.join(output_dir, out_name)
         try:
             write_report_atomically(report, out_path)
         except (OSError, ValueError) as error:
