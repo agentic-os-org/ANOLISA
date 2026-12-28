@@ -518,6 +518,12 @@ failing one, restore the original inputs or start a new batch. If older
 results lack these digests, start a new batch for tasks with sandbox
 inputs. A retry retaining no grades can use newly downloaded files.
 
+When you rename a task directory, the OCR service follows the selected
+folder for `OCR_FIXTURES: tasks/<task_id>/fixtures`. Explicit references
+to shared folders keep their configured paths. If an earlier run read
+the wrong document, rerun the affected trials in a new batch. Regrading
+the saved conversation cannot replace the document the agent saw.
+
 New checkpoints also track files declared in `local_grader_files` and
 `sandbox_grader_files`. If a reference image or verification script changes,
 restore the original files or start a new batch before reusing grades.

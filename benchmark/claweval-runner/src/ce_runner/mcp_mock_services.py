@@ -279,10 +279,28 @@ def _validate_service_env(svc: dict, name: str) -> dict:
 
 
 def _resolve_task_env_path(
-    project_root: str, raw_value: str, name: str, key: str
+    project_root: str,
+    raw_value: str,
+    name: str,
+    key: str,
+    *,
+    task_dir: Path,
+    task_id: object,
 ) -> str:
     tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
-    candidate = os.path.realpath(os.path.join(project_root, raw_value))
+    candidate = os.path.join(project_root, raw_value)
+    # OfficeQA points OCR at this task's own fixtures by ID. The directory
+    # can move on resume, even while the original location still exists.
+    if (
+        key == "OCR_FIXTURES"
+        and isinstance(task_id, str)
+        and task_id not in ("", ".", "..")
+        and "/" not in task_id
+        and "\\" not in task_id
+        and raw_value == f"tasks/{task_id}/fixtures"
+    ):
+        candidate = os.path.join(task_dir, "fixtures")
+    candidate = os.path.realpath(candidate)
     try:
         inside = os.path.commonpath([tasks_root, candidate]) == tasks_root
     except ValueError:
@@ -381,7 +399,14 @@ class MockServiceManager:
                 continue
             v_str = str(v)
             if v_str.startswith("tasks/"):
-                v_str = _resolve_task_env_path(str(self.project_root), v_str, name, str(k))
+                v_str = _resolve_task_env_path(
+                    str(self.project_root),
+                    v_str,
+                    name,
+                    str(k),
+                    task_dir=self.task_dir,
+                    task_id=self.task.get("task_id"),
+                )
             env[str(k)] = v_str
         env["no_proxy"] = "localhost,127.0.0.1,::1"
         env["NO_PROXY"] = "localhost,127.0.0.1,::1"

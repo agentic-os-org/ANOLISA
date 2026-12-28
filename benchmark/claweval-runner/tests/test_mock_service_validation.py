@@ -92,6 +92,44 @@ def test_manager_start_rejects_tasks_symlink_escape_before_spawn(
     popen.assert_not_called()
 
 
+@pytest.mark.parametrize("offset", [0, 100])
+@pytest.mark.parametrize("case", ["moved", "shared", "escape"])
+def test_ocr_uses_selected_fixtures(tmp_path: Path, offset: int, case: str) -> None:
+    original = "tasks/T001/fixtures"
+    value = "tasks/shared/fixtures" if case == "shared" else original
+    svc = _base_service(env={"OCR_FIXTURES": value, "DATA": original})
+    path = _write_task(tmp_path, {"task_id": "T001", "services": [svc]})
+    moved = path.parent.rename(path.parent.with_name("renamed"))
+    path = moved / path.name
+    (tmp_path / original).mkdir(parents=True)  # Old location may still exist.
+    if case == "escape":
+        try:
+            (moved / "fixtures").symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable on this filesystem")
+    else:
+        (moved / "fixtures").mkdir()
+
+    def launch():
+        if offset:
+            parallel.start_mock_services_with_offset(str(path), str(moved), offset)
+        else:
+            MockServiceManager(path).start_all()
+
+    with patch("subprocess.Popen") as popen:
+        popen.return_value.poll.return_value = None
+        if case == "escape":
+            with pytest.raises(ValueError, match="escapes tasks directory"):
+                launch()
+            popen.assert_not_called()
+            return
+        launch()
+    env = popen.call_args.kwargs["env"]
+    expected = tmp_path / value if case == "shared" else moved / "fixtures"
+    assert env["OCR_FIXTURES"] == str(expected.resolve())
+    assert env["DATA"] == str((tmp_path / original).resolve())
+
+
 def test_manager_start_resolves_contained_tasks_env_path(tmp_path: Path) -> None:
     data_file = tmp_path / "tasks" / "T001" / "data.json"
     data_file.parent.mkdir(parents=True, exist_ok=True)
