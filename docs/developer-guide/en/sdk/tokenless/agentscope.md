@@ -188,7 +188,10 @@ without retaining per-call state, and applies lossless-only PostTool handling
 to any returned `ToolResponse`. Even after host repair, a large result may
 reach the model in full instead of being replaced by a Stash marker.
 Validation, argument repair, or error raising on non-mapping inputs remains the
-host framework's responsibility.
+host framework's responsibility. The same fail-open, lossless-only contract
+applies when `pre_tool` rejects valid arguments (for example, deeply nested
+payloads exceeding the Core JSON parser recursion limit) or when rewritten
+arguments cannot be re-serialized.
 
 ## Validate the integration
 

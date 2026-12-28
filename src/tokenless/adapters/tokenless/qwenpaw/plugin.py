@@ -276,6 +276,7 @@ class TokenlessMiddleware(MiddlewareBase):
     def __init__(self, sdk: Any, data_dir: str) -> None:
         self.sdk = sdk
         self.data_dir = data_dir
+        self.pre_tool_failures = 0
         self.post_tool_failures = 0
 
     async def on_model_call(
@@ -391,13 +392,7 @@ class TokenlessMiddleware(MiddlewareBase):
                     )
                 )
             except (ValueError, RecursionError, TokenlessError):
-                logger.warning(
-                    "tokenless: pre_tool failed for %s (%s); forwarding call untransformed "
-                    "with lossless-only output",
-                    source.name,
-                    source.id,
-                    exc_info=True,
-                )
+                self._log_pre_tool_failure("pre_tool failed", source.name, source.id)
                 recovery_allowed = False
             else:
                 if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
@@ -411,12 +406,10 @@ class TokenlessMiddleware(MiddlewareBase):
                         separators=(",", ":"),
                     )
                 except (TypeError, ValueError, RecursionError):
-                    logger.warning(
-                        "tokenless: pre_tool arguments could not be serialized for %s (%s); "
-                        "forwarding call untransformed with lossless-only output",
+                    self._log_pre_tool_failure(
+                        "pre_tool arguments could not be serialized",
                         source.name,
                         source.id,
-                        exc_info=True,
                     )
                     recovery_allowed = False
                 else:
@@ -436,6 +429,19 @@ class TokenlessMiddleware(MiddlewareBase):
                 )
             else:
                 yield item
+
+    def _log_pre_tool_failure(self, reason: str, tool_name: str, call_id: Any) -> None:
+        self.pre_tool_failures += 1
+        log = logger.warning if self.pre_tool_failures == 1 else logger.debug
+        log(
+            "tokenless: %s for %s (%s); forwarding call untransformed "
+            "with lossless-only output (failures=%d)",
+            reason,
+            tool_name,
+            call_id,
+            self.pre_tool_failures,
+            exc_info=True,
+        )
 
     async def _after_response(
         self,
