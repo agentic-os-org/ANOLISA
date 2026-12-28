@@ -371,6 +371,13 @@ swe-runner run \
 - 将 sandbox 内的 `/workspace/.runner/tokenless/bin` 放到 `PATH` 前部。
 - 在运行结果中写出 tokenless evidence，用于确认配置和运行期 hook 状态。
 
+收集 tokenless 会话证据时，runner 优先读取 `<session_id>.jsonl`
+（`session.source: "jsonl"`）；缺少可读会话 JSONL 时（例如 OpenClaw
+2026.8.2），会以只读方式回退到 `agents/<agent_id>/agent/openclaw-agent.sqlite`
+（`session.source: "sqlite"`）。SQLite 回退仅匹配文本完全一致的 `session_id`，
+对普通列与生成列均校验可选的 `agent_id` 与 `instance_id`；遇到损坏的事件行时将
+`observation_status` 标记为 `"partial"`，同时继续统计有效的 `exec` 与 RTK 调用。
+
 Host 二进制必须是可执行的普通文件（包括指向可执行文件的 symlink）。
 不可执行的候选会被跳过，以继续查找后续安装位置。两个 helper 都解析成功后
 才会写入注入文件，复制时保留源文件权限。

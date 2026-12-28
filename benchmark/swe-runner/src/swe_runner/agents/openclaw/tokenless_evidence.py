@@ -25,8 +25,13 @@ import json
 import logging
 import re
 import shlex
+import sqlite3
+from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote_from_bytes
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
@@ -37,6 +42,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     read_json_file,
     read_json_lines,
     safe_int,
+    safe_is_file,
     string_bool,
     write_evidence_json,
 )
@@ -740,34 +746,118 @@ def _is_rtk_command(command: str) -> bool:
     return any(_segment_invokes_rtk(segment) for segment in _split_shell_segments(command))
 
 
-def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
-    jsonl_result = read_json_lines(path)
-    observation_status = (
-        "observed"
-        if jsonl_result.status == "clean"
-        else ("partial" if jsonl_result.status == "partial" else "unobservable")
-    )
-    summary: dict[str, object] = {
-        "path": str(path) if path is not None else None,
-        "exists": jsonl_result.exists,
-        "observation_status": observation_status,
-        "line_count": 0,
-        "tool_call_count": 0,
-        "exec_tool_call_count": 0,
-        "tool_result_count": 0,
-        "rtk_command_count": 0,
-        "sample_exec_commands": [],
-    }
+def _first_present_id(item: dict[str, Any], primary: str, alias: str) -> object:
+    if primary in item and item[primary] is not None:
+        return item[primary]
+    return item.get(alias)
+
+
+def _matches_optional_id(actual: object, expected: str | None) -> bool:
+    expected_normalized = expected.strip() if isinstance(expected, str) else ""
+    if not expected_normalized or actual is None:
+        return True
+    if not isinstance(actual, str):
+        return False
+    normalized = actual.strip()
+    return not normalized or normalized == expected_normalized
+
+
+def _decode_sqlite_text(raw: bytes) -> str | bytes:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+def _quote_sqlite_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _read_sqlite_session_events(
+    store: Path,
+    *,
+    session_id: str,
+    agent_id: str | None = None,
+    instance_id: str | None = None,
+) -> tuple[list[dict[str, Any]], bool] | None:
+    try:
+        uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.text_factory = _decode_sqlite_text
+            # table_info omits generated identity columns.
+            columns = connection.execute("SELECT * FROM transcript_events LIMIT 0").description or ()
+            col_lookup = {column[0].lower(): column[0] for column in columns}
+            if "session_id" not in col_lookup or "event_json" not in col_lookup:
+                return None
+            select_cols = ["event_json", *(col for col in ("agent_id", "instance_id") if col in col_lookup)]
+            order_expr = _quote_sqlite_ident(col_lookup["seq"]) if "seq" in col_lookup else "rowid"
+            quoted_select = ", ".join(_quote_sqlite_ident(col_lookup[col]) for col in select_cols)
+            session_col = _quote_sqlite_ident(col_lookup["session_id"])
+            # Match the exact transcript ID even with numeric affinity or
+            # a case-insensitive collation on the store's session column.
+            query = (
+                f"SELECT {quoted_select} FROM transcript_events "
+                f"WHERE typeof({session_col}) = 'text' AND {session_col} COLLATE BINARY = ? ORDER BY {order_expr}"
+            )
+            records = connection.execute(query, (session_id,)).fetchall()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+    if not records:
+        return None
+
+    col_index = {name: idx for idx, name in enumerate(select_cols)}
+    matched_items: list[dict[str, Any]] = []
+    partial = False
+    for record in records:
+        row_agent = record[col_index["agent_id"]] if "agent_id" in col_index else None
+        row_instance = record[col_index["instance_id"]] if "instance_id" in col_index else None
+        if not _matches_optional_id(row_agent, agent_id) or not _matches_optional_id(row_instance, instance_id):
+            continue
+
+        raw_event = record[0]
+        try:
+            if isinstance(raw_event, (bytes, bytearray, memoryview)):
+                raw_event = bytes(raw_event).decode("utf-8-sig")
+            elif isinstance(raw_event, str):
+                raw_event = raw_event.removeprefix("\ufeff")
+            item = json.loads(raw_event)
+        except (ValueError, TypeError, RecursionError):
+            partial = True
+            continue
+        if not isinstance(item, dict):
+            partial = True
+            continue
+
+        ev_session = _first_present_id(item, "session_id", "sessionId")
+        if not _matches_optional_id(ev_session, session_id):
+            continue
+        ev_agent = _first_present_id(item, "agent_id", "agentId")
+        ev_instance = _first_present_id(item, "instance_id", "instanceId")
+        if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
+            continue
+        matched_items.append(item)
+
+    if not matched_items:
+        return ([], True) if partial else None
+    return matched_items, partial
+
+
+def _accumulate_session_items(summary: dict[str, object], items: Iterable[dict[str, Any]]) -> None:
+    line_count = 0
+    tool_call_count = 0
+    exec_tool_call_count = 0
+    tool_result_count = 0
+    rtk_command_count = 0
     sample_exec_commands: list[str] = []
 
-    for item in jsonl_result.items:
-        summary["line_count"] = safe_int(summary["line_count"]) + 1
+    for item in items:
+        line_count += 1
         message = item.get("message")
         if not isinstance(message, dict):
             continue
-        role = message.get("role")
-        if role == "toolResult":
-            summary["tool_result_count"] = safe_int(summary["tool_result_count"]) + 1
+        if message.get("role") == "toolResult":
+            tool_result_count += 1
             continue
 
         content = message.get("content")
@@ -776,18 +866,70 @@ def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
         for part in content:
             if not isinstance(part, dict) or part.get("type") != "toolCall":
                 continue
-            summary["tool_call_count"] = safe_int(summary["tool_call_count"]) + 1
+            tool_call_count += 1
             if part.get("name") != "exec":
                 continue
-            summary["exec_tool_call_count"] = safe_int(summary["exec_tool_call_count"]) + 1
+            exec_tool_call_count += 1
             command = _extract_exec_command(part.get("arguments"))
             if command is not None:
                 if _is_rtk_command(command):
-                    summary["rtk_command_count"] = safe_int(summary["rtk_command_count"]) + 1
+                    rtk_command_count += 1
                 if len(sample_exec_commands) < 3:
                     sample_exec_commands.append(command[:_MAX_SAMPLE_LINE_CHARS])
 
-    summary["sample_exec_commands"] = sample_exec_commands
+    summary.update(
+        line_count=line_count,
+        tool_call_count=tool_call_count,
+        exec_tool_call_count=exec_tool_call_count,
+        tool_result_count=tool_result_count,
+        rtk_command_count=rtk_command_count,
+        sample_exec_commands=sample_exec_commands,
+    )
+
+
+def _summarize_session_jsonl(
+    path: Path | None,
+    *,
+    store: Path | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    instance_id: str | None = None,
+) -> dict[str, object]:
+    jsonl_result = read_json_lines(path)
+    summary: dict[str, object] = {
+        "path": str(path) if path is not None else None,
+        "exists": jsonl_result.exists,
+        "observation_status": "unobservable",
+        "line_count": 0,
+        "tool_call_count": 0,
+        "exec_tool_call_count": 0,
+        "tool_result_count": 0,
+        "rtk_command_count": 0,
+        "sample_exec_commands": [],
+    }
+    if jsonl_result.status in ("clean", "partial"):
+        summary["source"] = "jsonl"
+        summary["observation_status"] = "observed" if jsonl_result.status == "clean" else "partial"
+        _accumulate_session_items(summary, jsonl_result.items)
+        return summary
+
+    normalized_session = (session_id or "").strip()
+    if store is not None and normalized_session and safe_is_file(store):
+        sqlite_result = _read_sqlite_session_events(
+            store,
+            session_id=normalized_session,
+            agent_id=agent_id,
+            instance_id=instance_id,
+        )
+        if sqlite_result is not None:
+            matched_items, sqlite_partial = sqlite_result
+            summary.update(
+                path=str(store),
+                exists=True,
+                source="sqlite",
+                observation_status="partial" if sqlite_partial else "observed",
+            )
+            _accumulate_session_items(summary, matched_items)
     return summary
 
 
@@ -796,13 +938,9 @@ def _raw_output_tokenless_summary(raw_output: str | None) -> dict[str, object]:
     cleaned_lines = [_strip_ansi(line) for line in raw_text.splitlines()]
     cleaned_text = "\n".join(cleaned_lines)
     marker_lines = [line for line in cleaned_lines if any(marker in line for marker in _TOKENLESS_MARKERS)]
-    rtk_rewrite_lines = [
-        line for line in cleaned_lines if any(marker in line for marker in _RTK_REWRITE_MARKERS)
-    ]
+    rtk_rewrite_lines = [line for line in cleaned_lines if any(marker in line for marker in _RTK_REWRITE_MARKERS)]
     response_compression_lines = [
-        line
-        for line in cleaned_lines
-        if any(marker in line for marker in _RESPONSE_COMPRESSION_MARKERS)
+        line for line in cleaned_lines if any(marker in line for marker in _RESPONSE_COMPRESSION_MARKERS)
     ]
     return {
         "plugin_registered": "[tokenless] OpenClaw plugin registered" in cleaned_text,
@@ -811,9 +949,7 @@ def _raw_output_tokenless_summary(raw_output: str | None) -> dict[str, object]:
         "marker_line_count": len(marker_lines),
         "sample_marker_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in marker_lines[:5]],
         "sample_rtk_rewrite_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in rtk_rewrite_lines[:3]],
-        "sample_response_compression_lines": [
-            line[:_MAX_SAMPLE_LINE_CHARS] for line in response_compression_lines[:3]
-        ],
+        "sample_response_compression_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in response_compression_lines[:3]],
     }
 
 
@@ -829,8 +965,9 @@ def write_tokenless_evidence(
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
     config_path = openclaw_artifacts.config_file_path
     agent_id = run_artifacts.agent_id
-    session_id = run_artifacts.session_id
+    session_id = (run_artifacts.session_id or "").strip()
     session_file = openclaw_artifacts.session_file(agent_id, session_id)
+    store = openclaw_artifacts.agent_sqlite_store(agent_id)
     trajectory_file = openclaw_artifacts.trajectory_file(agent_id, session_id)
     plugin_extension_dir = openclaw_artifacts.plugin_extension_dir(_TOKENLESS_PLUGIN_ID)
     injection_manifest = openclaw_artifacts.workspace_path(".runner", "tokenless", "injection.json")
@@ -840,7 +977,13 @@ def write_tokenless_evidence(
     plugin_extension = dir_probe(plugin_extension_dir)
     injected = {"tokenless": file_probe(tokenless_binary)}
     raw = _raw_output_tokenless_summary(raw_output)
-    session = _summarize_session_jsonl(session_file)
+    session = _summarize_session_jsonl(
+        session_file,
+        store=store,
+        session_id=session_id,
+        agent_id=agent_id,
+        instance_id=instance_id,
+    )
     trajectory = plugin_trajectory_probe(trajectory_file, _TOKENLESS_PLUGIN_ID)
 
     sandbox_binaries_present = bool(injected["tokenless"]["exists"])
@@ -851,9 +994,7 @@ def write_tokenless_evidence(
     plugin_loaded = bool(
         raw["plugin_registered"] or trajectory.get("status") == "loaded" or trajectory.get("imported") is True
     )
-    hook_seen = bool(
-        raw["rtk_rewrite"] or raw["response_compression"] or safe_int(session.get("rtk_command_count"))
-    )
+    hook_seen = bool(raw["rtk_rewrite"] or raw["response_compression"] or safe_int(session.get("rtk_command_count")))
     exec_tool_calls = safe_int(session.get("exec_tool_call_count"))
     strong = bool(
         config_enabled and sandbox_binaries_present and profile_extension_present and plugin_loaded and hook_seen
