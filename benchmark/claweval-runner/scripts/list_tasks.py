@@ -240,6 +240,18 @@ def print_grouped(tasks: list[dict]):
     print(f"{'='*60}\n")
 
 
+def _validate_machine_output_names(tasks: list[dict]) -> None:
+    """Reject directory names that cannot be emitted as a UTF-8 task list."""
+    for task in tasks:
+        name = task["directory_name"]
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f"cannot represent directory {name!r} as UTF-8: {error.reason}"
+            ) from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="List and group claw-eval tasks by prefix and difficulty",
@@ -263,8 +275,13 @@ def main() -> None:
                            tag_filter=args.tag, tasks_dir=args.tasks_dir)
     except (RuntimeError, ValueError) as error:
         parser.error(str(error))
-    if args.format in ("json", "names") and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    if args.format in ("json", "names"):
+        try:
+            _validate_machine_output_names(tasks)
+        except ValueError as error:
+            parser.error(str(error))
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
     if args.format == "json":
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return

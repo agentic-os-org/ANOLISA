@@ -175,6 +175,10 @@ uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_202
 运行次数。该模式不需要模型/judge 凭据或运行中的 gateway，也不创建 trace
 输出。选择错误仍会报错；运行环境及 fixture 检查在实际评测时执行。
 
+`scripts/list_tasks.py` 的 `json` 和 `names` 格式会在写入标准输出前检查所有选中的
+目录名。如果某个目录名无法编码为 UTF-8，脚本会在标准错误中指出该目录，并以状态码
+2 退出，不会输出不完整的清单。请重命名该目录，或通过筛选排除它后再导出。
+
 ### 任务类型
 
 ce-runner 支持三种任务前缀,对应不同执行模式:
