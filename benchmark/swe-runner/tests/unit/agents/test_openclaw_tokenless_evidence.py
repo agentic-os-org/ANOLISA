@@ -259,6 +259,13 @@ def test_write_tokenless_evidence_reads_the_current_plugin_markers(tmp_path: Pat
         ('cat <<< "hello"\ntokenless rtk git status', True),
         ('cat <<< "$(tokenless rtk git status)"', True),
         ("echo $((1 << 2))\ntokenless rtk git status", True),
+        ("(( 1 << 2 ))\ntokenless rtk git status", True),
+        ("if (( flags << 1 )); then\ntokenless rtk git status\nfi", True),
+        ("for (( i = 1; i < (1 << 4); i++ )); do echo $i; done\ntokenless rtk git status", True),
+        ("for (( i = 1; i < 4; i++ )) do tokenless rtk git status; done", True),
+        ("for (( i = 1; i < (1 << 4); i++ )) do tokenless rtk git status; done", True),
+        ("(( $(tokenless rtk git status) ))", True),
+        ("((a=1); (tokenless rtk git status))", True),
         # Non-RTK invocations and false-positive traps.
         ("tokenless", False),
         ("tokenless --version", False),
