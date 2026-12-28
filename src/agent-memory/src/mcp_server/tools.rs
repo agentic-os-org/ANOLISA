@@ -387,7 +387,7 @@ impl MemoryMcpServer {
     // ---- Tier C: governance (git versioning) ----
 
     #[tool(
-        description = "List recent git commits for this memory mount, newest first. Returns JSON [{hash, summary, author, time}]. Optional `path` filters to commits touching that file. Errors when git versioning isn't enabled."
+        description = "List recent git commits for this memory mount, newest first. Returns JSON [{hash, summary, author, time}]. Optional `path` filters to commits touching that file. A `limit` of 0 returns `[]`. Errors when git versioning isn't enabled."
     )]
     async fn mem_log(
         &self,

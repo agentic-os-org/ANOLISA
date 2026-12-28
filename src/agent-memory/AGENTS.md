@@ -96,3 +96,10 @@ packaging and this complete test target require Python 3.11 or later as
 `python3` on `PATH`. This does not change the installation helpers' Python
 compatibility. Follow the root platform restrictions before running native
 builds or Rust checks.
+
+## Tool metadata conventions
+
+Timestamps in frontmatter may use RFC3339, space-separated, compact-offset,
+offsetless, or date-only forms; parse them through
+`tools::memory_timestamp::parse_created_at`. `mem_log` treats a zero `limit`
+as an empty result rather than falling back to one entry.
