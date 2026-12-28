@@ -46,32 +46,40 @@ def _is_home_prefixed_path(value: str) -> bool:
     return value == "~" or value.startswith(("~/", "~\\"))
 
 
+def _is_valid_home_text(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
 def _has_available_home(raw: str) -> bool:
     """Return whether the home directory referenced by a leading ``~`` is available."""
     seps = ("/", "\\") if os.name == "nt" else ("/",)
     is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
     if os.name == "nt":
+        if not is_current_user:
+            return False
         if "USERPROFILE" in os.environ:
-            return bool(os.environ["USERPROFILE"].strip())
+            return _is_valid_home_text(os.environ["USERPROFILE"])
         if "HOMEPATH" in os.environ:
-            return bool(os.environ["HOMEPATH"].strip())
+            return _is_valid_home_text(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
         return False
     if is_current_user:
         if "HOME" in os.environ:
-            return bool(os.environ["HOME"].strip())
+            return _is_valid_home_text(os.environ["HOME"])
         try:
             pwd = importlib.import_module("pwd")
             getuid = getattr(os, "getuid", None)
             if getuid is None:
                 return False
-            return bool(pwd.getpwuid(getuid()).pw_dir.strip())
+            return _is_valid_home_text(pwd.getpwuid(getuid()).pw_dir)
         except (ImportError, KeyError, AttributeError):
             return False
     sep_index = raw.find("/")
     username = raw[1:] if sep_index < 0 else raw[1:sep_index]
     try:
         pwd = importlib.import_module("pwd")
-        return bool(pwd.getpwnam(username).pw_dir.strip())
+        return _is_valid_home_text(pwd.getpwnam(username).pw_dir)
     except (ImportError, KeyError, AttributeError):
         return False
 
@@ -79,10 +87,12 @@ def _has_available_home(raw: str) -> bool:
 def expand_home_path(value: str | Path) -> Path:
     """Validate *value* and expand a leading ``~`` only when home is available."""
     raw = os.fspath(value)
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+    if not isinstance(raw, str) or "\x00" in raw:
         raise ValueError("must be a non-empty path without NUL bytes")
     if _has_control_chars(raw):
         raise ValueError(f"must not contain control characters: {raw!r}")
+    if not raw.strip():
+        raise ValueError("must be a non-empty path without NUL bytes")
     if not raw.startswith("~"):
         path = Path(raw)
         # Path("./~/out") drops "./", leaving a leading "~" that downstream
@@ -136,10 +146,12 @@ def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
     True, local files, directories, absolute paths, and relative/home paths are
     resolved to absolute paths before the caller changes working directory.
     """
-    if not isinstance(subset, str) or not subset.strip() or "\x00" in subset:
+    if not isinstance(subset, str) or "\x00" in subset:
         raise ValueError("Dataset subset must be a non-empty string without NUL bytes")
     if _has_control_chars(subset):
         raise ValueError("Dataset subset must not contain control characters")
+    if not subset.strip():
+        raise ValueError("Dataset subset must be a non-empty string without NUL bytes")
     if subset in DATASET_MAPPING:
         return get_dataset_name(subset)
 

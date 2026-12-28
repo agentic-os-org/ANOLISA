@@ -473,7 +473,13 @@ Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留�
 `OpenClawCaseProfileManager`、`OpenClawSandboxManager`、
 `validate_staged_openclaw_profile` 和 `install_repo_exclude_rules` 也会在磁盘或
 子进程副作用之前拒绝空白值、Unicode `Cc` 控制字符、主目录不可用的 `~` 路径、悬空
-符号链接、非目录祖先路径以及文件/目录类型不匹配。相对路径 `./~/...` 仍锚定到当前
+符号链接、非目录祖先路径以及文件/目录类型不匹配。共享路径校验辅助函数
+（`resolve_file_path`、`resolve_directory_path`、`resolve_filesystem_path` 与
+`expand_home_path`）、OpenClaw 宿主机状态目录与配置解析（`OPENCLAW_STATE_DIR`、
+`OPENCLAW_HOME`、`OPENCLAW_CONFIG_PATH` 与 `load_openclaw_config`）以及
+Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件路径（如 `.` / `..` /
+尾随分隔符）、非目录祖先路径、主目录环境变量或 `proxyUrl` 中的控制字符（含首尾 C0/C1
+`Cc` 字符）以及 Windows 下的 `~user` 前缀。相对路径 `./~/...` 仍锚定到当前
 工作目录，合法路径中的字面空格会原样保留。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续

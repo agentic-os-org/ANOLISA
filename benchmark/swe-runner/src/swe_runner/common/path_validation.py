@@ -54,13 +54,47 @@ def _check_existing_ancestors(target: Path, *, raw: str, label: str) -> None:
         break
 
 
+def _is_directory_syntax(raw: str) -> bool:
+    seps = _path_separators()
+    return (
+        raw == "~"
+        or raw in {".", ".."}
+        or raw.endswith(seps)
+        or any(raw.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+    )
+
+
+def _check_symlink_target(
+    target: Path,
+    st: os.stat_result,
+    *,
+    raw: str,
+    label: str,
+    expect_dir: bool | None,
+) -> None:
+    if not stat.S_ISLNK(st.st_mode):
+        return
+    try:
+        os.stat(target)
+    except FileNotFoundError as exc:
+        if expect_dir:
+            raise NonDirectoryPathError(f"{label} is a broken symlink: {raw!r}") from exc
+        raise ValueError(f"{label} is a broken symlink: {raw!r}") from exc
+    except NotADirectoryError as exc:
+        raise NonDirectoryPathError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    except OSError:
+        return
+
+
 def resolve_io_path(value: Path | str, *, label: str) -> Path:
     """Validate and expand *value* while preserving literal spaces and ``./~/...``."""
     raw = os.fspath(value)
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
         raise ValueError(f"{label} must be a non-empty path")
     if has_control_chars(raw):
         raise ValueError(f"{label} must not contain control characters: {raw!r}")
+    if not raw.strip():
+        raise ValueError(f"{label} must be a non-empty path")
     if not raw.startswith("~"):
         path = Path(raw)
         return Path.cwd() / path if str(path).startswith("~") else path
@@ -78,7 +112,7 @@ def resolve_io_path(value: Path | str, *, label: str) -> Path:
 def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> Path:
     target = resolve_io_path(value, label=label)
     raw = os.fspath(value)
-    if not expect_dir and raw.endswith(_path_separators()):
+    if not expect_dir and _is_directory_syntax(raw):
         raise ValueError(f"{label} must be a file path, not a directory path: {raw!r}")
     try:
         st = os.lstat(target)
@@ -87,6 +121,7 @@ def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> 
         return target
     except NotADirectoryError as exc:
         raise NonDirectoryPathError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    _check_symlink_target(target, st, raw=raw, label=label, expect_dir=expect_dir)
     if expect_dir and not _is_dir_entry(target, st):
         raise NonDirectoryPathError(f"{label} must be a directory: {raw!r}")
     if not expect_dir and target.is_dir():
@@ -112,6 +147,7 @@ def resolve_replaceable_directory_path(value: Path | str, *, label: str) -> Path
         return target
     except NotADirectoryError as exc:
         raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    _check_symlink_target(target, st, raw=raw, label=label, expect_dir=None)
     if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
         raise ValueError(f"{label} must be a directory: {raw!r}")
     return target
@@ -133,6 +169,7 @@ def resolve_filesystem_path(value: Path | str, *, label: str) -> Path:
         return target
     except NotADirectoryError as exc:
         raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    _check_symlink_target(target, st, raw=raw, label=label, expect_dir=None)
     if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
         raise ValueError(f"{label} must be a directory: {raw!r}")
     return target
