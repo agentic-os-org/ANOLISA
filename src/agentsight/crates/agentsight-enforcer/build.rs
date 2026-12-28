@@ -48,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "aarch64" => "arm64",
         _ => return Err("unsupported cgroup-file-guard architecture".into()),
     };
+    let strip_debug = env::var("DEBUG").as_deref() == Ok("false");
+    let strip = env::var_os("LLVM_STRIP").unwrap_or_else(|| "llvm-strip".into());
+    println!("cargo:rerun-if-env-changed=LLVM_STRIP");
     let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
     for source in [
         "cgroup_file_guard",
@@ -68,6 +71,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .status()?;
         if !status.success() {
             return Err(format!("{source} BPF compile failed: {status}").into());
+        }
+        // Embedded DWARF is paged in by libbpf. Keep BTF and CO-RE relocations.
+        if strip_debug {
+            match Command::new(&strip)
+                .arg("--strip-debug")
+                .arg(out.join(format!("{source}.bpf.o")))
+                .status()
+            {
+                Ok(status) if !status.success() => {
+                    return Err(format!("strip {source} BPF debug info: {status}").into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("cargo:warning=llvm-strip unavailable, retaining {source} DWARF");
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
         }
     }
     Ok(())

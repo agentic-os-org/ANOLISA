@@ -11,6 +11,14 @@ use agentsight_enforcer::{EnforcementBackend, EnforcerService};
 
 fn main() -> anyhow::Result<()> {
     init_logging();
+    #[cfg(all(
+        feature = "cgroup-file-guard",
+        not(any(feature = "actplane", feature = "mock-backend"))
+    ))]
+    anyhow::ensure!(
+        std::env::var("ACTPLANE_PINNED_PROFILE").as_deref() == Ok("cgroup-only"),
+        "this build requires ACTPLANE_PINNED_PROFILE=cgroup-only"
+    );
     let socket_path = std::env::var("AGENTSIGHT_ENFORCER_SOCKET")
         .unwrap_or_else(|_| "/run/agentsight/enforcer.sock".into());
     #[cfg(feature = "cgroup-file-guard")]
@@ -87,9 +95,19 @@ fn termination_flag() -> anyhow::Result<Arc<AtomicBool>> {
 #[cfg(feature = "actplane")]
 fn run(socket_path: String) -> anyhow::Result<()> {
     let stop = termination_flag()?;
+    let profile = std::env::var("ACTPLANE_PINNED_PROFILE").ok();
+    #[cfg(feature = "cgroup-file-guard")]
+    if profile.as_deref() == Some("cgroup-only") {
+        return serve_worker::<dyn EnforcementBackend>(&socket_path, None, stop.as_ref());
+    }
     let backend = Arc::new(ActPlaneBackend::open()?);
     let health = backend.health()?;
-    let profile = std::env::var("ACTPLANE_PINNED_PROFILE").ok();
+    // The loader's temporary allocations are large compared to the resident worker.
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim releases only unused pages in glibc's own arenas.
+    unsafe {
+        libc::malloc_trim(0);
+    }
     if let Some(message) =
         file_guard_startup_warning(profile.as_deref(), health.capabilities.file_delete_guard)
     {
@@ -125,26 +143,50 @@ fn run(socket_path: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    feature = "cgroup-file-guard",
+    not(any(feature = "actplane", feature = "mock-backend"))
+))]
+fn run(socket_path: String) -> anyhow::Result<()> {
+    let stop = termination_flag()?;
+    serve_worker::<dyn EnforcementBackend>(&socket_path, None, stop.as_ref())
+}
+
+#[cfg(feature = "cgroup-file-guard")]
+fn serve_worker<B: EnforcementBackend + ?Sized>(
+    socket: &str,
+    backend: Option<Arc<B>>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    use agentsight_enforcer::cgroup_runtime::{CgroupBackend, CgroupRelay, holder};
+    let value = std::env::var_os(holder::WORKER_ENV).ok_or_else(|| {
+        anyhow::anyhow!("cgroup-only requires AGENTSIGHT_CGROUP_CONFIG and a verified holder")
+    })?;
+    anyhow::ensure!(
+        value == "1" && std::env::var_os("AGENTSIGHT_CGROUP_CONFIG").is_none(),
+        "invalid internal worker mode"
+    );
+    let uid = std::env::var(holder::TRUSTED_UID_ENV)?.parse::<u32>()?;
+    let relay = CgroupRelay::from_parent()?;
+    let combined = match backend {
+        Some(pid) => CgroupBackend::new(pid, relay),
+        None => CgroupBackend::without_pid(relay),
+    };
+    let service = EnforcerService::bind(socket, Arc::new(combined), None)?.with_trusted_uid(uid);
+    log::info!("enforcer worker listening on {socket}; Sight parent owns cgroup execution");
+    service.serve_until(stop)?;
+    Ok(())
+}
+
+#[cfg(any(feature = "actplane", feature = "mock-backend"))]
 fn serve_backend<B: EnforcementBackend>(
     socket: &str,
     backend: Arc<B>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "cgroup-file-guard")]
-    if let Some(value) = std::env::var_os(agentsight_enforcer::cgroup_runtime::holder::WORKER_ENV) {
-        use agentsight_enforcer::cgroup_runtime::{CgroupBackend, CgroupRelay, holder};
-        anyhow::ensure!(
-            value == "1" && std::env::var_os("AGENTSIGHT_CGROUP_CONFIG").is_none(),
-            "invalid internal worker mode"
-        );
-        let uid = std::env::var(holder::TRUSTED_UID_ENV)?.parse::<u32>()?;
-        let relay = CgroupRelay::from_parent()?;
-        let service =
-            EnforcerService::bind(socket, Arc::new(CgroupBackend::new(backend, relay)), None)?
-                .with_trusted_uid(uid);
-        log::info!("enforcer worker listening on {socket}; Sight parent owns cgroup execution");
-        service.serve_until(stop)?;
-        return Ok(());
+    if std::env::var_os(agentsight_enforcer::cgroup_runtime::holder::WORKER_ENV).is_some() {
+        return serve_worker(socket, Some(backend), stop);
     }
     if let Some(path) = std::env::var_os("AGENTSIGHT_CGROUP_CONFIG") {
         anyhow::bail!(
@@ -157,8 +199,12 @@ fn serve_backend<B: EnforcementBackend>(
     Ok(())
 }
 
-#[cfg(not(any(feature = "mock-backend", feature = "actplane")))]
-compile_error!("agentsight-enforcer requires the mock-backend or actplane feature");
+#[cfg(not(any(
+    feature = "mock-backend",
+    feature = "actplane",
+    feature = "cgroup-file-guard"
+)))]
+compile_error!("agentsight-enforcer requires mock-backend, actplane or cgroup-file-guard");
 
 #[cfg(test)]
 mod tests {

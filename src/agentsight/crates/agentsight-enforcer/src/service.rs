@@ -507,6 +507,17 @@ fn handle_connection<B: EnforcementBackend>(
         }
     };
 
+    if !matches!(request.command, Command::Cgroup(_)) && !backend.supports_pid_commands() {
+        return write_frame(
+            &mut stream,
+            &error_response(
+                request.request_id,
+                "unsupported_environment",
+                "cgroup-only worker accepts only cgroup commands",
+            ),
+        );
+    }
+
     let command = match request.command {
         Command::SubscribeViolations { subscription_id } => {
             return serve_subscription(
