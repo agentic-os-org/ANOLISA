@@ -1512,10 +1512,11 @@ either bound. With one failure and one unknown in a two-trial batch,
 only `0` and `0.5` are possible, even if the summary omits the other
 pass counters.
 
-If the summary includes `mean_pass_at_1` and the pass counts and trial
-scores are known, the script checks `avg_score` by averaging each task's
-mean score over its valid trials. This catches retries that change
-the metrics while leaving counts unchanged. New summaries record
+With `trials_per_task` and a runner summation marker (`trial_score_sum`
+or `task_mean_sum`), the script checks `avg_score` even if pass flags or
+`mean_pass_at_1` are missing. It averages the task means when every task
+has trial rows and every non-error trial has a score. For unmarked archives
+it still requires `mean_pass_at_1` and known pass counts. New summaries record
 `"trial_score_sum": "fsum"`. The runner and analyzer use `math.fsum`
 within each task so reordering attempts cannot flip the task verdict
 at the four-decimal pass boundary. The analyzer uses the original

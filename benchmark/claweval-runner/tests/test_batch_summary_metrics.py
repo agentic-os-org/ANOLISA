@@ -187,6 +187,22 @@ def test_partial_mean_requires_whole_passes(tmp_path, monkeypatch, rate):
         _check(tmp_path, module, data, summary)
 
 
+def test_runner_score_needs_all_scores_but_no_verdicts(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", "trials": [{"task_score": 0.6}, {"error": "timeout"}]},
+        {"task_id": "B", "trials": [{"task_score": 1.0}, {"task_score": 0.8}]},
+    ]
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "avg_score": 0.75}
+    _check(tmp_path, module, data, summary)
+    summary["avg_score"] = 0.8  # Pooling all three trials would give 0.8.
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, summary)
+    _check(tmp_path, module, data, {"trials_per_task": 2, "avg_score": 0.8})
+    data[1]["trials"][0].clear()
+    _check(tmp_path, module, data, summary)
+
+
 def test_partial_mean_uses_all_tasks_and_allows_roundoff(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     data = [{"task_id": "A", "trials": [{}, {}, {}]}, {"task_id": "B"}]
