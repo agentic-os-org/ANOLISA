@@ -37,6 +37,63 @@ print_error() {
     print_status "$RED" "✗" "$1" >&2
 }
 
+fail_build_dir() {
+    printf '  %b✗%b %s\n' "$RED" "$NC" "$1" >&2
+    exit 1
+}
+
+resolve_build_dir() {
+    local dir="$1" resolved target
+    if command -v readlink &>/dev/null; then
+        if resolved=$(readlink -f -- "$dir" 2>/dev/null && printf x); then
+            resolved="${resolved%x}"
+            resolved="${resolved%$'\n'}"
+            if [[ "$resolved" == /* ]]; then
+                printf '%s' "$resolved"
+                return 0
+            fi
+        fi
+    fi
+    target="$dir"
+    case "$target" in
+        /*) ;;
+        *) target="./$target" ;;
+    esac
+    if resolved=$(CDPATH= cd -P -- "$target" 2>/dev/null && pwd && printf x); then
+        resolved="${resolved%x}"
+        resolved="${resolved%$'\n'}"
+        if [[ "$resolved" == /* ]]; then
+            printf '%s' "$resolved"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+check_build_dir_target() {
+    local dir="$1" resolved physical target
+    if ! resolved=$(resolve_build_dir "$dir" && printf x); then
+        fail_build_dir "Cannot resolve kernel build directory: $dir"
+    fi
+    resolved="${resolved%x}"
+    if contains_control_char "$resolved"; then
+        fail_build_dir "Kernel build directory path must not contain newlines or control characters"
+    fi
+    target="$dir"
+    case "$target" in
+        /*) ;;
+        *) target="./$target" ;;
+    esac
+    if physical=$(CDPATH= cd -P -- "$target" 2>/dev/null && printf '%s' "$PWD" && printf x); then
+        physical="${physical%x}"
+        if contains_control_char "$physical"; then
+            fail_build_dir "Kernel build directory path must not contain newlines or control characters"
+        fi
+        resolved="$physical"
+    fi
+    printf '%s' "$resolved"
+}
+
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Detect architecture
@@ -152,7 +209,10 @@ if contains_control_char "$BUILD_DIR"; then
 fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
    && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
-    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
+    if ! REAL_PATH=$(check_build_dir_target "$BUILD_DIR" && printf x); then
+        exit 1
+    fi
+    REAL_PATH="${REAL_PATH%x}"
     printf '  %b✓%b Kernel build directory: %s\n' "$GREEN" "$NC" "$REAL_PATH"
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
     printf '  %b✗%b Kernel build directory symlink is broken: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2

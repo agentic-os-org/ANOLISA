@@ -209,3 +209,12 @@ yum makecache
 **内核版本**: 6.6.102-5.2.alnx4.x86_64  
 **dist 字段**: alnx4  
 **最后更新**: 2026-03-16
+
+## 排查 setup.sh 的构建目录错误
+
+如果第 5 步提示 `Kernel build directory path must not contain newlines or control characters`，
+请同时检查 `KERNEL_BUILD_DIR` 和符号链接指向的实际目录，包括各级父目录。
+未设置该变量时，默认的 `/lib/modules/<内核版本>/build` 链接也会接受相同检查。
+
+[构建目录路径校验与排查](references/setup-input-validation.md) 提供了只读的 Bash 检查命令，
+可用来识别隐藏的换行符，无需再次安装软件包。

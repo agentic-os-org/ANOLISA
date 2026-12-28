@@ -710,5 +710,73 @@ class TestKernelDevSetup(unittest.TestCase):
             self.assertIn(f"Kernel build directory: {build}", proc.stdout)
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+class TestSetupBuildLinks(unittest.TestCase):
+    """Exercise the default module link and Step 5 ordering with the RPM fixture."""
+
+    def test_default_link_checks_the_physical_install_prefix(self) -> None:
+        for prefix, override in (("usr\tlocal", None), ("usr\nlocal", "")):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / prefix).mkdir()
+                (root / "usr").symlink_to(prefix)
+                proc = run_setup(
+                    root, True, shutil.which("bash"), build_dir_mode="valid_symlink",
+                    kernel_build_dir=override,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn("must not contain newlines or control", proc.stderr)
+                self.assertNotIn(prefix, proc.stdout + proc.stderr)
+                self.assertNotIn("Setup Complete!", proc.stdout)
+
+    def test_default_link_displays_the_real_kernel_tree(self) -> None:
+        for prefix in ("local headers", r"local\ntree"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / prefix).mkdir()
+                (root / "usr").symlink_to(prefix)
+                proc = run_setup(
+                    root, True, shutil.which("bash"), build_dir_mode="valid_symlink",
+                )
+                tree = root / prefix / "src" / "kernels" / KERNEL_VER
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"Kernel build directory: {tree}\n", proc.stdout)
+                self.assertIn("Setup Complete!", proc.stdout)
+
+    def test_bad_target_stops_after_install_before_version_probes(self) -> None:
+        probe = '#!/bin/sh\necho "$0" >> "$HOME/probes"\nexit 1\n'
+        for manager in ("dnf", "yum"):
+            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tree = root / "headers\rdebug"
+                tree.mkdir()
+                (tree / "Makefile").touch()
+                (root / "current").symlink_to(tree)
+                proc = run_setup(
+                    root, True, shutil.which("bash"), kernel_build_dir="current",
+                    gcc_stub=probe, make_stub=probe, kmod_stub=probe,
+                    pkg_managers=(manager,),
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn("control characters", proc.stderr)
+                self.assertEqual(len((root / "pkg.log").read_text().splitlines()), 2)
+                self.assertFalse((root / "probes").exists())
+
+    def test_makefile_errors_still_identify_the_supplied_link(self) -> None:
+        for broken, error in ((False, "missing Makefile"), (True, "symlink is broken")):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tree = root / "unfinished\ntree"
+                tree.mkdir()
+                if broken:
+                    (tree / "Makefile").symlink_to("missing")
+                (root / "current").symlink_to(tree)
+                proc = run_setup(root, True, shutil.which("bash"), kernel_build_dir="current")
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(error, proc.stderr)
+                self.assertIn("current", proc.stderr)
+                self.assertNotIn(tree.name, proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
