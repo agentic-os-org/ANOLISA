@@ -747,7 +747,10 @@ def _run_batch(
     for tyaml in pending_task_yamls:
         try:
             ty = load_task_yaml(tyaml)
-            for svc in ty.get("services", []):
+            services = ty.get("services") if isinstance(ty, dict) else None
+            for svc in (services if isinstance(services, list) else ()):
+                if not isinstance(svc, dict):
+                    continue
                 if svc.get("name") in ("web_real", "web_real_injection"):
                     _web_real_warned_tasks.add(ty.get("task_id", ""))
                     break
