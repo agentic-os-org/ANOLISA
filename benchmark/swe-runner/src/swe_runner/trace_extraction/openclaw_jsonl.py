@@ -525,7 +525,7 @@ def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
         if not line.startswith("<<", i):
             i += 1
             continue
-        is_cat = bool(re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$)", line[segment_start:i]))
+        is_cat = bool(re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$|[<>])", line[segment_start:i]))
         start = i
         strip_tabs = i + 2 < len(line) and line[i + 2] == "-"
         pos = i + 3 if strip_tabs else i + 2
