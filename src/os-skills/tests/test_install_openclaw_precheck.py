@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check skipped-install prerequisites before OpenClaw config side effects."""
 
+import argparse
 import importlib.util
 import io
 import json
@@ -60,7 +61,12 @@ class OpenClawPrecheckTests(unittest.TestCase):
         ]
 
         def command_output(command: list[str], *, require_success: bool = False) -> str:
-            return "22" if command[0] == "node" and "-p" in command else "test-version"
+            argv = command.argv if hasattr(command, "argv") else command
+            if argv[0] == "node" and "-p" in argv:
+                return "22"
+            if argv[0] == "openclaw":
+                return "2026.12"
+            return "test-version"
 
         output = io.StringIO()
         actions = {}
@@ -523,6 +529,93 @@ class OpenClawPrecheckTests(unittest.TestCase):
         self.assertIsNone(error, output)
         self.assertEqual(json.loads(good_config.read_text(encoding="utf-8"))["models"]["providers"]["bailian"]["baseUrl"], "https://custom.example.invalid/apps/anthropic")
         actions["apply_config"].assert_called_once()
+
+
+class OpenClawVersionBannerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="openclaw-version-banner-")
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name) / "home"
+        self.home.mkdir()
+        spec = importlib.util.spec_from_file_location("openclaw_version_banner", SCRIPT)
+        self.installer = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            spec.loader.exec_module(self.installer)
+
+    def test_valid_version_banners_are_accepted(self) -> None:
+        for banner in (
+            "2026.12",
+            "2026.2.25",
+            "v2026.12.1",
+            "openclaw 2026.12",
+            "2026.12 (build 5)",
+            "2026.12\nwarning: update available",
+        ):
+            with self.subTest(banner=banner):
+                self.assertTrue(self.installer._valid_openclaw_version(banner))
+
+    def test_non_version_banners_are_rejected(self) -> None:
+        for banner in (
+            "",
+            "  \n",
+            "openclaw: command not found",
+            "startup failed",
+            "warning",
+            "2026",
+            "2026.12 extra",
+        ):
+            with self.subTest(banner=banner):
+                self.assertFalse(self.installer._valid_openclaw_version(banner))
+
+    def test_openclaw_version_returns_only_a_version_banner(self) -> None:
+        args = argparse.Namespace(config=str(self.home / "openclaw.json"))
+        with patch.object(
+            self.installer,
+            "command_output",
+            return_value="openclaw: command not found",
+        ):
+            self.assertEqual(
+                self.installer.openclaw_version(args, require_success=True), ""
+            )
+        with patch.object(
+            self.installer, "command_output", return_value="2026.12\nwarning"
+        ):
+            self.assertEqual(
+                self.installer.openclaw_version(args, require_success=True), "2026.12"
+            )
+
+    def test_precheck_rejects_launcher_printing_non_version_text(self) -> None:
+        config = self.home / "openclaw.json"
+        cmd = ["openclaw", "--version"]
+        broken = subprocess.CompletedProcess(cmd, 0, "openclaw: command not found", "")
+        argv = [
+            str(SCRIPT),
+            "--config",
+            str(config),
+            "--skip-install-openclaw",
+            "--precheck-only",
+        ]
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home)}),
+            patch.object(sys, "argv", argv),
+            patch.object(
+                self.installer,
+                "find_command",
+                side_effect=lambda name, **_: name if name in {"openclaw", "ps"} else "",
+            ),
+            patch.object(self.installer.subprocess, "run", return_value=broken),
+            patch.object(
+                self.installer,
+                "build_config",
+                side_effect=AssertionError("precheck reached config setup"),
+            ),
+            redirect_stdout(output),
+            self.assertRaisesRegex(SystemExit, "Dependency precheck failed"),
+        ):
+            self.installer.main()
+        self.assertIn("openclaw --version", output.getvalue())
+        self.assertFalse(config.exists())
 
 
 if __name__ == "__main__":

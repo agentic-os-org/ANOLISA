@@ -59,7 +59,7 @@ class OpenClawNodeProbeTests(unittest.TestCase):
                 bindir = Path(tmp)
                 _write_exec(bindir / "node", node_body)
                 _write_exec(bindir / "npm", "echo 10.9.0")
-                _write_exec(bindir / "openclaw", "echo fixture")
+                _write_exec(bindir / "openclaw", "echo 2026.12")
                 env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
                 result = subprocess.run(
                     [
@@ -88,7 +88,7 @@ class OpenClawNodeProbeTests(unittest.TestCase):
                 'if [ -f "$PROBE_LOG" ]; then echo 18; else echo 22; fi\n'
                 'echo probe >> "$PROBE_LOG"',
             )
-            _write_exec(bindir / "openclaw", "echo fixture")
+            _write_exec(bindir / "openclaw", "echo 2026.12")
             _write_exec(bindir / "npm", "echo 10.9.0")
             log = bindir / "calls"
             result = subprocess.run(
@@ -127,7 +127,7 @@ class OpenClawNodeProbeTests(unittest.TestCase):
                 bindir = Path(tmp)
                 _write_exec(bindir / "node", 'if [ "$1" = "-p" ]; then echo 22; else echo v22.9.0; fi')
                 _write_exec(bindir / "npm", npm_body)
-                _write_exec(bindir / "openclaw", "echo fixture")
+                _write_exec(bindir / "openclaw", "echo 2026.12")
                 result = subprocess.run(
                     [sys.executable, str(SCRIPT), "--precheck-only", "--no-install-node",
                      "--skip-gateway"],
@@ -146,7 +146,7 @@ class OpenClawNodeProbeTests(unittest.TestCase):
             bindir = Path(tmp)
             _write_exec(bindir / "node", 'if [ "$1" = "-p" ]; then echo 22; else echo v22.9.0; fi')
             _write_exec(bindir / "npm", "echo 10.9.0\necho 'npm warn' >&2\nexit 0")
-            _write_exec(bindir / "openclaw", "echo fixture")
+            _write_exec(bindir / "openclaw", "echo 2026.12")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--precheck-only", "--no-install-node",
                  "--skip-gateway"],
