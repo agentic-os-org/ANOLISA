@@ -32,6 +32,33 @@ def _files(output: Path) -> dict[Path, bytes]:
     return {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
 
 
+@pytest.mark.parametrize("folder", ["trace_details", "trace_metrics"])
+def test_export_keeps_linked_report_intact(tmp_path: Path, folder: str) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    first, second = tmp_path / "first", tmp_path / "second"
+    _trace(old, "original", total_input_tokens=3)
+    _trace(new, "replacement", total_input_tokens=7)
+    write_trace_analysis_csvs(old, first)
+    original = _files(first)
+    second.mkdir()
+    try:
+        (second / folder).symlink_to(first / folder, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable")
+
+    with pytest.raises(ExtractionError, match=folder):
+        write_trace_analysis_csvs(new, second)
+    assert _files(first) == original
+    assert not (second / "trace_summary.csv").exists()
+
+    # A link to the entire report shares the same publication lock.
+    alias = tmp_path / "alias"
+    alias.symlink_to(first, target_is_directory=True)
+    write_trace_analysis_csvs(new, alias)
+    assert (first / "trace_details/replacement.csv").is_file()
+    assert b"replacement" in (first / "trace_metrics/trace_metrics.csv").read_bytes()
+
+
 @pytest.mark.parametrize("key", ["[/bold]", "[red]count[/red]", ":rocket:"])
 def test_cli_reports_literal_duplicate_key_and_keeps_csvs(tmp_path: Path, key: str) -> None:
     from typer.testing import CliRunner
