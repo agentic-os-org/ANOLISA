@@ -35,7 +35,8 @@ user supplies one); never open an interactive shell.
 
 | Command | Purpose |
 |---------|---------|
-| `performance_schema.data_lock_waits` joined to `innodb_trx` (see SKILL.md) | Who blocks whom, with query text |
+| MySQL 8 with Performance Schema on and readable: `performance_schema.data_lock_waits`. MariaDB: `information_schema.innodb_lock_waits` | Who blocks whom. Use the engine-specific joins to `innodb_trx` in SKILL.md (requires `PROCESS`) |
+| `SELECT trx_mysql_thread_id, trx_query, trx_wait_started FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' ORDER BY trx_wait_started LIMIT 20;` | Waiters only if MySQL Performance Schema is off or inaccessible. Requires `PROCESS` |
 | `SELECT trx_id,trx_state,trx_started,trx_mysql_thread_id,LEFT(trx_query,120) FROM information_schema.innodb_trx ORDER BY trx_started LIMIT 10;` | Oldest open transactions |
 | `SELECT @@innodb_lock_wait_timeout;` | How long victims wait before error 1205 |
 | `mysql --batch --raw -e "SHOW ENGINE INNODB STATUS\G" \| sed -n '/^LATEST DETECTED DEADLOCK$/,/^TRANSACTIONS$/p' \| head -120` | Last deadlock only, ending at the TRANSACTIONS section (full output is tens of KB; `grep -E '^\*\*\* WE ROLL BACK'` when only the conclusion is needed) |
