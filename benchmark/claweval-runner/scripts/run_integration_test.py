@@ -59,6 +59,7 @@ import time
 import subprocess
 import tempfile
 import shutil
+from contextlib import suppress
 from pathlib import Path
 
 # Allow importing from repo root (for tests/) and scripts/ (for run_task_compare)
@@ -88,6 +89,15 @@ DEFAULT_TYPE = "T"
 DEFAULT_COUNT = 5
 DEFAULT_PARALLEL = 4
 DEFAULT_TRIALS = 1
+
+
+def _configure_stdio() -> None:
+    """Keep progress banners printable when stdout/stderr use a legacy encoding."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(OSError, ValueError):
+                reconfigure(errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +442,7 @@ def _print_summary(
 # Main
 # ---------------------------------------------------------------------------
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="一键完整集成测试：批量运行任务 → 对比结果 → 执行全量pytest测试",
         formatter_class=argparse.RawDescriptionHelpFormatter,
