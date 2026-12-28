@@ -6123,6 +6123,31 @@ const SYS_DEV_BLOCK: &str = "/sys/dev/block";
 /// Root of the block-device tree a stacked swap device's members are listed in.
 const SYS_CLASS_BLOCK: &str = "/sys/class/block";
 
+fn decode_swap_escape(digits: &[u8]) -> Option<u8> {
+    if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+        return None;
+    }
+    let text = std::str::from_utf8(digits).ok()?;
+    u8::from_str_radix(text, 8).ok()
+}
+
+fn decode_swap_path(path: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut index = 0;
+    while index < path.len() {
+        if path[index] == b'\\' && index + 3 < path.len() {
+            if let Some(value) = decode_swap_escape(&path[index + 1..index + 4]) {
+                decoded.push(value);
+                index += 4;
+                continue;
+            }
+        }
+        decoded.push(path[index]);
+        index += 1;
+    }
+    decoded
+}
+
 /// Whether a swap area listed in `/proc/swaps` sits on a rotational disk this
 /// host reported, i.e. the advice's "on an SSD" premise is provably false for
 /// the area it sizes.
@@ -6173,15 +6198,16 @@ fn swap_on_a_rotational_disk_at(
         return false;
     };
     content.split(|&byte| byte == b'\n').skip(1).any(|line| {
-        let Some(area) = line.split(|byte: &u8| byte.is_ascii_whitespace()).next() else {
+        let Some(field) = line.split(|&byte| byte == b' ' || byte == b'\t').next() else {
             return false;
         };
+        let area = decode_swap_path(field);
         match area.strip_prefix(b"/dev/") {
             Some(name) => device_on_a_rotational_disk(info, name, sys_class_block, STACK_DEPTH)
                 .unwrap_or(false),
             None => swap_file_on_a_rotational_disk(
                 info,
-                Path::new(OsStr::from_bytes(area)),
+                Path::new(OsStr::from_bytes(&area)),
                 sys_dev_block,
                 sys_class_block,
             ),
@@ -20472,6 +20498,16 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn page_cluster_decodes_escaped_swap_file_paths() {
+        assert_eq!(decode_swap_path(b"/data/a\\040b"), b"/data/a b");
+        assert_eq!(decode_swap_path(b"/data/a\\011b"), b"/data/a\tb");
+        assert_eq!(decode_swap_path(b"/data/a\\012b"), b"/data/a\nb");
+        assert_eq!(decode_swap_path(b"/data/a\\134b"), b"/data/a\\b");
+        assert_eq!(decode_swap_path(b"/data/a\r\x0cb"), b"/data/a\r\x0cb");
+        assert_eq!(decode_swap_path(b"/data/plain"), b"/data/plain");
     }
 
     #[test]
