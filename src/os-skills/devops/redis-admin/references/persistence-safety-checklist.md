@@ -219,7 +219,8 @@ and return to read-only diagnostics.
 - `SAVE` on production - synchronous full-dump block
 - Any `DEBUG` subcommand - undocumented, unsafe (`DEBUG SLEEP` stalls the
   server, `DEBUG SET-ACTIVE-EXPIRE` changes expiry semantics)
-- Passing `-a <password>` on the redis-cli command line - visible in
+- Passing `-a <password>` on the redis-cli command line, or embedding a
+  password in a `-u` URI (including percent-encoded or bare userinfo) - visible in
   process lists and shell history; use `REDISCLI_AUTH` supplied by the
   user
 - `FLUSHALL` / `FLUSHDB` outside the confirmation gate above - an

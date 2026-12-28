@@ -9,7 +9,8 @@ capturing the directory with shell command substitution.
 Exit codes: 0 absolute local dir; 2 relative dir; 3 auth required/failed;
 4 CONFIG denied/unavailable; 5 redis-cli missing/connection failed/unexpected
 reply; 6 remote host (run df on the server); 64 usage error (password flag,
-unsupported URI scheme, or unexpected argument).
+URI password, invalid percent-encoding, unsupported URI scheme, or unexpected
+argument).
 """
 
 import ipaddress
@@ -91,6 +92,41 @@ def _is_local_host(host: str) -> bool:
     return _local_address(address)
 
 
+def _percent_decode(value):
+    """Decode strict %XX escapes in URI userinfo; reject malformed escapes."""
+    result = bytearray()
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "%":
+            if index + 2 >= len(value):
+                return None
+            digits = value[index + 1:index + 3]
+            if any(digit not in "0123456789abcdefABCDEF" for digit in digits):
+                return None
+            result.append(int(digits, 16))
+            index += 3
+            continue
+        result.extend(char.encode("utf-8", "surrogateescape"))
+        index += 1
+    return bytes(result)
+
+
+def _uri_has_password(userinfo):
+    """Reject URI userinfo that redis-cli treats as a password.
+
+    A literal colon separates user and password; an empty password is
+    accepted. Non-empty userinfo without a literal colon is sent by
+    redis-cli as an AUTH password, so it is rejected as well.
+    """
+    decoded = _percent_decode(userinfo)
+    if decoded is None:
+        return None
+    if ":" in userinfo:
+        return bool(userinfo.split(":", 1)[1])
+    return bool(userinfo)
+
+
 def _validate_args(argv):
     parsed = []
     index = 0
@@ -119,7 +155,10 @@ def _validate_args(argv):
                         "or -s for a Unix socket"
                     )
                 userinfo, _authority = _split_uri(value)
-                if ":" in userinfo and userinfo.split(":", 1)[1]:
+                has_password = _uri_has_password(userinfo)
+                if has_password is None:
+                    return None, "invalid percent-encoding in URI userinfo"
+                if has_password:
                     return None, "URI contains a password; set REDISCLI_AUTH instead"
             parsed.extend((arg, value))
             index += 2

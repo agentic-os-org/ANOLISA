@@ -331,7 +331,7 @@ class ScriptTest(PersistenceDirTestBase):
 
     def test_uri_with_multiple_at_signs_keeps_the_first_host(self):
         result = self.run_script(
-            "-u", "redis://user@10.0.0.5/0@localhost", stdout="dir\n/var/lib/redis\n"
+            "-u", "redis://user:@10.0.0.5/0@localhost", stdout="dir\n/var/lib/redis\n"
         )
         self.assertEqual(result.returncode, 6, result.stderr)
         self.assertIn("remote host 10.0.0.5", result.stderr)
