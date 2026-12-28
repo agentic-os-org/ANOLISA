@@ -1596,6 +1596,10 @@ setup_path() {
             log_warn "hermes not found on PATH after install"
             return 0
         fi
+        # Relative symlink targets are resolved from the directory containing the link.
+        if [[ "$HERMES_BIN" != /* ]]; then
+            HERMES_BIN="$PWD/$HERMES_BIN"
+        fi
     fi
 
     # Verify the entry point script was actually generated
