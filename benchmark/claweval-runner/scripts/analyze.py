@@ -224,6 +224,8 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
         out_path = Path(report_dir) / trace_path.with_suffix(".json").name
+        trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
+        projected_score = task_score if _finite_number(task_score) else 0
         migrated_classification = None
         if not error and out_path.is_file():
             try:
@@ -240,8 +242,19 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                     and cached.get("status") == ("succ" if grading["passed"] else "fail")
                     and (grading["passed"] or _valid_classification(classification))
                 ):
-                    record_outcome(i, cached["status"])
-                    continue
+                    # The digest describes the inputs, not the saved report.
+                    # Repair stale scores without repeating a valid judgment.
+                    if (
+                        cached.get("task_id") == task_id
+                        and cached.get("trial_id") == trial_id
+                        and _finite_number(cached.get("task_score"))
+                        and cached["task_score"] == projected_score
+                        and cached.get("scores") == scores
+                        and all(_finite_number(v) for v in cached["scores"].values())
+                    ):
+                        record_outcome(i, cached["status"])
+                        continue
+                    migrated_classification = classification
                 if (
                     legacy_key is not None
                     and cached.get("evidence_sha256") == legacy_key
@@ -254,8 +267,6 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         if error:
             grading = None
         passed = grading.get("passed", False) if grading else False
-        trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
-
         report = {
             "trace_file": trace_filename,
             "evidence_sha256": cache_key,
@@ -263,7 +274,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             "task_name": task_info.get("task_name", ""),
             "trial_id": trial_id,
             "status": "succ" if passed else "fail",
-            "task_score": task_score if _finite_number(task_score) else 0,
+            "task_score": projected_score,
             "scores": scores,
         }
 

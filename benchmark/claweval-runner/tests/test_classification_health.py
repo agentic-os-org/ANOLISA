@@ -736,3 +736,50 @@ def test_analysis_handles_optional_yaml_metadata_before_cache_lookup(
     assert result["task_scoring_components"] == []
     assert result["status"] == "fail"
     assert classified == ["T001"]
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [
+        {"task_id": "T002"},
+        {"trial_id": "b"},
+        {"task_score": 0.9},
+        {"task_score": False},
+        {"scores": {"completion": True}},
+        {"scores": {"completion": 0.5}},
+        {"scores": {}},
+    ],
+)
+@pytest.mark.parametrize("passed", [False, True])
+def test_repair_report_projection_without_reclassifying(tmp_path, monkeypatch, stale, passed):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    trace = tmp_path / "T001_a.jsonl"
+    grade = {"type": "grading_result", "passed": passed, "task_score": 0, "scores": {"completion": 1}}
+    trace.write_text(json.dumps(grade), encoding="utf-8")
+    output = tmp_path / "reports"
+    calls = []
+
+    def classify(*args):
+        calls.append(1)
+        return {"category": "tool_error", "key_reason_zh": "timeout"}
+
+    monkeypatch.setattr(analyze, "llm_classify_failure", classify)
+    analyze.generate_reports(tmp_path, tmp_path, output, "", "", "offline")
+    path = output / "T001_a.json"
+    original = path.read_bytes()
+    path.write_text(
+        json.dumps({**json.loads(original), **stale}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    analyze.generate_reports(tmp_path, tmp_path, output, "", "", "offline")
+    trial = {"trace": trace.name, "passed": passed, "task_score": 0, "completion": 1}
+    data = [{"task_id": "T001", "trials": [trial]}]
+    result = analyze.build_structured_data(data, analyze.load_reports(output), "fixture")
+    assert result["failure_distribution"] == ({} if passed else {"tool_error": 1})
+    assert path.read_bytes() == original
+    monkeypatch.setattr(analyze, "write_report_atomically", lambda *args: pytest.fail("unnecessary rewrite"))
+    analyze.generate_reports(tmp_path, tmp_path, output, "", "", "offline")
+    assert calls == ([] if passed else [1])
