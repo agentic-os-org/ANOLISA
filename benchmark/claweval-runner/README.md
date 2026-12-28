@@ -1365,6 +1365,14 @@ If the archive has no `batch_summary.json` but the destination already has
 one, use a fresh `--output-dir`. Analysis stops before writing any reports
 rather than leaving another batch’s metrics beside the new results.
 
+Before either exporter writes output, archived measurements in
+`batch_results.json` must be finite JSON numbers or `null`. This includes task
+fields such as `avg_score` and trial fields such as `task_score` and
+`wall_time_s`. Booleans, objects, arrays, `NaN`, infinities, and exponent values
+that overflow the runtime number type are rejected with a field-specific
+diagnostic. Fix the archived JSON and rerun both `scripts/analyze.py` and
+`scripts/summarize_results.py`; neither command publishes a partial report.
+
 You can still export in place. If `summary.txt`, `summary.csv` or
 `report.json` already exists, it must be a regular file with no other
 hard links. A symbolic link or a directory at any of these paths also
