@@ -1570,7 +1570,16 @@ setup_path() {
     else
         HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
         case "$HERMES_BIN" in
-            */*) [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ] || HERMES_BIN="" ;;
+            */*)
+                if [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+                    case "$HERMES_BIN" in
+                        /*) ;;
+                        *) HERMES_BIN="$(cd "$(dirname "$HERMES_BIN")" && pwd)/$(basename "$HERMES_BIN")" ;;
+                    esac
+                else
+                    HERMES_BIN=""
+                fi
+                ;;
             *) HERMES_BIN="" ;;
         esac
         if [ -z "$HERMES_BIN" ] && [ -n "${PYTHON_PATH:-}" ]; then

@@ -79,6 +79,29 @@ class HermesNoVenvSetupPathTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self._assert_linked_and_exported(hermes_sibling, exported_path, resolved_bin)
 
+    def test_no_venv_resolves_relative_command_v_path_before_linking(self) -> None:
+        relative_tool = _write_exec(
+            self.root / "tool bin" / "hermes", "#!/bin/sh\necho hermes-stub\n"
+        )
+        result, exported_path, resolved_bin = self._run_setup_path(
+            path_value=f"../tool bin:{self.tool_bin}"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self._assert_linked_and_exported(relative_tool, exported_path, resolved_bin)
+        self.assertTrue(Path(resolved_bin).is_absolute())
+        self.assertEqual(resolved_bin, str(relative_tool))
+        link_path = self.home / ".local" / "bin" / "hermes"
+        probe = subprocess.run(
+            [str(link_path)],
+            cwd=str(self.root),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), "hermes-stub")
+
     def test_no_venv_falls_back_to_sysconfig_scripts_dir_when_absent_beside_python(self) -> None:
         scripts_dir = self.root / "custom scripts" / "bin"
         hermes_script = _write_exec(scripts_dir / "hermes")
