@@ -22,11 +22,15 @@ return to read-only diagnostics.
       `until=24h`) - volume prune has no time filter
 - [ ] No `docker system prune --filter until=... --volumes` combination:
       Docker CLI rejects `until` with `--volumes` and prunes nothing; run
-      the time-bounded prune without `--volumes`, then prune anonymous
-      volumes in a separate `docker volume prune` step
+      the time-bounded prune without `--volumes`, then repeat the
+      `docker volume ls --filter dangling=true` check and confirm again
+      before a separate `docker volume prune` step
 
 ## Volume protection (named volumes)
 
+- [ ] Checked the client API with `docker version` in the same environment.
+      An older client or `DOCKER_API_VERSION` can lower the request version
+      even on a recent daemon
 - [ ] No `docker volume prune -a` and no `docker system prune --volumes`
       without explicit confirmation (on API < v1.42 - Engine 19.03 / 20.10 -
       plain `docker volume prune` also removes named volumes; treat it as
@@ -36,8 +40,9 @@ return to read-only diagnostics.
       volume by name)
 - [ ] Any single-volume removal uses the exact name: `docker volume rm <name>`,
       never wildcards
-- [ ] Containers that mounted the volume were listed first
-      (`docker ps -a --filter volume=<name>`)
+- [ ] Checked full mount names with `docker ps -a --no-trunc --format '{{.Names}}\t{{.Mounts}}'`.
+      Include volumes that would lose their last reference when stopped
+      containers are removed
 - [ ] Database-class volumes (postgres / mysql / redis and similar) are not
       deleted by default, even if the user says "remove the old one"
 

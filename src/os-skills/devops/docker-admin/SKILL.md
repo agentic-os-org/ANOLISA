@@ -93,9 +93,8 @@ docker version 2>&1 | head -20     # failure reason stays visible; no silent fal
 # Daemon liveness and whether the current user has permission
 # (permission denied on docker.sock means the user is not in the docker group)
 docker info 2>&1 | head -40
-# Engine and API version - the prune semantics below assume
-# Docker Engine 23.0+ / API >= v1.42
-docker version --format '{{.Server.Version}} {{.Server.APIVersion}}'
+# Check the API used by the client as well as the server's maximum.
+docker version --format 'engine={{.Server.Version}} client={{.Client.APIVersion}} server={{.Server.APIVersion}}'
 # Storage driver and data-root location - required context for disk work
 # (empty output here means no socket access - re-run with sudo before disk work)
 docker info --format '{{.Driver}} {{.DockerRootDir}}'
@@ -176,11 +175,12 @@ docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unre
 
 An empty `docker volume ls` result is a successful inventory. The
 `dangling=true` result is a candidate list, not proof that a volume is
-anonymous. Names can resemble anonymous IDs, so check each candidate's
-container references before pruning named data:
+anonymous. Review the full mount names of running and stopped containers.
+Two names can look identical when truncated. Removing stopped containers
+can release volumes that are absent from the initial candidate list.
 
 ```bash
-docker ps -a --filter volume=<name> --format '{{.Names}}\t{{.Mounts}}'
+docker ps -a --no-trunc --format '{{.Names}}\t{{.Status}}\t{{.Mounts}}'
 ```
 
 **Destructive power of the prune family** (Docker Engine 23.0+ / API >= v1.42):
@@ -197,10 +197,11 @@ docker ps -a --filter volume=<name> --format '{{.Names}}\t{{.Mounts}}'
 | `docker system prune` | stopped containers + dangling images + unused networks + build cache | medium |
 | `docker system prune -a --volumes` | all of the above, plus unreferenced images and anonymous volumes | **extreme** |
 
-On API versions below v1.42 (Engine 19.03 / 20.10 - still common on legacy
-hosts), `docker volume prune` and `docker system prune --volumes` also
-remove **named** volumes. Treat them at the same extreme level as
-`docker volume prune -a` there.
+Check the client API in the same context and environment as the planned
+prune. An older client or `DOCKER_API_VERSION` can select an API below
+v1.42 even on a newer server. At those versions `docker volume prune`
+and `docker system prune --volumes` also remove unused **named** volumes.
+Stop if the API or affected volumes are unclear.
 
 Before any prune, take a read-only inventory and show the affected objects to
 the user for confirmation. Bound the blast radius with `--filter until=...`
@@ -210,8 +211,9 @@ supports only `all` / `label` filters. `docker system prune` rejects
 `--filter until=...` combined with `--volumes` before pruning anything:
 `ERROR: The "until" filter is not supported with "--volumes"`
 (exit 1). Run the time-bounded prune without `--volumes` (for example
-`docker system prune --filter until=24h`), then prune anonymous volumes in a
-separate `docker volume prune` step after confirming the inventory. Do not
+`docker system prune --filter until=24h`). Repeat the `dangling=true` query
+and obtain confirmation for the new list before a separate
+`docker volume prune` step. This step has no time filter. Do not
 invent filters that will be silently ignored. Execute one category at a time
 (containers, then images, then builder cache) and re-check `docker system df`
 in between. `docker system prune` also removes unused custom networks; follow
