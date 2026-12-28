@@ -65,7 +65,8 @@ impl Runtime {
         value: &Value,
         peer: Option<&Process>,
     ) -> Result<Option<Execution>> {
-        self.execution_admission(
+        self.check_scope_owner(id)?;
+        self.native_execution_admission(
             instance,
             id,
             matches!(
@@ -116,33 +117,62 @@ impl Runtime {
         id: &str,
         execution: Option<&Execution>,
     ) -> Result<()> {
-        self.check_admitted_execution(id, execution, false)
+        self.check_admitted_execution(id, execution, None)
     }
 
     pub(in crate::runtime) fn check_provider_admission(
         &self,
         id: &str,
         execution: Option<&Execution>,
+        key: &str,
     ) -> Result<()> {
-        self.check_admitted_execution(id, execution, true)
+        self.check_admitted_execution(id, execution, Some(key))
     }
 
     fn check_admitted_execution(
         &self,
         id: &str,
         execution: Option<&Execution>,
-        check_task: bool,
+        provider_event: Option<&str>,
     ) -> Result<()> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let instances = lock_state(&self.instances)?;
+        let shadow = if let Some(key) = provider_event {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(rejected("service_stopping"));
+            }
+            lock_state(&self.shadow)?
+                .as_ref()
+                .filter(|event| event.matches(id, key))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(event) = &shadow {
+            if let Some(released) = &event.released_scope {
+                // Only child scopes can transfer cleanup. Native root claims
+                // always go through their generation and task checks below.
+                if execution.is_some() {
+                    return Err(rejected("request_not_admitted"));
+                }
+                released.check()?;
+                let owners = lock_state(&self.owners)?;
+                if let Some(child) = owners.get(&released.id) {
+                    child.check(true)?;
+                    child.check_validity()?;
+                }
+                return owners
+                    .get(&event.instance_id)
+                    .ok_or_else(|| rejected("scope_parent_unavailable"))?
+                    .check(true);
+            }
+        }
         let instance = instances
             .get(id)
             .and_then(Option::as_ref)
-            .filter(|instance| !instance.closing)
+            .filter(|instance| !instance.closing || shadow.is_some())
             .ok_or_else(|| rejected("unknown_or_draining_instance"))?;
-        self.execution_admission(
+        self.scope_owner(id, true, shadow.is_some())?;
+        self.native_execution_admission(
             instance,
             id,
             execution.is_some_and(|e| matches!(e.claim, ExecutionClaim::SessionHook(_))),
@@ -154,7 +184,7 @@ impl Runtime {
                 .ok_or_else(|| rejected("request_not_admitted"))?;
             let generation = reload.execution_generation(&execution.claim, Process::check)?;
             if generation != execution.generation
-                || (check_task
+                || (provider_event.is_some()
                     && execution
                         .task
                         .as_ref()

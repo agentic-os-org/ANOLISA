@@ -132,7 +132,16 @@ impl Runtime {
                 event.cancelled.store(true, Ordering::Release);
             }
         }
-        self.cancel_shadow(expired)?;
+        let shadow = self.shadow.lock().map_err(|_| rejected("state_poisoned"))?;
+        if let Some(event) = shadow.as_ref() {
+            let released_expired = event
+                .released_scope
+                .as_ref()
+                .is_some_and(|released| released.bridge_expired() || expired(&released.id));
+            if expired(&event.instance_id) || released_expired {
+                event.cancelled.store(true, Ordering::Release);
+            }
+        }
         Ok(())
     }
 }

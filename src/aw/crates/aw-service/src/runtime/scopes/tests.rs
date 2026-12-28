@@ -530,7 +530,7 @@ fn bridge_watch_rejects_wrong_worker_and_revision_without_reviving_old_scope() {
 }
 
 impl Runtime {
-    pub(in crate::runtime) fn expire_scope_bridge(&self, id: &str) {
+    pub(in crate::runtime) fn set_scope_bridge_deadline(&self, id: &str, deadline: Instant) {
         self.owners
             .lock()
             .unwrap()
@@ -539,7 +539,11 @@ impl Runtime {
             .validity
             .as_mut()
             .unwrap()
-            .deadline = Instant::now();
+            .deadline = deadline;
+    }
+
+    pub(in crate::runtime) fn expire_scope_bridge(&self, id: &str) {
+        self.set_scope_bridge_deadline(id, Instant::now());
     }
 }
 

@@ -412,7 +412,7 @@ impl Runtime {
             let candidate = value.clone();
             let ordered = approval_timeout.is_some() || automatic && ((value["name"] == "tool.before" && host.steps().iter().any(|step| step.event == "tool.before" && step.execution.replaces_input())) || aw_adapter::completion::ordered_after(&host.capabilities().adapter, &value,
                 host.steps().iter().any(|step| step.event == "tool.after" && step.execution.replaces_result())));
-            let binding_active = || runtime.check_provider_admission(&instance_id, execution.as_ref()).is_ok();
+            let binding_active = || runtime.check_provider_admission(&instance_id, execution.as_ref(), &thread_key).is_ok();
             let obligation_audit = |update: aw_host::ObligationUpdate<'_>| runtime.audit.obligation(&thread_key, update).is_ok();
             let event = match native_input {
                 Some(input) => host.hook_event(value, input, deadline, &cancelled),

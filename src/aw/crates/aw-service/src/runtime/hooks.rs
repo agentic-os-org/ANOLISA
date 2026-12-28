@@ -326,7 +326,7 @@ impl Runtime {
                 .release,
         );
         let _release = lock_until(&release, deadline, "instance_release_timeout")?;
-        let update = {
+        let (update, shadow) = {
             let mut instances = lock_state(&self.instances)?;
             let Some(instance) = instances.get_mut(instance_id).and_then(Option::as_mut) else {
                 // A concurrent close acknowledged this same live binding first.
@@ -340,8 +340,13 @@ impl Runtime {
             {
                 cancelled.store(true, Ordering::Release);
             }
-            Arc::clone(&instance.policy_update)
+            let update = Arc::clone(&instance.policy_update);
+            let shadow = self.close_scope_events(instance_id, &mut instances)?;
+            (update, shadow)
         };
+        if let Some(shadow) = shadow {
+            shadow.drain(self, deadline)?;
+        }
         self.drain_scope_children(instance_id, deadline)?;
         loop {
             let active = {
@@ -351,7 +356,12 @@ impl Runtime {
                     .values()
                     .filter(|entry| entry.instance_id == instance_id)
                 {
-                    entry.cancelled.store(true, Ordering::Release);
+                    // close_scope_events cancelled all but a settled manual event.
+                    // Retire that event without cancelling its shared shadow lease.
+                    if !entry.cancelled.load(Ordering::Acquire) {
+                        let (reply, _) = mpsc::sync_channel(1);
+                        let _ = entry.sender.try_send(Job::Close { reply });
+                    }
                     active = true;
                 }
                 self.cancel_shadow(|owner| owner == instance_id)? || active

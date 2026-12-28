@@ -1,17 +1,19 @@
 //! Reserve one optional evaluation slot and release it before observation storage.
 
 use super::{audit, policy, Runtime};
+use crate::runtime::{lock_state, process::Process};
 use crate::{rejected, Result};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 impl Runtime {
-    pub(super) fn reserve_shadow(&self, key: &str, automatic: bool) -> bool {
+    pub(super) fn reserve_shadow(&self, key: &str, automatic: bool, deadline: Instant) -> bool {
         // Use the same lock order as cancellation. A release sees either the
         // foreground event or the optional reservation, never a gap between.
         let Ok(mut events) = self.events.lock() else {
@@ -27,7 +29,9 @@ impl Runtime {
                 }
                 *shadow = Some(ShadowEvent {
                     key: key.into(),
+                    deadline,
                     instance_id: entry.instance_id.clone(),
+                    released_scope: None,
                     cancelled: Arc::clone(&entry.cancelled),
                 });
                 true
@@ -73,7 +77,7 @@ impl Runtime {
             let admission = if cancelled.load(Ordering::Acquire)
                 || self.stopped.load(Ordering::Acquire)
                 || self
-                    .check_provider_admission(instance_id, execution)
+                    .check_provider_admission(instance_id, execution, key)
                     .is_err()
             {
                 Err("event_closed")
@@ -111,10 +115,73 @@ impl Runtime {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::runtime) struct ReleasedScope {
+    pub(in crate::runtime) id: String,
+    pub(in crate::runtime) process: Process,
+    pub(in crate::runtime) bridge_deadline: Option<Instant>,
+}
+
+impl ReleasedScope {
+    pub(in crate::runtime) fn bridge_expired(&self) -> bool {
+        self.bridge_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub(in crate::runtime) fn check(&self) -> Result<()> {
+        self.process.check()?;
+        if self.bridge_expired() {
+            return Err(rejected("scope_bridge_expired"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::runtime) struct ShadowEvent {
     pub(in crate::runtime) key: String,
-    instance_id: String,
-    cancelled: Arc<AtomicBool>,
+    // Drain ownership can move to the root. The Provider keeps the original
+    // scope identity and must still corroborate its process and bridge lease.
+    pub(in crate::runtime) instance_id: String,
+    pub(in crate::runtime) released_scope: Option<ReleasedScope>,
+    pub(in crate::runtime) cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl ShadowEvent {
+    pub(in crate::runtime) fn matches(&self, id: &str, key: &str) -> bool {
+        self.key == key
+            && self
+                .released_scope
+                .as_ref()
+                .map_or(&self.instance_id, |released| &released.id)
+                == id
+            && !self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn drain(&self, runtime: &Runtime, deadline: Instant) -> Result<()> {
+        // Reserve child termination and group verification plus time for the
+        // release loop, including on the shorter fallback transport allowance.
+        let cleanup = aw_exec::COOPERATIVE_CHILD_CLEANUP_GRACE + Duration::from_millis(100);
+        let until = deadline
+            .checked_sub(cleanup)
+            .unwrap_or_else(Instant::now)
+            .min(self.deadline);
+        while Instant::now() < until
+            && !runtime.stopped.load(Ordering::Acquire)
+            && !self.cancelled.load(Ordering::Acquire)
+        {
+            if lock_state(&runtime.shadow)?
+                .as_ref()
+                .is_none_or(|event| event.key != self.key)
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.cancelled.store(true, Ordering::Release);
+        Ok(())
+    }
 }
 
 pub(super) struct ShadowReservation<'a> {
