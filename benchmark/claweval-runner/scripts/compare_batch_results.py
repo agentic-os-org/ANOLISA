@@ -23,10 +23,11 @@ import os
 import stat
 import sys
 import tempfile
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
-from typing import Any, TextIO
+from typing import IO, Any, TextIO
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -88,6 +89,60 @@ def _has_error(value: object, task_id: str, field: str = "error") -> bool:
     return bool(value)
 
 
+def _task_records(stream: TextIO) -> Iterator[dict[str, Any]]:
+    """Decode one task at a time, leaving nested JSON to the standard decoder."""
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_unique_fields, parse_float=Decimal, parse_constant=Decimal
+    )
+    chunk = 64 * 1024
+    buffer = ""
+    pos = 0
+
+    def peek() -> str:
+        nonlocal buffer, pos
+        while True:
+            while pos < len(buffer) and buffer[pos] in " \t\r\n":
+                pos += 1
+            if pos < len(buffer):
+                return buffer[pos]
+            buffer = stream.read(chunk)
+            pos = 0
+            if not buffer:
+                return ""
+
+    if peek() != "[":
+        raise ValueError("batch root must be a JSON array")
+    pos += 1
+    if peek() != "]":
+        while True:
+            # An object, unlike a number, cannot decode successfully before
+            # its closing delimiter even if a read ends inside a token.
+            if peek() != "{":
+                raise ValueError("task records must be JSON objects")
+            while True:
+                try:
+                    item, pos = decoder.raw_decode(buffer, pos)
+                    break
+                except json.JSONDecodeError:
+                    # A task can span many chunks. Grow geometrically so a
+                    # long trial history is not reparsed for every block.
+                    block = stream.read(max(chunk, len(buffer) - pos))
+                    if not block:
+                        raise
+                    buffer = buffer[pos:] + block
+                    pos = 0
+            yield item
+            delimiter = peek()
+            if delimiter == "]":
+                break
+            if delimiter != ",":
+                raise ValueError("expected ',' or ']' after task record")
+            pos += 1
+    pos += 1
+    if peek():
+        raise ValueError("extra data after batch array")
+
+
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
@@ -95,54 +150,47 @@ def load_batch(path: Path) -> dict[str, Outcome]:
             path, label="batch input", reject_windows_trailing_dot_space=True
         )
         validate_parent_ancestors(resolved, label="batch input")
-        data = json.loads(
-            resolved.read_text(encoding="utf-8-sig"),
-            object_pairs_hook=_unique_fields,
-            parse_float=Decimal,
-            parse_constant=Decimal,
-        )
-        if not isinstance(data, list):
-            raise ValueError("batch root must be a JSON array")
-        outcomes = {}
-        for item in data:
-            if not isinstance(item, dict):
-                raise ValueError("task records must be JSON objects")
-            task_id = item.get("task_id")
-            if not isinstance(task_id, str) or not task_id.strip():
-                raise ValueError("task_id must be a non-empty string")
-            task_id.encode("utf-8")
-            if task_id in outcomes:
-                raise ValueError(f"duplicate task_id: {task_id}")
-            passed = item.get("avg_passed")
-            if passed is not None and not isinstance(passed, bool):
-                raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
-            error = _has_error(item.get("error"), task_id)
-            status = (
-                "error"
-                if error
-                else "unknown"
-                if passed is None
-                else "pass"
-                if passed
-                else "fail"
-            )
-            trial_data = item.get("trials")
-            trials = error_trials = None
-            if trial_data is not None:
-                if not isinstance(trial_data, list) or any(
-                    not isinstance(trial, dict) for trial in trial_data
-                ):
-                    raise ValueError(
-                        f"trials must be an array of objects or null: {task_id}"
-                    )
-                trials = len(trial_data)
-                error_trials = sum(
-                    _has_error(trial.get("error"), task_id, f"trials[{index}].error")
-                    for index, trial in enumerate(trial_data)
+        with resolved.open(encoding="utf-8-sig") as stream:
+            outcomes = {}
+            for item in _task_records(stream):
+                task_id = item.get("task_id")
+                if not isinstance(task_id, str) or not task_id.strip():
+                    raise ValueError("task_id must be a non-empty string")
+                task_id.encode("utf-8")
+                if task_id in outcomes:
+                    raise ValueError(f"duplicate task_id: {task_id}")
+                passed = item.get("avg_passed")
+                if passed is not None and not isinstance(passed, bool):
+                    raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
+                error = _has_error(item.get("error"), task_id)
+                status = (
+                    "error"
+                    if error
+                    else "unknown"
+                    if passed is None
+                    else "pass"
+                    if passed
+                    else "fail"
                 )
-            outcomes[task_id] = Outcome(
-                status, _score(item.get("avg_score")), trials, error_trials
-            )
+                trial_data = item.get("trials")
+                trials = error_trials = None
+                if trial_data is not None:
+                    if not isinstance(trial_data, list) or any(
+                        not isinstance(trial, dict) for trial in trial_data
+                    ):
+                        raise ValueError(
+                            f"trials must be an array of objects or null: {task_id}"
+                        )
+                    trials = len(trial_data)
+                    error_trials = sum(
+                        _has_error(
+                            trial.get("error"), task_id, f"trials[{index}].error"
+                        )
+                        for index, trial in enumerate(trial_data)
+                    )
+                outcomes[task_id] = Outcome(
+                    status, _score(item.get("avg_score")), trials, error_trials
+                )
         return outcomes
     except InvalidOperation as error:
         raise BatchComparisonError(
@@ -170,8 +218,14 @@ def _number(value: Decimal | int | None) -> str:
 def comparison_rows(
     baseline: dict[str, Outcome], candidate: dict[str, Outcome]
 ) -> list[dict[str, str]]:
+    """Return the collected rows for callers that need a list."""
+    return list(_iter_comparison_rows(baseline, candidate))
+
+
+def _iter_comparison_rows(
+    baseline: dict[str, Outcome], candidate: dict[str, Outcome]
+) -> Iterator[dict[str, str]]:
     """Join exact task IDs; score changes remain separate from pass transitions."""
-    rows = []
     for task_id in sorted(baseline.keys() | candidate.keys()):
         before, after = baseline.get(task_id), candidate.get(task_id)
         left, right = (
@@ -200,29 +254,22 @@ def comparison_rows(
             # Keep bounded working precision across the full float range.
             with localcontext(Context(prec=700)):
                 delta = after.score - before.score
-        rows.append(
-            {
-                "task_id": task_id,
-                "outcome_change": change,
-                "baseline_status": left,
-                "candidate_status": right,
-                "baseline_score": _number(before.score if before else None),
-                "candidate_score": _number(after.score if after else None),
-                "score_delta": _number(delta),
-                "baseline_trials": _number(before.trials if before else None),
-                "candidate_trials": _number(after.trials if after else None),
-                "baseline_error_trials": _number(
-                    before.error_trials if before else None
-                ),
-                "candidate_error_trials": _number(
-                    after.error_trials if after else None
-                ),
-            }
-        )
-    return rows
+        yield {
+            "task_id": task_id,
+            "outcome_change": change,
+            "baseline_status": left,
+            "candidate_status": right,
+            "baseline_score": _number(before.score if before else None),
+            "candidate_score": _number(after.score if after else None),
+            "score_delta": _number(delta),
+            "baseline_trials": _number(before.trials if before else None),
+            "candidate_trials": _number(after.trials if after else None),
+            "baseline_error_trials": _number(before.error_trials if before else None),
+            "candidate_error_trials": _number(after.error_trials if after else None),
+        }
 
 
-def _write_rows(stream: TextIO, rows: list[dict[str, str]]) -> None:
+def _write_rows(stream: IO[str], rows: Iterable[dict[str, str]]) -> None:
     writer = csv.DictWriter(stream, fieldnames=COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
@@ -261,7 +308,7 @@ def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
 
 
 def write_comparison(
-    output: Path, sources: tuple[Path, Path], rows: list[dict[str, str]]
+    output: Path, sources: tuple[Path, Path], rows: Iterable[dict[str, str]]
 ) -> None:
     """Publish a complete UTF-8 comparison through an owned temporary file."""
     output = _preflight_output(output, sources)
@@ -324,7 +371,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.output is not None:
             _preflight_output(args.output, (args.baseline, args.candidate))
-        rows = comparison_rows(load_batch(args.baseline), load_batch(args.candidate))
+        rows = _iter_comparison_rows(
+            load_batch(args.baseline), load_batch(args.candidate)
+        )
         if args.output is None:
             _write_rows(sys.stdout, rows)
         else:

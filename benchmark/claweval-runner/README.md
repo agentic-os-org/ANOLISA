@@ -929,6 +929,11 @@ to/from pass, `changed` for other known status changes, `unchanged`, `unknown`,
 when present. Only nonempty trial error strings count, and individual errors
 do not override an otherwise completed task outcome.
 
+The command reads each array one task at a time. For valid batches, memory
+scales with the task IDs and their recorded outcomes plus the largest task
+record. Trial details are discarded after counting. CSV rows are written
+in sorted order without building a second table in memory.
+
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
 Nonzero scores must fit the range of a Python float without rounding to zero.

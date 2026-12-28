@@ -90,6 +90,96 @@ def test_duplicate_fields_reject_ambiguous_results(tmp_path: Path, record: str) 
         assert output.read_bytes() == b"previous"
 
 
+@pytest.fixture
+def comparison(monkeypatch):
+    spec = importlib.util.spec_from_file_location("batch_comparison_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("read_size", [1, 5, 37])
+def test_compare_with_short_reads(tmp_path, monkeypatch, comparison, read_size):
+    source = tmp_path / "batch.json"
+    source.touch()
+    raw = (
+        ' \r\n[{"task_id":"中\\u6587","avg_score":1.23e-12,'
+        '"trials":[{"error":"escaped \\"},["},{}]},\t'
+        '{"task_id":"b","avg_passed":true}] \n'
+    )
+    original = Path.open
+
+    class ShortReads(io.StringIO):
+        def read(self, size=-1):
+            assert size > 0, "comparison should not read the entire file"
+            return super().read(min(read_size, size))
+
+    def limited_open(path, *args, **kwargs):
+        if path == source:
+            return ShortReads(raw)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", limited_open)
+    results = comparison.load_batch(source)
+    rows = comparison.comparison_rows({}, results)
+    assert [row["task_id"] for row in rows] == ["b", "中文"]
+    assert rows[0]["candidate_status"] == "pass"
+    assert rows[1]["candidate_score"] == "1.23e-12"
+    assert rows[1]["candidate_error_trials"] == "1"
+
+
+def test_large_comparison_task_and_streamed_csv(tmp_path, comparison, monkeypatch):
+    source = tmp_path / "batch.json"
+    output = tmp_path / "comparison.csv"
+    data = [task("a", True, 1, trials=[{"note": "中" * 160000}]), task("b")]
+    source.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8-sig")
+    write = comparison._write_rows
+
+    def check_rows(stream, rows):
+        assert iter(rows) is rows
+        write(stream, rows)
+
+    monkeypatch.setattr(comparison, "_write_rows", check_rows)
+    args = ["--baseline", str(source), "--candidate", str(source), "-o", str(output)]
+    assert comparison.main(args) == 0
+    with output.open(encoding="utf-8", newline="") as stream:
+        a, b = csv.DictReader(stream)
+    assert (a["task_id"], a["baseline_trials"], a["score_delta"]) == ("a", "1", "0")
+    assert (b["task_id"], b["candidate_trials"]) == ("b", "")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "",
+        ",]",
+        "] {}",
+        "\u00a0]",
+        '{"task_id":"missing comma"}]',
+        ',{"task_id":"unfinished',
+        ',{"task_id":"late","trials":[{"error":null,"error":"x"}]}]',
+    ],
+)
+def test_invalid_comparison_tail_never_publishes(tmp_path, comparison, capsys, tail):
+    source = tmp_path / "baseline.json"
+    candidate = tmp_path / "candidate.json"
+    output = tmp_path / "comparison.csv"
+    source.write_text("[]", encoding="utf-8")
+    candidate.write_text(
+        "[" + json.dumps({"task_id": "a", "detail": "x" * 75000}) + tail,
+        encoding="utf-8",
+    )
+    output.write_bytes(b"previous")
+    for flags in ([], ["-o", str(output)]):
+        args = ["--baseline", str(source), "--candidate", str(candidate), *flags]
+        assert comparison.main(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert candidate.name in captured.err
+        assert output.read_bytes() == b"previous"
+
+
 def test_union_outcomes_and_score_deltas_are_stable(tmp_path: Path):
     baseline = [
         task("regress", True, 0.8),
@@ -616,12 +706,9 @@ def test_output_alias_to_candidate_preserves_input(tmp_path: Path, link_type):
 
 
 def test_publication_failure_preserves_previous_output_and_cleans_temp(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch, capsys, comparison
 ):
-    spec = importlib.util.spec_from_file_location("batch_comparison_test", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
+    module = comparison
     baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
     baseline.write_text("[]", encoding="utf-8")
     candidate.write_text("[]", encoding="utf-8")
