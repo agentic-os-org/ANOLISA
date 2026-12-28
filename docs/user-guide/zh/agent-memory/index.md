@@ -369,7 +369,7 @@ procfs 和容纳完整新内容的空闲空间。暂存在 `.anolisa/` 下的临
 | `mem_snapshot` | — | `name` | `{id, name, created_at, size, backend}` |
 | `mem_snapshot_list` | — | — | 按 `created_at` 升序数组 |
 | `mem_snapshot_restore` | `id` | — | `restored <id>` |
-| `mem_log` | — | `limit`（默认 20）、`path` | `{hash, summary, author, time}` 数组（需启用 git） |
+| `mem_log` | — | `limit`（默认 20；`0` 返回 `[]`）、`path` | `{hash, summary, author, time}` 数组（需启用 git） |
 | `mem_revert` | `path` | — | `reverted <path> (from commit <hash>)`（需启用 git） |
 | `mem_consolidate` | — | — | `consolidation complete: N facts written` |
 | `mem_compact` | — | — | `compacted N files to cold storage` |
