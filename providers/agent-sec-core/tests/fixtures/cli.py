@@ -35,9 +35,17 @@ if "scan-pii" in sys.argv:
         scans.write(json.dumps({"text": text, "argv": sys.argv[1:]}) + "\n")
     source = sys.argv[sys.argv.index("--source") + 1]
     if case.get("pii"):
-        risk = re.search(case.get("pii_pattern", "SENSITIVE"), text) is not None
+        pattern = case.get("pii_pattern", "SENSITIVE")
+        risk = re.search(pattern, text) is not None
         warning = case.get("pii_warning")
-        verdict = "warn" if warning and warning in text else "pass"
+        warning_pattern = case.get("pii_warning_pattern") or (
+            re.escape(warning) if warning else None
+        )
+        verdict = (
+            "warn"
+            if warning_pattern and re.search(warning_pattern, text) is not None
+            else "pass"
+        )
         case["stdout"] = {"ok": True, "verdict": "deny" if risk else verdict,
                           "summary": {"source": source, "truncated": False,
                                       "bytes_scanned": len(text.encode())}}
@@ -53,13 +61,32 @@ if "scan-pii" in sys.argv:
         else:
             summary["ruleset_id"] = case.get("ruleset_id", "fixture-v2")
         if "--redact-output" in sys.argv:
-            case["stdout"]["redacted_text"] = re.sub(
-                case.get("pii_pattern", "SENSITIVE"), "[MASKED]", text
-            )
-            if warning:
-                case["stdout"]["redacted_text"] = case["stdout"]["redacted_text"].replace(
-                    warning, "[MASKED]"
+            replacement = case.get("pii_replacement", "[MASKED]")
+            warn_replacement = case.get("pii_warning_replacement", "[MASKED]")
+            spans = [
+                (m.start(), m.end(), 0, "fixture", m.expand(replacement))
+                for m in re.finditer(pattern, text)
+            ]
+            if warning_pattern:
+                spans.extend(
+                    (m.start(), m.end(), 1, "warning_fixture", m.expand(warn_replacement))
+                    for m in re.finditer(warning_pattern, text)
                 )
+            spans.sort(key=lambda item: (item[0], item[2], -item[1]))
+            case["stdout"]["findings"] = [
+                {"type": kind, "span": {"start": start, "end": end}}
+                for start, end, _, kind, _ in spans
+            ]
+            summary["total"] = len(spans)
+            out, cursor = [], 0
+            for start, end, _, _, masked in spans:
+                if start < cursor:
+                    continue
+                out.append(text[cursor:start])
+                out.append(masked)
+                cursor = end
+            out.append(text[cursor:])
+            case["stdout"]["redacted_text"] = "".join(out)
             case.update(case.get("redactions_by_text", {}).get(text, case.get("redaction", {})))
 time.sleep(case.get("sleep", 0))
 sys.stderr.write(case.get("stderr", "") + "e" * case.get("stderr_repeat", 0))

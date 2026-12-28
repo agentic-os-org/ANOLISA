@@ -406,6 +406,7 @@ Provider 先检查 `event.tool.name`，再检查主机列表。工具名区分�
 - `pii.output_mode: mask` 要求 V2 后端每次扫描返回一致的非空 `summary.ruleset_id`（缺失返回 `missing_ruleset_id`，变更返回 `ruleset_changed`）；V1 后端仍支持 `observe` 与 `replace_result`。
 - 命中风险时清空获准文本槽（支持双 `text_paths`）并扫描保留元数据与 stderr；槽外存在风险时返回 `unsupported_pii_result`。
 - `replace_result` 替换为 `Sensitive data detected by AW; content withheld.`；`mask` 在确认整段 JSON 脱敏局限于槽内且重建结果通过复扫后采纳局部脱敏文本（仅槽内有风险但脱敏不可用时回退到固定扣留提示）。
+- JSON 转义或字段上下文可能改变匹配边界。只要整段 JSON 的脱敏结果（包括由解码槽 `deny` 触发、但整段 JSON 仅命中 `warn` 的脱敏结果）与槽位脱敏不一致，Provider 就会核对其中 V2 命中的类型和字符范围是否均由解码槽覆盖。命中记录不完整或存在解码槽未覆盖的命中时，Provider 会扣留整个槽，并在解码后的字段上下文中复扫脱敏文本。
 - 按预期脱敏大小调大 `max_output_bytes`（如 `65536`–`524288`）。AW 接管工具阶段后，移除原生重复的 PreToolUse/PostToolUse PII 注册。
 
 ## 加载前校验 Skill
