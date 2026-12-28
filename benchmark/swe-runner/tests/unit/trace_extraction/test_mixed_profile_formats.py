@@ -152,6 +152,43 @@ def _artifacts(output: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in output.rglob("*") if p.suffix in {".csv", ".json"}}
 
 
+@pytest.mark.parametrize("other_profile", [False, True])
+def test_one_bound_session_cannot_publish_two_executions(tmp_path: Path, other_profile: bool) -> None:
+    profiles = tmp_path / "openclaw-profiles"
+    _jsonl_profile(profiles, "case-a")
+    source = _jsonl_profile(profiles, "case-b") / "agents/case-b/sessions/session.jsonl"
+    metadata = tmp_path / "run_metadata.json"
+    run = {"started_at_ns": 0, "ended_at_ns": 2, "session_ids": {"first": "case-a", "second": "case-b"}}
+    metadata.write_text(json.dumps(run), encoding="utf-8")
+    output = tmp_path / "output"
+    args = ["analyze-traces", "--run-metadata", str(metadata), "--output", str(output)]
+    runner = CliRunner()
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    saved = _artifacts(output)
+    assert len([p for p in saved if p.suffix == ".json"]) == 2
+
+    copy = source.with_name("backup.jsonl")
+    if other_profile:
+        copy = _jsonl_profile(profiles, "stale") / "agents/stale/sessions/old.jsonl"
+    shutil.copyfile(source, copy)
+    if other_profile:
+        with copy.open("a", encoding="utf-8") as handle:
+            handle.write('{"usage":{"input":90}}\n')
+
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 1, rerun.output
+    assert "case-b" in rerun.output and copy.name in rerun.output
+    # Even the unambiguous first binding must not leave a new numbered trace.
+    assert _artifacts(output) == saved
+
+    run["session_ids"] = {"first": "case-a"}
+    metadata.write_text(json.dumps(run), encoding="utf-8")
+    selected = runner.invoke(app, args)
+    assert selected.exit_code == 0, selected.output
+    assert len([p for p in _artifacts(output) if p.suffix == ".json"]) == 3
+
+
 @pytest.mark.parametrize("selected", ["case-a", "other"])
 def test_joined_sessions_cannot_replace_the_selected_report(tmp_path: Path, selected: str) -> None:
     profiles = tmp_path / "openclaw-profiles"

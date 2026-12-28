@@ -838,6 +838,12 @@ scans that directory instead of the `openclaw_profile_dirs` paths recorded in
 `run_metadata.json`, while keeping the recorded `session_ids` and instance
 bindings.
 
+With `--run-metadata`, keep one transcript per bound session ID in the
+selected profiles. If two files match the same binding, collection reports
+both paths before writing any numbered traces or replacing CSVs. Move
+backup copies outside the scanned profiles and retry. Time-window scans
+without metadata still count distinct profiles separately.
+
 `--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
 Both normal and `--dry-run` invocations reject invalid collection options before
 creating output directories, writing logs, or analyzing existing traces.
