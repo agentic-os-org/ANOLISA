@@ -237,7 +237,7 @@ def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -
 def _read_saved_json(path: Path, error: str) -> Any:
     """Apply the same duplicate-field and decoder checks to saved runs and verdicts."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, ValueError) as exc:
         raise PredictionInputError(error) from exc
     try:
@@ -599,7 +599,7 @@ def _ensure_docker_host_for_rootless_context(
         # written in the platform code page, or hold a bare ``null``. Probing it
         # must never raise out of evaluation setup, so every decode and shape
         # failure maps to "no rootless context to detect".
-        config = json.loads(resolved_config.read_text(encoding="utf-8"))
+        config = json.loads(resolved_config.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return
 
