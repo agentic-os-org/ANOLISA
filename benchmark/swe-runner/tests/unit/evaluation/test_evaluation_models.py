@@ -147,3 +147,45 @@ def test_can_refresh_a_distinct_report_with_the_same_basename(tmp_path: Path, mo
 
     assert json.loads(report.read_bytes())["submitted_instances"] == 1
     assert json.loads(source.read_bytes()) == [row]
+
+
+@pytest.mark.parametrize("shape", ["list", "mapping", "jsonl"])
+def test_parallel_container_names_must_be_distinct(tmp_path: Path, mocker: MockerFixture, shape: str) -> None:
+    rows = [dict(_PRED_I1, instance_id="demo__Lib-1"), dict(_PRED_I2, instance_id="demo__lib-1")]
+    source = tmp_path / ("preds.jsonl" if shape == "jsonl" else "preds.json")
+    if shape == "jsonl":
+        payload = "\n".join(map(json.dumps, rows))
+    else:
+        payload = json.dumps({row["instance_id"]: row for row in rows} if shape == "mapping" else rows)
+    source.write_text(payload, encoding="utf-8")
+    output = tmp_path / "out/evaluate"
+    output.mkdir(parents=True)
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    backend = mocker.patch("swebench.run_evaluation")
+    probe = mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+
+    result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(output.parent), "-w", "2"])
+
+    assert result.exit_code == 1, result.output
+    assert "demo__Lib-1" in result.output and "demo__lib-1" in result.output
+    assert "--workers 1" in result.output
+    assert not (output / "prediction-inputs").exists()
+    assert latest.read_bytes() == b"{}"
+    probe.assert_not_called()
+    backend.assert_not_called()
+
+
+@pytest.mark.parametrize(("workers", "patch"), [(1, "other patch"), (2, " ")])
+def test_parallel_container_check_keeps_usable_ids(
+    tmp_path: Path, mocker: MockerFixture, workers: int, patch: str
+) -> None:
+    rows = [dict(_PRED_I1, instance_id="Repo-1"), dict(_PRED_I2, instance_id="repo-1", model_patch=patch)]
+    path = tmp_path / "preds.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    backend = mocker.patch("swebench.run_evaluation")
+    mocker.patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context")
+
+    run_evaluation(path, tmp_path / "out", workers=workers)
+
+    assert backend.call_args.kwargs["instance_ids"] == (["Repo-1", "repo-1"] if patch.strip() else ["Repo-1"])
