@@ -32,13 +32,12 @@ from unicodedata import normalize
 
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.openclaw.config import (
-    _has_control_char,
     resolve_openclaw_config_path,
     resolve_openclaw_config_path_from_env,
     resolve_openclaw_home_dir,
 )
 from swe_runner.agents.openclaw.identifiers import safe_session_component
-from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.path_validation import resolve_directory_path
 
 logger = logging.getLogger(__name__)
 
@@ -221,19 +220,11 @@ def active_profile_dirs(root: Path) -> dict[str, Path]:
 
 
 def _resolve_profile_path(value: Path | str, label: str) -> Path:
-    """Validate and expand a profile-manager path without misresolving home or './~/...'."""
-    raw = os.fspath(value)
-    if not isinstance(raw, str) or not raw.strip():
-        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must be non-empty")
-    if _has_control_char(raw):
-        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must not contain control characters")
+    """Validate and expand a profile-manager directory path without misresolving home or './~/...'."""
     try:
-        expanded = expand_home_path(raw)
+        return resolve_directory_path(value, label=f"OpenClaw {label}")
     except ValueError as exc:
         raise AgentEnvironmentError(f"Invalid OpenClaw {label}: {exc}") from exc
-    if _has_control_char(str(expanded)):
-        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must not contain control characters")
-    return expanded
 
 
 def _resolve_default_profile_link_root() -> Path:

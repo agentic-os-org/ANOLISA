@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from swe_runner.agents.openclaw.client import _resolve_cli_executable
 from swe_runner.agents.openclaw.config import (
     load_openclaw_config,
     resolve_openclaw_home_dir,
@@ -37,6 +38,7 @@ from swe_runner.agents.openclaw.config import (
 )
 from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +140,8 @@ class OpenClawSandboxSpec:
 
     agent_id: str
     image_name: str
-    workspace_root: Path
-    testbed_dir: Path
+    workspace_root: Path | str
+    testbed_dir: Path | str
     agents_text: str | None = None
 
 
@@ -554,8 +556,8 @@ _MAX_AGENT_ID_BYTES = 255
 
 
 def _has_control_char(value: str) -> bool:
-    """Return True when *value* contains an ASCII control character."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    """Return True when *value* contains a Unicode ``Cc`` control character."""
+    return has_control_chars(value)
 
 
 def _validate_agent_id(agent_id: object) -> None:
@@ -582,11 +584,14 @@ def _validate_image_name(image_name: object) -> None:
         raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {image_name!r}")
 
 
-def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> None:
+def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> tuple[Path, Path]:
     _validate_agent_id(spec.agent_id)
     _validate_image_name(spec.image_name)
-    if not _safe_is_dir(spec.testbed_dir):
-        raise RuntimeError(f"OpenClaw testbed bind source does not exist: {spec.testbed_dir}")
+    workspace_root = resolve_directory_path(spec.workspace_root, label="workspace_root")
+    testbed_dir = resolve_directory_path(spec.testbed_dir, label="testbed_dir")
+    if not _safe_is_dir(testbed_dir):
+        raise RuntimeError(f"OpenClaw testbed bind source does not exist: {testbed_dir}")
+    return workspace_root, testbed_dir
 
 
 def _ensure_agent_list(config: dict[str, object]) -> list[object]:
@@ -600,7 +605,7 @@ def _ensure_agent_list(config: dict[str, object]) -> list[object]:
 
 
 def validate_staged_openclaw_profile(
-    staged_dir: Path,
+    staged_dir: Path | str,
     *,
     tokenless: bool = False,
     headroom: bool = False,
@@ -608,7 +613,8 @@ def validate_staged_openclaw_profile(
     seed: int | None = None,
 ) -> None:
     """Validate staged profile config and host prerequisites before replacing an active profile."""
-    config = copy.deepcopy(load_openclaw_config(staged_dir / "openclaw.json"))
+    resolved_staged_dir = resolve_directory_path(staged_dir, label="staged_dir")
+    config = copy.deepcopy(load_openclaw_config(resolved_staged_dir / "openclaw.json"))
     _ensure_agent_list(config)
     _apply_openclaw_stability_defaults(config, temperature=temperature, seed=seed)
     _configure_arm_plugins(config, tokenless=tokenless, headroom=headroom)
@@ -645,17 +651,19 @@ class OpenClawSandboxManager:
     def __init__(
         self,
         *,
-        config_path: Path,
+        config_path: Path | str,
         profile: str,
-        cli_path: str = "openclaw",
+        cli_path: str | Path = "openclaw",
         tokenless: bool = False,
         headroom: bool = False,
         temperature: float | None = None,
         seed: int | None = None,
     ) -> None:
-        self._config_path = config_path
+        self._config_path = resolve_file_path(config_path, label="config_path")
+        if not isinstance(profile, str) or not profile.strip() or has_control_chars(profile):
+            raise ValueError("OpenClaw profile must be a non-empty string without control characters")
         self._profile = profile
-        self._cli_path = cli_path
+        self._cli_path = _resolve_cli_executable(cli_path)
         self._tokenless = tokenless
         self._headroom = headroom
         self._temperature = temperature
@@ -663,7 +671,18 @@ class OpenClawSandboxManager:
 
     def configure(self, spec: OpenClawSandboxSpec) -> None:
         """Write one sandbox agent entry for this profile and recreate that sandbox."""
-        _validate_sandbox_spec(spec)
+        workspace_root, testbed_dir = _validate_sandbox_spec(spec)
+        resolved_spec = (
+            spec
+            if workspace_root == spec.workspace_root and testbed_dir == spec.testbed_dir
+            else OpenClawSandboxSpec(
+                agent_id=spec.agent_id,
+                image_name=spec.image_name,
+                workspace_root=workspace_root,
+                testbed_dir=testbed_dir,
+                agents_text=spec.agents_text,
+            )
+        )
 
         config = copy.deepcopy(load_openclaw_config(self._config_path))
         agent_list = self._ensure_agent_list(config)
@@ -679,38 +698,39 @@ class OpenClawSandboxManager:
         if self._headroom:
             _resolve_host_plugin_extension(_HEADROOM_PLUGIN_ID, "--headroom")
 
-        spec.workspace_root.mkdir(parents=True, exist_ok=True)
-        _write_agents(spec.workspace_root, spec.agents_text)
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        _write_agents(workspace_root, resolved_spec.agents_text)
         if self._tokenless:
             _expose_plugin_extension(self._config_path.parent, _TOKENLESS_PLUGIN_ID, "--tokenless")
-            _inject_tokenless_binaries(spec.workspace_root)
+            _inject_tokenless_binaries(workspace_root)
         if self._headroom:
             # Headroom is a host-side context engine; unlike tokenless it needs no
             # in-sandbox binaries, so linking the extension is the whole injection.
             _expose_plugin_extension(self._config_path.parent, _HEADROOM_PLUGIN_ID, "--headroom")
 
         agent_entry = next(
-            (item for item in agent_list if isinstance(item, dict) and item.get("id") == spec.agent_id),
+            (item for item in agent_list if isinstance(item, dict) and item.get("id") == resolved_spec.agent_id),
             None,
         )
         if agent_entry is None:
-            agent_entry = {"id": spec.agent_id, "name": spec.agent_id}
+            agent_entry = {"id": resolved_spec.agent_id, "name": resolved_spec.agent_id}
             agent_list.append(agent_entry)
 
         agent_entry.update(
             self._agent_entry(
-                spec.agent_id,
-                spec.image_name,
-                spec.workspace_root,
-                spec.testbed_dir,
+                resolved_spec.agent_id,
+                resolved_spec.image_name,
+                workspace_root,
+                testbed_dir,
             )
         )
         self._write_config(config)
 
-        self.remove_agent_containers(spec.agent_id)
-        self._check_agent_config(spec)
+        self.remove_agent_containers(resolved_spec.agent_id)
+        self._check_agent_config(resolved_spec)
 
     def remove_agent_containers(self, agent_id: str) -> None:
+        _validate_agent_id(agent_id)
         try:
             result = run_command(
                 [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
@@ -722,7 +742,7 @@ class OpenClawSandboxManager:
             self.remove_stale_agent_containers(agent_id)
 
     def remove_stale_agent_containers(self, agent_id: str) -> None:
-        if not isinstance(agent_id, str) or not agent_id.strip():
+        if not isinstance(agent_id, str) or not agent_id.strip() or has_control_chars(agent_id):
             logger.warning("OPENCLAW_STALE_SANDBOX_SKIPPED invalid_agent_id=%r", agent_id)
             return
         scope_key = build_openclaw_agent_scope_key(agent_id)
@@ -847,17 +867,18 @@ class OpenClawSandboxManager:
 
         sandbox = data.get("sandbox")
         workspace_root = sandbox.get("workspaceRoot") if isinstance(sandbox, dict) else None
-        expected_str = str(spec.workspace_root)
+        expected_workspace = resolve_directory_path(spec.workspace_root, label="workspace_root")
+        expected_str = str(expected_workspace)
         matches_workspace = False
-        if isinstance(workspace_root, str) and workspace_root.strip() and "\x00" not in workspace_root:
+        if isinstance(workspace_root, str) and workspace_root.strip() and not has_control_chars(workspace_root):
             if workspace_root == expected_str:
                 matches_workspace = True
             else:
                 resolved_actual = _safe_resolve(Path(workspace_root))
-                resolved_expected = _safe_resolve(spec.workspace_root)
+                resolved_expected = _safe_resolve(expected_workspace)
                 matches_workspace = resolved_actual is not None and resolved_actual == resolved_expected
         if not matches_workspace:
             raise RuntimeError(
                 "OpenClaw sandbox explain does not reference the expected workspaceRoot "
-                f"for {spec.agent_id}: {spec.workspace_root}"
+                f"for {spec.agent_id}: {expected_workspace}"
             )
