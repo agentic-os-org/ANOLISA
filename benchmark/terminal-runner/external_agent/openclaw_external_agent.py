@@ -87,6 +87,7 @@ import copy
 import glob
 import json
 import logging
+import math
 import os
 import re
 import selectors
@@ -332,13 +333,24 @@ def _parse_env_int(
     return value
 
 
+def _finite_config_number(raw: str) -> float:
+    # Both explicit nonfinite constants and overflowing exponents can
+    # otherwise turn into invalid JSON when the trial profile is written.
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite OpenClaw configuration number")
+    return value
+
+
 def _load_json_dict(path: str) -> dict[str, Any]:
     """Load a UTF-8 (optional BOM) JSON mapping as an isolated deep copy."""
     if not os.path.exists(path):
         return {}
     try:
         with open(path, encoding="utf-8-sig") as handle:
-            data = json.load(handle)
+            data = json.load(
+                handle, parse_float=_finite_config_number, parse_constant=_finite_config_number
+            )
             # A valid JSON tree can exceed the recursion limit during copying.
             if isinstance(data, dict):
                 return copy.deepcopy(data)
@@ -364,7 +376,7 @@ def _write_private_json(path: str, payload: dict[str, Any]) -> None:
             delete=False,
         ) as handle:
             tmp_path = handle.name
-            json.dump(payload, handle, indent=2)
+            json.dump(payload, handle, indent=2, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())

@@ -819,3 +819,28 @@ def test_sessionless_compose_names(
         docker = AsyncMock(side_effect=[listing, inspect])
         monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
         assert asyncio.run(agent._detect_harbor_container(env)) == expected
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e999", "0.25"])
+@pytest.mark.parametrize("relative", ["openclaw.json", "agents/main/agent/models.json"])
+def test_trial_profiles_only_write_finite_numbers(
+    runner: Any, tmp_path: Path, number: str, relative: str
+) -> None:
+    source = tmp_path / ".openclaw" / relative
+    source.parent.mkdir(parents=True)
+    raw = '{"agents":{"defaults":{"temperature":' + number + '}}}'
+    source.write_text(raw, encoding="utf-8")
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "finite"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture end"))
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    trial = Path(result["openclaw_profile_dir"]) / relative
+    if number == "0.25":
+        data = json.loads(trial.read_text(encoding="utf-8"))
+        assert data["agents"]["defaults"]["temperature"] == 0.25
+    elif relative == "openclaw.json":
+        data = json.loads(trial.read_text(encoding="utf-8"))
+        assert "temperature" not in data["agents"]["defaults"]
+    else:
+        assert not trial.exists()
+    assert source.read_text(encoding="utf-8") == raw
