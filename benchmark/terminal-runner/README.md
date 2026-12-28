@@ -205,6 +205,9 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
+A later `TASK_COMPLETE` outside the strikethrough can still finish it.
+
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
 If the agent mentions a previous refusal and then confirms completion on the

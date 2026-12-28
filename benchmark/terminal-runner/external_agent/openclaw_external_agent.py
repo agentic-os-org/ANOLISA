@@ -125,6 +125,9 @@ _FALSE_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+_STRIKETHROUGH_RE = re.compile(
+    r"(?<![\\~])~~(?![\s~])(?:(?!~~).)+?(?<![\\\s])~~(?!~)", re.DOTALL
+)
 _PROSE_MARKUP_RE = re.compile(
     _INLINE_CODE_RE.pattern + r"|<!--.*?(?P<end>-->|$)", re.DOTALL
 )
@@ -423,6 +426,7 @@ def _has_affirmative_task_complete(text: str) -> bool:
         for paragraph in _PARAGRAPH_BREAK_RE.split(segment.content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
+            prose = _STRIKETHROUGH_RE.sub(" ", prose)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
