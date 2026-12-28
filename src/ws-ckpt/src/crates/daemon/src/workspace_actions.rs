@@ -641,7 +641,7 @@ async fn apply(state: &DaemonState, op: &Operation, journal: &str) -> Result<()>
                 lineage::retire(state, id).await?;
                 state.persist_unregister_workspace(id).await?;
             } else {
-                let change = lineage::stage(state, id).await?;
+                let change = lineage::stage(state, id, lineage::MissingGrandparent::Reject).await?;
                 let result = state.persist_unregister_workspace(id).await;
                 change.finish(state).await?;
                 result?;

@@ -126,9 +126,44 @@ pub(crate) async fn reconcile_with_unresolved(
     Ok(())
 }
 
-pub(crate) async fn stage(state: &DaemonState, removed: &str) -> Result<Change> {
+/// Policy when a removed workspace's own recorded parent is no longer
+/// registered and cannot receive reconnected children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingGrandparent {
+    /// Reject removal (`workspace delete` preserves strict tree invariants).
+    Reject,
+    /// Leave surviving children pointing at the removed workspace as an
+    /// unregistered source (`recover` and `unregister` match root removal).
+    Detach,
+}
+
+async fn ancestor_chain_has_cycle(
+    state: &DaemonState,
+    removed: &str,
+    grandparent: &str,
+) -> Result<bool> {
+    let mut seen = BTreeSet::from([removed.to_owned()]);
+    let mut cur = grandparent.to_owned();
+    while state.get_by_wsid(&cur).is_some() {
+        if !seen.insert(cur.clone()) {
+            return Ok(true);
+        }
+        let Some(edge) = origin(state, &cur).await? else {
+            break;
+        };
+        cur = edge.source_ws_id;
+    }
+    Ok(cur == removed)
+}
+
+pub(crate) async fn stage(
+    state: &DaemonState,
+    removed: &str,
+    missing_grandparent: MissingGrandparent,
+) -> Result<Change> {
     reconcile(state).await?;
     let parent = origin(state, removed).await?;
+    let mut ancestors_checked = false;
     let mut children = BTreeMap::new();
     for ws in state.all_workspaces() {
         let id = ws.read().await.ws_id.clone();
@@ -143,10 +178,26 @@ pub(crate) async fn stage(state: &DaemonState, removed: &str) -> Result<Change> 
         }
         let Some(parent) = &parent else { continue };
         ensure!(
-            parent.source_ws_id != id && state.get_by_wsid(&parent.source_ws_id).is_some(),
+            parent.source_ws_id != id,
             "cannot reconnect {id} to {}",
             parent.source_ws_id
         );
+        if state.get_by_wsid(&parent.source_ws_id).is_none() {
+            match missing_grandparent {
+                MissingGrandparent::Reject => {
+                    anyhow::bail!("cannot reconnect {id} to {}", parent.source_ws_id);
+                }
+                MissingGrandparent::Detach => continue,
+            }
+        }
+        if !ancestors_checked {
+            ensure!(
+                !ancestor_chain_has_cycle(state, removed, &parent.source_ws_id).await?,
+                "cannot reconnect {id} to {}: provenance cycle detected",
+                parent.source_ws_id
+            );
+            ancestors_checked = true;
+        }
         let mut next = edge.clone();
         next.reconnected_from.get_or_insert_with(|| ForkHop {
             ws_id: removed.to_owned(),

@@ -1516,7 +1516,8 @@ async fn recover_workspace_inner(
     // Intentionally no cwd guard: recover is a terminal "tear out" operation
     // gated by CLI ConfirmationRequired. The CLI prompt is the contract.
 
-    let change = crate::lineage::stage(state, &ws_id).await?;
+    let change =
+        crate::lineage::stage(state, &ws_id, crate::lineage::MissingGrandparent::Detach).await?;
 
     // 3. call backend recover; the temp-snapshot paths it could not
     //    delete join the response as a cleanup warning.
@@ -1699,7 +1700,8 @@ async fn finish_unregister(
             retained_index
         );
     }
-    let change = crate::lineage::stage(state, &ws_id).await?;
+    let change =
+        crate::lineage::stage(state, &ws_id, crate::lineage::MissingGrandparent::Detach).await?;
     if archive_index {
         if let Err(error) = tokio::fs::rename(&index_dir, &retained_index).await {
             change.finish(state).await?;
@@ -4471,7 +4473,10 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let (state, _, src, _) = fork_fixture(&temp).await;
             let (_, _, parent, child) = fork_chain(&temp, &state, &src).await;
-            let _pending = crate::lineage::stage(&state, &parent).await.unwrap();
+            let _pending =
+                crate::lineage::stage(&state, &parent, crate::lineage::MissingGrandparent::Detach)
+                    .await
+                    .unwrap();
             if committed {
                 state.persist_unregister_workspace(&parent).await.unwrap();
             }
@@ -5032,7 +5037,13 @@ mod tests {
         assert!(inv[&child_c].recovery_pending);
         tokio::fs::remove_file(&c_pending).await.unwrap();
 
-        let _ = crate::lineage::stage(&state, &parent_b).await.unwrap();
+        let _ = crate::lineage::stage(
+            &state,
+            &parent_b,
+            crate::lineage::MissingGrandparent::Detach,
+        )
+        .await
+        .unwrap();
         let rebuilt = restart_from_disk_without_manifest(state).await;
         assert!(rebuilt.get_by_wsid(&parent_b).is_some());
         assert!(rebuilt.get_by_wsid(&child_c).is_some());
@@ -5063,7 +5074,9 @@ mod tests {
             .await
             .unwrap();
 
-        let _ = crate::lineage::stage(&state2, &b2).await.unwrap();
+        let _ = crate::lineage::stage(&state2, &b2, crate::lineage::MissingGrandparent::Detach)
+            .await
+            .unwrap();
         state2.persist_unregister_workspace(&b2).await.unwrap();
         // Rewrite state.json omitting C to simulate crash before C's manifest save.
         let mut manifest = ws_ckpt_common::persist::load_state(&state2.state_dir)
@@ -5119,7 +5132,9 @@ mod tests {
         crate::fork_recovery::prepare(&state4, &b4, &b4_path)
             .await
             .unwrap();
-        let _ = crate::lineage::stage(&state4, &b4).await.unwrap();
+        let _ = crate::lineage::stage(&state4, &b4, crate::lineage::MissingGrandparent::Detach)
+            .await
+            .unwrap();
 
         // 4a. Unrelated malformed action journal aborts before lineage::reconcile runs.
         let bad_journal = state4.state_dir.join("workspace-delete-unrelated.json");
@@ -5770,5 +5785,228 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn recovering_intermediate_fork_after_root_recovery_detaches_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _backend, source_path, _) = fork_fixture(&temp).await;
+        let (source, b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
+        let c_path = state
+            .get_by_wsid(&c_id)
+            .unwrap()
+            .read()
+            .await
+            .path
+            .to_string_lossy()
+            .to_string();
+
+        // Recover root A first, leaving B pointing to an unregistered source.
+        assert!(matches!(
+            recover_workspace(&state, &source, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+        assert!(state.get_by_wsid("ws-source").is_none());
+
+        // Recovering intermediate fork B must detach C rather than failing
+        // with "cannot reconnect C to ws-source".
+        assert!(matches!(
+            recover_workspace(&state, &b, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+        assert!(state.get_by_wsid(&b_id).is_none());
+
+        let origin = crate::lineage::origin(&state, &c_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(origin.source_ws_id, b_id);
+        assert!(origin.reconnected_from.is_none());
+
+        let Response::WorkspaceTreeOk {
+            root_ws_id,
+            nodes,
+            warnings,
+            ..
+        } = crate::workspace_tree::tree(&state, &c_path, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected workspace tree")
+        };
+        assert_eq!(root_ws_id, c_id);
+        assert_eq!(nodes.len(), 1);
+        assert!(!nodes[0].source_registered);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains(&format!("source {b_id} is not registered"))));
+
+        // Completing batch teardown in worst-case root-first order [A, B, C]
+        // now recovers C cleanly too.
+        assert!(matches!(
+            recover_workspace(&state, &c_path, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+        assert!(state.all_workspaces().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unregistering_detached_intermediate_fork_after_root_recovery_detaches_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source_path, _) = fork_fixture(&temp).await;
+        let (source, b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
+
+        assert!(matches!(
+            recover_workspace(&state, &source, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+
+        // Detach B (remove its live subvolume and symlink) so unregister is the
+        // only cleanup path.
+        tokio::fs::remove_dir_all(backend.data_root().join(&b_id))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&b).await.unwrap();
+
+        assert!(matches!(
+            unregister_missing_workspace(&state, &b_id).await.unwrap(),
+            Response::UnregisterOk { .. }
+        ));
+        assert!(state.get_by_wsid(&b_id).is_none());
+
+        let origin = crate::lineage::origin(&state, &c_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(origin.source_ws_id, b_id);
+        assert!(origin.reconnected_from.is_none());
+    }
+
+    #[tokio::test]
+    async fn recovering_middle_of_detached_subtree_still_reconnects_to_registered_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _backend, source_path, _) = fork_fixture(&temp).await;
+        let (source, _b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
+        let c_path = state
+            .get_by_wsid(&c_id)
+            .unwrap()
+            .read()
+            .await
+            .path
+            .to_string_lossy()
+            .to_string();
+        let d_dest = temp.path().join("fork-d");
+        let d_id = fork_ok_id(
+            fork(
+                &state,
+                &c_path,
+                FORK_INITIAL_SNAPSHOT_ID,
+                &d_dest.to_string_lossy(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Recover root A so B -> C -> D becomes a detached registered subtree.
+        assert!(matches!(
+            recover_workspace(&state, &source, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+
+        // Recovering C still has registered parent B, so D must reconnect to B.
+        assert!(matches!(
+            recover_workspace(&state, &c_path, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+        let d_origin = crate::lineage::origin(&state, &d_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_origin.source_ws_id, b_id);
+        assert_eq!(
+            d_origin.reconnected_from,
+            Some(ForkHop {
+                ws_id: c_id,
+                snapshot_id: FORK_INITIAL_SNAPSHOT_ID.to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_action_and_cycle_guards_still_reject_missing_grandparent_or_cycles() {
+        use crate::lineage::MissingGrandparent;
+        use ws_ckpt_common::WorkspaceAction;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _backend, source_path, _) = fork_fixture(&temp).await;
+        let (source, b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
+
+        assert!(matches!(
+            recover_workspace(&state, &source, None).await.unwrap(),
+            Response::RecoverOk { .. }
+        ));
+
+        // Reject policy (used by workspace delete) still refuses missing grandparent.
+        let err = crate::lineage::stage(&state, &b_id, MissingGrandparent::Reject)
+            .await
+            .err()
+            .expect("Reject policy must fail when grandparent is unregistered");
+        assert!(format!("{err:#}").contains("cannot reconnect"), "{err:#}");
+
+        let manage_err =
+            crate::workspace_actions::manage(&state, &b, WorkspaceAction::Delete, None, Some(0))
+                .await
+                .expect_err("workspace delete must still reject missing ancestor");
+        assert!(
+            format!("{manage_err:#}").contains("missing ancestor"),
+            "unexpected delete error: {manage_err:#}"
+        );
+
+        // 2-cycle (B -> C -> B) fails closed under both Detach and Reject.
+        let mut b_origin = crate::lineage::origin(&state, &b_id)
+            .await
+            .unwrap()
+            .unwrap();
+        b_origin.source_ws_id = c_id.clone();
+        write_fork_origin(&state.index_dir(&b_id), &b_origin)
+            .await
+            .unwrap();
+        for policy in [MissingGrandparent::Reject, MissingGrandparent::Detach] {
+            let err = crate::lineage::stage(&state, &b_id, policy)
+                .await
+                .err()
+                .expect("2-cycle must fail closed");
+            assert!(format!("{err:#}").contains("cannot reconnect"), "{err:#}");
+        }
+
+        // 3-cycle (parent edges C -> B -> A -> C, all registered) fails closed under both policies.
+        let temp3 = tempfile::tempdir().unwrap();
+        let (state3, _backend3, src3, _) = fork_fixture(&temp3).await;
+        let (_, _, b3, c3) = fork_chain(&temp3, &state3, &src3).await;
+        let c3_origin = crate::lineage::origin(&state3, &c3).await.unwrap().unwrap();
+        let a_cycle_origin = ForkOrigin {
+            source_ws_id: c3.clone(),
+            source_snapshot_id: FORK_INITIAL_SNAPSHOT_ID.to_string(),
+            source_snapshot_uuid: None,
+            initial_snapshot_uuid: None,
+            created_at: c3_origin.created_at,
+            reconnected_from: None,
+        };
+        write_fork_origin(&state3.index_dir("ws-source"), &a_cycle_origin)
+            .await
+            .unwrap();
+        for policy in [MissingGrandparent::Reject, MissingGrandparent::Detach] {
+            let err = crate::lineage::stage(&state3, &b3, policy)
+                .await
+                .err()
+                .expect("3-cycle must fail closed");
+            assert!(format!("{err:#}").contains("provenance cycle"), "{err:#}");
+        }
+        // Surviving child C's provenance and journal state stay unmodified on rejection.
+        assert!(!state3.state_dir.join("reconnect.json").exists());
+        assert!(!state3.state_dir.join("retired").join(&b3).exists());
+        let unchanged = crate::lineage::origin(&state3, &c3).await.unwrap().unwrap();
+        assert_eq!(unchanged.source_ws_id, c3_origin.source_ws_id);
+        assert!(unchanged.reconnected_from.is_none());
     }
 }
