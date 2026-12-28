@@ -1051,6 +1051,8 @@ def extract_error_message(body):
         return fallback
     if isinstance(parsed, dict):
         error = parsed.get("error")
+        if isinstance(error, str) and error.strip():
+            return error.strip()
         if isinstance(error, dict):
             for key in ("message", "msg", "description"):
                 value = error.get(key)
