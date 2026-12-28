@@ -139,7 +139,9 @@ def test_message_clock_is_only_a_fallback() -> None:
     assert _timestamp_ns({"message": message, "timestamp_ns": 0}) == 0
     # Native message clocks are in milliseconds even close to the epoch.
     assert _timestamp_ns({"message": {"timestamp": 123}}) == 123_000_000
+    assert _timestamp_ns({"message": {"timestamp": "1700000000000"}}) == 1_700_000_000_000_000_000
     assert _timestamp_ns({"message": {"timestamp": "2024-01-01T00:00:00Z"}}) == 1_704_067_200_000_000_000
+    assert _timestamp_ns({"message": {"timestamp": "2024-01-01T00:00:00.123456789Z"}}) == 1_704_067_200_123_456_789
 
 
 @pytest.mark.parametrize("timestamp", [None, True, -1, 10**25, "invalid"])
