@@ -2,15 +2,24 @@
 
 use std::sync::mpsc::Receiver;
 
+#[cfg(any(feature = "actplane", feature = "mock-backend", test))]
+use agentsight_enforcement_protocol::ReplaceFailureCode;
 use agentsight_enforcement_protocol::{
     ApplyCredentialPolicy, ApplyPolicy, Binding, CgroupCapabilities, CgroupOperation,
-    CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceFailureCode, ReplaceOutcome,
-    ReplacePolicy, SecurityEvent, ViolationEvent,
+    CgroupRequest, CgroupResponse, HealthStatus, RemoteError, ReplaceOutcome, ReplacePolicy,
+    SecurityEvent, ViolationEvent,
 };
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::SubscriberClass;
+/// Delivery role assigned to a violation subscriber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriberClass {
+    /// Evidence stream required before policy application is allowed.
+    Required,
+    /// Diagnostic observer that must not affect enforcement readiness.
+    BestEffort,
+}
 
 #[cfg(feature = "mock-backend")]
 pub(crate) const STRUCTURED_FILE_PROTECTION_UNSUPPORTED: &str =
@@ -65,6 +74,7 @@ pub enum BackendError {
     UnsupportedEnvironment(String),
 }
 
+#[cfg(any(feature = "actplane", feature = "mock-backend"))]
 pub(crate) fn validate_apply_policy_payload(request: &ApplyPolicy) -> Result<(), BackendError> {
     request
         .validate_payload()
@@ -73,6 +83,7 @@ pub(crate) fn validate_apply_policy_payload(request: &ApplyPolicy) -> Result<(),
 
 /// Maps backend failures onto the replacement protocol's failure codes; both
 /// backends share it so new variants need one covered mapping site.
+#[cfg(any(feature = "actplane", feature = "mock-backend", test))]
 pub(crate) fn backend_failure_code(error: &BackendError) -> ReplaceFailureCode {
     match error {
         BackendError::BindingConflict(_) | BackendError::MissingBinding(_) => {
@@ -104,6 +115,11 @@ pub(crate) fn observed_target_unavailable() -> RemoteError {
 
 /// Privileged policy lifecycle and violation source.
 pub trait EnforcementBackend: Send + Sync + 'static {
+    /// Reject PID operations before creating leases or acknowledging subscriptions.
+    fn supports_pid_commands(&self) -> bool {
+        true
+    }
+
     /// Reports whether the backend can accept policy operations.
     ///
     /// # Errors

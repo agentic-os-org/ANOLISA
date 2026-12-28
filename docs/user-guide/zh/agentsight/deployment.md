@@ -68,6 +68,13 @@ TCP 7396。
 防误删不可用时，enforcer 启动日志会明确提示当前请求的 profile 与启用条件；
 SecCore 仍会以 `AGENTSIGHT_FILE_DELETE_GUARD_UNAVAILABLE` 拒绝 Apply，不会静默放行。
 
+仅在独立的 cgroup 文件防护实例中，可用 `ACTPLANE_PINNED_PROFILE=cgroup-only`
+跳过 PID 引擎及其 BPF Map，并提供私有的 `AGENTSIGHT_CGROUP_CONFIG`。
+用 `--no-default-features --features cgroup-file-guard` 构建 `agentsight-enforcer`
+可以从二进制中移除 PID 对象，此构建只支持 cgroup-only 模式。
+按 `actplane,cgroup-file-guard` 构建也可启用该模式。此模式保留 holder 和 worker。
+如需 PID 策略或凭证到网络的阻断，请保留独立服务。
+
 启用前确认 `/sys/kernel/security/lsm` 包含 `bpf`。enforcer 与目标进程可以共享宿主初始
 PID namespace，也可以共享容器默认 PID namespace；同一容器内的目标无需设置 `hostPID: true` /
 `--pid=host`。`agent-file-guard` 提供文件防护 hook，但切换后不再提供

@@ -9,6 +9,8 @@ use agentsight_enforcement_protocol::{
 };
 use uuid::Uuid;
 
+use crate::SubscriberClass;
+
 /// Default pending events retained for each subscriber.
 const DEFAULT_SUBSCRIBER_CAPACITY: usize = 256;
 
@@ -17,15 +19,6 @@ pub struct EventHub {
     capacity: usize,
     subscribers: Mutex<Vec<Subscriber>>,
     dropped_events: AtomicU64,
-}
-
-/// Delivery role assigned to a violation subscriber.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubscriberClass {
-    /// Evidence stream required before policy application is allowed.
-    Required,
-    /// Diagnostic observer that must not affect enforcement readiness.
-    BestEffort,
 }
 
 struct Subscriber {

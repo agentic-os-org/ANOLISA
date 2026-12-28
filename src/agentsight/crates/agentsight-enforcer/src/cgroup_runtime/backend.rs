@@ -26,26 +26,45 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// 一个业务核心供私有UDS与HTTP客户端使用，不改变旧PID订阅、更新和关闭语义。
-pub struct CgroupBackend<B, P> {
-    pid: Arc<B>,
+pub struct CgroupBackend<B: ?Sized, P> {
+    pid: Option<Arc<B>>,
     runtime: Mutex<P>,
 }
 
-impl<B, P> CgroupBackend<B, P> {
+impl<B: ?Sized, P> CgroupBackend<B, P> {
     /// 已完成对象/内核初始化的核心；不隐式开启serve或装载未知目标。
     pub fn new(pid: Arc<B>, runtime: P) -> Self {
         Self {
-            pid,
+            pid: Some(pid),
             runtime: Mutex::new(runtime),
         }
     }
+
+    /// Serve only the holder's cgroup operations, without loading a PID engine.
+    pub fn without_pid(runtime: P) -> Self {
+        Self {
+            pid: None,
+            runtime: Mutex::new(runtime),
+        }
+    }
+
+    fn pid(&self) -> Result<&B, BackendError> {
+        self.pid.as_deref().ok_or_else(|| {
+            BackendError::UnsupportedEnvironment("PID backend disabled in cgroup-only mode".into())
+        })
+    }
 }
 
-impl<B: EnforcementBackend, P: CgroupExecution + 'static> EnforcementBackend
+impl<B: EnforcementBackend + ?Sized, P: CgroupExecution + 'static> EnforcementBackend
     for CgroupBackend<B, P>
 {
+    fn supports_pid_commands(&self) -> bool {
+        self.pid
+            .as_ref()
+            .is_some_and(|pid| pid.supports_pid_commands())
+    }
     fn health(&self) -> Result<HealthStatus, BackendError> {
-        self.pid.health()
+        self.pid()?.health()
     }
     fn cgroup(&self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
         let mut runtime = self.runtime.lock().map_err(|_| {
@@ -57,40 +76,52 @@ impl<B: EnforcementBackend, P: CgroupExecution + 'static> EnforcementBackend
         runtime.execute(request)
     }
     fn apply(&self, request: ApplyPolicy) -> Result<Binding, BackendError> {
-        self.pid.apply(request)
+        self.pid()?.apply(request)
     }
     fn apply_credential_policy(
         &self,
         request: ApplyCredentialPolicy,
     ) -> Result<Binding, BackendError> {
-        self.pid.apply_credential_policy(request)
+        self.pid()?.apply_credential_policy(request)
     }
     fn replace(&self, request: ReplacePolicy) -> Result<ReplaceOutcome, BackendError> {
-        self.pid.replace(request)
+        self.pid()?.replace(request)
     }
     fn detach(&self, binding_id: Uuid) -> Result<(), BackendError> {
-        self.pid.detach(binding_id)
+        self.pid()?.detach(binding_id)
     }
     fn bindings(&self) -> Result<Vec<Binding>, BackendError> {
-        self.pid.bindings()
+        self.pid()?.bindings()
     }
     fn subscribe(&self, id: Uuid, class: SubscriberClass) -> Receiver<ViolationEvent> {
-        self.pid.subscribe(id, class)
+        self.pid.as_ref().map_or_else(
+            || std::sync::mpsc::channel().1,
+            |pid| pid.subscribe(id, class),
+        )
     }
     fn unsubscribe(&self, id: Uuid) {
-        self.pid.unsubscribe(id);
+        if let Some(pid) = &self.pid {
+            pid.unsubscribe(id);
+        }
     }
     fn record_required_delivery_loss(&self, count: u64) {
-        self.pid.record_required_delivery_loss(count);
+        if let Some(pid) = &self.pid {
+            pid.record_required_delivery_loss(count);
+        }
     }
     fn subscribe_security_events(&self) -> Receiver<SecurityEvent> {
-        self.pid.subscribe_security_events()
+        self.pid.as_ref().map_or_else(
+            || std::sync::mpsc::channel().1,
+            |pid| pid.subscribe_security_events(),
+        )
     }
     fn record_security_delivery_loss(&self, count: u64) {
-        self.pid.record_security_delivery_loss(count);
+        if let Some(pid) = &self.pid {
+            pid.record_security_delivery_loss(count);
+        }
     }
     // 关闭旧PID逻辑不触碰cgroup有效记录；不能使用旧required订阅断连的回滚机制。
     fn shutdown(&self) -> Result<(), BackendError> {
-        self.pid.shutdown()
+        self.pid.as_ref().map_or(Ok(()), |pid| pid.shutdown())
     }
 }

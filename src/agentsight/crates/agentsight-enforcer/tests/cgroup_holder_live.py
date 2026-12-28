@@ -159,8 +159,15 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
                and 'nonfreezing mapping admission unavailable' in value.get('Err', {}).get('message', ''))
         record('business_rejection_keeps_relay_healthy', call(register)['Ok']['data']['data'],
                call(register)['Ok']['data']['data'] == registered)
-        value = call({'command': 'list_bindings'}, cgroup=False)
-        record('old_pid_binding_command_still_reachable', value, value['Ok']['response'] == 'bindings')
+        if env.get('ACTPLANE_PINNED_PROFILE') == 'cgroup-only':
+            worker_maps = bpf_maps(last_worker)
+            record('no_pid_maps_in_worker', worker_maps, not worker_maps)
+            for command in ('health', 'list_bindings', 'subscribe_security_events'):
+                value = call({'command': command}, cgroup=False)
+                record('reject_pid_' + command, value, value.get('Err', {}).get('code') == 'unsupported_environment')
+        else:
+            value = call({'command': 'list_bindings'}, cgroup=False)
+            record('old_pid_binding_command_still_reachable', value, value['Ok']['response'] == 'bindings')
         for index, signum in enumerate([signal.SIGKILL, signal.SIGINT]):
             previous = last_worker
             assert_child(previous)
