@@ -1048,6 +1048,13 @@ invoking the agent. If a service with a health URL returns a non-2xx response or
 to answer its declared reset request, the run stops before grading (or before restarting
 the gateway in the helper scripts) and cleans up acquired resources.
 
+For `scripts/debug_task.py`, omit `--sandbox-image` to use
+`claw-eval-agent:latest`. An explicit image cannot be blank, start with `-`,
+or contain whitespace or control characters. The script rejects invalid values
+before starting the sandbox or contacting the gateway. The ready banner prints
+an API example only for a nonempty string model ID. It uses the first 50
+characters of a string prompt, or an empty prompt otherwise.
+
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
 A native sandbox call can return HTTP 200 even when the operation fails.

@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import shlex
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -314,3 +316,142 @@ def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv
     with pytest.raises(SystemExit) as exc:
         mod.main()
     assert exc.value.code == 2
+
+
+_INVALID_DEBUG_IMAGES = [
+    "",
+    "   ",
+    " img:v1",
+    "img:v1 ",
+    "-flag",
+    "img name",
+    "img\x00bad",
+    "img\u0085bad",
+]
+
+
+@pytest.mark.parametrize("image", _INVALID_DEBUG_IMAGES)
+def test_debug_cli_rejects_invalid_image(
+    monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    mod = _load_debug_task()
+    monkeypatch.setattr(
+        sys, "argv", ["debug_task.py", "T001", f"--sandbox-image={image}"]
+    )
+    monkeypatch.setattr(
+        mod, "run_debug", lambda _args: pytest.fail("must not start debug mode")
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("image", [None, "registry.example:5000/claw/agent:v1"])
+def test_debug_cli_accepts_default_and_explicit_image(
+    monkeypatch: pytest.MonkeyPatch,
+    image: str | None,
+) -> None:
+    mod = _load_debug_task()
+    argv = ["debug_task.py", "T001"]
+    if image is not None:
+        argv.extend(["--sandbox-image", image])
+    monkeypatch.setattr(sys, "argv", argv)
+    received: list[str | None] = []
+    monkeypatch.setattr(
+        mod, "run_debug", lambda args: received.append(args.sandbox_image)
+    )
+
+    mod.main()
+
+    assert received == [image]
+
+
+@pytest.mark.parametrize("image", [*_INVALID_DEBUG_IMAGES, 123])
+def test_debug_direct_call_rejects_invalid_image_before_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    image: object,
+) -> None:
+    mod = _load_debug_task()
+    monkeypatch.setattr(
+        mod, "_resolve_debug_task", lambda _task: pytest.fail("must not resolve task")
+    )
+    monkeypatch.setattr(
+        mod, "check_gateway", lambda _path: pytest.fail("must not check gateway")
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task="T001", config=None, sandbox_image=image))
+
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("prompt", "model", "expected"),
+    [
+        (None, "local", ""),
+        ({"text": None}, "local", ""),
+        (123, "local", ""),
+        ({"text": ["hello"]}, "local", ""),
+        ("hi", None, ""),
+        ("hi", 123, ""),
+        (
+            {"text": 'L\'été dit "bonjour"\n' + "a" * 35},
+            "L'équipe",
+            'L\'été dit "bonjour"\n' + "a" * 30,
+        ),
+    ],
+)
+def test_debug_banner_keeps_the_json_body_in_one_shell_argument(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prompt: object,
+    model: object,
+    expected: str,
+) -> None:
+    mod, task_dir, _, _, events = _wire_debug_lifecycle(
+        tmp_path, monkeypatch, "T003_prompt", "dbg-3"
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_task_yaml",
+        lambda _path: {"task_id": "T003_prompt", "prompt": prompt},
+    )
+    monkeypatch.setattr(mod, "restart_gateway", lambda _path, _port: True)
+    monkeypatch.setattr(mod, "verify_mcp_tools", lambda _path: [])
+    monkeypatch.setattr(mod, "get_model_config", lambda _cfg: {"model_id": model})
+    monkeypatch.setattr(mod.signal, "signal", lambda _sig, _handler: None)
+
+    def interrupt(_delay: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod.time, "sleep", interrupt)
+
+    mod.run_debug(
+        SimpleNamespace(task=str(task_dir), config=None, sandbox_image="custom:latest")
+    )
+
+    out = capsys.readouterr().out
+    assert "Debug Session Ready" in out
+    assert ("stop_container", "dbg-3") in events
+    if not isinstance(model, str):
+        assert "Or send messages via API:" not in out
+        return
+    command = out.split("Or send messages via API:\n", 1)[1].split("\n\n", 1)[0]
+    args = shlex.split(command.replace("\\\n", ""))
+    assert args[:-1] == [
+        "curl",
+        "-s",
+        "-X",
+        "POST",
+        "http://127.0.0.1:18789/v1/chat/completions",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+    ]
+    assert json.loads(args[-1]) == {
+        "model": model,
+        "messages": [{"role": "user", "content": expected}],
+    }

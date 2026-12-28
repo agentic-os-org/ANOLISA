@@ -822,6 +822,12 @@ HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 如果已通过健康检查的服务未响应其声明的重置请求，或返回非 2xx 状态码，任务会在评分前
 （或辅助脚本重启网关前）中止并清理已分配资源。
 
+运行 `scripts/debug_task.py` 时，省略 `--sandbox-image` 会使用
+`claw-eval-agent:latest`。显式指定的镜像名不能为空、不能以 `-` 开头，
+也不能包含空白或控制字符。脚本会在启动沙箱或联系网关前拒绝无效值。
+就绪信息仅在模型 ID 为非空字符串时显示 API 示例。示例取字符串提示词的
+前 50 个字符；其他类型的提示词按空字符串处理。
+
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
 原生沙箱调用即使返回 HTTP 200，操作也可能失败。如果 JSON 响应中
