@@ -476,13 +476,28 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
 
 
 def _matches_command(command: str, pattern: str) -> bool:
+    # A comment starts at a word boundary. Consume quotes and escapes
+    # first so a literal hash cannot hide a later command on the line.
+    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+    if "#" in command:
+        parameter = r"\$\{[^{}]*\}"
+        words = rf"""(?:{quoted}|{parameter}|[^ \t\n;&|()<>'"\\])+"""
+        command = re.sub(rf"\\\n|#[^\n]*|({words})", r"\1", command, flags=re.DOTALL)
     # A raw search misses quoted shell scripts and counts examples in
     # arguments. Only fall back to it for command substitutions.
     if "$(" in command or "`" in command:
-        return bool(re.search(pattern, command))
+        # Single-quoted scripts are parsed by the inner shell. Let the
+        # recursive call remove its comments before checking substitutions.
+        expanding = re.sub(
+            quoted, lambda m: "" if m[0].startswith("'") else m[0], command, flags=re.DOTALL
+        )
+        if "$(" in expanding or "`" in expanding:
+            # Leave word boundaries around simple substitutions.
+            if re.search(pattern, re.sub(r"\$\(([^()]*)\)", r" \1 ", expanding)):
+                return True
+            # Other segments can still contain a quoted shell script.
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
-    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
     parents: list[str] = []
     current = ""
 
