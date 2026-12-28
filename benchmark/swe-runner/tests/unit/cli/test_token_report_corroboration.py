@@ -48,6 +48,47 @@ def token_report(root: Path, target: Path):
     )
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_token_report_does_not_create_store_sidecars(tmp_path: Path, suffix: str) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "case", [])
+    reserved = store.with_name(store.name + suffix)
+
+    for target in (reserved, reserved / "report.json"):
+        result = token_report(root, target)
+        assert result.exit_code == 1, result.output
+        assert "SQLite" in result.output
+        assert not reserved.exists()
+
+    neighbor = reserved.with_name(reserved.name + ".json")
+    result = token_report(root, neighbor)
+    assert result.exit_code == 0, result.output
+    assert json.loads(neighbor.read_bytes())["totals"]["prompt_tokens"] == 40
+
+
+def test_token_report_preserves_committed_turns_in_the_wal(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "case", [])
+    wal = store.with_name(store.name + "-wal")
+    with closing(sqlite3.connect(store)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute(
+                "INSERT INTO transcript_events SELECT session_id, 3, event_json FROM transcript_events WHERE seq = 1"
+            )
+        before = wal.read_bytes()
+        result = token_report(root, wal)
+        assert result.exit_code == 1, result.output
+        assert "SQLite" in result.output
+        assert wal.read_bytes() == before
+
+        report = tmp_path / "report.json"
+        result = token_report(root, report)
+        assert result.exit_code == 0, result.output
+        assert json.loads(report.read_bytes())["totals"]["prompt_tokens"] == 55
+
+
 def test_token_report_rejects_hard_linked_store_under_two_profiles(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     store = make_profile(root, "first", [])
