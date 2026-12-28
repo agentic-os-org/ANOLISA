@@ -1663,6 +1663,12 @@ original order in `batch_results.json` for older summaries without this
 field. Their averages used sequential addition in file order, even when
 `trial_score_sum` was present.
 
+If `batch_results.json` is an empty array, a runner summary with
+`trials_per_task` and either summation marker set to `"fsum"` has no pass rate.
+When present, `mean_pass_at_1` must be `null` and `avg_score` must be zero.
+With that null rate, a recorded `total_wall_time_s` must also be zero.
+The analyzer rejects a conflicting summary before exporting any reports.
+
 For runner summaries with `trials_per_task` and `mean_pass_at_1`, the
 analyzer also checks `total_wall_time_s` when present and every trial
 has a recorded `wall_time_s`. It adds times in file order, including

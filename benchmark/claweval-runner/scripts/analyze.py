@@ -618,6 +618,13 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                 summary, groups, sum(minimum), sum(maximum) + missing * k,
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
             )
+        elif check_estimates or summary.get("task_mean_sum") == "fsum":
+            # An empty runner batch has no denominator. Leave native archives alone.
+            if summary.get("mean_pass_at_1") is not None:
+                raise ValueError("mean_pass_at_1 must be null for an empty batch")
+            if "avg_score" in summary:
+                _check_batch_average(summary, groups, 0)
+            _check_runner_wall_time(summary, groups)
         if groups and len(groups) == len(data):
             verified_time = _check_runner_wall_time(summary, groups)
     return payload, verified_time

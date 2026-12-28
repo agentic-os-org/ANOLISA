@@ -1316,6 +1316,12 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 最后将总平均分保留四位小数。对于缺少该字段的旧汇总，请保留 `batch_results.json`
 中的原始任务顺序。即使有 `trial_score_sum`，旧版仍按文件顺序逐项累加任务均分。
 
+如果 `batch_results.json` 是空数组，运行器汇总中含有 `trials_per_task`，
+并且 `trial_score_sum` 或 `task_mean_sum` 为 `"fsum"`，则该批次没有可计算的通过率。
+汇总中如有 `mean_pass_at_1`，其值必须为 `null`，如有 `avg_score`，其值必须为零。
+通过率为 `null` 时，已记录的 `total_wall_time_s` 也必须为零。
+分析工具会在导出报告前拒绝不符合这些条件的汇总。
+
 当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
 且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。
 脚本按文件顺序累加所有试验的耗时，包括出错的试验，最后将总和保留两位小数。

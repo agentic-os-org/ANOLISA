@@ -37,6 +37,44 @@ def _check(tmp_path: Path, module, data: list, summary: dict):
     return module.checked_batch_summary(path, data)
 
 
+@pytest.mark.parametrize("marker", ["trial_score_sum", "task_mean_sum"])
+@pytest.mark.parametrize(
+    ("field", "stale"),
+    [("mean_pass_at_1", 1.0), ("avg_score", 0.94), ("total_wall_time_s", 15.6)],
+)
+def test_empty_runner_batch_rejects_stale_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: str,
+    field: str,
+    stale: float,
+) -> None:
+    summary = {
+        "tasks": 0,
+        "trials_per_task": 1,
+        marker: "fsum",
+        "mean_pass_at_1": None,
+        "avg_score": 0.0,
+        "total_wall_time_s": 0.0,
+    }
+    module = _analyze(monkeypatch)
+    with pytest.raises(ValueError, match=field):
+        _check(tmp_path, module, [], {**summary, field: stale})
+
+
+def test_empty_runner_batch_keeps_null_rate_and_partial_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _analyze(monkeypatch)
+    marked = {"trials_per_task": 1, "trial_score_sum": "fsum"}
+    _check(tmp_path, module, [], marked)
+    full = dict(marked, mean_pass_at_1=None, avg_score=0, total_wall_time_s=0)
+    payload, _ = _check(tmp_path, module, [], full)
+    assert json.loads(payload) == full
+    # A legacy archive may use a numeric zero for an undefined rate.
+    _check(tmp_path, module, [], {"trials_per_task": 1, "mean_pass_at_1": 0})
+
+
 @pytest.mark.parametrize("other", [{"trial": 3}, {"trial": True}, {"trial": 0}, {}])
 def test_numbered_runner_trials_must_cover_the_declared_slots(tmp_path, monkeypatch, other):
     module = _analyze(monkeypatch)
