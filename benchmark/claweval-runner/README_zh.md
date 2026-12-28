@@ -1105,6 +1105,9 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 即使 ID 和计数都一致，出现第二条 `trace_start` 时，对比工具也会将该试次
 标为 `insufficient_evidence`。CSV 仍保留读到的 Token 计数。
 
+如果 `trace_end` 后出现消息、工具调用、审计快照、媒体加载或上下文压缩事件，
+即使总数一致，CSV 也会标记为 `insufficient_evidence`，并保留读到的计数。
+
 如果提供了 `trace_end.total_turns`，脚本会将它与轨迹中的助手消息数核对。
 一次回复即使调用多个工具也只算一轮。轮数不符时，CSV 状态会包含
 `trace_end_turns`，终端会同时显示记录的轮数和实际消息数。
@@ -1211,6 +1214,9 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 每个轨迹文件只保存一次试验。出现第二条 `trace_start` 时，即使两条记录完全相同，
 两个报告命令也会将该试次标为错误，跳过缓存复用和分类。请恢复原始单次试验轨迹，
 再重新生成报告。
+
+`trace_end` 后可以追加评分。如果结束标记之后仍有执行事件，两个命令都会将试次
+标为错误，不再复用评分。请先对照原始归档核实事件顺序，再重新生成报告。
 
 若存在 `trace_start.task_id`，它必须与文件名中的任务 ID 一致。例如，
 `calendar_week_ab12.jsonl` 对应的任务 ID 是 `calendar_week`。两者不一致时，

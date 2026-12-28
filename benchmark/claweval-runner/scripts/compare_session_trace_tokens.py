@@ -39,6 +39,7 @@ from comparison_paths import (  # noqa: E402
     resolve_file_path,
     validate_parent_ancestors,
 )
+from trace_events import EXECUTION_EVENTS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
 try:
@@ -282,6 +283,7 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
     trace_id: Any = missing
     trace_id_conflict = False
     starts = 0
+    ended = False
     for rec in _iter_jsonl_records(path):
         if rec is None:
             readable = False
@@ -298,6 +300,10 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                     trace_id_conflict = True
                     print(f"{path}: conflicting trace_id", file=sys.stderr)
         t = rec.get("type")
+        if ended and t in EXECUTION_EVENTS and readable:
+            # Keep counting late turns so the CSV can explain the discrepancy.
+            readable = False
+            print(f"{path}: {t} after trace_end", file=sys.stderr)
         if t == "trace_start":
             starts += 1
             if starts == 2:
@@ -320,6 +326,7 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                 in_sum += input_tokens or 0
                 out_sum += output_tokens or 0
         elif t == "trace_end":
+            ended = True
             # A later record or alias must not hide an earlier discrepancy.
             # Two distinct counts suffice: at least one will disagree with
             # the final sum. Still check later values for invalid counts.

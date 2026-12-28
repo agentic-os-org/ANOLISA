@@ -1388,6 +1388,10 @@ and its aggregate counters remain optional.
 A second `trace_start` marks the trial `insufficient_evidence` even if both
 IDs and all counts match. The CSV still shows the observed token counts.
 
+If a message, tool dispatch, audit snapshot, media load or compaction
+appears after `trace_end`, the CSV keeps the observed counts but reports
+`insufficient_evidence` even when the totals match.
+
 When `trace_end.total_turns` is present, the comparison checks it against
 the number of assistant messages in the trace. A response that calls several
 tools counts once. A mismatch adds `trace_end_turns` to the CSV status and
@@ -1529,6 +1533,10 @@ Keep one trial per trace file. A second `trace_start` makes both report
 commands mark the trial as an error before cache reuse or classification,
 even if the headers are identical. Restore the original single-trial trace
 and regenerate the reports.
+
+A trial can receive another grade after `trace_end`. If execution continues
+after that marker, both commands report an error instead of reusing the
+grade. Check the event order against the original archive before retrying.
 
 When present, `trace_start.task_id` must match the task ID in the filename.
 For example, `calendar_week_ab12.jsonl` expects `calendar_week`. A mismatch
