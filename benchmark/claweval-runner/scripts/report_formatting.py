@@ -247,6 +247,10 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
         for trial_index, trial in enumerate(trials):
             check_container(trial, dict, f"task[{index}].trials[{trial_index}]")
             check_error(trial, f"task[{index}].trials[{trial_index}]")
+            # Analyze can refresh trial reports before the table reads these paths.
+            trace = trial.get("trace")
+            if trace is not None and not isinstance(trace, str):
+                raise ValueError(f"task[{index}].trials[{trial_index}].trace must be a string or null")
             passed = trial.get("passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(

@@ -1655,7 +1655,8 @@ A failed trial can record an explicit `"trace": null` in `batch_results.json`
 instead of omitting the key. Both summary tools treat it like a missing trace,
 keeping the trial with an empty Trial ID, its verdict and its failure reason in
 the table, CSV and `report.json`. Other non-string `trace` values remain
-invalid and fail the summary.
+invalid. Both commands identify the task and trial by zero-based index
+before generating reports or replacing previous output.
 
 After regrading, use reports from the same run as `batch_results.json`.
 Both summary tools omit a saved failure reason if the task score or any

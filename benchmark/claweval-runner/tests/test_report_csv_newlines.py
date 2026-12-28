@@ -174,6 +174,27 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertIn(b"existing reports, skipping generation", result.stderr)
         return result
 
+    def test_invalid_trace_leaves_previous_trial_report_intact(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data[0]["trials"][1]["trace"] = {}
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        (self.trace_dir / "T001_trial1.jsonl").write_text(
+            '{"type":"grading_result","passed":true}', encoding="utf-8"
+        )
+        saved = self.run_output / "reports" / "T001_trial1.json"
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(b'{"previous":true}')
+
+        result = self.run_cli(
+            "analyze.py", "--trace-dir", str(self.trace_dir),
+            "--output-dir", str(self.output_base), "--tasks-dir", str(self.root),
+            "--judge-model", "fixture", "--judge-api-key", "unused",
+            expected_returncode=1,
+        )
+        self.assertEqual(saved.read_bytes(), b'{"previous":true}')
+        self.assertIn(b"task[0].trials[1].trace", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
     def test_analyze_validates_judge_config_when_traces_exist(self) -> None:
         (self.trace_dir / "T001_trial1.jsonl").write_text(
             '{"type":"grading_result","task_score":0,"passed":false}',
