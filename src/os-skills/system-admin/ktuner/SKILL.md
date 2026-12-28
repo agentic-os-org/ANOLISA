@@ -96,15 +96,38 @@ sudo ktuner fix <参数名>
 
 ### 第四步：回滚（如果需要）
 
-先只读预览将要恢复的条目，再执行回滚（也支持 `<参数名>...`、`--category`、`--exclude`）：
+先单独执行只读预览。下面以恢复 `vm.dirty_bytes` 为例，实际使用时请换成用户指定的参数。
+
 ```bash
-sudo ktuner rollback --list
-sudo ktuner rollback
+sudo ktuner rollback --list vm.dirty_bytes
 ```
 
-输出：
+预览失败或 `count` 为零时停止。逐项核对 `pending`，向用户列出每个 `param` 的当前值（`live`）和将恢复的值（`previous`）。如果记录中还有配对的 `vm.dirty_ratio`，它也会一起恢复。
+
+若 `drifted` 为 `true`，说明当前值和调优时写入的值不同，请先核对后续变更。若 `live` 和 `drifted` 为 `null`，说明无法读取当前值，请先排查。
+
+**只有用户确认了全部受影响的条目，才按预览时的范围执行回滚。** 支持多个参数名，也可按 `--category` 或 `--exclude` 筛选。范围或系统状态发生变化时重新预览。
+
+```bash
+sudo ktuner rollback vm.dirty_bytes
+```
+
+以下示例中两条记录均已恢复。`Full` 表示本次选中的条目全部恢复，其他参数的记录仍会保留。
+
 ```json
-{ "restored": 1, "restored_params": ["vm.swappiness"], "failed": 0, "skipped": 0, "status": "Full" }
+{ "param": "vm.dirty_bytes", "restored": 2, "restored_params": ["vm.dirty_bytes", "vm.dirty_ratio"], "failed": 0, "skipped": 0, "status": "Full" }
+```
+
+如果用户要恢复全部记录，先单独预览完整清单。
+
+```bash
+sudo ktuner rollback --list
+```
+
+用户明确确认整份清单后才可执行下列命令。完整回滚成功后会移除回滚记录。
+
+```bash
+sudo ktuner rollback
 ```
 
 ## 退出码
@@ -124,4 +147,4 @@ sudo ktuner rollback
 - tune / fix / rollback 需要 **root 权限**（使用 `sudo`）
 - check / why 不需要 root
 - `kernel.core_pattern`、`kernel.modprobe` 等代码执行参数被禁止写入
-- 调优后如发现性能劣化，使用 `sudo ktuner rollback` 恢复
+- 调优后如发现性能劣化，按第四步预览并确认需要恢复的范围
