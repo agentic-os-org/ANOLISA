@@ -6157,14 +6157,12 @@ const SYS_CLASS_BLOCK: &str = "/sys/class/block";
 /// (`bd_link_disk_holder()`, v6.6 block/holder.c:33-48: "from holders
 /// directory of the @bdev to the holder @disk", `/sys/block/dm-0/slaves/sda`
 /// and `/sys/block/sda/holders/dm-0`), and the area's I/O goes to that disk,
-/// so it inherits its medium. The holder link is on the whole disk only while
-/// the mapper node claims the disk itself, so a device the inventory cannot
-/// attribute — a mapper node over a partition (the usual LVM layout, a
-/// physical volume on `sda2`), or one stacked on another mapper node — is
-/// followed down its own `slaves` directory instead: the same call links the
-/// holder's `slaves` to each member under the member's own name, a partition
-/// included (v6.6 block/holder.c:103), until a member the inventory backs is
-/// reached. The members' media come from the inventory rather than from the
+/// so it inherits its medium. A mapper can also claim a partition of another
+/// disk. Only that partition records the holder, so a whole SSD in the
+/// inventory cannot rule out an HDD. Follow the mapper's `slaves` even
+/// after finding an SSD. The same call links each member under its own name,
+/// including partitions (v6.6 block/holder.c:103).
+/// The members' media come from the inventory rather than from the
 /// stacked device's own `rotational`, which a mapper node derives from its
 /// members' flags (v6.6 drivers/md/dm-table.c:1821 and :1984-1987) and would
 /// therefore read a virtual disk that reports rotational=1 as an HDD.
@@ -6218,7 +6216,7 @@ fn swap_on_a_rotational_disk_at(
 const STACK_DEPTH: usize = 8;
 
 /// Whether the block device `name` sits on a rotational disk of the inventory:
-/// the disks that back it by name or as a holder, or, when none does, the
+/// the disks that back it by name or as a holder, and the
 /// disks under the members its `slaves` directory lists, `depth` levels down.
 /// `None` when no inventory disk is reached that way — a zram node, a member
 /// the inventory does not list, a tree that cannot be read — so the caller
@@ -6229,18 +6227,25 @@ fn device_on_a_rotational_disk(
     sys_class_block: &Path,
     depth: usize,
 ) -> Option<bool> {
-    let mut backing = info
+    let mut resolved = None;
+    for disk in info
         .disks
         .iter()
         .filter(|disk| disk_backs_the_device(disk, name))
-        .peekable();
-    if backing.peek().is_some() {
-        return Some(backing.any(|disk| disk.disk_type == DiskType::HDD));
+    {
+        if disk.disk_type == DiskType::HDD {
+            return Some(true);
+        }
+        // Keep this evidence if the remaining members cannot be resolved.
+        resolved = Some(false);
     }
-    let depth = depth.checked_sub(1)?;
-    let members =
-        std::fs::read_dir(sys_class_block.join(OsStr::from_bytes(name)).join("slaves")).ok()?;
-    let mut resolved = None;
+    let Some(depth) = depth.checked_sub(1) else {
+        return resolved;
+    };
+    let slaves = sys_class_block.join(OsStr::from_bytes(name)).join("slaves");
+    let Ok(members) = std::fs::read_dir(slaves) else {
+        return resolved;
+    };
     for member in members.filter_map(|member| member.ok()) {
         match device_on_a_rotational_disk(
             info,
@@ -20709,6 +20714,8 @@ mod tests {
         for (device, members) in [
             ("dm-1", &["sdb2"][..]),
             ("dm-2", &["dm-1"][..]),
+            ("dm-3", &["vda", "sdb2"][..]),
+            ("dm-4", &["vda", "nvme0n1p3"][..]),
             ("dm-5", &["vda2"][..]),
             ("dm-6", &["nvme0n1p3"][..]),
             ("dm-7", &[][..]),
@@ -20734,6 +20741,21 @@ mod tests {
             info.disks.push(disk);
         }
 
+        // Only the whole SSD records these holders in the inventory.
+        // The HDD's link lives on its partition.
+        let ssd = info.disks.iter_mut().find(|d| d.name == "vda").unwrap();
+        ssd.holders = vec!["dm-3".into(), "dm-4".into()];
+        // A known SSD must still win over a mapper's own rotational flag
+        // when the walk stops or the member directory is unavailable.
+        assert_eq!(
+            device_on_a_rotational_disk(&info, b"dm-3", &class, 0),
+            Some(false)
+        );
+        assert_eq!(
+            device_on_a_rotational_disk(&info, b"dm-3", &dir.join("missing"), STACK_DEPTH),
+            Some(false)
+        );
+
         let gate = |area: &str| {
             let swaps = dir.join("swaps");
             std::fs::write(
@@ -20754,6 +20776,8 @@ mod tests {
         for (area, expected, why) in [
             ("/dev/dm-1", true, "an LV on a rotational disk's partition"),
             ("/dev/dm-2", true, "a mapper node stacked on that LV"),
+            ("/dev/dm-3", true, "a whole SSD and an HDD partition"),
+            ("/dev/dm-4", false, "a whole SSD and an NVMe partition"),
             (
                 "/dev/dm-5",
                 false,
