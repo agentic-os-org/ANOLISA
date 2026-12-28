@@ -8,6 +8,7 @@
 #define READ 1
 #define WRITE 2
 #define DELETE 4
+#define MOVE_DIRECTORY 8
 #define EPERM 1
 struct root_slot { __u64 id; __u32 level; __u32 hierarchy; };
 struct subject { __u32 domain; __u32 generation; __u64 tree_read; __u64 tree_write; __u64 tree_delete; __u64 transaction[2]; };
@@ -161,6 +162,8 @@ static __always_inline int check_tree(struct dentry *dentry, __u32 operation, st
     struct dentry *name_parent = NULL;
     struct inode *parent_inode = NULL;
     const unsigned char *text = NULL;
+    // An exact name exemption cannot move protected descendants with a directory.
+    if (operation & MOVE_DIRECTORY) goto tree_walk;
     if (BPF_CORE_READ_INTO(&name_parent, dentry, d_parent) || !name_parent
         || BPF_CORE_READ_INTO(&parent_inode, name_parent, d_inode) || !parent_inode
         || BPF_CORE_READ_INTO(&name.parent.ino, parent_inode, i_ino)
@@ -296,6 +299,19 @@ int BPF_PROG(cg_setattr, struct dentry *entry, struct iattr *attr, int ret)
     if ((mode & 0170000) != 0100000) return 0;
     return audited_entry(entry, WRITE, policy);
 }
+static __always_inline int check_rename_entry(struct dentry *entry, struct subject policy)
+{
+    if (!policy.domain) return 0;
+    struct inode *inode = BPF_CORE_READ(entry, d_inode);
+    __u16 mode = 0;
+    const __u32 operation = READ | WRITE | DELETE;
+    if (!inode || BPF_CORE_READ_INTO(&mode, inode, i_mode))
+        return audit_denial(entry, operation, policy, -EPERM);
+    int denied = check(inode, operation, policy);
+    __u32 move = (mode & 0170000) == 0040000 ? MOVE_DIRECTORY : 0;
+    if (!denied) denied = check_tree(entry, operation | move, policy);
+    return audit_denial(entry, operation, policy, denied);
+}
 SEC("lsm/path_rename")
 int BPF_PROG(cg_rename, const struct path *old_dir, struct dentry *old_dentry,
              const struct path *new_dir, struct dentry *new_dentry,
@@ -310,9 +326,9 @@ int BPF_PROG(cg_rename, const struct path *old_dir, struct dentry *old_dentry,
     if (denied) return audit_denial(old_dentry, READ | WRITE | DELETE, policy, denied);
     denied = check_anchor(new_dentry, policy);
     if (denied) return audit_denial(new_dentry, READ | WRITE | DELETE, policy, denied);
-    denied = audited_entry(old_dentry, READ | WRITE | DELETE, policy);
+    denied = check_rename_entry(old_dentry, policy);
     if (denied) return denied;
-    if (BPF_CORE_READ(new_dentry, d_inode)) return audited_entry(new_dentry, READ | WRITE | DELETE, policy);
+    if (BPF_CORE_READ(new_dentry, d_inode)) return check_rename_entry(new_dentry, policy);
     return audit_denial(new_dentry, DELETE | WRITE, policy,
                         check_tree(BPF_CORE_READ(new_dentry, d_parent), DELETE | WRITE, policy));
 }

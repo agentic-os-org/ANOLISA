@@ -127,7 +127,8 @@ def verify(binary, hierarchy='v1_memory', mount=Path('/sys/fs/cgroup/memory')):
                     'exclusions': [{'path': '/parent/tree/skip', 'kind': 'directory_subtree'},
                                    {'path': '/parent/tree/entry', 'kind': 'exact_entry'},
                                    {'path': '/parent/tree/excluded', 'kind': 'exact_entry'},
-                                   {'path': '/parent/tree/future', 'kind': 'exact_entry'}]}]}}
+                                   {'path': '/parent/tree/future', 'kind': 'exact_entry'},
+                                   {'path': '/parent/tree/late-entry', 'kind': 'exact_entry'}]}]}}
         value = body(call({'command': 'apply_cgroup_file_policy', 'params': policy}))
         record('native_directory_apply_enforced', value, value['state'] == 'enforced' and value['coverage_ready'] and value['generation'] == 1)
         for mode in ['root', 'fork', 'thread']:
@@ -136,6 +137,12 @@ def verify(binary, hierarchy='v1_memory', mount=Path('/sys/fs/cgroup/memory')):
         (view / 'parent/tree/new-dir/new').write_bytes(b'new')
         operation('new_descendant_delete_denied', 'parent/tree/new-dir/new')
         operation('directory_name_exclusion_not_subtree', 'parent/tree/entry/child')
+        operation('excluded_directory_cannot_move_protected_descendants', 'parent/tree/entry', action='rename')
+        (view / 'parent/tree/late-entry').mkdir()
+        (view / 'parent/tree/late-entry/child').write_bytes(b'new protected descendant')
+        moved = actors[0].command({'action': 'rename', 'file': 'parent/tree/late-entry', 'destination': 'late-renamed'})
+        record('new_excluded_directory_cannot_move_descendants', moved, moved.get('errno') == 1)
+        operation('new_excluded_directory_child_remains_protected', 'parent/tree/late-entry/child')
         operation('same_inode_alias_not_excluded', 'parent/tree/alias')
         operation('exact_name_allowed', 'parent/tree/excluded', False)
         (view / 'parent/tree/excluded').write_bytes(b'new inode')
