@@ -34,7 +34,7 @@ TASKS_DIR = REPO_ROOT / "claw-eval" / "tasks"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from task_paths import expand_script_path, validate_dir_target  # noqa: E402
+from task_paths import expand_script_path, has_control_chars, validate_dir_target  # noqa: E402
 
 
 def _strip_yaml_comment(value: str) -> str:
@@ -274,11 +274,11 @@ def main() -> None:
         for index, task in enumerate(tasks):
             name = task["directory_name"]
             # Keep this standalone script in sync with validate_task_dir_name.
-            # POSIX permits tabs, backslashes and drive-like names that batch
+            # POSIX permits controls, backslashes and drive-like names that batch
             # rejects. UTF-8-SIG also consumes a BOM at the start of the file.
             if (
                 name != name.strip()
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+                or has_control_chars(name)
                 or "\\" in name
                 or PureWindowsPath(name).drive
                 or (index == 0 and name.startswith("\ufeff"))

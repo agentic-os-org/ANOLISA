@@ -239,6 +239,7 @@ def test_empty_machine_inventory_has_no_human_message(
     "name",
     [
         " T002", "T002 ", "T001\nT002", "T001\rT002",
+        "T001\u0080part", "T001\u0085part", "T001\u009fpart",
         "T001 part\t2", "T001\x7fpart", "T: review", r"T001\part",
     ],
 )

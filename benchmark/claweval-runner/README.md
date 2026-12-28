@@ -1495,7 +1495,7 @@ grouped display stays unchanged. JSON includes task metadata and `directory_name
 Top-level fields can share a common indentation in `task.yaml`. Nested fields
 with the same names do not override the inventory metadata.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
-`task_id` differs from its directory. If a name contains an ASCII control character
+`task_id` differs from its directory. If a name contains a Unicode `Cc` control character
 (including a tab), a backslash or a drive prefix such as `T:`, batch rejects the
 selection. Names mode exits with status 2 before writing any rows in these cases.
 Use JSON to inspect the original directory names. Empty selections produce `[]` JSON or an empty
