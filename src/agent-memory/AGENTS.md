@@ -97,6 +97,12 @@ packaging and this complete test target require Python 3.11 or later as
 compatibility. Follow the root platform restrictions before running native
 builds or Rust checks.
 
+## Mutation tool failure audits
+
+As applicable, `mem_write`/`mem_append` audit parent-directory creation
+failures, `mem_remove` audits deletion failures, and every file mutation tool
+audits non-`NotFound` metadata-probe errors before returning them.
+
 ## Snapshot audit bytes
 
 `mem_snapshot_list` audits the serialized snapshot response length rather than
