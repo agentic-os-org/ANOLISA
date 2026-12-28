@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from swe_runner.agents.metadata import CollectedMetadata
-from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
+from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, validated_artifact_text
 
 
 def collect_openclaw_metadata(metadata: Mapping[str, object]) -> CollectedMetadata:
@@ -27,13 +27,14 @@ def collect_openclaw_metadata(metadata: Mapping[str, object]) -> CollectedMetada
     artifacts = OpenClawArtifacts.from_metadata(metadata)
     instance_result_fields: dict[str, str] = {}
     run_metadata_mappings: dict[str, str] = {}
+    profile_dir = validated_artifact_text(artifacts.openclaw_profile_dir)
 
     if artifacts.openclaw_returncode:
         instance_result_fields["openclaw_returncode"] = artifacts.openclaw_returncode
     if artifacts.openclaw_error_log:
         instance_result_fields["openclaw_error_log"] = artifacts.openclaw_error_log
-    if artifacts.openclaw_profile_dir:
-        run_metadata_mappings["openclaw_profile_dirs"] = artifacts.openclaw_profile_dir
+    if profile_dir is not None:
+        run_metadata_mappings["openclaw_profile_dirs"] = profile_dir
 
     return CollectedMetadata(
         instance_result_fields=instance_result_fields,

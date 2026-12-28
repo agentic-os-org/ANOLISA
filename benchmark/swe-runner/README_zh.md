@@ -832,6 +832,10 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 | `analyze-traces/trace_model_summary.csv` | 按模型汇总的 Token 预算与用例覆盖范围 |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | 更细的 trace、工具调用和 token 指标 |
 
+OpenClaw 输入清单将包含 Unicode 控制字符、格式字符、行分隔符或段落分隔符的 profile、
+注入模式和资源路径视为缺失。`run_metadata.json` 不记录无效的 OpenClaw profile 路径，
+并原样保留有效路径供轨迹采集使用。
+
 ## 项目结构
 
 ```text
