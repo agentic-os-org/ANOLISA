@@ -185,7 +185,7 @@ mysql --batch --raw -e "SELECT @@performance_schema_max_thread_instances, @@max_
 | MySQL 8.0 form | MariaDB equivalent |
 |----------------|--------------------|
 | `performance_schema.processlist` | `SHOW FULL PROCESSLIST` / `information_schema.processlist` |
-| `performance_schema.data_locks` / `data_lock_waits` | `information_schema.innodb_locks` / `innodb_lock_waits` |
+| `performance_schema.data_locks` / `data_lock_waits` | `information_schema.innodb_locks` / `innodb_lock_waits` (different join columns, see Lock waits) |
 | `SHOW REPLICA STATUS` (and its `Replica_*` field names) | `SHOW SLAVE STATUS` / `SHOW ALL SLAVES STATUS` (fields are `Slave_*` / `Seconds_Behind_Master`) |
 | `performance_schema.replication_connection_status` / `replication_applier_status_by_worker` | `SHOW SLAVE STATUS` |
 | `sys.schema_redundant_indexes` / `schema_unused_indexes` | not shipped - probe `SHOW TABLES FROM sys LIKE 'schema_%indexes';`, report the gap if absent |
@@ -226,8 +226,13 @@ mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Threads_connected';"
 mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Max_used_connections%';"
 ```
 
-**Lock waits** (who blocks whom - the authoritative source is
-`performance_schema`, not guessing from processlist states):
+**Lock waits**. Use the version and `@@performance_schema` probes above
+to pick one query for current InnoDB row lock waits. All three need
+`PROCESS` for `innodb_trx`. If it is missing, report the visibility gap.
+An idle transaction can hold a lock even when `blocking_query` is NULL.
+
+On MySQL 8 with Performance Schema enabled and `SELECT` on
+`performance_schema.data_lock_waits`, match each waiter to its blocker:
 
 ```sql
 SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
@@ -235,7 +240,33 @@ SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
        r.trx_wait_started
 FROM performance_schema.data_lock_waits w
 JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID
-JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID;
+JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID
+ORDER BY r.trx_wait_started LIMIT 20;
+```
+
+On MariaDB, use the InnoDB wait table and its shorter join keys.
+This works with Performance Schema on or off:
+
+```sql
+SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
+       b.trx_mysql_thread_id AS blocking_thread, b.trx_query AS blocking_query,
+       r.trx_wait_started
+FROM information_schema.innodb_lock_waits w
+JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_TRX_ID
+JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_TRX_ID
+ORDER BY r.trx_wait_started LIMIT 20;
+```
+
+On MySQL 8 with Performance Schema off, `data_lock_waits` can be empty
+during a live wait. In that case, or if access to that table is denied,
+list the waiters only. Report the blocker as unknown:
+
+```sql
+SELECT trx_mysql_thread_id AS waiting_thread, trx_query AS waiting_query,
+       trx_wait_started
+FROM information_schema.innodb_trx
+WHERE trx_state = 'LOCK WAIT'
+ORDER BY trx_wait_started LIMIT 20;
 ```
 
 **Deadlocks**: the last recorded deadlock is inside
