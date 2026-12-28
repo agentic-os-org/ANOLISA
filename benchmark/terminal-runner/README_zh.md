@@ -196,6 +196,9 @@ harbor run \
 
 状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
 零值后跟英文句号时，试验也会继续，例如 `TASK_COMPLETE: 0. Still testing.`。
+未勾选的 Markdown 任务项也不会结束试验，例如 `- [ ] TASK_COMPLETE` 和
+`1. [ ] **TASK_COMPLETE**`。执行过命令后，已勾选的任务项或后续独立出现的
+`TASK_COMPLETE` 仍可结束试验。
 执行过命令后，如果 Agent 在同一行先解释此前无法确认完成，再明确给出完成标记，试验会结束。
 例如 `I could not report TASK_COMPLETE earlier. Tests passed. TASK_COMPLETE`。
 

@@ -118,6 +118,9 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
+_UNCHECKED_TASK_ITEM_RE = re.compile(
+    r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+\[[ \t]+\][ \t]+"
+)
 _FALSE_TASK_COMPLETE_RE = re.compile(
     r"""\bTASK_COMPLETE\b["']?\*{0,3}[ \t\r\n]*[:=]\*{0,3}[ \t\r\n]*\*{0,3}["']?"""
     # A period before whitespace or the end of the reply can end a sentence.
@@ -428,7 +431,9 @@ def _has_affirmative_task_complete(text: str) -> bool:
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             prose = _STRIKETHROUGH_RE.sub(" ", prose)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
-                if not _TASK_COMPLETE_TOKEN_RE.search(line):
+                if not _TASK_COMPLETE_TOKEN_RE.search(line) or (
+                    _UNCHECKED_TASK_ITEM_RE.match(line)
+                ):
                     continue
                 # A negated mention rules out completion up to that point.
                 # A later clause on the same line can still confirm it.
