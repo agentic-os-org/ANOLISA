@@ -549,14 +549,19 @@ def _setup_claw_eval_venv(main_reqs: Path, sandbox_reqs: Path) -> None:
         run(claw_pip + ["-r", str(sandbox_reqs), "-q"])
 
 
+def _gateway_status_is_running(text: str) -> bool:
+    """Return True only when gateway status reports a running runtime."""
+    combined = text.lower()
+    return ("runtime: running" in combined) or ("runtime running" in combined)
+
+
 def _gateway_is_running(config_path: str | Path | None = None) -> bool:
     """Check if openclaw gateway is currently running."""
     try:
         status = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(config_path))
     except FileNotFoundError:
         return False
-    combined = (status.stdout + "\n" + status.stderr).lower()
-    return ("runtime: running" in combined) or ("runtime running" in combined)
+    return _gateway_status_is_running(status.stdout + "\n" + status.stderr)
 
 
 def _start_gateway(config_path: str | Path | None = None) -> bool:
@@ -1114,7 +1119,8 @@ def verify_installation(config_path: str | Path | None = None):
     # Check openclaw gateway
     try:
         result = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(resolved_config))
-        if "running" in result.stdout.lower():
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        if _gateway_status_is_running(combined):
             log("  ✅ openclaw gateway running")
         else:
             log("  ⚠️  openclaw gateway not running (start with: openclaw gateway start)")
@@ -1126,6 +1132,8 @@ def verify_installation(config_path: str | Path | None = None):
         result = run(["docker", "info"], check=False)
         if result.returncode == 0:
             log("  ✅ Docker running")
+        else:
+            errors.append("Docker daemon is not running (run `docker info` to verify)")
     except FileNotFoundError:
         errors.append("Docker not installed")
 
