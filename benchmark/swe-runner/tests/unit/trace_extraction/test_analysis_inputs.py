@@ -15,12 +15,13 @@
 """Input file failures use the trace analyzer's actionable error contract."""
 
 import json
+import math
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from swe_runner.trace_extraction.analysis import analyze_trace_files
+from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files, validate_trim_ratio
 from swe_runner.trace_extraction.helpers import ExtractionError
 
 
@@ -239,3 +240,86 @@ def test_case_alias_after_restoring_the_recorded_id(tmp_path: Path, selected: bo
     assert by_id["lib+v1"]["avg_input_tokens"] == "20.00"
     assert by_id[alias_name]["execution_count"] == by_id["lib_v1"]["execution_count"] == 1
     assert len(details) == 4
+
+
+@pytest.mark.parametrize(
+    "bad_ratio",
+    [
+        False,
+        True,
+        None,
+        "0.1",
+        math.nan,
+        math.inf,
+        -math.inf,
+        -0.01,
+        0.5,
+        -1,
+        1,
+        pytest.param(10**400, id="pos-1e400"),
+        pytest.param(-(10**400), id="neg-1e400"),
+        pytest.param(10**5000, id="pos-1e5000"),
+        pytest.param(-(10**5000), id="neg-1e5000"),
+    ],
+)
+def test_validate_trim_ratio_rejects_booleans_non_numbers_and_out_of_range(
+    tmp_path: Path, bad_ratio: object
+) -> None:
+    with pytest.raises(ExtractionError, match=r"trim_ratio must be in \[0, 0\.5\)"):
+        validate_trim_ratio(bad_ratio)  # type: ignore[arg-type]
+
+    case = tmp_path / "case"
+    case.mkdir()
+    (case / "trace-1.json").write_text('{"total_input_tokens": 10, "total_output_tokens": 5}', encoding="utf-8")
+    with pytest.raises(ExtractionError, match=r"trim_ratio must be in \[0, 0\.5\)"):
+        analyze_trace_files(tmp_path, trim_ratio=bad_ratio)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("good_ratio", [0, 0.0, 0.1, 0.49])
+def test_validate_trim_ratio_accepts_zero_and_finite_in_range_floats(good_ratio: float) -> None:
+    validate_trim_ratio(good_ratio)
+
+
+def test_usage_samples_excludes_booleans_from_integer_metrics() -> None:
+    rows: list[dict[str, str | int]] = [
+        {"total_steps": True, "total_input_tokens": False, "total_output_tokens": 5},
+        {"total_steps": 3, "total_input_tokens": 10, "total_output_tokens": True},
+        {"total_steps": 5, "total_input_tokens": 20, "total_output_tokens": 4},
+    ]
+    steps, inputs, outputs, totals = _usage_samples(rows)
+    assert steps == [3, 5]
+    assert inputs == [10, 20]
+    assert outputs == [5, 4]
+    assert totals == [24]
+
+
+def test_analyze_trace_files_excludes_boolean_numeric_fields_from_summaries(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    (case / "trace-1.json").write_text(
+        json.dumps({"total_input_tokens": True, "total_output_tokens": 6, "llm_turn_count": True}),
+        encoding="utf-8",
+    )
+    (case / "trace-2.json").write_text(
+        json.dumps({"total_input_tokens": 10, "total_output_tokens": 4, "llm_turn_count": 4}),
+        encoding="utf-8",
+    )
+    _, summaries = analyze_trace_files(tmp_path, include_metrics=True)
+    assert summaries[0]["avg_input_tokens"] == "10.00"
+    assert summaries[0]["avg_output_tokens"] == "5.00"
+    assert summaries[0]["avg_llm_turn_count"] == "4.00"
+
+
+def test_resolve_runtime_error_reports_trace_filename(tmp_path: Path) -> None:
+    path = tmp_path / "case" / "trace.json"
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+
+    with (
+        patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+        pytest.raises(ExtractionError) as error,
+    ):
+        analyze_trace_files(tmp_path, trace_files=[path])
+
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, RuntimeError)
