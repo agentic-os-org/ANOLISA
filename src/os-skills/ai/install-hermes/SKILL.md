@@ -55,7 +55,7 @@ hermes doctor      # 验证
 > - 自带技能同步失败时，安装器仅在数据目录下的 `skills/` 为空或只有 `.bundled_manifest` 时尝试复制。无法列出目录时会跳过复制。若看到 `Could not copy bundled skills`，请检查目标目录中已复制的文件，保留个人修改后再重试。
 > - 安装脚本会把 `~/.local/bin` 写入实际使用的 shell 配置：Bash 缺少 `~/.bashrc` 时会自动创建（交互式终端可直接找到 `hermes`），并同步更新登录配置（`~/.bash_profile`/`~/.bash_login`/`~/.profile`）；Zsh 在 `ZDOTDIR` 为绝对路径时更新 `$ZDOTDIR/.zshrc`（目录或文件缺失时自动创建）与 `$ZDOTDIR/.zprofile`，否则使用 `~/.zshrc` 与 `~/.zprofile`；目标路径不是普通文件（目录、FIFO 等）时跳过并告警。安装结束提示的 `source ...` 命令指向实际更新的配置文件（含空格或特殊字符的路径会自动加引号以便直接执行）；若 `~/.local/bin` 已在 `PATH` 中则直接提示可用
 > - 执行安装前会先校验 `HOME`（当 `HOME` 未设置、为空、非绝对路径或不是目录时直接报错退出，不产生副作用；`-h`/`--help` 仍可正常输出帮助）
-> - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
+> - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Anolis OS、Alibaba Cloud Linux、Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
 
 **安装参数说明**：
 

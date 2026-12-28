@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
 BASH = shutil.which("bash") or "/bin/bash"
 APT_DERIVATIVES = ("ubuntu", "linuxmint", "pop", "kali", "raspbian", "neon")
-DNF_DERIVATIVES = ("fedora", "rocky", "almalinux", "rhel", "centos", "alinux")
+DNF_DERIVATIVES = ("fedora", "rocky", "almalinux", "rhel", "centos", "alinux", "anolis")
 PACMAN_DERIVATIVES = ("arch", "manjaro", "endeavouros", "garuda")
 
 
@@ -108,6 +108,7 @@ class HermesDistroFamilySystemPackagesTests(unittest.TestCase):
         cases = (
             ("linuxmint", "apt|install -y ripgrep ffmpeg"),
             ("almalinux", "dnf|install -y ripgrep ffmpeg"),
+            ("anolis", "dnf|install -y ripgrep ffmpeg"),
             ("endeavouros", "pacman|-S --noconfirm ripgrep ffmpeg"),
         )
         for distro, expected in cases:
@@ -131,6 +132,7 @@ class HermesDistroFamilySystemPackagesTests(unittest.TestCase):
             ("kali", "sudo apt install ripgrep"),
             ("fedora", "sudo dnf install ripgrep"),
             ("almalinux", "sudo dnf install ripgrep"),
+            ("anolis", "sudo dnf install ripgrep"),
             ("arch", "sudo pacman -S ripgrep"),
             ("manjaro", "sudo pacman -S ripgrep"),
             ("alpine", "Use your package manager or visit the project homepage"),
@@ -154,6 +156,7 @@ class HermesDistroFamilySystemPackagesTests(unittest.TestCase):
             ("linuxmint", "install ripgrep: sudo apt install ripgrep"),
             ("fedora", "install ripgrep: sudo dnf install ripgrep"),
             ("almalinux", "install ripgrep: sudo dnf install ripgrep"),
+            ("anolis", "install ripgrep: sudo dnf install ripgrep"),
             ("arch", "install ripgrep: sudo pacman -S ripgrep"),
             ("macos", "install ripgrep: brew install ripgrep"),
             ("termux", "install ripgrep: pkg install ripgrep"),

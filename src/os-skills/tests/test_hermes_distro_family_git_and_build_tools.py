@@ -52,6 +52,7 @@ class HermesDistroFamilyGitAndBuildToolsTests(unittest.TestCase):
             ("fedora", "sudo dnf install git"),
             ("rocky", "sudo dnf install git"),
             ("almalinux", "sudo dnf install git"),
+            ("anolis", "sudo dnf install git"),
             ("arch", "sudo pacman -S git"),
             ("manjaro", "sudo pacman -S git"),
             ("endeavouros", "sudo pacman -S git"),
@@ -69,7 +70,7 @@ class HermesDistroFamilyGitAndBuildToolsTests(unittest.TestCase):
         self.assertIn("Use your package manager to install git", result.stdout)
 
     def test_check_git_accepts_valid_git_on_derivative_distros(self) -> None:
-        for distro in ("linuxmint", "almalinux", "manjaro"):
+        for distro in ("linuxmint", "almalinux", "anolis", "manjaro"):
             with self.subTest(distro=distro):
                 result = self._run_check_git(distro, "echo 'git version 2.43.0'; return 0")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -125,7 +126,7 @@ class HermesDistroFamilyGitAndBuildToolsTests(unittest.TestCase):
                 )
 
     def test_build_tools_check_stays_off_for_non_apt_families(self) -> None:
-        for distro in ("fedora", "rocky", "almalinux", "arch", "manjaro", "alpine"):
+        for distro in ("fedora", "rocky", "almalinux", "anolis", "arch", "manjaro", "alpine"):
             with self.subTest(distro=distro):
                 result, log = self._run_build_tools_check(distro)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

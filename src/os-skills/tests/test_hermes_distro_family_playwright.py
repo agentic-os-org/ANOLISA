@@ -87,7 +87,7 @@ class HermesDistroFamilyPlaywrightTests(unittest.TestCase):
                 self.assertIn("SUCCESS:Browser engine setup complete", result.stdout)
 
     def test_rpm_derivatives_print_dnf_guidance_including_almalinux(self) -> None:
-        for distro in ("fedora", "rhel", "centos", "rocky", "almalinux", "alinux"):
+        for distro in ("fedora", "rhel", "centos", "rocky", "almalinux", "alinux", "anolis"):
             with self.subTest(distro=distro):
                 result, npx_calls, _ = self._run_node_deps(distro)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -126,7 +126,7 @@ class HermesDistroFamilyPlaywrightTests(unittest.TestCase):
         self.assertTrue(npx_calls[0].endswith("|--yes playwright install chromium"), npx_calls)
 
     def test_derivative_failures_warn_without_reporting_success(self) -> None:
-        for distro in ("linuxmint", "almalinux", "manjaro"):
+        for distro in ("linuxmint", "almalinux", "anolis", "manjaro"):
             with self.subTest(distro=distro):
                 result, npx_calls, _ = self._run_node_deps(distro, npx_exit=1)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
