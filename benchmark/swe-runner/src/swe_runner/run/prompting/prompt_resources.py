@@ -18,11 +18,9 @@ from __future__ import annotations
 
 import logging
 import os
-import stat
-import unicodedata
 from pathlib import Path
 
-from swe_runner.common.dataset_registry import expand_home_path
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,46 +33,12 @@ BUILTIN_SKILL_PATH = DEFAULT_SKILLS_DIR / SKILL_NAME / "SKILL.md"
 CUSTOM_PROMPTS_DIR = PACKAGE_ROOT / "prompts"
 
 
-def _has_control_char(value: str) -> bool:
-    return any(unicodedata.category(ch) == "Cc" for ch in value)
-
-
-def _check_existing_dir_entry(entry: Path, target: Path, *, label: str, is_ancestor: bool) -> bool:
-    """Return True if *entry* exists as a directory, False if absent, or raise ValueError."""
-    lstat_info: os.stat_result | None = None
-    try:
-        lstat_info = os.lstat(entry)
-        info = os.stat(entry) if stat.S_ISLNK(lstat_info.st_mode) else lstat_info
-    except FileNotFoundError as exc:
-        if lstat_info is None:
-            return False
-        raise ValueError(f"{label} broken symlink: {entry!r}") from exc
-    except NotADirectoryError as exc:
-        raise ValueError(f"{label} has a non-directory ancestor: {target!r}") from exc
-    except OSError as exc:
-        raise ValueError(f"Cannot inspect {label} {entry!r}: {exc}") from exc
-    if not stat.S_ISDIR(info.st_mode):
-        detail = f"has a non-directory ancestor: {target!r}" if is_ancestor else f"must be a directory: {target!r}"
-        raise ValueError(f"{label} {detail}")
-    return True
-
-
-def _validate_existing_directory_path(path: Path, *, label: str) -> None:
-    if not _check_existing_dir_entry(path, path, label=label, is_ancestor=False):
-        for parent in path.parents:
-            if _check_existing_dir_entry(parent, path, label=label, is_ancestor=True):
-                return
-
-
 def _resolve_resource_dir(path: str | Path | None, *, default: Path, label: str) -> Path:
     if path is None:
         return default
-    raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
-    if not isinstance(raw, str) or not raw.strip() or _has_control_char(raw):
+    if not isinstance(path, (str, os.PathLike)):
         raise ValueError(f"{label} must be a non-empty path without control characters: {path!r}")
-    expanded = expand_home_path(raw)
-    _validate_existing_directory_path(expanded, label=label)
-    return expanded
+    return resolve_directory_path(path, label=label)
 
 
 def resolve_builtin_skill_path(skills_dir: str | Path | None = None) -> Path:
@@ -87,6 +51,8 @@ def resolve_builtin_skill_path(skills_dir: str | Path | None = None) -> Path:
         raise ValueError(f"Cannot resolve skill path for {SKILL_NAME!r}: {exc}") from exc
     if not resolved_dir.is_relative_to(resolved_root) or not resolved_file.is_relative_to(resolved_root) or resolved_file == resolved_root:
         raise ValueError(f"Skill path for {SKILL_NAME!r} escapes skills directory {root}")
+    resolve_directory_path(skill_dir, label="skills_dir")
+    resolve_file_path(candidate, label="skills_dir")
     return candidate
 
 
@@ -94,10 +60,10 @@ def validate_instance_id(instance_id: str) -> str:
     """Validate that *instance_id* is non-empty, trimmed, and free of control characters."""
     if (
         not isinstance(instance_id, str)
+        or has_control_chars(instance_id)
         or not instance_id
         or not instance_id.strip()
         or instance_id != instance_id.strip()
-        or _has_control_char(instance_id)
         or any(part in (".", "..") for part in instance_id.replace("\\", "/").split("/"))
     ):
         raise ValueError(f"Invalid instance_id: {instance_id!r}")
@@ -125,6 +91,7 @@ def resolve_custom_prompt_path(instance_id: str, prompts_dir: str | Path | None 
         raise ValueError(f"Cannot resolve custom prompt path for {instance_id!r}: {exc}") from exc
     if resolved_candidate.parent != resolved_root:
         raise ValueError(f"Custom prompt path for {instance_id!r} escapes prompts directory {root}")
+    resolve_file_path(candidate, label="prompts_dir")
     return candidate
 
 

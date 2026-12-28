@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -27,7 +28,7 @@ from typing import Any
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.input_manifest import collect_input_manifest
 from swe_runner.common.models import SWEInstance
-from swe_runner.common.path_validation import resolve_directory_path
+from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.io.manifest_records import (
     canonical_json_bytes,
@@ -198,6 +199,9 @@ def write_input_manifest(output_dir: Path | str, *, agent_name: str, prepared: P
     for target in (resolved_output_dir, manifests_root, path.parent, path):
         if target.is_symlink():
             raise ValueError(f"Refusing to write input manifest through symlink path: {target}")
+    resolve_directory_path(manifests_root, label="input_manifests_dir")
+    resolve_directory_path(path.parent, label="input_manifest_dir")
+    resolve_file_path(path, label="input_manifest_path")
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)
     serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
@@ -214,10 +218,8 @@ def write_input_manifest(output_dir: Path | str, *, agent_name: str, prepared: P
             os.fsync(handle.fileno())
         os.replace(temporary_path, path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(temporary_path)
-        except OSError:
-            pass
         raise
     logger.info("INPUT_MANIFEST_WRITE instance=%s file=%s", prepared.instance.instance_id, path)
     return path
