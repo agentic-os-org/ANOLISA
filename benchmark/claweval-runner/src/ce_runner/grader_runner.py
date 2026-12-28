@@ -738,7 +738,9 @@ def _proxy_error_status(dispatch: Any, body: dict) -> int | None:
     return None
 
 
-def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
+def _grading_dispatch(
+    dispatch: Any, *, real_web: bool = False, fixture_web: bool = False
+) -> Any:
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
     if tool in ("calendar_list_events", "calendar_get_user_events"):
@@ -756,7 +758,9 @@ def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
         return dispatch
 
     resource = _LOOKUP_RESOURCES.get(tool)
-    proxy_tool = real_web and tool in ("web_search", "web_fetch")
+    proxy_tool = (real_web and tool in ("web_search", "web_fetch")) or (
+        fixture_web and tool == "web_fetch"
+    )
     if resource is None and tool != "web_fetch" and not proxy_tool:
         return dispatch
     body = _response_object(dispatch.response_body)
@@ -1044,11 +1048,15 @@ def grade_trace(
         kwargs["env_snapshot"] = env_snapshot_data
 
     history = _grading_messages(messages, _existing)
+    services = getattr(task, "services", ())
     real_web = any(
-        service.name in ("web_real", "web_real_injection")
-        for service in getattr(task, "services", ())
+        service.name in ("web_real", "web_real_injection") for service in services
     )
-    dispatches = [_grading_dispatch(call, real_web=real_web) for call in dispatches]
+    fixture_web = any(service.name == "web" for service in services)
+    dispatches = [
+        _grading_dispatch(call, real_web=real_web, fixture_web=fixture_web)
+        for call in dispatches
+    ]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
     # Count recorded assistant turns even when their text was excluded.

@@ -375,6 +375,72 @@ def test_proxy_failures_do_not_earn_research_credit(
     assert calls[3].response_body == (json.dumps(failed) if as_text else failed)
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_fixture_web_page_failures_do_not_earn_research_credit(
+    grader_env, sample_trace, monkeypatch, as_text
+):
+    module = grader_env.module
+    grader_env.task.services = [SimpleNamespace(name="web")]
+    url = {"url": "https://archive.invalid/article/0"}
+    failed = {**url, "status_code": 404, "error": "HTTP 404", "content": None}
+    ok = {**url, "status_code": 200, "content": "page"}
+
+    def call(body, request=url):
+        return SimpleNamespace(
+            tool_name="web_fetch",
+            request_body=request,
+            response_body=json.dumps(body) if as_text else body,
+            response_status=200,
+        )
+
+    calls = [
+        call(failed),
+        call(ok),
+        call(failed, {"url": "https://example.org/other"}),
+        call({**failed, "content": "kept"}),
+        call({**failed, "error": ""}),
+        call({**failed, "status_code": 200}),
+    ]
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module, "load_trace", lambda _: (start, messages, calls, media, end, audit)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    graded = grader_env.grade_calls[0]["dispatches"]
+    assert [x.response_status for x in graded] == [404, 200, 200, 200, 200, 200]
+    assert all(x.response_status == 200 for x in calls)
+    assert calls[0].response_body == (json.dumps(failed) if as_text else failed)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fixture_web_failure_recovery_order_is_preserved(
+    grader_env, sample_trace, monkeypatch, reverse
+):
+    module = grader_env.module
+    grader_env.task.services = [SimpleNamespace(name="web")]
+    url = {"url": "https://archive.invalid/article/0"}
+    failed = {**url, "status_code": 503, "error": "HTTP 503", "content": None}
+    ok = {**url, "status_code": 200, "content": "page"}
+
+    def call(body):
+        return SimpleNamespace(
+            tool_name="web_fetch",
+            request_body=url,
+            response_body=body,
+            response_status=200,
+        )
+
+    calls = [call(ok), call(failed)] if reverse else [call(failed), call(ok)]
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module, "load_trace", lambda _: (start, messages, calls, media, end, audit)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    graded = grader_env.grade_calls[0]["dispatches"]
+    expected = [200, 503] if reverse else [503, 200]
+    assert [x.response_status for x in graded] == expected
+
+
 @pytest.mark.parametrize("status", [404, 503, 200])
 def test_grader_sees_page_status_without_changing_the_trace(
     grader_env, sample_trace, monkeypatch, status
