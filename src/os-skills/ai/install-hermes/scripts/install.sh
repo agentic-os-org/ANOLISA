@@ -393,6 +393,11 @@ install_uv() {
 
     # Check common locations for a usable uv binary (PATH, ~/.local/bin, ~/.cargo/bin)
     uv_cand="$(command -v uv 2>/dev/null || true)"
+    # Relative PATH entries must still resolve to the probed uv after cd.
+    # Leave bare names alone so shell functions keep working.
+    if [[ "$uv_cand" == */* && "$uv_cand" != /* ]]; then
+        uv_cand="$PWD/$uv_cand"
+    fi
     for label in "PATH" "~/.local/bin" "~/.cargo/bin"; do
         case "$label" in
             PATH) cand="$uv_cand" ;;
@@ -426,6 +431,9 @@ install_uv() {
         hash -r 2>/dev/null || true
         local post_path_uv="" saw_candidate=false
         post_path_uv="$(command -v uv 2>/dev/null || true)"
+        if [[ "$post_path_uv" == */* && "$post_path_uv" != /* ]]; then
+            post_path_uv="$PWD/$post_path_uv"
+        fi
         if [ "$post_path_uv" = "$HOME/.local/bin/uv" ] || [ "$post_path_uv" = "$HOME/.cargo/bin/uv" ]; then
             post_path_uv=""
         fi
