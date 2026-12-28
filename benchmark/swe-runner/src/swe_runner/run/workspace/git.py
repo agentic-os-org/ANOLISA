@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import subprocess
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -151,6 +152,24 @@ def stage_all(work_dir: Path | str) -> None:
         run_git(["add", "-A", "--", ":/", *exclusions], work_dir=resolved_work_dir, check=True)
 
 
+_INVALID_REVISION_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+
+
+def validate_base_revision(value: object) -> str | None:
+    """Reject unsafe Git revision arguments without rewriting valid expressions."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Invalid base revision: expected a string or None")
+    if not value:
+        return None
+    if value.startswith("-"):
+        raise ValueError("Invalid base revision: must not start with '-'")
+    if any(unicodedata.category(char) in _INVALID_REVISION_CATEGORIES for char in value):
+        raise ValueError("Invalid base revision: contains control, format, separator, or surrogate characters")
+    return value
+
+
 def cached_diff(
     work_dir: Path | str,
     *,
@@ -158,10 +177,11 @@ def cached_diff(
     pathspecs: Sequence[str] = (),
 ) -> str:
     """Return the cached diff with undecodable bytes preserved until patch filtering."""
+    revision = validate_base_revision(base_revision)
     resolved_work_dir = resolve_directory_path(work_dir, label="work_dir")
     args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
-    if base_revision:
-        args.append(base_revision)
+    if revision is not None:
+        args.append(revision)
     args.extend(["--", ".", *pathspecs])
     result = run_git(
         args,

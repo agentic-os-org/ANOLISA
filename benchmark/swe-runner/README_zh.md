@@ -136,7 +136,7 @@ swe-runner
 3. 加载数据集并应用过滤条件。
 4. 为每个实例准备工作区。
 5. 调用对应 agent adapter。
-6. 从工作区提取 Git 差异作为 `model_patch`。若工作区内有未跟踪且尚无提交的嵌套 Git 仓库，提取时会跳过该仓库，保留父项目的修改。
+6. 从工作区提取 Git 差异作为 `model_patch`。若工作区内有未跟踪且尚无提交的嵌套 Git 仓库，提取时会跳过该仓库，保留父项目的修改。如果基础版本参数格式无效，后处理会在为补丁提取暂存文件前失败；实例结果会记录错误，且不写入该实例的预测。
 7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
 ### 数据集

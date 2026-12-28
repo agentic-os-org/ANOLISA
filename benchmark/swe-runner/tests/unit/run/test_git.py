@@ -20,7 +20,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 from swe_runner.common.commands import CommandResult
 from swe_runner.run.workspace.git import (
     GitCommandError,
@@ -144,6 +143,43 @@ def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
         ("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "base", "--", ".", ":(exclude)tests/**"),
     ]
     assert result == "diff text"
+
+
+@pytest.mark.parametrize(
+    "revision", [False, [], "-", "rev\x00", "rev\x85", "rev\u200b", "rev\u2028", "rev\u2029", "rev\ud800"]
+)
+def test_cached_diff_rejects_invalid_revision_before_git(tmp_path: Path, revision: object) -> None:
+    with (
+        patch("swe_runner.run.workspace.git.run_git") as mock_git,
+        pytest.raises(ValueError, match="^Invalid base revision:"),
+    ):
+        cached_diff(tmp_path, base_revision=revision)  # type: ignore[arg-type]
+
+    mock_git.assert_not_called()
+
+
+@pytest.mark.parametrize("revision", [None, "", "HEAD", "HEAD~1", "HEAD^{/initial commit}", ":/initial commit"])
+def test_cached_diff_passes_valid_revision_as_one_argument(tmp_path: Path, revision: str | None) -> None:
+    with patch("swe_runner.run.workspace.git.run_git") as mock_git:
+        cached_diff(tmp_path, base_revision=revision)
+
+    args = mock_git.call_args.args[0]
+    separator = args.index("--")
+    assert args[5:separator] == ([revision] if revision else [])
+    assert args[separator:] == ["--", "."]
+
+
+@pytest.mark.parametrize("work_dir", [None, "/tmp/repo"])
+def test_extract_patch_rejects_invalid_revision_before_staging(work_dir: str | None) -> None:
+    with (
+        patch("swe_runner.run.workspace.patches.stage_all") as mock_stage,
+        patch("swe_runner.run.workspace.patches.cached_diff", return_value="") as mock_diff,
+        pytest.raises(ValueError, match="^Invalid base revision:"),
+    ):
+        extract_patch(work_dir, base_revision="bad\nrevision")
+
+    mock_stage.assert_not_called()
+    mock_diff.assert_not_called()
 
 
 def test_git_command_error_includes_trimmed_output_in_message() -> None:
