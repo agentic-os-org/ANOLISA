@@ -24,6 +24,8 @@ from typing import Any
 import yaml
 from trace_events import EXECUTION_EVENTS, TRIAL_EVIDENCE
 
+from yaml_validation import load_yaml_unique
+
 
 def _validate_task_id(task_id: str) -> str:
     """Reject empty, path-separator, or escaping task identifiers."""
@@ -100,7 +102,7 @@ def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None
         return {"task_id": task_id, "error": "task.yaml not found"}
     with yaml_path.open(encoding="utf-8") as file:
         try:
-            data = yaml.safe_load(file)
+            data = load_yaml_unique(file)
         except RecursionError:
             raise ValueError(
                 f"task.yaml is nested too deeply to load: {yaml_path}"
@@ -141,7 +143,7 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
                 continue
             with manifest_path.open(encoding="utf-8") as stream:
                 try:
-                    data = yaml.safe_load(stream)
+                    data = load_yaml_unique(stream)
                 except RecursionError:
                     raise ValueError(
                         f"task.yaml is nested too deeply to load: {manifest_path}"

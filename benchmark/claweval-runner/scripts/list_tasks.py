@@ -65,7 +65,7 @@ def _load_yaml_simple(path: Path) -> dict:
     result = {}
     root_indent = None
     with open(path, encoding="utf-8-sig") as f:
-        for line in f:
+        for line_no, line in enumerate(f, 1):
             line = line.rstrip()
             content = line.lstrip(" ")
             if not content or content.startswith("#"):
@@ -103,12 +103,15 @@ def _load_yaml_simple(path: Path) -> dict:
                             value = decoded
                     else:
                         value = value[1:-1]
+                if key in result:
+                    raise ValueError(f"duplicate key {key!r} at line {line_no}")
                 result[key] = value
             elif not line.startswith(" ") and not line.startswith("\t"):
                 # Top-level key with nested value (e.g. "prompt:")
                 key = line.rstrip(":")
-                if key not in result:
-                    result[key] = ""
+                if key in result:
+                    raise ValueError(f"duplicate key {key!r} at line {line_no}")
+                result[key] = ""
     return result
 
 
@@ -137,7 +140,9 @@ def _matches_tag(path: Path, tag: str) -> bool:
     except ImportError:
         raise RuntimeError("Tag filtering requires PyYAML; install the ce-runner dependencies") from None
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        from yaml_validation import load_yaml_unique
+
+        data = load_yaml_unique(path.read_text(encoding="utf-8"))
     except RecursionError:
         print(
             f"WARNING: cannot read tags from {path}: YAML nesting exceeds the decoder limit",
@@ -172,7 +177,11 @@ def scan_tasks(prefix_filter: str | None = None,
         if not task_yaml.is_file():
             continue
 
-        meta = _load_yaml_simple(task_yaml)
+        try:
+            meta = _load_yaml_simple(task_yaml)
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f"WARNING: cannot read task metadata from {task_yaml}: {error}", file=sys.stderr)
+            continue
         task_id = meta.get("task_id", d.name)
         difficulty = meta.get("difficulty", "unknown")
         # Determine prefix from task_id

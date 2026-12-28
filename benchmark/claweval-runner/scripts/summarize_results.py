@@ -125,8 +125,10 @@ def resolve_input(args) -> Path:
             print("Error: pyyaml is required for --config. Install with: pip install pyyaml", file=sys.stderr)
             sys.exit(1)
         try:
+            from yaml_validation import load_yaml_unique
+
             with open(config_path, encoding="utf-8") as f:
-                cfg = yaml.safe_load(f)
+                cfg = load_yaml_unique(f)
             if cfg is not None and not isinstance(cfg, dict):
                 raise ValueError("expected a YAML mapping")
             defaults = (cfg or {}).get("defaults")
