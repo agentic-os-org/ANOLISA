@@ -77,7 +77,7 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `SELECT name, ROUND(file_size/1024/1024) AS file_mb, ROUND(allocated_size/1024/1024) AS alloc_mb FROM information_schema.innodb_tablespaces ORDER BY allocated_size DESC LIMIT 15;` | Tablespace sizes (preferred; `information_schema.files` counts only open files and partial extents, so it skews low. MariaDB: `INNODB_SYS_TABLESPACES` lacks the size columns - use `df`/`du`) |
-| `dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir"` | Free space on the data filesystem. Run on the database host with access to the server's filesystem. |
+| `dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir"` | Free space on the data filesystem. Run on the database host with access to the server's filesystem. The helper rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed). |
 | `SELECT @@innodb_buffer_pool_size;` + `free -h` | Buffer pool vs host memory (report only - sizing is the user's call) |
 | `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%';` | Hit-rate ratio for the buffer pool |
 

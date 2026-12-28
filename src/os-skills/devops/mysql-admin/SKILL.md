@@ -418,7 +418,7 @@ the directory containing this `SKILL.md`. If you used a defaults file, pass
 dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir" && df -h .
 ```
 
-The helper prints one absolute path only if `SELECT @@datadir` succeeds.
+The helper prints one absolute path only if `SELECT @@datadir` succeeds and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed).
 Stop the preflight if the lookup or either disk check fails. For a remote
 dump, check the data directory on the database host and the destination
 on the host writing the dump. A local `df` cannot verify a remote path.
