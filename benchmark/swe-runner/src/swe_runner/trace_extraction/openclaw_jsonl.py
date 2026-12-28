@@ -724,6 +724,11 @@ def reconstruct_openclaw_jsonl_session(
                 first_ts = timestamp_ns if first_ts is None else min(first_ts, timestamp_ns)
                 last_ts = timestamp_ns if last_ts is None else max(last_ts, timestamp_ns)
 
+            # Metadata may select the active branch or quote a whole message.
+            # Only message entries and legacy untyped rows carry turns.
+            if entry.get("type", "message") != "message":
+                continue
+
             parts = _entry_parts(entry)
             role = _entry_role(entry)
             # Legacy transcripts can end with extra headers. Only a subsequent
