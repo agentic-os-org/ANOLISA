@@ -158,6 +158,10 @@ main() {
     shift
   done
 
+  if [[ "$CONFIG_FILE" == -* ]]; then
+    CONFIG_FILE="./$CONFIG_FILE"
+  fi
+
   if [ "$dry_run" -eq 1 ]; then
     print_dry_run "$CONFIG_FILE"
     return 0
