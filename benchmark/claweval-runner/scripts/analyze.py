@@ -168,10 +168,16 @@ def _report_metadata(task: dict) -> dict:
     return metadata
 
 
+def _trial_report_path(directory: Path, trace: Path) -> Path:
+    return directory / trace.with_suffix(".json").name
+
+
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
-                     judge_api_key: str, judge_base_url: str, judge_model_id: str):
+                     judge_api_key: str, judge_base_url: str, judge_model_id: str,
+                     *, trace_files: list[Path] | None = None):
     """Generate per-trial JSON reports. Returns count of processed files."""
-    trace_files = sorted(_trial_files(Path(trace_dir)))
+    if trace_files is None:
+        trace_files = sorted(_trial_files(Path(trace_dir)))
     if not trace_files:
         print(f"No .jsonl trace files found in: {trace_dir}", file=sys.stderr)
         return 0
@@ -224,7 +230,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
-        out_path = Path(report_dir) / trace_path.with_suffix(".json").name
+        out_path = _trial_report_path(Path(report_dir), trace_path)
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
         projected_score = task_score if _finite_number(task_score) else 0
         migrated_classification = None
@@ -725,6 +731,25 @@ def _cleanup_export_dir(path: Path) -> None:
         print(f"Warning: could not clean up {path}: {error}", file=sys.stderr)
 
 
+def _check_report_inputs(sources: list[Path], targets: list[Path]) -> None:
+    """Reject a collision before the first report can replace an input."""
+    # Index file identities once. An input can point at a regular output
+    # even when the output itself has no links and a different name.
+    inputs = {}
+    for source in sources:
+        info = source.stat()
+        inputs[info.st_dev, info.st_ino] = source
+
+    for target in targets:
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            continue
+        source = inputs.get((info.st_dev, info.st_ino))
+        if source is not None:
+            raise ValueError(f"{target} would overwrite input {source}")
+
+
 def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
     """Replace completed files, undoing earlier replacements on I/O errors."""
     backup = Path(tempfile.mkdtemp(prefix=".report-backup-", dir=stage.parent))
@@ -860,8 +885,9 @@ Examples:
     if not trace_name:
         parser.error("a filesystem root cannot supply a trace directory name")
 
-    has_traces = any(_trial_files(trace_path))
-    if has_traces:
+    # Generate exactly the reports whose destinations passed preflight.
+    trace_files = sorted(_trial_files(trace_path))
+    if trace_files:
         if not settings["judge_api_key"]:
             print(
                 "Error: judge api_key not configured. Use --config or --judge-api-key.",
@@ -943,8 +969,24 @@ Examples:
         )
 
     report_dir = Path(output_dir) / "reports"
+    sources = [Path(batch_results_path), *trace_files]
+    if args.config is not None:
+        sources.append(Path(args.config))
+    planned = targets + [_trial_report_path(report_dir, trace) for trace in trace_files]
+    try:
+        copy_summary = summary_bytes is not None and (
+            not batch_summary_dst.exists() or not batch_summary_src.samefile(batch_summary_dst)
+        )
+        if summary_bytes is not None:
+            sources.append(batch_summary_src)
+        if copy_summary:
+            planned.append(batch_summary_dst)
+        _check_report_inputs(sources, planned)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
+
     report_dir.mkdir(parents=True, exist_ok=True)
-    if has_traces:
+    if trace_files:
         generate_reports(
             trace_dir,
             settings["tasks_dir"],
@@ -952,6 +994,7 @@ Examples:
             settings["judge_api_key"],
             settings["judge_base_url"],
             settings["judge_model_id"],
+            trace_files=trace_files,
         )
     elif any(report_dir.glob("*.json")):
         # Archived batches can retain their own reports after removing raw traces.
@@ -999,10 +1042,7 @@ Examples:
 
             # Keep in-place inputs untouched. Copy the verified bytes even
             # when a resume has changed the source since we read it.
-            if summary_bytes is not None and (
-                not batch_summary_dst.exists()
-                or not batch_summary_src.samefile(batch_summary_dst)
-            ):
+            if copy_summary:
                 (stage / batch_summary_dst.name).write_bytes(summary_bytes)
                 targets.append(batch_summary_dst)
                 modes[batch_summary_dst] = 0o600
