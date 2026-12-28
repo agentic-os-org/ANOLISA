@@ -31,6 +31,7 @@ Usage:
 import argparse
 import json
 import os
+import shlex
 import signal
 import sys
 import time
@@ -55,7 +56,12 @@ from ce_runner.infra import (check_gateway, cleanup_config,  # noqa: E402
                              cleanup_mock_services, configure_tools,
                              kill_mcp_bridges, reset_services, restart_gateway,
                              start_mock_services)
-from ce_runner.run_task import _cli_path_arg, get_model_config  # noqa: E402
+from ce_runner.run_task import (  # noqa: E402
+    _cli_path_arg,
+    _sandbox_image_arg,
+    get_model_config,
+)
+from ce_runner.sandbox_helpers import resolve_sandbox_image  # noqa: E402
 from ce_runner.worker_paths import (has_control_chars,  # noqa: E402
                                     resolve_openclaw_config_target,
                                     validate_file_path)
@@ -190,11 +196,15 @@ def _resolve_debug_task(task_path: object) -> tuple[str, str]:
         sys.exit(1)
 
 
-def run_debug(args):
+def run_debug(args: argparse.Namespace) -> None:
     """Setup task environment and wait for manual interaction."""
     task_path = args.task
     raw_config_path = getattr(args, "config", None)
-    sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        sandbox_image = resolve_sandbox_image(getattr(args, "sandbox_image", None))
+    except ValueError as exc:
+        log(f"[ERROR] Invalid --sandbox-image: {exc}")
+        sys.exit(1)
 
     task_yaml, task_dir = _resolve_debug_task(task_path)
 
@@ -271,7 +281,7 @@ def _run_debug_session(
     model_config: dict,
     gateway_port: int,
     openclaw_config_path: str,
-    sandbox_image: str | None,
+    sandbox_image: str,
 ) -> None:
     import threading
 
@@ -288,8 +298,7 @@ def _run_debug_session(
         sys.exit(1)
 
     try:
-        image = sandbox_image or "claw-eval-agent:latest"
-        runner = SandboxRunner(SandboxConfig(image=image))
+        runner = SandboxRunner(SandboxConfig(image=sandbox_image))
         state["runner"] = runner
         run_id = f"debug-{task_id}-{int(time.time())}-{os.getpid()}"
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
@@ -352,10 +361,12 @@ def _run_debug_session(
 
     # Phase 7: Print connection info
     session_id = f"debug-{task_id}-{int(time.time())}-{os.getpid()}"
-    model_id = model_config.get("model_id", "")
-    prompt_text = task.get("prompt", {})
-    if isinstance(prompt_text, dict):
-        prompt_text = prompt_text.get("text", "")
+    raw_model = model_config.get("model_id")
+    model_id = raw_model if isinstance(raw_model, str) else ""
+    raw_prompt = task.get("prompt")
+    if isinstance(raw_prompt, dict):
+        raw_prompt = raw_prompt.get("text")
+    prompt_preview = raw_prompt[:50] if isinstance(raw_prompt, str) else ""
 
     print(f"\n{'=' * 60}")
     print(f"  Debug Session Ready")
@@ -378,10 +389,14 @@ def _run_debug_session(
         print(f"  Or send messages via API:")
         print(f"    curl -s -X POST http://127.0.0.1:{gateway_port}/v1/chat/completions \\")
         print(f"      -H 'Content-Type: application/json' \\")
-        print(f"      -d '{{")
-        print(f"        \"model\": \"{model_id}\",")
-        print(f"        \"messages\": [{{\"role\": \"user\", \"content\": \"{prompt_text[:50]}\"}}]")
-        print(f"      }}'")
+        body = json.dumps(
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_preview}],
+            },
+            ensure_ascii=False,
+        )
+        print(f"      -d {shlex.quote(body)}")
         print()
     if sandbox_url:
         print(f"  Test container directly:")
@@ -422,8 +437,12 @@ def main():
         type=_cli_path_arg("task"),
         help="Task ID or path (e.g. T001zh_email_triage)",
     )
-    parser.add_argument("--sandbox-image", default=None,
-                        help="Docker image for sandbox container (default: claw-eval-agent:latest)")
+    parser.add_argument(
+        "--sandbox-image",
+        type=_sandbox_image_arg,
+        default=None,
+        help="Docker image for sandbox container (default: claw-eval-agent:latest)",
+    )
     parser.add_argument("--config", type=_cli_path_arg("config path"), default=None,
                         help="Path to config.yaml")
 
