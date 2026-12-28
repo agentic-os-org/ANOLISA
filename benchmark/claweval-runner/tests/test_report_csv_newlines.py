@@ -431,6 +431,26 @@ class TestReportCsvNewlines(unittest.TestCase):
         report = json.loads((self.run_output / "report.json").read_bytes())
         self.assertEqual(report["summary"]["total_time_s"], round(native, 2))
 
+    def test_analyze_keeps_measured_time_with_a_null_duration(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        first, second = data[0]["trials"]
+        first["wall_time_s"] = None
+        second["wall_time_s"] = 2.5
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 2, "mean_pass_at_1": 0.5, "total_wall_time_s": 10}
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+
+        self.run_cli(
+            "analyze.py", "-t", str(self.trace_dir), "-o", str(self.output_base)
+        )
+        report = json.loads((self.run_output / "report.json").read_bytes())
+        self.assertIsNone(report["tasks"][0]["trials"][0]["wall_time_s"])
+        self.assertEqual(report["summary"]["total_time_s"], 2.5)
+        self.assertEqual(
+            (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+        )
+
     def test_analyze_distinguishes_missing_time_from_zero(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         first, second = data[0]["trials"]
