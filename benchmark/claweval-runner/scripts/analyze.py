@@ -73,10 +73,12 @@ from report_formatting import (
 
 from report_paths import (
     ExportBusyError,
+    check_report_inputs,
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
     reserve_export_directory,
+    trial_report_path,
     validate_dir_target,
     validate_file_target,
 )
@@ -170,10 +172,6 @@ def _report_metadata(task: dict) -> dict:
     return metadata
 
 
-def _trial_report_path(directory: Path, trace: Path) -> Path:
-    return directory / trace.with_suffix(".json").name
-
-
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str,
                      *, trace_files: list[Path] | None = None):
@@ -232,7 +230,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
-        out_path = _trial_report_path(Path(report_dir), trace_path)
+        out_path = trial_report_path(Path(report_dir), trace_path)
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
         projected_score = task_score if _finite_number(task_score) else 0
         migrated_classification = None
@@ -733,25 +731,6 @@ def _cleanup_export_dir(path: Path) -> None:
         print(f"Warning: could not clean up {path}: {error}", file=sys.stderr)
 
 
-def _check_report_inputs(sources: list[Path], targets: list[Path]) -> None:
-    """Reject a collision before the first report can replace an input."""
-    # Index file identities once. An input can point at a regular output
-    # even when the output itself has no links and a different name.
-    inputs = {}
-    for source in sources:
-        info = source.stat()
-        inputs[info.st_dev, info.st_ino] = source
-
-    for target in targets:
-        try:
-            info = target.stat()
-        except FileNotFoundError:
-            continue
-        source = inputs.get((info.st_dev, info.st_ino))
-        if source is not None:
-            raise ValueError(f"{target} would overwrite input {source}")
-
-
 def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
     """Replace completed files, undoing earlier replacements on I/O errors."""
     backup = Path(tempfile.mkdtemp(prefix=".report-backup-", dir=stage.parent))
@@ -976,7 +955,7 @@ Examples:
             sources = [Path(batch_results_path), *trace_files]
             if args.config is not None:
                 sources.append(Path(args.config))
-            planned = targets + [_trial_report_path(report_dir, trace) for trace in trace_files]
+            planned = targets + [trial_report_path(report_dir, trace) for trace in trace_files]
             try:
                 copy_summary = summary_bytes is not None and (
                     not batch_summary_dst.exists() or not batch_summary_src.samefile(batch_summary_dst)
@@ -985,7 +964,7 @@ Examples:
                     sources.append(batch_summary_src)
                 if copy_summary:
                     planned.append(batch_summary_dst)
-                _check_report_inputs(sources, planned)
+                check_report_inputs(sources, planned)
             except (OSError, ValueError) as error:
                 sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
 
