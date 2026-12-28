@@ -616,6 +616,16 @@ install_kernel() {
         
         cd "$src_dir"
         
+        # Forward out-of-tree Kbuild variables on the make command line so
+        # sudo's default env_reset does not drop them during install.
+        local -a make_kbuild_args=()
+        if [ -n "${KBUILD_OUTPUT:-}" ]; then
+            make_kbuild_args+=("O=$KBUILD_OUTPUT")
+        fi
+        if [ -n "${KCONFIG_CONFIG:-}" ]; then
+            make_kbuild_args+=("KCONFIG_CONFIG=$KCONFIG_CONFIG")
+        fi
+
         # Older Kbuild trees (e.g. Linux 6.1) have a joint error rule.
         # Newer trees still install modules.builtin* without loadable modules.
         if upstream_modules_disabled &&
@@ -623,11 +633,11 @@ install_kernel() {
             info "Skipping unsupported modules_install (CONFIG_MODULES is disabled)"
         else
             info "Installing kernel modules..."
-            $SUDO_CMD make modules_install 2>&1 | tee -a "$LOG_FILE"
+            $SUDO_CMD make ${make_kbuild_args[@]+"${make_kbuild_args[@]}"} modules_install 2>&1 | tee -a "$LOG_FILE"
         fi
         
         info "Installing kernel..."
-        $SUDO_CMD make install 2>&1 | tee -a "$LOG_FILE"
+        $SUDO_CMD make ${make_kbuild_args[@]+"${make_kbuild_args[@]}"} install 2>&1 | tee -a "$LOG_FILE"
         
         update_grub_config || exit $?
         
