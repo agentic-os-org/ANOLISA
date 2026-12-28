@@ -516,6 +516,24 @@ def positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def matrix_levels(
+    campaign_data: dict[str, Any], capacities: dict[str, dict[str, Any]]
+) -> list[int]:
+    """Use the same load levels for the evidence audit and the comparison."""
+    maxima = [
+        capacities.get(version, {}).get("maximum_sustainable_qps")
+        for version in VERSIONS
+    ]
+    if not all(positive_int(value) for value in maxima):
+        return []
+    common = min(maxima)
+    resolution = campaign_data["capacity"]["qps_resolution"]
+    return campaign_data["matrix"].get("qps") or [
+        max(resolution, int(common * fraction / resolution) * resolution)
+        for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
+    ]
+
+
 def audit_campaign(
     campaign_data: dict[str, Any],
     items: list[tuple[Path, dict[str, Any]]],
@@ -573,10 +591,7 @@ def audit_campaign(
     ]
     if all(positive_int(value) for value in maxima):
         common = min(maxima)
-        matrix_qps = campaign_data["matrix"].get("qps") or [
-            max(resolution, int(common * fraction / resolution) * resolution)
-            for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
-        ]
+        matrix_qps = matrix_levels(campaign_data, capacities)
         soak_qps = max(resolution, int(common * 0.8 / resolution) * resolution)
         lower_versions = [
             capacities[version]
@@ -614,6 +629,12 @@ def audit_campaign(
             )
         ].append(run)
     matrix = campaign_data["matrix"]
+    # The checks below require each planned slot exactly once. Also check
+    # the total so an extra record cannot hide alongside a complete plan.
+    expected = len(VERSIONS) * len(matrix_qps) * matrix["repetitions"]
+    actual = sum(run.get("scenario") == "matrix" for _, run in items)
+    if matrix_qps and actual > expected:
+        issues.append(f"unplanned matrix runs: found {actual}, expected {expected}")
     for version in VERSIONS:
         for qps in matrix_qps:
             for repetition in range(1, matrix["repetitions"] + 1):
