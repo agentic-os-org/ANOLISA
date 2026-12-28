@@ -64,6 +64,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         rpm_body: str | None = None,
         kernel_build_dir: str | None = None,
         manager: str = "rpm",
+        with_gcc: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
         if unprivileged:
@@ -104,10 +105,11 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                     )
                     rpm_body = "#!/bin/sh\n" + checks + "echo 1.0.0\nexit 0\n"
                 _write_exe(fake_bin / "rpm", rpm_body)
-            _write_exe(
-                fake_bin / "gcc",
-                gcc_body or "#!/bin/sh\necho 'gcc (fake) 12.0'\n",
-            )
+            if with_gcc:
+                _write_exe(
+                    fake_bin / "gcc",
+                    gcc_body or "#!/bin/sh\necho 'gcc (fake) 12.0'\n",
+                )
 
             mod_dir = root / "lib" / "modules" / KERNEL_VER
             mod_dir.mkdir(parents=True)
@@ -538,6 +540,19 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         proc = self._run_check_env(setup, kernel_build_dir=r"build\ndir")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn(f"build\\ndir -> {seen['root']}/build\\ndir", proc.stdout)
+
+    def test_missing_gcc_binary_fails_check(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build, with_gcc=False)
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc not found", proc.stdout)
+        self.assertIn("- gcc not found", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+        self.assertNotIn("You can now compile kernel modules.", proc.stdout)
 
 
 if __name__ == "__main__":
