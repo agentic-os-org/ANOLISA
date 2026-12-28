@@ -310,6 +310,28 @@ test('does not apply a low-confidence decision', async () => {
   assert.equal(harness.outputs.mutated, 'false');
 });
 
+test('treats whitespace-only minimum confidence as the default', async () => {
+  const harness = makeHarness();
+  await triage.run({
+    ...harness,
+    env: inputEnv({ INPUT_CONFIDENCE: '0.79', MIN_CONFIDENCE: ' \t ' }),
+  });
+  assert.deepEqual(harness.calls, []);
+  assert.equal(harness.outputs.mutated, 'false');
+});
+
+test('keeps an explicit zero minimum confidence valid', async () => {
+  const harness = makeHarness();
+  await triage.run({
+    ...harness,
+    env: inputEnv({ INPUT_CONFIDENCE: '0.60', MIN_CONFIDENCE: '0' }),
+  });
+  assert.deepEqual(
+    harness.calls.map(([name]) => name),
+    ['addLabels', 'createComment']
+  );
+});
+
 test('ignores a forged decision marker from an untrusted commenter', async () => {
   const harness = makeHarness({
     comments: [
