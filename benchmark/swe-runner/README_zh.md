@@ -203,7 +203,7 @@ swe-runner run --agent cosh --filter "django__.*"
 swe-runner run --agent cosh --slice 10:20
 ```
 
-`--instance-id` 支持逗号分隔的多个 ID：
+`--instance-id` 支持逗号分隔的多个 ID（重复 ID 只保留第一次，拒绝空 ID、Unicode `Cc` 控制字符以及 Unicode 行/段分隔符）：
 
 ```bash
 swe-runner run \
@@ -223,8 +223,10 @@ matplotlib__matplotlib-18869
 swe-runner run --agent cosh --instances-file selected-instances.txt
 ```
 
-文件允许空行、以 `#` 开头的整行注释及 UTF-8 BOM；重复 ID 只保留第一次。
-`--instances-file` 与 `--instance-id` 互斥，空文件或无法读取的文件会在执行前
+文件允许空行、以 `#` 开头的整行注释、LF/CRLF 换行及 UTF-8 BOM；重复 ID 只保留第一次。
+文件仅按 LF/CRLF 拆分记录，并在裁剪空白前拒绝 Unicode `Cc` 控制字符（含孤立 CR、制表符、
+`U+000B`、`U+0085`）和 Unicode 行/段分隔符（`U+2028`/`U+2029`），避免隐藏字符把单条记录
+静默拆分为多个 ID。`--instances-file` 与 `--instance-id` 互斥，空文件或无法读取的文件会在执行前
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
 
@@ -902,9 +904,11 @@ swe-runner analyze-traces \
 多个会话都包含计量记录时，命令仍会报错。
 
 `token-report` 会在扫描 SQLite 库或写入 `report.json` 之前校验 `--arm`（非空且不含
-控制字符）、`--profiles-dir` 和 `--output`（非空、不含 NUL 字节，且 `--output` 不能
-指向目录等非常规文件）。以 `~` 开头的路径要求可用的主目录，主目录为空或不可用时会直接
-拒绝；`./~/...` 等相对路径保持在当前工作目录下，路径中的字面空格也会原样保留。
+控制字符）、`--profiles-dir`（非空、不含控制字符，且不能指向普通文件、悬空符号链接、
+符号链接环或非目录父路径）以及 `--output`（非空、不含控制字符、目录语法、符号链接环、
+包括解析后符号链接目标在内的非目录父路径，也不能指向目录等已有非常规文件）。以 `~`
+开头的路径要求可用的主目录，主目录为空或不可用时会直接拒绝；`./~/...` 等相对路径保持在
+当前工作目录下，路径中的字面空格也会原样保留。
 
 ## 输出目录
 

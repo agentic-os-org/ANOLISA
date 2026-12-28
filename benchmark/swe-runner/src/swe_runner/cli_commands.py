@@ -100,12 +100,24 @@ def _read_instance_list(path: str | Path) -> list[str]:
         directory_error=f"Cannot read --instances-file {expanded_path}: path is a directory",
     )
     try:
-        text = expanded_path.read_text(encoding="utf-8-sig")
+        with expanded_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            text = handle.read()
     except (OSError, UnicodeError) as exc:
         raise CommandUsageError(f"Cannot read --instances-file {expanded_path}: {exc}") from exc
-    instance_ids = list(
-        dict.fromkeys(value for line in text.splitlines() if (value := line.strip()) and not value.startswith("#"))
-    )
+    raw_ids: list[str] = []
+    raw_lines = text.split("\n")
+    last_index = len(raw_lines) - 1
+    for index, raw_line in enumerate(raw_lines):
+        line = raw_line[:-1] if index < last_index and raw_line.endswith("\r") else raw_line
+        if _contains_forbidden_id_chars(line):
+            raise CommandUsageError(
+                f"Invalid --instances-file: instance IDs in {expanded_path} must not contain control characters"
+            )
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        raw_ids.append(value)
+    instance_ids = list(dict.fromkeys(raw_ids))
     if not instance_ids:
         raise CommandUsageError(f"--instances-file {expanded_path} contains no instance IDs")
     return instance_ids
@@ -233,9 +245,12 @@ def build_run_settings(
     if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
     elif instance_id is not None:
-        instance_ids = [item.strip() for item in instance_id.split(",")]
-        if not all(instance_ids):
+        if _contains_forbidden_id_chars(instance_id):
+            raise CommandUsageError("Invalid --instance-id: instance IDs must not contain control characters")
+        raw_ids = [item.strip() for item in instance_id.split(",")]
+        if not all(raw_ids):
             raise CommandUsageError("--instance-id cannot contain an empty ID")
+        instance_ids = list(dict.fromkeys(raw_ids))
     try:
         return Settings(
             agent=AgentConfig(
@@ -469,6 +484,11 @@ def _contains_control_chars(raw: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in raw)
 
 
+def _contains_forbidden_id_chars(raw: str) -> bool:
+    """Return True when *raw* contains Unicode control or line/paragraph separator characters."""
+    return any(unicodedata.category(ch) in {"Cc", "Zl", "Zp"} for ch in raw)
+
+
 def _path_separators() -> tuple[str, ...]:
     """Return active platform path separators."""
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
@@ -608,13 +628,42 @@ def validate_token_report_inputs(
 
     expanded_profiles_dir = _resolve_cli_path(profiles_dir, option="--profiles-dir")
     expanded_output = _resolve_cli_path(output, option="--output")
+    _validate_directory_target(expanded_profiles_dir, option="--profiles-dir")
     if _is_directory_syntax(os.fspath(output), expanded_output):
         raise CommandUsageError(f"Invalid --output: {expanded_output} must be a file path, not a directory")
-    destination = expanded_output.resolve()
-    if destination.exists() and not destination.is_file():
-        raise OSError(f"report output is not a regular file: {expanded_output}")
-    if not destination.exists() and expanded_output.parent != expanded_output:
-        _validate_directory_target(expanded_output.parent, option="--output")
+    try:
+        lstat_info = os.lstat(expanded_output)
+    except NotADirectoryError as exc:
+        raise CommandUsageError(f"Invalid --output: parent of {expanded_output} is not a directory") from exc
+    except FileNotFoundError:
+        lstat_info = None
+    except OSError as exc:
+        raise CommandUsageError(f"Invalid --output: cannot access {expanded_output}: {exc}") from exc
+    if lstat_info is not None and stat.S_ISLNK(lstat_info.st_mode):
+        try:
+            os.stat(expanded_output)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
+    try:
+        destination = expanded_output.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
+    try:
+        dest_stat = destination.stat()
+    except FileNotFoundError:
+        dest_stat = None
+    except OSError as exc:
+        raise CommandUsageError(f"Invalid --output: cannot access {expanded_output}: {exc}") from exc
+    if dest_stat is not None:
+        if not stat.S_ISREG(dest_stat.st_mode):
+            raise OSError(f"report output is not a regular file: {expanded_output}")
+    else:
+        if expanded_output.parent != expanded_output:
+            _validate_directory_target(expanded_output.parent, option="--output")
+        if destination.parent != destination and destination.parent != expanded_output.parent:
+            _validate_directory_target(destination.parent, option="--output")
     return expanded_profiles_dir, validated_arm, expanded_output
 
 
