@@ -969,3 +969,49 @@ def test_retry_resumes_session_reported_before_timeout(
     expected = retry_id or "next"
     assert followup[followup.index("--session-id") + 1] == expected
     assert result["session_tokens"]["session_file"] == f"{expected}.jsonl"
+
+
+@pytest.mark.parametrize("large", ["9" * 5000, "[" * 5000 + "0" + "]" * 5000])
+@pytest.mark.parametrize("container", ["object", "array"])
+@pytest.mark.parametrize("stderr", [False, True])
+def test_limited_history_does_not_finish_the_current_turn(
+    runner: Any, large: str, container: str, stderr: bool
+) -> None:
+    stale = json.dumps({"payloads": [{"text": "TASK_COMPLETE"}]})
+    label = json.dumps('diagnostic "example"}] ' + "\\")
+    if container == "object":
+        record = (
+            '{"data":' + large + ', "label":' + label + ',\n "previous":' + stale + "}"
+        )
+    else:
+        record = "[" + large + ", " + label + ",\n " + stale + "]"
+    log = "[debug] " + record
+    _, reply, _ = _reply("```bash\nprintf current\n```")
+    turn = (0, log, reply) if stderr else (0, log + "\n[info] " + reply, "")
+    result, calls = _run_loop(
+        runner, [_reply("```bash\nprintf first\n```"), turn, _reply("TASK_COMPLETE")]
+    )
+    assert result["returncode"] == 0
+    assert len(calls) == 3
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        "printf first",
+        "printf current",
+    ]
+
+
+def test_limited_history_keeps_reply_after_record_on_same_line(runner: Any) -> None:
+    log = '{"debug":' + "9" * 5000 + "} "
+    _, reply, _ = _reply("TASK_COMPLETE")
+    assert runner.OpenClawExternalAgent._try_parse_json(log + reply) == json.loads(
+        reply
+    )
+
+
+def test_limited_history_truncated_before_a_new_line_preserves_recovery(
+    runner: Any,
+) -> None:
+    log = '{"debug":' + "9" * 5000 + "\n"
+    _, reply, _ = _reply("TASK_COMPLETE")
+    assert runner.OpenClawExternalAgent._try_parse_json(log + reply) == json.loads(
+        reply
+    )

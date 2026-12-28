@@ -2322,6 +2322,30 @@ class OpenClawExternalAgent(BaseAgent):
         return candidates[0] if candidates else None
 
     @staticmethod
+    def _skip_oversized_record(text: str, start: int) -> int:
+        """Find the end of a log value without decoding it or recursing."""
+        depth = 0
+        quoted = False
+        pos = start
+        while pos < len(text):
+            char = text[pos]
+            pos += 1
+            if quoted and char == "\\":
+                pos += 1  # Escaped quote or backslash.
+            elif char == '"':
+                quoted = not quoted
+            elif not quoted:
+                if char in "[{":
+                    depth += 1
+                elif char in "]}":
+                    depth -= 1
+                    if depth == 0:
+                        return pos
+        # A truncated log may precede a valid reply on the next line.
+        newline = text.find("\n", start)
+        return len(text) if newline == -1 else newline + 1
+
+    @staticmethod
     def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
         """Extract all top-level JSON objects from *text* after stripping ANSI codes."""
         cleaned = OpenClawExternalAgent._strip_ansi(text).strip()
@@ -2344,10 +2368,7 @@ class OpenClawExternalAgent(BaseAgent):
             except (ValueError, RecursionError):
                 # Decoder limits (integer digits or nesting) can reject a
                 # whole log record. Do not promote its nested objects.
-                newline = cleaned.find("\n", start)
-                if newline == -1:
-                    break
-                pos = newline + 1
+                pos = OpenClawExternalAgent._skip_oversized_record(cleaned, start)
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
