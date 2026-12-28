@@ -698,6 +698,10 @@ predictions or recording a dataset digest. Correct the inputs and retry
 with the same ID if this was a new run. Duplicates outside the selection
 do not block grading.
 
+Use each JSON field once within an object. A repeated `test_patch` can
+silently replace the grading tests. The runner names the duplicate key
+and local dataset before saving a run digest.
+
 Save local JSON arrays and JSONL datasets as UTF-8 without a byte order
 mark (BOM). SWE-bench reads each JSONL line as a record. Remove blank
 lines and escape line separators inside strings (for example, `\u2028`).

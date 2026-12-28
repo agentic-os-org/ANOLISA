@@ -104,12 +104,12 @@ def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, 
         return _normalize_predictions(_prediction_rows(data))
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject repeated keys before the JSON decoder discards a prediction or its ID."""
+def _unique_fields(pairs: list[tuple[str, Any]], source: str = "predictions") -> dict[str, Any]:
+    """Reject repeated keys before JSON decoding drops a prediction or grading field."""
     fields: dict[str, Any] = {}
     for key, value in pairs:
         if key in fields:
-            raise ValueError(f"Duplicate JSON key {key!r} in predictions")
+            raise ValueError(f"Duplicate JSON key {key!r} in {source}")
         fields[key] = value
     return fields
 
@@ -292,16 +292,26 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
             f"Cannot read instance IDs from the local dataset {source}: JSON nesting is too deep. "
             "Use a fresh --run-id if the file changed."
         )
+        def dataset_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            try:
+                return _unique_fields(pairs, f"local dataset {source}")
+            except ValueError as exc:
+                raise PredictionInputError(str(exc)) from exc
+
         with source.open(encoding="utf-8") as text:
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
-                rows = _decode_input_json(text.read(), nesting_error)
+                rows = _decode_input_json(text.read(), nesting_error, object_pairs_hook=dataset_fields)
                 if not isinstance(rows, list):
                     raise ValueError("Expected a JSON array of dataset rows")
             else:
                 # Match SWE-bench's read_text().splitlines() without holding the whole file.
                 # A blank record or a literal Unicode line separator can break its parser.
-                rows = (_decode_input_json(line, nesting_error) for chunk in text for line in chunk.splitlines())
+                rows = (
+                    _decode_input_json(line, nesting_error, object_pairs_hook=dataset_fields)
+                    for chunk in text
+                    for line in chunk.splitlines()
+                )
             for row in rows:
                 yield row["instance_id"]
     except PredictionInputError:

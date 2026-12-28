@@ -225,6 +225,27 @@ def _write_cases(dataset: Path, rows: list[dict[str, str]]) -> None:
         dataset.write_text(json.dumps(rows), encoding="utf-8")
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("field", ["test_patch", "instance_id"])
+def test_duplicate_grading_field_keeps_run_available(tmp_path: Path, suffix: str, field: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks{suffix}"
+    row = f'{{"{field}":"old","instance_id":"case-1","test_patch":"new"}}'
+    dataset.write_text(f"[{row}]" if suffix == ".json" else row, encoding="utf-8")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1, result.output
+        assert "duplicate" in result.output.lower() and field in result.output
+        backend.assert_not_called()
+        assert not (tmp_path / "evaluate/logs/run_evaluation/manual").exists()
+
+        _write_cases(dataset, [{"instance_id": "case-1", "test_patch": "new"}])
+        assert CliRunner().invoke(app, args).exit_code == 0
+        backend.assert_called_once()
+
+
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
 def test_duplicate_dataset_rows_cannot_share_a_verdict(tmp_path: Path, suffix: str) -> None:
     source = _predictions(tmp_path)
