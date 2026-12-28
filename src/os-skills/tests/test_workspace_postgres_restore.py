@@ -19,10 +19,10 @@ DUMPS = {
          "COPY t (v) FROM stdin;\nCREATE ROLE postgres;\n\\.\n",
 }
 # Like psql, continue after an SQL error and exit 0 unless ON_ERROR_STOP is set.
-PSQL = r"""case " $* " in
+PSQL = r"""echo "$*" >> "$OUT/args"
+case " $* " in
     *" -c "*) printf '%s' "$EXISTING"; exit "${QUERY_RC:-0}" ;;
 esac
-echo "$*" >> "$OUT/args"
 while IFS= read -r line; do
     printf '%s\n' "$line" >> "$OUT/applied"
     case "$line" in
@@ -75,12 +75,20 @@ class WorkspacePostgresRestoreTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 3, result.stderr)
                 self.assertNotIn("SELECT 2;", applied)
 
-    def test_damaged_archive_changes_nothing(self):
+    def test_empty_archive_stops_before_database_access(self) -> None:
+        for kind in (SINGLE, ALL):
+            with self.subTest(kind=kind):
+                result, applied, created, args = self.restore(kind, gzip.compress(b""))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((applied, created, args), ("", "", ""))
+
+    def test_damaged_archive_changes_nothing(self) -> None:
         for kind, dump in DUMPS.items():
             with self.subTest(kind=kind):
-                result, applied, created, _ = self.restore(kind, gzip.compress(dump.encode())[:-5])
+                data = gzip.compress(dump.encode())[:-5]
+                result, applied, created, args = self.restore(kind, data)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual((applied, created), ("", ""))
+                self.assertEqual((applied, created, args), ("", "", ""))
 
     def test_decompression_failure_during_restore_is_reported(self):
         for kind, dump in DUMPS.items():

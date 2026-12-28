@@ -247,6 +247,8 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 
 ### MySQL / MariaDB 恢复
 
+恢复前先完整解压并统计字节数。若解压失败或结果为 0 字节，命令会在备份当前数据库前停止。非空归档仍需核对内容。
+
 > 以下为基础示例。恢复前的完整性校验、目标确认与回滚准备等
 > 高危流程，以 `mysql-admin` 技能（`devops/mysql-admin`）的
 > 安全检查清单为准。
@@ -258,7 +260,8 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
     DEST="/backups/db"
     SOURCE="$DEST/mysql_myapp_20240315.sql.gz"
     : "${DB_NAME:?请先设置并确认目标数据库 DB_NAME}"
-    gzip -t -- "$SOURCE" || exit 1
+    bytes=$(gzip -dc -- "$SOURCE" | wc -c) || exit 1
+    (( bytes > 0 )) || { echo "SQL 备份解压后为空，停止恢复" >&2; exit 1; }
     # 恢复前先备份当前数据库。导出为空或归档校验、发布失败时停止。
     bash scripts/dump_sql_gzip.sh "$DEST/pre_restore_$(date +%Y%m%d_%H%M%S).sql.gz" \
         mysqldump -u root -p "$DB_NAME" || exit 1
@@ -268,7 +271,7 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 
 ### PostgreSQL 恢复
 
-按归档类型选一种方式。归档损坏或任一条 SQL 出错时，命令停止并返回非零状态，此时不要当作已恢复。目标服务器和 `psql` 的版本不要低于导出时的版本。
+按归档类型选一种方式。两种方式都会在连接数据库前完整解压并统计字节数。若解压失败、结果为 0 字节或恢复时任一条 SQL 出错，命令停止并返回非零状态，此时不要当作已恢复。目标服务器和 `psql` 的版本不要低于导出时的版本。
 
 #### 单个数据库
 
@@ -279,7 +282,8 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
     set -o pipefail
     SOURCE="/backups/db/pg_myapp_20240315_143022.sql.gz"
     : "${DB_NAME:?请先设置新数据库名 DB_NAME}"
-    gzip -t -- "$SOURCE" || exit 1
+    bytes=$(gzip -dc -- "$SOURCE" | wc -c) || exit 1
+    (( bytes > 0 )) || { echo "SQL 备份解压后为空，停止恢复" >&2; exit 1; }
     createdb -U postgres -T template0 -- "$DB_NAME" || exit 1
     gunzip -c -- "$SOURCE" \
         | psql -X -v ON_ERROR_STOP=1 --single-transaction -U postgres -d "$DB_NAME" -f -
@@ -294,7 +298,8 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 (
     set -o pipefail
     SOURCE="/backups/db/pg_all_20240315_143022.sql.gz"
-    gzip -t -- "$SOURCE" || exit 1
+    bytes=$(gzip -dc -- "$SOURCE" | wc -c) || exit 1
+    (( bytes > 0 )) || { echo "SQL 备份解压后为空，停止恢复" >&2; exit 1; }
     existing=$(psql -X -At -v ON_ERROR_STOP=1 -U postgres -d postgres -c "
         SELECT datname FROM pg_database
         WHERE datname NOT IN ('postgres', 'template0', 'template1')
