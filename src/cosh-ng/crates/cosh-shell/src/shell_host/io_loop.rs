@@ -97,6 +97,10 @@ pub(super) fn read_until_streaming_with_presentation<W: Write>(
                         output.flush()?;
                         display_start = display_end;
                     }
+                    // These cuts are already on screen. Left behind, the relay
+                    // would take the startup prompt boundary for the answer to
+                    // the first submission.
+                    parser.drain_intervention_display_cuts();
                     if condition(parser) {
                         return Ok(true);
                     }
