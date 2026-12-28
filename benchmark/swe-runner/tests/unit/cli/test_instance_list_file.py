@@ -27,7 +27,7 @@ from swe_runner.common.models import Settings, SWEInstance
 from swe_runner.run.dataset import filter_instances
 
 
-def _settings(tmp_path: Path, selection: Path, **overrides: Any) -> Settings:
+def _settings(tmp_path: Path, selection: Path | None, **overrides: Any) -> Settings:
     kwargs = dict(
         agent="cosh",
         subset="lite",
@@ -125,3 +125,70 @@ def test_cli_invalid_file_stops_before_a_run(tmp_path: Path, monkeypatch: pytest
     assert result.exit_code == 1
     assert "Cannot read --instances-file" in result.output
     session.assert_not_called()
+
+
+def test_crlf_line_endings_are_accepted(tmp_path: Path) -> None:
+    selection = tmp_path / "crlf.txt"
+    selection.write_bytes(b"\xef\xbb\xbf# comment\r\n beta \r\nalpha\r\nbeta\r\n")
+    assert _settings(tmp_path, selection).dataset.instance_ids == ["beta", "alpha"]
+
+
+def test_inline_instance_id_deduplicates_preserving_order(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, None, instance_id="beta, alpha, beta")
+    assert settings.dataset.instance_ids == ["beta", "alpha"]
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "case\x00one",
+        "case\x1bone",
+        "case\x7fone",
+        "case\u0085one",
+        "case\x0bone",
+        "case\x0cone",
+        "case\none",
+        "case\rone",
+        "case\tone",
+        "\t",
+        "\u0085",
+        "case\u2028one",
+        "case\u2029one",
+    ],
+)
+def test_inline_instance_id_rejects_control_and_separator_characters(tmp_path: Path, bad_id: str) -> None:
+    with pytest.raises(CommandUsageError, match="Invalid --instance-id:.*control characters"):
+        _settings(tmp_path, None, instance_id=f"alpha,{bad_id}")
+
+
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        b"alpha\ncase\x00one\n",
+        b"alpha\ncase\x1bone\n",
+        b"alpha\ncase\x7fone\n",
+        b"alpha\ncase\tone\n",
+        b"alpha\n\tcase\n",
+        b"alpha\ncase\t\n",
+        b"alpha\n\t\n",
+        b"alpha\ncase\x0bone\n",
+        b"alpha\n\x0bcase\n",
+        b"alpha\ncase\x0b\n",
+        b"alpha\ncase\x0cone\n",
+        b"alpha\ncase\rone\n",
+        b"alpha\ncase\r\r\n",
+        b"alpha\r",
+        b"alpha\nbeta\r",
+        "alpha\ncase\u0085one\n".encode(),
+        "alpha\n\u0085case\n".encode(),
+        "alpha\ncase\u0085\n".encode(),
+        "alpha\n# note\u0085hidden\n".encode(),
+        "alpha\ncase\u2028one\n".encode(),
+        "alpha\ncase\u2029one\n".encode(),
+    ],
+)
+def test_instances_file_rejects_control_chars_and_non_lf_record_boundaries(tmp_path: Path, raw_bytes: bytes) -> None:
+    selection = tmp_path / "ids.txt"
+    selection.write_bytes(raw_bytes)
+    with pytest.raises(CommandUsageError, match="Invalid --instances-file:.*control characters"):
+        _settings(tmp_path, selection)

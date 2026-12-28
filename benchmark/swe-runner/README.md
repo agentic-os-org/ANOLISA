@@ -229,7 +229,9 @@ swe-runner run --agent cosh --filter "django__.*"
 swe-runner run --agent cosh --slice 10:20
 ```
 
-`--instance-id` accepts a comma-separated list:
+`--instance-id` accepts a comma-separated list (duplicate IDs are ignored after
+their first occurrence; empty IDs, Unicode `Cc` control characters, and Unicode
+line/paragraph separators are rejected):
 
 ```bash
 swe-runner run \
@@ -249,8 +251,12 @@ matplotlib__matplotlib-18869
 swe-runner run --agent cosh --instances-file selected-instances.txt
 ```
 
-Blank lines, full-line `#` comments and an optional UTF-8 BOM are accepted.
-Duplicate IDs are ignored after their first occurrence. `--instances-file`
+Blank lines, full-line `#` comments, LF/CRLF line endings, and an optional
+UTF-8 BOM are accepted. Duplicate IDs are ignored after their first occurrence.
+Records are split only on LF/CRLF endings, and Unicode `Cc` control characters
+(including bare CR, tabs, `U+000B`, and `U+0085`) as well as Unicode
+line/paragraph separators (`U+2028`/`U+2029`) are rejected before trimming so
+hidden characters cannot split one line into multiple IDs. `--instances-file`
 and `--instance-id` are mutually exclusive; empty or unreadable files stop the
 run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
@@ -1256,9 +1262,12 @@ billed turns, so missing turns cannot hide nonzero usage. Multiple billed
 sessions remain an error.
 
 `token-report` validates `--arm` (non-empty and free of control characters),
-`--profiles-dir`, and `--output` (non-empty, free of NUL bytes, and `--output`
-must not point to an existing non-regular file such as a directory) before
-scanning SQLite stores or writing `report.json`. Leading `~` paths require an
+`--profiles-dir` (non-empty, free of control characters, and not a regular
+file, broken symlink, symlink loop, or path under a non-directory ancestor),
+and `--output` (non-empty, free of control characters, directory syntax,
+symlink loops, non-directory parents including resolved symlink targets, or
+existing non-regular files such as directories) before scanning SQLite stores
+or writing `report.json`. Leading `~` paths require an
 available home directory and are rejected when home is empty or unavailable;
 relative paths such as `./~/...` stay under the current working directory, and
 literal spaces in paths are preserved.
