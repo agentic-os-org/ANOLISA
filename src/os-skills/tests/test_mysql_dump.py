@@ -122,3 +122,20 @@ class MysqlDumpTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 143, stdout + stderr)
         self.assertEqual(stdout, "")
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_defaults_file_is_optional_and_no_empty_argument_is_passed(self):
+        result = self.dump("gtid", "sales")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.root / "args").read_text().splitlines()
+        self.assertEqual(args[0], "--single-transaction")
+        self.assertNotIn("", args)
+        self.assertEqual(args[-2:], ["--", "sales"])
+
+    def test_defaults_file_precedes_the_single_transaction_option(self):
+        defaults = "--defaults-extra-file=/etc/mysql/extra.cnf"
+        result = self.dump(defaults, "filepos", "sales")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.root / "args").read_text().splitlines()
+        self.assertEqual(args[:2], [defaults, "--single-transaction"])
+        self.assertIn("--source-data=2", args)
+        self.assertIn("--set-gtid-purged=OFF", args)
