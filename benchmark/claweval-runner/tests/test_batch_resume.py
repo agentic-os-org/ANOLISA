@@ -1745,6 +1745,26 @@ def test_resume_preserves_search_warning_when_no_trial_runs(
     assert json.loads(results.read_bytes())[0]["task_note"] == before
 
 
+@pytest.mark.parametrize("flag", [1, 0, "false", None, []])
+def test_invalid_search_warning_does_not_replace_checkpoint(tmp_path: Path, flag) -> None:
+    options = {"task_meta": {"T001": {}}, "trials_per_task": 1, "chunk_size": 1, "n_chunks": 1}
+    entry = _trial_entry("T001", 1)
+    batch_resume.write_batch_checkpoint(tmp_path, [entry], web_real_warned_tasks={"T001"}, **options)
+    checkpoint = tmp_path / "batch_checkpoint.json"
+    results = tmp_path / "batch_results.json"
+    before = checkpoint.read_bytes(), results.read_bytes()
+
+    with pytest.raises(ValueError, match="web_real_warned"):
+        batch_resume.write_batch_checkpoint(tmp_path, [dict(entry, web_real_warned=flag)], **options)
+    assert (checkpoint.read_bytes(), results.read_bytes()) == before
+
+    damaged = json.loads(before[0])
+    damaged["entries"][0]["web_real_warned"] = flag
+    checkpoint.write_text(json.dumps(damaged), encoding="utf-8")
+    with pytest.raises(ValueError, match="web_real_warned"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], 1)
+
+
 def test_retry_drops_search_warning_only_with_its_trial(tmp_path: Path) -> None:
     options = {
         "task_meta": {"T001": {}},

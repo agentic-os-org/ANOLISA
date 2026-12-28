@@ -303,6 +303,13 @@ def _read_optional_json(path: Path) -> Any:
         return None
 
 
+def _search_warning(item: Mapping[str, Any], source: Path) -> bool:
+    flag = item["web_real_warned"]
+    if flag is not True and flag is not False:
+        raise ValueError(f"{source}: expected boolean web_real_warned for task {item['task_id']!r}")
+    return flag
+
+
 def _warned_trials(results: Any) -> dict[str, list]:
     """Legacy results only record the search warning at task granularity."""
     if not isinstance(results, list):
@@ -508,7 +515,7 @@ def load_resume_state(
                     raise ValueError(f"{checkpoint_path}: conflicting judge_model")
                 entry["judge_model"] = judge
             if "web_real_warned" in item:
-                entry["web_real_warned"] = item["web_real_warned"] is True
+                entry["web_real_warned"] = _search_warning(item, checkpoint_path)
             raw_entries.append(entry)
         if any("web_real_warned" not in e for e in raw_entries):
             # Old checkpoints lack notes. A missing or damaged companion must
@@ -815,7 +822,11 @@ def write_batch_checkpoint(
                 if "model_id" in item
                 else {}
             ),
-            "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),
+            "web_real_warned": (
+                _search_warning(item, Path(trace_dir) / "batch_checkpoint.json")
+                if "web_real_warned" in item
+                else item["task_id"] in warned
+            ),
         }
         for item in list(batch_results)
     ]

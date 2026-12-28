@@ -284,6 +284,8 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用且非空白），保留字面前导/尾随空格及 `./~/...`，并拒绝空白值、控制字符、不存在路径、文件及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用（会在任务发现及 `--dry-run` 之前校验）；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
+检查点条目中的 `web_real_warned` 若存在，必须为布尔值。旧条目缺少该字段时，仍可从 `batch_results.json` 中匹配的试验恢复搜索警告。
+
 省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
 非空白字符。使用 `--dry-run` 预览时也会检查。
