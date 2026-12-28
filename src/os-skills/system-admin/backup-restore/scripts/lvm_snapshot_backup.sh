@@ -12,6 +12,8 @@ BACKUP_PREFIX="${BACKUP_PREFIX:-system_snap}"
 SUDO="${SUDO-sudo}"
 SNAPSHOT_CREATED=0
 MOUNTED=0
+SETUP_IN_PROGRESS=0
+PENDING_SIGNAL=""
 TMP_BACKUP=""
 TAR_PID=""
 
@@ -119,11 +121,25 @@ stop_active_tar() {
 handle_signal() {
     local rc="$1"
     trap '' HUP INT TERM
+    # Bash may run the trap after lvcreate or mount returns, before the
+    # next assignment tells cleanup which resources we acquired.
+    if [ "$SETUP_IN_PROGRESS" -eq 1 ]; then
+        PENDING_SIGNAL="$rc"
+        return
+    fi
     exit "$rc"
 }
 
+finish_setup_step() {
+    SETUP_IN_PROGRESS=0
+    if [ -n "$PENDING_SIGNAL" ]; then
+        exit "$PENDING_SIGNAL"
+    fi
+}
+
 cleanup_snapshot() {
-    local rc=$?
+    # A failed setup command can reach EXIT directly through errexit.
+    local rc=${PENDING_SIGNAL:-$?}
     local umount_rc=0
     local remove_rc=0
     trap - EXIT
@@ -163,12 +179,16 @@ run_backup() {
     timestamp="$(date +%Y%m%d_%H%M%S)"
     backup_file="${BACKUP_DIR}/${BACKUP_PREFIX}_${timestamp}.tar.gz"
     $SUDO mkdir -p "$BACKUP_DIR"
+    SETUP_IN_PROGRESS=1
     $SUDO lvcreate -L "$SNAPSHOT_SIZE" -s -n "$SNAPSHOT_NAME" "$SOURCE_LV"
     SNAPSHOT_CREATED=1
+    finish_setup_step
     mount_opts="$(snapshot_mount_opts)"
     $SUDO mkdir -p "$MOUNT_POINT"
+    SETUP_IN_PROGRESS=1
     $SUDO mount -o "$mount_opts" "$SNAPSHOT_LV" "$MOUNT_POINT"
     MOUNTED=1
+    finish_setup_step
     # Stage into a private temporary file so a failed tar never publishes a
     # partial archive at the final path. Run tar asynchronously and wait so
     # HUP/INT/TERM traps fire immediately instead of blocking until tar ends.
