@@ -198,6 +198,24 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
 
+    def test_paragraph_prompts_stay_visible_after_conversion(self) -> None:
+        for html, expected in (
+            ("<p># systemctl status</p>", r"\# systemctl status"),
+            ("<p>&gt;&gt;&gt; 1 + 1</p>", r"\>>> 1 + 1"),
+            ("<p>First<br># next</p>", r"\# next"),
+            ("<p><span>&gt;</span> run <code>help</code></p>", r"\> run `help`"),
+        ):
+            with self.subTest(html=html):
+                self.assertIn(expected, self._saved(html))
+
+    def test_real_guide_blocks_and_non_prompts_remain_markup(self) -> None:
+        content = self._saved(
+            "<h2>Usage</h2><blockquote><p>Note</p></blockquote>"
+            "<p>#123</p><p><code>&gt; run</code></p><p>n &gt; 0</p>"
+        )
+        for expected in ("## Usage", "> Note", "#123", "`> run`", "n > 0"):
+            self.assertIn(expected, content)
+
     def test_task_list_retains_checked_and_pending_steps(self) -> None:
         text = self._saved(
             '<ul><li><input type="checkbox" checked disabled> Install</li>'
