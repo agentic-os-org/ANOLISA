@@ -192,6 +192,30 @@ def test_reject_ambiguous_prior_parquet_run(tmp_path: Path, directory: bool) -> 
     assert not (tmp_path / "evaluate/predictions.normalized.json").exists()
 
 
+@pytest.mark.parametrize(("subset", "repo"), [("lite", get_dataset_name("lite")), ("org/tasks", "org/tasks")])
+def test_output_copy_cannot_shadow_hosted_dataset(tmp_path: Path, subset: str, repo: str) -> None:
+    source = _predictions(tmp_path)
+    output = tmp_path / "evaluate"
+    local = output / repo
+    local.mkdir(parents=True)
+    _write_cases(local / "test.parquet", [{"instance_id": "case-1", "base_commit": "local"}])
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "--subset"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, [*args, subset])
+        assert result.exit_code == 1, result.output
+        assert repo in result.output and "--output" in result.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"{}"
+        assert not (output / "prediction-inputs").exists()
+
+        # An explicit selection of the very same directory is unambiguous.
+        result = CliRunner().invoke(app, [*args, str(local)])
+        assert result.exit_code == 0, result.output
+        assert backend.call_args.kwargs["dataset_name"] == str(local.resolve())
+
+
 def _write_cases(dataset: Path, rows: list[dict[str, str]]) -> None:
     if dataset.suffix == ".parquet":
         pq.write_table(pa.Table.from_pylist(rows), dataset, row_group_size=1)

@@ -632,6 +632,11 @@ swe-runner evaluate \
 and `multilingual`, a custom Hugging Face dataset ID, or a local dataset path.
 For a Hub dataset, pass the same `--subset` value to `run` and `evaluate`,
 for example `--subset your-org/your-swe-dataset`.
+If `<output>/evaluate/your-org/your-swe-dataset/` exists, the harness can
+read local data instead. Evaluation stops before publishing predictions.
+Choose another `--output` for the Hub dataset or pass the local directory
+explicitly with `--subset`. This also applies to expanded aliases such as
+`SWE-bench/SWE-bench_Lite` for `lite`.
 
 Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling
