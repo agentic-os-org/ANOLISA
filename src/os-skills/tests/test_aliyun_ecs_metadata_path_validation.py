@@ -84,6 +84,18 @@ class MetadataPathValidationTests(unittest.TestCase):
                 self.assertIn("Invalid metadata path", proc.stderr)
                 self.assertEqual(calls, [])
 
+    def test_rejects_curl_glob_characters_before_curl(self) -> None:
+        paths = ["foo[1-2]", "foo]", "foo["]
+        if os.name != "nt":
+            # MSYS bash expands or strips braces in argv before the script sees them.
+            paths.extend(("foo{a,b}", "foo{", "foo}"))
+        for path in paths:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                proc, calls = run_metadata(Path(tmp).resolve(), self.bash, path)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("Invalid metadata path", proc.stderr)
+                self.assertEqual(calls, [])
+
     def test_rejects_leading_slash_and_parent_segments(self) -> None:
         for path in ("/instance-id", "../instance-id", "network/../../instance-id"):
             with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
