@@ -50,7 +50,7 @@ class HermesDependencyRefreshTest(unittest.TestCase):
             "#!/bin/sh\n"
             'case "$*" in\n'
             '  "-I -c import hermes_cli"|"-I -m pip check") exit 0 ;;\n'
-            '  "-m pip install -e "*) echo "$4 $5 $6 $7" >> "$CALLS" ;;\n'
+            '  "-m pip install -e "*) echo "$4 $5 $6 $7" >> "$CALLS"; [ "$5" = ".[termux]" ] && [ -n "${FAIL_TERMUX_EXTRA:-}" ] && exit 1 ;;\n'
             '  "-m pip install --upgrade "*)\n'
             '    [ -n "${UPGRADE_CALLS:-}" ] && echo "$*" >> "$UPGRADE_CALLS"\n'
             '    exit "${UPGRADE_FAIL:-0}" ;;\n'
@@ -293,6 +293,25 @@ install_deps
     def test_termux_uses_its_constraints(self) -> None:
         self.publish("constraints-termux.txt", "example==1\n")
         self.assertEqual(self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"])
+        self.assertEqual(self.rerun(distro="termux"), [])
+
+    def test_termux_base_fallback_is_retried_on_rerun(self) -> None:
+        # The .[termux] install fails and only the base package lands. That
+        # degraded install must not be recorded as satisfying the inputs:
+        # fixing the cause and rerunning has to retry the extras.
+        self.publish("constraints-termux.txt", "example==1\n")
+        self.env["FAIL_TERMUX_EXTRA"] = "1"
+        self.assertEqual(
+            self.rerun(distro="termux"),
+            [
+                "-e .[termux] -c constraints-termux.txt",
+                "-e . -c constraints-termux.txt",
+            ],
+        )
+        del self.env["FAIL_TERMUX_EXTRA"]
+        self.assertEqual(
+            self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"]
+        )
         self.assertEqual(self.rerun(distro="termux"), [])
 
     def test_pip_upgrade_failure_keeps_mirror_fallback_and_pending_marker(self) -> None:

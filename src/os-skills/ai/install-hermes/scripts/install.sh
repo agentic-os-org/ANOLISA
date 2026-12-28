@@ -1113,6 +1113,9 @@ show_manual_install_hint() {
 VENV_DEPS_OK=false
 # Set when manifest changed but the optional retry marker could not be written.
 VENV_REFRESH_REQUIRED=false
+# Set when only a reduced dependency set could be installed (the Termux
+# extras fell back to the base package); the inputs are not satisfied yet.
+VENV_DEPS_DEGRADED=false
 # Shell config files that provide ~/.local/bin after setup_path runs.
 HERMES_PATH_CONFIGS=()
 HERMES_PATH_ON_PATH=false
@@ -1385,7 +1388,14 @@ install_deps() {
     fi
 
     install_python_packages
-    if [ -n "$input_ids" ]; then
+    if [ "$VENV_DEPS_DEGRADED" = true ] && [ "$USE_VENV" = true ]; then
+        # Only the base package landed. Keep a retry marker and do not
+        # record these inputs as satisfied, so rerunning after fixing the
+        # cause retries the full dependency set instead of skipping it.
+        if ! mkdir -p "$pending"; then
+            log_warn "Could not create dependency refresh marker at $pending; rerunning may skip the remaining dependencies."
+        fi
+    elif [ -n "$input_ids" ]; then
         if [ -L "$recorded" ] || { [ -e "$recorded" ] && [ ! -f "$recorded" ]; } ||
            ! staged=$(mktemp "$recorded.XXXXXXXX") ||
            ! printf '%s\n' "$input_ids" > "$staged" || ! mv -f "$staged" "$recorded"; then
@@ -1393,7 +1403,7 @@ install_deps() {
             log_warn "Could not record the installed dependency inputs at $recorded"
         fi
     fi
-    if [ "$USE_VENV" = true ] && [ -d "$pending" ]; then
+    if [ "$USE_VENV" = true ] && [ "$VENV_DEPS_DEGRADED" = false ] && [ -d "$pending" ]; then
         rmdir "$pending"
     fi
 }
@@ -1422,6 +1432,7 @@ install_python_packages() {
             log_warn "Could not upgrade pip/setuptools/wheel; continuing with existing versions..."
         fi
         if ! "$PIP_PYTHON" -m pip install -e '.[termux]' -c constraints-termux.txt; then
+            VENV_DEPS_DEGRADED=true
             log_warn "Termux feature install (.[termux]) failed, trying base install..."
             if ! "$PIP_PYTHON" -m pip install -e '.' -c constraints-termux.txt; then
                 log_error "Package installation failed on Termux."
