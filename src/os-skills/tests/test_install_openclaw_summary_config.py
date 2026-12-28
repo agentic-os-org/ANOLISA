@@ -36,7 +36,7 @@ class OpenClawSummaryConfigTests(unittest.TestCase):
             fake.chmod(0o755)
             env = {
                 "HOME": str(root / "home"),
-                "PATH": str(root / "bin"),
+                "PATH": f"{root / 'bin'}:/usr/bin:/bin",
                 "TMPDIR": str(root / "tmp"),
                 "XDG_CACHE_HOME": str(root / "cache"),
             }
