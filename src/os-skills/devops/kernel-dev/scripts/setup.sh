@@ -146,8 +146,8 @@ BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
 fi
-if [[ "$BUILD_DIR" == *$'\n'* ]]; then
-    printf '  %b✗%b Kernel build directory path must not contain newlines\n' "$RED" "$NC" >&2
+if contains_control_char "$BUILD_DIR"; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC" >&2
     exit 1
 fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
