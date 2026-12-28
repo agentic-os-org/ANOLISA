@@ -439,6 +439,7 @@ Start from [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/a
 - `pii.output_mode: mask` requires a V2 backend returning a consistent nonempty `summary.ruleset_id` across every scan (missing -> `missing_ruleset_id`, changed -> `ruleset_changed`). V1 backends still work with `observe` and `replace_result`.
 - On a risk, the Provider clears authorized text slot(s) (supporting dual `text_paths`) and scans retained metadata/stderr. Risks outside authorized slots return `unsupported_pii_result`.
 - `replace_result` writes `Sensitive data detected by AW; content withheld.`; `mask` adopts the backend's masked text only after verifying the full-JSON redaction is confined to the slot and the reconstructed result passes rescanning (otherwise falls back to the withheld message when risk is slot-only).
+- JSON escapes or field context can change a match boundary. Whenever a full-JSON redaction differs from the masked slot, including warning-only full-JSON redactions triggered by a decoded `deny`, the Provider checks the V2 finding types and character ranges against the decoded slot. If the findings are incomplete or a match has no decoded counterpart, the Provider withholds the slot. It also rescans the masked text in its decoded field context.
 - Size `max_output_bytes` for expected masked output (e.g. `65536`–`524288`). Remove duplicate native PreToolUse/PostToolUse PII hooks when AW owns those phases.
 
 ## Validate Skills before loading

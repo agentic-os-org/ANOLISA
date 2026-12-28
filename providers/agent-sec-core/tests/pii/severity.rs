@@ -85,11 +85,50 @@ fn projected_request(slot: &str, paired: bool) -> Value {
 fn mixed_nested_and_paired_slots_mask_all_findings_inside_the_slot() {
     for separator in [" ", "\n"] {
         let slot = format!("{EMAIL}{separator}SENSITIVE");
+        for pattern in [r"\bSENSITIVE", r"SENSITIVE$"] {
+            let d = support::Directory::new(
+                json!({"pii":true, "pii_warning":EMAIL, "pii_pattern":pattern}),
+            );
+            for paired in [false, true] {
+                let reply = run(projected_request(&slot, paired), &d);
+                assert_eq!(
+                    reply["effects"][0]["text"],
+                    format!("[MASKED]{separator}[MASKED]"),
+                    "separator={separator:?} pattern={pattern} paired={paired}: {reply}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deny_withholds_serialized_or_contextual_warnings_missing_from_decoded_slot() {
+    for (slot, warn_pattern, deny_pattern) in [
+        ("WARN\nSECRET_DENY", r"WARN(?=\\n)", "SECRET_DENY"),
+        ("WARN\nSECRET_DENY", r"WARN(?=\\n)", r"\bSECRET_DENY"),
+        (
+            "WARN SECRET_DENY",
+            r#"(?<="stdout":")WARN"#,
+            r"SECRET_DENY$",
+        ),
+        (
+            "WARN\nSECRET_DENY",
+            r#"(?<="stdout":")WARN(?=\n)"#,
+            r"SECRET_DENY$",
+        ),
+    ] {
+        let d = support::Directory::new(json!({
+            "pii": true,
+            "pii_warning_pattern": warn_pattern,
+            "pii_warning_replacement": "[W]",
+            "pii_pattern": deny_pattern,
+            "pii_replacement": "[D]",
+        }));
         for paired in [false, true] {
-            let reply = run(projected_request(&slot, paired), &scanner());
+            let reply = run(projected_request(slot, paired), &d);
             assert_eq!(
-                reply["effects"][0]["text"],
-                format!("[MASKED]{separator}[MASKED]")
+                reply["effects"][0]["text"], WITHHELD,
+                "slot={slot:?} warn={warn_pattern} deny={deny_pattern} paired={paired}: {reply}"
             );
         }
     }

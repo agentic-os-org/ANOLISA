@@ -151,12 +151,12 @@ pub(super) fn invoke(
 
 struct FullRedaction {
     text: String,
+    report: pii::ScannedText,
     compare_slot: bool,
 }
 
 // A decoded deny can trigger masking when the JSON scan sees only a warning.
-// Check retained fields for every finding. Only a scan that reached the
-// threshold can also require the slot to match its redaction.
+// Check retained fields and slot coverage for every finding, including warnings.
 fn full_redaction(
     raw: &str,
     report: pii::ScannedText,
@@ -170,10 +170,13 @@ fn full_redaction(
     if report.verdict(Severity::Warn) == Verdict::Pass {
         return Ok(None);
     }
+    let text = report
+        .changed_redaction(raw)
+        .ok_or("unsupported_pii_result")?
+        .to_owned();
     Ok(Some(FullRedaction {
-        text: report
-            .changed_redaction(raw)
-            .ok_or("unsupported_pii_result")?,
+        text,
+        report,
         compare_slot,
     }))
 }
@@ -220,33 +223,28 @@ fn paired_replacement(
     }
 
     let raw = result.to_string();
-    let candidate = if policy.output_mode == OutputMode::Mask {
-        redact(slot)?.changed_redaction(slot)
-    } else {
-        None
-    };
-    let mut text = candidate.as_deref().unwrap_or(WITHHELD);
+    let decoded = (policy.output_mode == OutputMode::Mask)
+        .then(|| redact(slot))
+        .transpose()?;
+    let candidate = decoded.as_ref().and_then(|r| r.changed_redaction(slot));
+    let mut text = candidate.unwrap_or(WITHHELD);
     if policy.output_mode == OutputMode::Mask || serialized_risk {
-        if let Some(full) =
-            full_redaction(&raw, redact(&raw)?, policy.min_severity, serialized_risk)?
-        {
-            let mut decoded = aw_provider::view::decode(full.text.as_bytes())
-                .map_err(|_| "unsupported_pii_result")?;
-            let canonical = decoded.to_string();
-            if canonical != full.text {
-                return Err("unsupported_pii_result");
-            }
-            if full.compare_slot
-                && paths
-                    .iter()
-                    .any(|p| decoded.pointer(p).and_then(Value::as_str) != Some(text))
-            {
-                text = WITHHELD;
-            }
-            write(&mut decoded, "")?;
-            if decoded != retained {
-                return Err("unsupported_pii_result");
-            }
+        let full = full_redaction(&raw, redact(&raw)?, policy.min_severity, serialized_risk)?;
+        let quoted = serde_json::to_string(slot).map_err(|_| "unsupported_pii_result")?;
+        let mut marked = result.clone();
+        for path in paths {
+            *marked.pointer_mut(path).ok_or("unsupported_pii_result")? = Value::Null;
+        }
+        let context = SlotContext::new(&raw, marked, slot, &quoted, true)?;
+        if !context.agrees(
+            candidate,
+            decoded.as_ref(),
+            full,
+            policy.min_severity,
+            check,
+            &redact,
+        )? {
+            text = WITHHELD;
         }
     }
     loop {
@@ -288,13 +286,18 @@ fn replacement(
     if policy.output_mode != OutputMode::Mask {
         return Ok(WITHHELD.into());
     }
-    let mut candidate = redact(slot)?.changed_redaction(slot);
+    let decoded = redact(slot)?;
+    let mut candidate = decoded.changed_redaction(slot).map(str::to_owned);
     if let Some(text) = &candidate {
         if text.len() >= aw_provider::MAX_MESSAGE_BYTES || check(text)? == Verdict::Risk {
             candidate = None;
         }
     }
     let text = if let Some(raw) = raw_json.filter(|_| !whole_projection) {
+        let mut marked = result.clone();
+        replace_slot(&mut marked, slot, &Value::Null);
+        let quoted = serde_json::to_string(slot).map_err(|_| "unsupported_pii_result")?;
+        let context = SlotContext::new(&raw, marked, slot, &quoted, false)?;
         // Even the fixed notice retains fields outside this slot.
         let full = full_redaction(
             &raw,
@@ -302,7 +305,27 @@ fn replacement(
             policy.min_severity,
             serialized_json_risk,
         )?;
-        nested_replacement(result, slot, &raw, full, candidate, check)?
+        if !context.agrees(
+            candidate.as_deref(),
+            Some(&decoded),
+            full,
+            policy.min_severity,
+            check,
+            &redact,
+        )? {
+            return Ok(WITHHELD.into());
+        }
+        let Some(text) = candidate else {
+            return Ok(WITHHELD.into());
+        };
+        let quoted = serde_json::to_string(&text).map_err(|_| "unsupported_pii_result")?;
+        let reconstructed = context.render(&quoted);
+        if reconstructed.len() > aw_provider::MAX_MESSAGE_BYTES
+            || check(&reconstructed)? == Verdict::Risk
+        {
+            return Ok(WITHHELD.into());
+        }
+        text
     } else if let Some(text) = candidate {
         text
     } else {
@@ -333,48 +356,186 @@ fn replacement(
     Ok(text)
 }
 
-fn nested_replacement(
-    result: &Value,
-    slot: &str,
-    raw: &str,
-    full: Option<FullRedaction>,
-    candidate: Option<String>,
-    check: &impl Fn(&str) -> Result<Verdict, &'static str>,
-) -> Result<String, &'static str> {
-    // Mark the known unique value with null. Its first byte differs from the
-    // opening quote even if another field's *key* has exactly the slot text.
-    let mut marked = result.clone();
-    replace_slot(&mut marked, slot, &Value::Null);
-    let start = raw
-        .bytes()
-        .zip(marked.to_string().bytes())
-        .position(|(a, b)| a != b)
-        .ok_or("unsupported_pii_result")?;
-    let (prefix, rest) = raw.split_at(start);
-    let quoted_slot = serde_json::to_string(slot).map_err(|_| "unsupported_pii_result")?;
-    let suffix = rest
-        .strip_prefix(&quoted_slot)
-        .ok_or("unsupported_pii_result")?;
+struct SlotContext<'a> {
+    slot: &'a str,
+    prefix: &'a str,
+    middle: Option<&'a str>,
+    suffix: &'a str,
+    quoted: &'a str,
+}
 
-    if let Some(masked) = &full {
-        masked
-            .text
-            .strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(suffix))
+impl<'a> SlotContext<'a> {
+    fn new(
+        raw: &'a str,
+        marked: Value,
+        slot: &'a str,
+        quoted: &'a str,
+        paired: bool,
+    ) -> Result<Self, &'static str> {
+        // Both ends of null differ from a quote. Marking both aliases at once
+        // locates the outer quotes regardless of pointer order or matching keys.
+        let marked = marked.to_string();
+        let start = raw
+            .bytes()
+            .zip(marked.bytes())
+            .position(|(a, b)| a != b)
             .ok_or("unsupported_pii_result")?;
+        let tail = raw
+            .bytes()
+            .rev()
+            .zip(marked.bytes().rev())
+            .position(|(a, b)| a != b)
+            .ok_or("unsupported_pii_result")?;
+        let (body, suffix) = raw.split_at(raw.len() - tail);
+        let (prefix, body) = body.split_at(start);
+        let rest = body.strip_prefix(quoted).ok_or("unsupported_pii_result")?;
+        let middle = if paired {
+            Some(rest.strip_suffix(quoted).ok_or("unsupported_pii_result")?)
+        } else {
+            None
+        };
+        Ok(Self {
+            slot,
+            prefix,
+            middle,
+            suffix,
+            quoted,
+        })
     }
-    let Some(text) = candidate else {
-        return Ok(WITHHELD.into());
-    };
-    let quoted = serde_json::to_string(&text).map_err(|_| "unsupported_pii_result")?;
-    let reconstructed = format!("{prefix}{quoted}{suffix}");
-    if reconstructed.len() > aw_provider::MAX_MESSAGE_BYTES
-        || full.is_some_and(|masked| masked.compare_slot && masked.text != reconstructed)
-        || check(&reconstructed)? == Verdict::Risk
-    {
-        return Ok(WITHHELD.into());
+
+    fn render(&self, quoted: &str) -> String {
+        match self.middle {
+            Some(mid) => format!("{}{quoted}{mid}{quoted}{}", self.prefix, self.suffix),
+            None => format!("{}{quoted}{}", self.prefix, self.suffix),
+        }
     }
-    Ok(text)
+
+    fn check_retained(
+        &self,
+        masked: &str,
+        slot_inner: &str,
+        expected_quoted: &str,
+    ) -> Result<(), &'static str> {
+        let inner = masked
+            .strip_prefix(self.prefix)
+            .and_then(|s| s.strip_suffix(self.suffix))
+            .ok_or("unsupported_pii_result")?;
+        let Some(mid) = self.middle else {
+            return Ok(());
+        };
+        if masked == self.render(expected_quoted) {
+            return Ok(());
+        }
+        let delim = format!("\"{mid}\"");
+        let body = inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or("unsupported_pii_result")?;
+        if slot_inner.contains(&delim)
+            || expected_quoted.contains(&delim)
+            || !body
+                .split_once(&delim)
+                .is_some_and(|(_, rest)| !rest.contains(&delim))
+        {
+            return Err("unsupported_pii_result");
+        }
+        Ok(())
+    }
+
+    fn agrees(
+        &self,
+        candidate: Option<&str>,
+        decoded: Option<&pii::ScannedText>,
+        original: Option<FullRedaction>,
+        minimum: Severity,
+        check: &impl Fn(&str) -> Result<Verdict, &'static str>,
+        redact: &impl Fn(&str) -> Result<pii::ScannedText, &'static str>,
+    ) -> Result<bool, &'static str> {
+        let text = candidate.unwrap_or(WITHHELD);
+        let serialized_text = json!(text).to_string();
+        if let Some(masked) = &original {
+            let quoted_inner = self
+                .quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .ok_or("unsupported_pii_result")?;
+            self.check_retained(&masked.text, quoted_inner, &serialized_text)?;
+        }
+        let Some(decoded) = decoded else {
+            return Ok(false);
+        };
+        let contextual_text = format!("\"{text}\"");
+        if self.quoted.len() == self.slot.len() + 2 {
+            if candidate.is_none() {
+                return Ok(false);
+            }
+            if let Some(masked) = original {
+                if masked.text != self.render(&serialized_text) {
+                    let quoted = redact(self.quoted)?;
+                    if masked.compare_slot
+                        || quoted
+                            .changed_redaction(self.quoted)
+                            .is_none_or(|q| masked.text != self.render(q))
+                        || !decoded.covers_quoted(self.slot, &quoted)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        // Escapes can consume the first character of a match or erase a word boundary.
+        let contextual = self.render(&format!("\"{}\"", self.slot));
+        let report = redact(&contextual)?;
+        let inconsistent =
+            report.verdict(minimum) != Verdict::Risk && check(&contextual)? == Verdict::Risk;
+        let full = full_redaction(&contextual, report, minimum, inconsistent)?;
+        if let Some(masked) = &full {
+            self.check_retained(&masked.text, self.slot, &contextual_text)?;
+        }
+        if candidate.is_none() {
+            return Ok(false);
+        }
+        if let Some(masked) = original {
+            // A serialized-only field rule or warning must not disappear when
+            // another finding is masked. Only allow differences from escaping.
+            if masked.text != self.render(&serialized_text) {
+                let quoted = redact(self.quoted)?;
+                if (masked.compare_slot && full.as_ref().is_none_or(|f| !f.compare_slot))
+                    || quoted
+                        .changed_redaction(self.quoted)
+                        .is_none_or(|q| masked.text != self.render(q))
+                    || !decoded.covers_quoted(self.slot, &quoted)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(masked) = full {
+            if masked.text != self.render(&contextual_text)
+                && (masked.compare_slot
+                    || !decoded.covers_contextual(
+                        self.prefix,
+                        self.middle,
+                        self.slot,
+                        &masked.report,
+                    ))
+            {
+                return Ok(false);
+            }
+        }
+        // A masked prefix can activate a rule only in decoded field context.
+        if contextual_text != serialized_text {
+            let reconstructed = self.render(&contextual_text);
+            if reconstructed.len() > aw_provider::MAX_MESSAGE_BYTES
+                || check(&reconstructed)? == Verdict::Risk
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 // Check changed strings against their decoded redactions. Restore trusted
@@ -387,7 +548,7 @@ fn verify_decoded_redaction(
 ) -> Result<bool, &'static str> {
     match (original, candidate) {
         (Value::String(a), Value::String(b)) => {
-            if a != b && redact(a)?.redaction().as_deref() != Some(b.as_str()) {
+            if a != b && redact(a)?.redaction() != Some(b.as_str()) {
                 return Ok(false);
             }
             if shielded {
