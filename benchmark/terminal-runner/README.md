@@ -94,8 +94,13 @@ terminal-runner/
 ```bash
 git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/terminal-runner
+./scripts/setup.sh -h
 ./scripts/setup.sh
 ```
+
+`-h`/`--help` prints the options and environment variables without touching the
+filesystem. Unknown arguments (including mixed forms such as `--help --bogus`)
+exit with status 2.
 
 `setup.sh` does:
 1. Checks Python version — if < 3.12, auto-detects conda (Miniconda/Anaconda) and creates a 3.12 environment (env name configurable via `CONDA_ENV_NAME`, default `terminal-runner-py312`)
