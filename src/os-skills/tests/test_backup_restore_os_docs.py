@@ -67,7 +67,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         )
 
     def _mount_step(self, target: Path) -> subprocess.CompletedProcess:
-        steps = _block("裸机恢复完整流程")
+        steps = _block("挂载虚拟文件系统并进入 chroot")
         step = steps[steps.index("# 3. ") : steps.index("# 4. ")]
         return self._run("set -e\n" + step.replace("/mnt/", f"{target}/"))
 
@@ -125,6 +125,49 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                 with self.subTest(heading=heading, name=name):
                     self.assertIn(f"'/{name}/*'", excludes)
                     self.assertNotIn(f"/{name}", excludes)
+
+    def test_restic_restore_uses_one_selected_snapshot_and_destination(self) -> None:
+        self._stub("restic", 'echo "$*" >> "$LOG"')
+        self._stub("mountpoint", 'test "$*" = "-q /mnt"')
+        script = _block("从 restic 恢复")
+        for scope, expected in (
+            ("system", "--target /mnt/restore"),
+            ("etc", "--include /etc --target /tmp/etc-restore"),
+            ("bare-metal", "--target /mnt"),
+        ):
+            with self.subTest(scope=scope):
+                self.log.write_text("")
+                env = {"RESTORE_ID": "ab12cd34", "RESTORE_SCOPE": scope}
+                result = self._run(script, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.log.read_text().splitlines()
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0].endswith(f" restore ab12cd34 {expected}"), calls)
+        self.assertNotIn("restore latest", DOC.read_text(encoding="utf-8"))
+
+    def test_restic_restore_requires_explicit_id_scope_and_bare_metal_mount(self) -> None:
+        self._stub("restic", 'echo "$*" >> "$LOG"')
+        self._stub("mountpoint", "exit 1")
+        script = _block("从 restic 恢复")
+        for snapshot, scope in (
+            ("", "etc"),
+            ("latest", "system"),
+            ("abcdef0", "system"),
+            ("a" * 65, "system"),
+            ("ab12cd34:/etc", "system"),
+            ("ab12cd34", ""),
+            ("ab12cd34", "other"),
+            ("ab12cd34", "bare-metal"),
+        ):
+            with self.subTest(snapshot=snapshot, scope=scope):
+                result = self._run(script, {"RESTORE_ID": snapshot, "RESTORE_SCOPE": scope})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.log.read_text(), "")
+
+    def test_restic_restore_preserves_snapshot_lookup_failure(self) -> None:
+        self._stub("restic", "exit 10")
+        env = {"RESTORE_ID": "f" * 64, "RESTORE_SCOPE": "system"}
+        self.assertEqual(self._run(_block("从 restic 恢复"), env).returncode, 10)
 
     def test_restic_retention_targets_the_matching_system_backup(self) -> None:
         self._stub("restic", 'echo "$*" >> "$LOG"')

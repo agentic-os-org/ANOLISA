@@ -77,28 +77,48 @@ sudo restic -r /backups/system-repo \
     stats
 ```
 
-### 从 restic 恢复
+### 查看系统快照
+
+共享仓库里的最新快照可能来自另一台主机，或来自刚完成的定时任务。
+先列出备份路径包含 `/` 的快照，向用户核对**原主机名、时间、标签和快照 ID**。
+救援环境的主机名可能与原主机不同。
 
 ```bash
-# 列出可用快照，找到目标快照 ID
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \
-    snapshots
+    snapshots --path /
+```
 
-# 恢复最新快照到指定目录
-sudo restic -r /backups/system-repo \
-    --password-file /root/.restic-password \
-    restore latest --target /mnt/restore
+### 从 restic 恢复
 
-# 恢复指定快照（用快照 ID 前 8 位即可）
-sudo restic -r /backups/system-repo \
-    --password-file /root/.restic-password \
-    restore abc12345 --target /mnt/restore
+在同一 Bash 会话中将 `RESTORE_ID` 设为上一步确认的 ID（列表中的唯一短 ID 或完整 ID），
+并设置 `RESTORE_SCOPE` 选择恢复范围。不要用 `latest`。目标目录中的已有文件可能被覆盖，
+请先核对目录，得到用户确认后再执行。
 
-# 仅恢复指定目录（例如只恢复 /etc）
-sudo restic -r /backups/system-repo \
-    --password-file /root/.restic-password \
-    restore latest --include /etc --target /tmp/etc-restore
+- `RESTORE_SCOPE=system` 将整个快照恢复到 `/mnt/restore`。
+- `RESTORE_SCOPE=etc` 仅将 `/etc` 恢复到 `/tmp/etc-restore` 下。
+- `RESTORE_SCOPE=bare-metal` 只用于下方裸机恢复的第 2 步，目标分区须已挂载到 `/mnt`。
+
+```bash
+(
+    set -euo pipefail
+    if [[ ! ${RESTORE_ID:-} =~ ^[0-9a-f]{8,64}$ ]]; then
+        echo "请指定已确认的快照 ID（RESTORE_ID）" >&2
+        exit 2
+    fi
+    case "${RESTORE_SCOPE:-}" in
+        system) args=(--target /mnt/restore) ;;
+        etc) args=(--include /etc --target /tmp/etc-restore) ;;
+        bare-metal)
+            mountpoint -q /mnt || { echo "请先核对并挂载目标分区到 /mnt" >&2; exit 1; }
+            args=(--target /mnt)
+            ;;
+        *) echo "请设置 RESTORE_SCOPE 为 system、etc 或 bare-metal" >&2; exit 2 ;;
+    esac
+    sudo restic -r /backups/system-repo \
+        --password-file /root/.restic-password \
+        restore "$RESTORE_ID" "${args[@]}"
+)
 ```
 
 ### 快照清理策略
@@ -330,18 +350,20 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 
 ## 裸机恢复完整流程
 
-恢复到新服务器时按此顺序操作：
+恢复到新服务器时按此顺序操作。任一步失败都应停止，先排查原因。
+
+1. 在救援环境中用 `lsblk -f` 核对目标分区。只有确定需要新建文件系统并得到用户确认后才能格式化。
+   将目标分区挂载到 `/mnt`（例如 `sudo mount /dev/vda1 /mnt`），用 `findmnt /mnt` 核对实际设备。
+2. **只选一种来源**恢复系统文件，成功后核对 `/mnt/etc` 等内容再继续。
+
+### 方式 A：从 tar 归档恢复系统文件
+
+替换为已确认的归档路径。未显示 `[OK]` 时请停止。成功后跳过方式 B。
 
 ```bash
-# 1. 进入救援/Live 环境，挂载目标磁盘
-lsblk
-sudo mkfs.xfs /dev/vda1       # 如需格式化（全新磁盘）
-sudo mount /dev/vda1 /mnt
-
-# 2. 恢复系统文件（二选一）
-# 方式 A：从 tar 备份。先完整校验，未显示“[OK]”时不要继续后面的步骤
 (
     set -o pipefail
+    mountpoint -q /mnt || { echo "请先核对并挂载目标分区到 /mnt" >&2; exit 1; }
     BACKUP="/backups/system/system_20240315_143022.tar.gz"
     sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
         echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
@@ -349,11 +371,18 @@ sudo mount /dev/vda1 /mnt
     }
     sudo tar -xzpf "$BACKUP" -C /mnt && echo "[OK] 系统文件已恢复"
 )
-# 方式 B：从 restic
-sudo restic -r /backups/system-repo \
-    --password-file /root/.restic-password \
-    restore latest --target /mnt
+```
 
+### 方式 B：从 restic 快照恢复系统文件
+
+按上文“查看系统快照”和“从 restic 恢复”操作，指定已确认的 `RESTORE_ID` 和
+`RESTORE_SCOPE=bare-metal`。若命令失败，请检查目标盘上的部分恢复结果，停止后续操作。
+
+### 挂载虚拟文件系统并进入 chroot
+
+确认所选来源恢复成功并核对目标盘后再继续。
+
+```bash
 # 3. 挂载虚拟文件系统（chroot 前必须）
 # 旧备份可能不含这些空目录，先补齐
 sudo mkdir -p /mnt/{proc,sys,dev,run,tmp,mnt,media}
@@ -365,7 +394,11 @@ sudo mount --bind /run /mnt/run
 
 # 4. chroot 进入恢复的系统
 sudo chroot /mnt
+```
 
+确认已进入恢复的系统后，在 chroot 内操作。请按实际启动方式和已确认的磁盘调整引导命令。
+
+```bash
 # 5. 检查并修复 /etc/fstab（磁盘 UUID 可能已变）
 blkid
 cat /etc/fstab
@@ -374,15 +407,16 @@ vi /etc/fstab
 # 6. 重装 GRUB 引导
 grub2-install /dev/vda
 grub2-mkconfig -o /boot/grub2/grub.cfg
+```
 
-# 7. 退出 chroot 并卸载
-exit
+7. 用 `exit` 退出 chroot，回到救援环境后再卸载。
+
+```bash
 sudo umount /mnt/proc /mnt/sys /mnt/dev /mnt/run
 sudo umount /mnt
-
-# 8. 重启
-sudo reboot
 ```
+
+8. 确认卸载成功后再重启。
 
 ---
 
