@@ -140,6 +140,14 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     return result
 
 
+def trial_trace_path(trial: dict[str, Any]) -> str | None:
+    """Use the batch runner's path only when the native trace is absent."""
+    native_path = trial.get("trace")
+    if native_path is None or native_path == "":
+        return trial.get("trace_file")
+    return native_path
+
+
 def trace_filename(trace_field: str | None) -> str:
     """Read archived drive and UNC paths independently of the reporting host."""
     if trace_field is None:
@@ -358,8 +366,8 @@ def build_table(
                 rows.append(row)
             continue
         for i, (number, trial) in enumerate(zip(trial_numbers(trials), trials), 1):
-            trace_field = trial.get("trace", "")
-            trace_basename = trace_filename(trace_field) if trace_field else ""
+            trace_field = trial_trace_path(trial)
+            trace_basename = trace_filename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
             report = compatible_report(task_id, trial, reports.get(trace_basename)) if reports else None
