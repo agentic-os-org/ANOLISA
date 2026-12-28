@@ -167,8 +167,8 @@ test("OpenClaw compresses Diff by default and restores all original context", as
   const context = { sessionId: "diff-conversation", sessionKey: "agent:diff" };
   const retrieve = factory(context);
   const original = "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
-    + "@@ -1,12 +1,12 @@\n"
-    + (" " + "unchanged context ".repeat(20) + "\n").repeat(10)
+    + "@@ -1,22 +1,22 @@\n"
+    + (" " + "unchanged context ".repeat(20) + "\n").repeat(20)
     + "-old\n+new\n tail\n";
   const response = middleware({
     toolName: "exec", toolCallId: "diff-call", args: { command: "git diff -U10" },

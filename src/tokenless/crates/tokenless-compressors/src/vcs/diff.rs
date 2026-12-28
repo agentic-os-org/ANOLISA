@@ -1,11 +1,14 @@
 //! Two-stage compression for Git and bare unified diffs.
 //!
 //! Stage 1 performs lossless ANSI SGR cleanup (`TerminalCleanup`) without Stash
-//! writes. Stage 2 applies cost-aware context cropping and per-file independent
-//! Stash folding (`DiffReduction`) for Tier-1 lockfiles/codegen/minified assets,
-//! `GIT binary patch` base85 streams, generated-comment header files, and large
-//! whole-file deletions while preserving commit preambles, metadata, combined
-//! merge sections, submodules, and all non-folded changed lines verbatim.
+//! writes. Stage 2 applies per-file independent Stash folding (`DiffReduction`)
+//! for Tier-1 lockfiles/codegen/minified assets, `GIT binary patch` base85
+//! streams, generated-comment header files, and large whole-file deletions,
+//! Stage 2 ANSI-only cleanup where applicable, and gated cost-aware context
+//! cropping on non-folded sections (`>= 1,500` uncropped non-folded tokens and
+//! `>= 250` extra net tokens saved) while preserving commit preambles,
+//! metadata, combined merge sections, submodules, and all non-folded changed
+//! lines verbatim.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -29,9 +32,25 @@ const BASELINE_NOTICE: &str =
 const OPTIMIZED_NOTICE: &str =
     "[Diff context reduced; all changes retained. Retrieve original for full context.]";
 
-/// Minimum extra estimated token savings Stage 2 must achieve beyond a changed
-/// Stage 1 lossless output before paying wrapper and Stash recovery overhead.
+/// Minimum extra estimated token savings Stage 2 must achieve beyond Stage 1
+/// lossless output (or raw input when Stage 1 does not run) before paying
+/// wrapper and Stash recovery overhead for per-file folding or Stage 2-only
+/// ANSI cleanup.
 const MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS: usize = 16;
+
+/// Minimum estimated token size of uncropped non-folded sections (after ANSI
+/// cleanup) required before Stage 2 crops unchanged diff context.
+///
+/// Aligns with `vcs::log`'s Stage 2 size floor so small and medium code diffs
+/// stay verbatim (or Stage 1 ANSI-cleaned) instead of injecting Stash recovery
+/// prompts for marginal context reductions. Per-file Stage 2 folding and
+/// Stage 2 ANSI-only cleanup are gated separately.
+const STAGE2_MIN_CONTEXT_CROP_TOKENS: usize = 1_500;
+
+/// Minimum extra estimated token savings Stage 2 context cropping must achieve
+/// over keeping non-folded sections uncropped (including top-level recovery
+/// instruction and notice overhead).
+const MIN_CONTEXT_CROP_SAVINGS_OVER_LOSSLESS: usize = 250;
 
 /// Stable operations performed inside the diff domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,22 +156,14 @@ impl DiffCompressor {
             return stage1_or_unchanged(input, parsed.stage1, stage1_eligible, lossless_ops, 0);
         };
 
-        let Some(plan) = build_stage2_plan(input, &parsed, recovery) else {
+        let cleaned: &str = if stage1_eligible {
+            &parsed.stage1
+        } else {
+            input
+        };
+        let Some(plan) = build_stage2_plan(input, &parsed, cleaned, recovery) else {
             return stage1_or_unchanged(input, parsed.stage1, stage1_eligible, lossless_ops, 0);
         };
-
-        // Always preview before writing to Stash whenever ANSI cleanup, folding,
-        // or Stage 2 cleanup-only is involved, so marginal runs write zero rows.
-        if parsed.ansi_stripped || plan.folded_count > 0 || !plan.non_folded_cropped {
-            let cleaned: &str = if stage1_eligible {
-                &parsed.stage1
-            } else {
-                input
-            };
-            if !saves_retrievable_over_lossless(cleaned, &plan.preview) {
-                return stage1_or_unchanged(input, parsed.stage1, stage1_eligible, lossless_ops, 0);
-            }
-        }
 
         // Deduplicate payloads by content key so repeated sections (for example
         // identical lockfile hunks in `git log -p`) stash once and mid-batch
@@ -227,12 +238,12 @@ impl DiffCompressor {
 /// Strips unambiguous diff-framing ANSI SGR sequences while preserving literal
 /// escape sequences inside file content and preserving valid `GIT binary patch`
 /// sections verbatim. Because `render` produces no Stash recovery key, it never
-/// folds files and returns `None` when a colored Git section retains any
-/// unexplained SGR sequence after outer framing cleanup (such as `+`
-/// sign-split, custom `color.diff.*`, whitespace highlighting, or literal
-/// escapes inside a colored Git diff), when the final hunk content line lacks a
-/// trailing newline, when the input is not a supported diff, or when cropping
-/// does not shrink it.
+/// folds files, does not apply Stage 2's Stash/recovery size gates, and returns
+/// `None` when a colored Git section retains any unexplained SGR sequence after
+/// outer framing cleanup (such as `+` sign-split, custom `color.diff.*`,
+/// whitespace highlighting, or literal escapes inside a colored Git diff), when
+/// the final hunk content line lacks a trailing newline, when the input is not
+/// a supported diff, or when cropping does not shrink it.
 #[must_use]
 pub fn render(input: &str) -> Option<String> {
     let parsed = parse_diff(input, true)?;
@@ -257,6 +268,10 @@ enum SegmentRender {
     Cropped {
         baseline: String,
         optimized: String,
+        /// Uncropped Stage 2 text when Git `+` sign-split framing was stripped,
+        /// allowing Stage 2 to keep the section uncropped with zero residual SGR
+        /// if context cropping does not meet its net-savings gate.
+        stage2_uncropped: Option<String>,
         baseline_cost: cost::Metrics,
         optimized_cost: cost::Metrics,
         optimized_changed: bool,
@@ -282,6 +297,21 @@ impl Segment {
 
     fn stage1<'a>(&self, stage1: &'a str) -> &'a str {
         stage1.get(self.stage1_range.clone()).unwrap_or("")
+    }
+
+    fn unfolded_uncropped<'a>(&'a self, stage1: &'a str) -> &'a str {
+        match &self.render {
+            SegmentRender::SameAsStage1 => self.stage1(stage1),
+            SegmentRender::Stage2Cleaned(text) => text.as_str(),
+            SegmentRender::Cropped {
+                stage2_uncropped: Some(text),
+                ..
+            } => text.as_str(),
+            SegmentRender::Cropped {
+                stage2_uncropped: None,
+                ..
+            } => self.stage1(stage1),
+        }
     }
 
     fn unfolded_baseline<'a>(&'a self, stage1: &'a str) -> &'a str {
@@ -378,11 +408,10 @@ fn rollback_created(store: &dyn StashStore, writes: &[StashWrite]) -> usize {
     delete_errors
 }
 
-fn saves_retrievable_over_lossless(lossless: &str, retrievable: &str) -> bool {
-    retrievable.len() < lossless.len()
-        && retrievable.chars().count() < lossless.chars().count()
-        && estimate_tokens(lossless).saturating_sub(estimate_tokens(retrievable))
-            >= MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS
+fn saves_tokens_over(baseline: &str, candidate: &str, min_token_savings: usize) -> bool {
+    candidate.len() < baseline.len()
+        && candidate.chars().count() < baseline.chars().count()
+        && estimate_tokens(baseline).saturating_sub(estimate_tokens(candidate)) >= min_token_savings
 }
 
 fn render_unfolded_cropped(parsed: &ParsedDiff, optimize: bool) -> Option<String> {
@@ -441,6 +470,7 @@ fn render_unfolded_cropped(parsed: &ParsedDiff, optimize: bool) -> Option<String
 fn build_stage2_plan<'a>(
     input: &'a str,
     parsed: &ParsedDiff,
+    cleaned: &str,
     recovery: &RecoveryMethod,
 ) -> Option<Stage2Plan<'a>> {
     let mut folded: Vec<Option<(String, String)>> = Vec::with_capacity(parsed.segments.len());
@@ -482,6 +512,7 @@ fn build_stage2_plan<'a>(
     let mut non_folded_sign_split = false;
     let mut non_folded_ansi_stripped = false;
     let mut non_folded_unterminated_eof = false;
+    let mut non_folded_uncropped_cost = cost::Metrics::default();
     let mut baseline_cost = cost::Metrics::default();
     let mut optimized_cost = cost::Metrics::default();
 
@@ -492,6 +523,8 @@ fn build_stage2_plan<'a>(
         non_folded_sign_split |= seg.stage2_sign_split_stripped;
         non_folded_ansi_stripped |= seg.ansi_stripped;
         non_folded_unterminated_eof |= seg.unterminated_eof;
+        non_folded_uncropped_cost = non_folded_uncropped_cost
+            + cost::Metrics::measure(seg.unfolded_uncropped(&parsed.stage1));
         if let SegmentRender::Cropped {
             baseline_cost: b_cost,
             optimized_cost: o_cost,
@@ -511,27 +544,8 @@ fn build_stage2_plan<'a>(
         return None;
     }
 
-    let cropped_mode = if non_folded_optimized_changed {
-        let (b_notice_cost, o_notice_cost) = if folded_count == 0 {
-            (
-                cost::Metrics::measure(BASELINE_NOTICE),
-                cost::Metrics::measure(OPTIMIZED_NOTICE),
-            )
-        } else {
-            (cost::Metrics::default(), cost::Metrics::default())
-        };
-        if (optimized_cost + o_notice_cost).no_larger_than(baseline_cost + b_notice_cost) {
-            NonFoldedMode::OptimizedCropped
-        } else {
-            NonFoldedMode::BaselineCropped
-        }
-    } else {
-        NonFoldedMode::Uncropped
-    };
-
     // Assemble the raw payload of non-folded sections only when Stage 2 alters
     // at least one non-folded section (cropping or Stage 2-only ANSI cleanup).
-    let needs_top_stash = non_folded_optimized_changed || non_folded_stage2_cleanup;
     let build_top_payload = || -> Cow<'a, str> {
         if folded_count == 0 {
             Cow::Borrowed(input)
@@ -546,60 +560,101 @@ fn build_stage2_plan<'a>(
         }
     };
 
-    let (top_key, top_payload) = if needs_top_stash {
+    let uncropped_top = non_folded_stage2_cleanup.then(|| {
         let payload = build_top_payload();
         let key = compute_key(payload.as_bytes());
-        (Some(key), Some(payload))
-    } else {
-        (None, None)
-    };
-
-    let primary_preview = render_stage2_view(
-        parsed,
-        &folded,
-        folded_count,
-        cropped_mode,
-        top_key.as_deref(),
-        recovery,
-    );
-
-    // When folding is combined with a marginal non-folded context crop (and no
-    // Stage 2-only ANSI cleanup on non-folded sections), drop the tiny crop if
-    // keeping non-folded sections intact avoids top-Stash hint overhead and
-    // yields an equal or smaller output.
-    if folded_count > 0 && non_folded_optimized_changed && !non_folded_stage2_cleanup {
-        let fold_only_preview = render_stage2_view(
+        (key, payload)
+    });
+    let uncropped_preview = (folded_count > 0 || non_folded_stage2_cleanup).then(|| {
+        render_stage2_view(
             parsed,
             &folded,
             folded_count,
             NonFoldedMode::Uncropped,
-            None,
+            uncropped_top.as_ref().map(|(key, _)| key.as_str()),
+            recovery,
+        )
+    });
+    let uncropped_viable = uncropped_preview.as_deref().is_some_and(|preview| {
+        saves_tokens_over(cleaned, preview, MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS)
+    });
+
+    // Gate Stage 2 context cropping of non-folded sections on both uncropped
+    // non-folded token volume (`>= STAGE2_MIN_CONTEXT_CROP_TOKENS`) and net
+    // extra savings (`>= MIN_CONTEXT_CROP_SAVINGS_OVER_LOSSLESS`) over keeping
+    // non-folded sections uncropped, so small/medium code diffs and marginal
+    // crops alongside folded files skip context cropping with zero Stash writes.
+    let non_folded_tokens = non_folded_uncropped_cost.weight.div_ceil(4);
+    if non_folded_optimized_changed && non_folded_tokens >= STAGE2_MIN_CONTEXT_CROP_TOKENS {
+        let (b_notice_cost, o_notice_cost) = if folded_count == 0 {
+            (
+                cost::Metrics::measure(BASELINE_NOTICE),
+                cost::Metrics::measure(OPTIMIZED_NOTICE),
+            )
+        } else {
+            (cost::Metrics::default(), cost::Metrics::default())
+        };
+        let cropped_mode =
+            if (optimized_cost + o_notice_cost).no_larger_than(baseline_cost + b_notice_cost) {
+                NonFoldedMode::OptimizedCropped
+            } else {
+                NonFoldedMode::BaselineCropped
+            };
+        let (top_key, top_payload) = match uncropped_top.as_ref() {
+            Some((key, payload)) => (key.clone(), payload.clone()),
+            None => {
+                let payload = build_top_payload();
+                let key = compute_key(payload.as_bytes());
+                (key, payload)
+            }
+        };
+        let cropped_preview = render_stage2_view(
+            parsed,
+            &folded,
+            folded_count,
+            cropped_mode,
+            Some(top_key.as_str()),
             recovery,
         );
-        if fold_only_preview.len() <= primary_preview.len()
-            && estimate_tokens(&fold_only_preview) <= estimate_tokens(&primary_preview)
-        {
+        let crop_baseline = if uncropped_viable {
+            uncropped_preview.as_deref().unwrap_or(cleaned)
+        } else {
+            cleaned
+        };
+        if saves_tokens_over(
+            crop_baseline,
+            &cropped_preview,
+            MIN_CONTEXT_CROP_SAVINGS_OVER_LOSSLESS,
+        ) {
             return Some(Stage2Plan {
                 folded,
                 folded_count,
-                non_folded_mode: NonFoldedMode::Uncropped,
-                non_folded_cropped: false,
-                top_key: None,
-                top_payload: None,
-                preview: fold_only_preview,
+                non_folded_mode: cropped_mode,
+                non_folded_cropped: true,
+                top_key: Some(top_key),
+                top_payload: Some(top_payload),
+                preview: cropped_preview,
             });
         }
     }
 
-    Some(Stage2Plan {
-        folded,
-        folded_count,
-        non_folded_mode: cropped_mode,
-        non_folded_cropped: non_folded_optimized_changed,
-        top_key,
-        top_payload,
-        preview: primary_preview,
-    })
+    if uncropped_viable && let Some(preview) = uncropped_preview {
+        let (top_key, top_payload) = match uncropped_top {
+            Some((key, payload)) => (Some(key), Some(payload)),
+            None => (None, None),
+        };
+        return Some(Stage2Plan {
+            folded,
+            folded_count,
+            non_folded_mode: NonFoldedMode::Uncropped,
+            non_folded_cropped: false,
+            top_key,
+            top_payload,
+            preview,
+        });
+    }
+
+    None
 }
 
 fn stage2_notice(
@@ -662,24 +717,7 @@ fn render_stage2_view(
             out.push_str(stub);
         } else {
             match non_folded_mode {
-                NonFoldedMode::Uncropped => match &seg.render {
-                    SegmentRender::SameAsStage1 => out.push_str(seg.stage1(&parsed.stage1)),
-                    SegmentRender::Stage2Cleaned(text) => out.push_str(text),
-                    SegmentRender::Cropped {
-                        optimized,
-                        optimized_changed,
-                        ..
-                    } => {
-                        if *optimized_changed {
-                            // Only reached when dropping marginal non-folded cropping while
-                            // `!non_folded_stage2_cleanup`, where stage1 is already clean.
-                            out.push_str(seg.stage1(&parsed.stage1));
-                        } else {
-                            // Uncropped by optimizer, but may carry Stage 2 sign-split cleanup.
-                            out.push_str(optimized);
-                        }
-                    }
-                },
+                NonFoldedMode::Uncropped => out.push_str(seg.unfolded_uncropped(&parsed.stage1)),
                 NonFoldedMode::BaselineCropped => {
                     out.push_str(seg.unfolded_baseline(&parsed.stage1));
                 }
@@ -1313,13 +1351,15 @@ impl RenderState {
 
         let mut sec_baseline = String::new();
         let mut sec_optimized = String::new();
+        let mut sec_stage2_uncropped = String::new();
         let mut sec_baseline_cost = cost::Metrics::default();
         let mut sec_optimized_cost = cost::Metrics::default();
         let mut sec_baseline_changed = false;
         let mut sec_optimized_changed = false;
         let mut sec_sign_split_stripped = false;
         let mut sec_unterminated_eof = false;
-        let mut initialized_buffers = false;
+        let mut initialized_crop_buffers = false;
+        let mut initialized_uncropped = false;
 
         // Materialize section-level baseline/optimized buffers lazily once a
         // hunk actually crops or strips Stage 2 sign-splits, avoiding extra
@@ -1620,21 +1660,42 @@ impl RenderState {
                 }
             }
             let hunk_will_crop = eligible && !keep.iter().all(|v| *v);
-            if !initialized_buffers && (hunk_will_crop || hunk_sign_split_stripped) {
+            if !initialized_crop_buffers && hunk_will_crop {
+                if initialized_uncropped {
+                    sec_baseline.push_str(&sec_stage2_uncropped);
+                    sec_optimized.push_str(&sec_stage2_uncropped);
+                } else {
+                    for hdr in header_lines {
+                        sec_baseline.push_str(hdr);
+                        sec_optimized.push_str(hdr);
+                    }
+                    if let Some(prev_hunks) =
+                        self.stage1.get(stage1_hunks_start..stage1_before_this_hunk)
+                    {
+                        sec_baseline.push_str(prev_hunks);
+                        sec_optimized.push_str(prev_hunks);
+                    }
+                }
+                initialized_crop_buffers = true;
+            }
+            if !initialized_uncropped && hunk_sign_split_stripped {
                 for hdr in header_lines {
-                    sec_baseline.push_str(hdr);
-                    sec_optimized.push_str(hdr);
+                    sec_stage2_uncropped.push_str(hdr);
                 }
                 if let Some(prev_hunks) =
                     self.stage1.get(stage1_hunks_start..stage1_before_this_hunk)
                 {
-                    sec_baseline.push_str(prev_hunks);
-                    sec_optimized.push_str(prev_hunks);
+                    sec_stage2_uncropped.push_str(prev_hunks);
                 }
-                initialized_buffers = true;
+                initialized_uncropped = true;
+            }
+            if initialized_uncropped {
+                for line in &hunk_strs {
+                    sec_stage2_uncropped.push_str(line);
+                }
             }
             if !hunk_will_crop {
-                if initialized_buffers {
+                if initialized_crop_buffers {
                     for line in &hunk_strs {
                         sec_baseline.push_str(line);
                         sec_optimized.push_str(line);
@@ -1720,12 +1781,13 @@ impl RenderState {
             SegmentRender::Cropped {
                 baseline: sec_baseline,
                 optimized: sec_optimized,
+                stage2_uncropped: initialized_uncropped.then_some(sec_stage2_uncropped),
                 baseline_cost: sec_baseline_cost,
                 optimized_cost: sec_optimized_cost,
                 optimized_changed: sec_optimized_changed,
             }
-        } else if sec_sign_split_stripped {
-            SegmentRender::Stage2Cleaned(sec_optimized)
+        } else if initialized_uncropped {
+            SegmentRender::Stage2Cleaned(sec_stage2_uncropped)
         } else {
             SegmentRender::SameAsStage1
         };

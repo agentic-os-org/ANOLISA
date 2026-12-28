@@ -158,15 +158,21 @@ Text diffs from `git diff --no-prefix` or Git's `diff.noprefix=true` setting use
 context cropping and per-file folding when the headers identify the file.
 
 Each folded section must individually shrink bytes and characters and save at least 32
-estimated tokens after accounting for its replacement stub and recovery instruction. When
-Stage 2 also crops or Stage-2-cleans non-folded sections, the top shared Stash stores only
-those non-folded slices; if a diff only folds sections without modifying non-folded
-sections in Stage 2, no top shared Stash entry is written. Within each cropped hunk, it may
-retain extra context when splitting would add more header overhead. Stage 2 output is
-adopted only when bytes and characters decrease and the heuristic token estimate saves at
-least 16 tokens, including the notice and recovery instruction (and at least 16 tokens
-beyond Stage 1 cleanup when Stage 1 ran). This estimate uses no runtime tokenizer and does
-not guarantee a reduction for every model tokenizer.
+estimated tokens after accounting for its replacement stub and recovery instruction.
+Context cropping of non-folded sections runs only when the uncropped non-folded content
+(after ANSI cleanup) is at least 1,500 estimated tokens and cropping shrinks bytes,
+characters, and saves at least 250 extra estimated tokens over keeping non-folded sections
+uncropped (including the top-level notice and recovery instruction). As a result, small or
+medium code diffs and marginal code hunks alongside folded files stay verbatim (or Stage 1
+ANSI-cleaned) with zero top-level Stash writes. When Stage 2 also crops or Stage-2-cleans
+non-folded sections, the top shared Stash stores only those non-folded slices; if a diff
+only folds sections without modifying non-folded sections in Stage 2, no top shared Stash
+entry is written. Within each cropped hunk, it may retain extra context when splitting
+would add more header overhead. Stage 2 output from per-file folding or Stage 2-only ANSI
+cleanup is adopted only when bytes and characters decrease and the heuristic token
+estimate saves at least 16 tokens, including the notice and recovery instruction (and at
+least 16 tokens beyond Stage 1 cleanup when Stage 1 ran). This estimate uses no runtime
+tokenizer and does not guarantee a reduction for every model tokenizer.
 
 Stage 1 emits `terminal_cleanup` with `lossless` recoverability and never folds files;
 Stage 2 emits `terminal_cleanup` (when ANSI sequences were stripped) and `diff_reduction`

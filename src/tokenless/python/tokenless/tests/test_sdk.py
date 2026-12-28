@@ -1008,8 +1008,8 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
     async def test_diff_defaults_on_recovers_original_and_respects_rtk_ownership(self) -> None:
         original = (
             "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
-            "@@ -1,12 +1,12 @@\n"
-            + (" " + "context" * 20 + "\n") * 10
+            "@@ -1,52 +1,52 @@\n"
+            + (" " + "context" * 20 + "\n") * 50
             + "-old\n+new\n tail\n"
         )
         with patch.dict(os.environ, {"TOKENLESS_DIFF_COMPRESSION_ENABLED": ""}):

@@ -39,15 +39,23 @@ fn croppable_hunk(width: usize) -> String {
     )
 }
 
-fn colored_git_diff(width: usize) -> String {
-    let mut out = String::from(
+fn large_croppable_hunk(width: usize) -> String {
+    format!(
+        "@@ -1,82 +1,82 @@ fn demo()\n{}-old_value\n+new_value\n tail_line\n",
+        format!(" {}\n", "c".repeat(width)).repeat(80)
+    )
+}
+
+fn colored_git_diff_with_lines(context_lines: usize, width: usize) -> String {
+    let total = context_lines + 2;
+    let mut out = format!(
         "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
          \x1b[1mindex 1234567..89abcde 100644\x1b[m\n\
          \x1b[1m--- a/src/lib.rs\x1b[m\n\
          \x1b[1m+++ b/src/lib.rs\x1b[m\n\
-         \x1b[36m@@ -1,12 +1,12 @@\x1b[m \x1b[mfn demo()\x1b[m\n",
+         \x1b[36m@@ -1,{total} +1,{total} @@\x1b[m \x1b[mfn demo()\x1b[m\n",
     );
-    for _ in 0..10 {
+    for _ in 0..context_lines {
         let _ = writeln!(out, " {}\x1b[m", "c".repeat(width));
     }
     out.push_str(
@@ -56,8 +64,23 @@ fn colored_git_diff(width: usize) -> String {
     out
 }
 
+fn colored_git_diff(width: usize) -> String {
+    colored_git_diff_with_lines(10, width)
+}
+
 fn colored_git_diff_unambiguous(width: usize) -> String {
     colored_git_diff(width).replace(
+        "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\n",
+        "\x1b[32m+new_value\x1b[m\n",
+    )
+}
+
+fn large_colored_git_diff(width: usize) -> String {
+    colored_git_diff_with_lines(80, width)
+}
+
+fn large_colored_git_diff_unambiguous(width: usize) -> String {
+    large_colored_git_diff(width).replace(
         "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\n",
         "\x1b[32m+new_value\x1b[m\n",
     )
@@ -103,7 +126,7 @@ fn ansi_diff_with_croppable_context_produces_stage2_and_lossless_fallback() {
 
     // Unambiguous colored Git diff: Stage 2 cleans + crops AND provides a clean
     // Stage 1 lossless fallback for error-path rejection.
-    let unambiguous = colored_git_diff_unambiguous(80);
+    let unambiguous = large_colored_git_diff_unambiguous(80);
     let outcome = DiffCompressor.compress(&unambiguous, Some(&store));
     assert_eq!(
         outcome.operations,
@@ -127,14 +150,14 @@ fn ansi_diff_with_croppable_context_produces_stage2_and_lossless_fallback() {
     assert!(fallback.output.contains("-old_value\n+new_value\n"));
     assert_eq!(
         fallback.output.matches(&"c".repeat(80)).count(),
-        10,
+        80,
         "Stage 1 fallback must retain full context"
     );
 
     // Default colored Git diff with `+` sign-split: Stage 2 still cleans + crops
     // with the untouched original in Stash, while omitting Stage 1 fallback so
     // error-path rejection returns the raw original instead of a half-cleaned patch.
-    let ambiguous = colored_git_diff(80);
+    let ambiguous = large_colored_git_diff(80);
     let outcome_amb = DiffCompressor.compress(&ambiguous, Some(&store));
     assert_eq!(
         outcome_amb.operations,
@@ -168,7 +191,7 @@ fn colored_diff_prefers_stage1_without_stashing_when_stage2_adds_no_real_savings
 
 #[test]
 fn colored_diff_degrades_to_stage1_and_counts_error_when_stash_fails() {
-    let unambiguous = colored_git_diff_unambiguous(80);
+    let unambiguous = large_colored_git_diff_unambiguous(80);
     let outcome = DiffCompressor.compress(&unambiguous, Some(&FailingStore));
     assert_eq!(outcome.operations, [DiffOperation::TerminalCleanup]);
     assert_eq!(outcome.recoverability, Recoverability::Lossless);
@@ -179,7 +202,7 @@ fn colored_diff_degrades_to_stage1_and_counts_error_when_stash_fails() {
 
     // Ambiguous `+` sign-split framing degrades to untouched raw input on Stash
     // failure rather than emitting a half-stripped patch.
-    let ambiguous = colored_git_diff(80);
+    let ambiguous = large_colored_git_diff(80);
     let outcome_amb = DiffCompressor.compress(&ambiguous, Some(&FailingStore));
     assert!(outcome_amb.operations.is_empty());
     assert_eq!(outcome_amb.recoverability, Recoverability::Lossless);
@@ -785,11 +808,11 @@ fn public_render_returns_none_on_ambiguous_colored_git_framing_and_preserves_una
          \x1b[36m@@ -1,80 +1,80 @@\x1b[m\n",
     );
     for i in 1..=39 {
-        let _ = writeln!(ambiguous_80, " line_{i:02}\x1b[m");
+        let _ = writeln!(ambiguous_80, " line_{i:02}_{}\x1b[m", "c".repeat(75));
     }
     ambiguous_80.push_str("\x1b[31m-old\x1b[m\n\x1b[32m+\x1b[m\x1b[32mnew\x1b[m\n");
     for i in 41..=80 {
-        let _ = writeln!(ambiguous_80, " line_{i:02}\x1b[m");
+        let _ = writeln!(ambiguous_80, " line_{i:02}_{}\x1b[m", "c".repeat(75));
     }
     assert!(
         vcs::diff::render(&ambiguous_80).is_none(),
@@ -866,11 +889,11 @@ fn public_render_returns_none_on_ambiguous_colored_git_framing_and_preserves_una
          @@ -1,80 +1,80 @@\n",
     );
     for i in 1..=39 {
-        let _ = write!(uncolored_crlf_80, " line_{i:02}\r\n");
+        let _ = write!(uncolored_crlf_80, " line_{i:02}_{}\r\n", "c".repeat(75));
     }
     uncolored_crlf_80.push_str("-old\r\n+new   \r\n");
     for i in 41..=80 {
-        let _ = write!(uncolored_crlf_80, " line_{i:02}\r\n");
+        let _ = write!(uncolored_crlf_80, " line_{i:02}_{}\r\n", "c".repeat(75));
     }
     let crlf_s2 = DiffCompressor.compress(&uncolored_crlf_80, Some(&store));
     assert_eq!(crlf_s2.operations, [DiffOperation::Reduction]);
@@ -1089,7 +1112,7 @@ fn commit_message_stat_like_literal_sgr_is_preserved_while_real_colored_stat_cle
             "2.54.0 (Apple Git-157)\n",
             "\n",
         ),
-        diff = colored_git_diff(80)
+        diff = large_colored_git_diff(80)
     );
     let store = InMemoryStore::new();
     let fp_s2 = DiffCompressor.compress(&format_patch_default, Some(&store));
@@ -1278,7 +1301,7 @@ fn unterminated_colored_hunks_stay_strict_without_stash_and_preserve_eof_tail_in
     // or `stash = None`) and `render()` stay strict and fail open, while retrievable
     // Stage 2 cleans every line including the complete colored EOF line (zero residual
     // SGR), crops context, omits `[End diff]`, and stashes the untouched original.
-    let colored = colored_git_diff(80);
+    let colored = large_colored_git_diff(80);
     let trimmed_colored = colored.trim_end_matches('\n');
     assert!(vcs::diff::render(trimmed_colored).is_none());
     let out_stage1 =
@@ -1297,7 +1320,7 @@ fn unterminated_colored_hunks_stay_strict_without_stash_and_preserve_eof_tail_in
     assert!(!out_trimmed.output.contains("[End diff]"));
     assert!(!out_trimmed.output.contains('\x1b'));
     assert!(out_trimmed.output.ends_with("\n tail_line"));
-    assert!(out_trimmed.output.contains("@@ -9,4 +9,4 @@ fn demo()\n"));
+    assert!(out_trimmed.output.contains("@@ -79,4 +79,4 @@ fn demo()\n"));
     assert!(out_trimmed.output.contains("-old_value\n+new_value\n"));
     assert_eq!(
         store.retrieve(&out_trimmed.stash_writes[0].key).unwrap(),
@@ -1365,14 +1388,14 @@ fn unterminated_colored_hunks_stay_strict_without_stash_and_preserve_eof_tail_in
 fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and_residual_guards() {
     let store = InMemoryStore::new();
 
-    // 1. Plain uncolored diff with 10 leading context lines and 8 trailing
+    // 1. Plain uncolored diff with 65 leading context lines and 8 trailing
     //    context lines, final `\n` stripped: leading context crops to 2, while
     //    the trailing suffix after the last change stays contiguous (no
     //    change-less orphan hunk) and omits `[End diff]`.
     let mut plain_long_tail = String::from(GIT_HEAD);
-    plain_long_tail.push_str("@@ -1,19 +1,19 @@ fn demo()\n");
-    for i in 1..=10 {
-        let _ = writeln!(plain_long_tail, " lead_{i:02}_{}", "x".repeat(40));
+    plain_long_tail.push_str("@@ -1,74 +1,74 @@ fn demo()\n");
+    for i in 1..=65 {
+        let _ = writeln!(plain_long_tail, " lead_{i:02}_{}", "x".repeat(100));
     }
     plain_long_tail.push_str("-old_value\n+new_value\n");
     for i in 1..=7 {
@@ -1389,7 +1412,7 @@ fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and
         1,
         "must not emit a change-less orphan trailing hunk"
     );
-    assert!(plain_out.output.contains("@@ -9,11 +9,11 @@ fn demo()\n"));
+    assert!(plain_out.output.contains("@@ -64,11 +64,11 @@ fn demo()\n"));
     assert!(plain_out.output.ends_with(" trail_07\n trail_08_cut"));
     assert!(!plain_out.output.contains("lead_01_"));
 
@@ -1402,10 +1425,10 @@ fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and
          \x1b[1mindex 1234567..89abcde 100644\x1b[m\n\
          \x1b[1m--- a/src/lib.rs\x1b[m\n\
          \x1b[1m+++ b/src/lib.rs\x1b[m\n\
-         \x1b[36m@@ -1,10 +1,11 @@\x1b[m\n",
+         \x1b[36m@@ -1,65 +1,66 @@\x1b[m\n",
     );
-    for i in 1..=10 {
-        let _ = writeln!(colored_plus_eof, " ctx_{i:02}_{}\x1b[m", "c".repeat(50));
+    for i in 1..=65 {
+        let _ = writeln!(colored_plus_eof, " ctx_{i:02}_{}\x1b[m", "c".repeat(100));
     }
     colored_plus_eof.push_str("\x1b[32m+\x1b[m\x1b[32mfinal_added\x1b[m");
     let plus_out = DiffCompressor.compress(&colored_plus_eof, Some(&store));
@@ -1416,12 +1439,12 @@ fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and
     assert!(!plus_out.output.contains("[End diff]"));
     assert!(!plus_out.output.contains('\x1b'));
     assert!(
-        plus_out.output.contains("@@ -9,2 +9,3 @@\n"),
+        plus_out.output.contains("@@ -64,2 +64,3 @@\n"),
         "colored `+` EOF line must advance only new_count: {}",
         plus_out.output
     );
-    assert!(plus_out.output.contains(" ctx_09_"));
-    assert!(plus_out.output.contains(" ctx_10_"));
+    assert!(plus_out.output.contains(" ctx_64_"));
+    assert!(plus_out.output.contains(" ctx_65_"));
     assert!(plus_out.output.ends_with("\n+final_added"));
 
     // 3. Large colored diff truncated right after internal sign-split reset
@@ -1524,10 +1547,10 @@ fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and
     let mut bare_colored = String::from(
         "\x1b[1m--- a.txt\t2026-12-08 10:00:00\x1b[0m\n\
          \x1b[1m+++ b.txt\t2026-12-08 10:01:00\x1b[0m\n\
-         \x1b[36m@@ -1,10 +1,11 @@\x1b[0m\n",
+         \x1b[36m@@ -1,65 +1,66 @@\x1b[0m\n",
     );
-    for i in 1..=10 {
-        let _ = writeln!(bare_colored, " bare_ctx_{i:02}_{}", "b".repeat(50));
+    for i in 1..=65 {
+        let _ = writeln!(bare_colored, " bare_ctx_{i:02}_{}", "b".repeat(100));
     }
     let bare_unclosed = format!("{bare_colored}\x1b[32m+bare_cut_mid_line");
     bare_colored.push_str("\x1b[32m+bare_final_added\x1b[0m");
@@ -2034,11 +2057,11 @@ fn git_binary_patch_folds_in_stage2_preserves_in_stage1_and_fails_open_when_trun
     assert!(tiny_standalone.stash_writes.is_empty());
     assert_eq!(store.len(), store_before);
 
-    let tiny_plus_code = format!("{tiny_bin}{GIT_HEAD}{}", croppable_hunk(80));
+    let tiny_plus_code = format!("{tiny_bin}{GIT_HEAD}{}", large_croppable_hunk(80));
     let mixed_tiny = DiffCompressor.compress(&tiny_plus_code, Some(&store));
     assert_eq!(mixed_tiny.operations, [DiffOperation::Reduction]);
     assert!(mixed_tiny.output.contains(tiny_bin));
-    assert!(mixed_tiny.output.contains("@@ -9,4 +9,4 @@ fn demo()"));
+    assert!(mixed_tiny.output.contains("@@ -79,4 +79,4 @@ fn demo()"));
     assert_eq!(mixed_tiny.stash_writes.len(), 1);
 
     // Real Git binary additions (`new file mode`, reverse `literal 0` with
@@ -2249,7 +2272,7 @@ fn multi_key_stash_separates_non_folded_top_stash_omits_when_unused_and_rolls_ba
         \n\
             feat: update lockfile and icon\n\
         \n";
-    let croppable_code = format!("{GIT_HEAD}{}", croppable_hunk(80));
+    let croppable_code = format!("{GIT_HEAD}{}", large_croppable_hunk(80));
     let short_code = "diff --git a/src/main.rs b/src/main.rs\n\
         index 1111111..2222222 100644\n\
         --- a/src/main.rs\n\
@@ -2495,4 +2518,265 @@ fn colored_diff_residual_sgr_and_host_trimmed_eof_interact_cleanly_with_folding(
     assert_eq!(res_trunc.output, truncated_colored_eof);
     assert!(res_trunc.stash_writes.is_empty());
     assert_eq!(store.len(), store_before);
+}
+
+#[test]
+fn stage2_context_cropping_skips_small_and_marginal_diffs_with_zero_stash_writes() {
+    let store = InMemoryStore::new();
+
+    // 1. Small/medium diff (~980 tokens, < 1,500) skips Stage 2 context cropping
+    //    even though cropping would drop ~800 tokens, writing zero Stash rows.
+    let mut medium_diff = String::from(GIT_HEAD);
+    medium_diff.push_str("@@ -1,42 +1,42 @@ fn service_handler()\n");
+    for i in 1..=40 {
+        let _ = writeln!(medium_diff, " let line_{i:02} = \"{}\";", "x".repeat(75));
+    }
+    medium_diff.push_str("-let mode = old_mode();\n+let mode = new_mode();\n let tail = true;\n");
+    let medium_out = DiffCompressor.compress(&medium_diff, Some(&store));
+    assert_eq!(medium_out.output, medium_diff);
+    assert!(medium_out.operations.is_empty());
+    assert_eq!(medium_out.recoverability, Recoverability::Lossless);
+    assert!(medium_out.stash_writes.is_empty());
+    assert_eq!(store.len(), 0);
+
+    // 2. Diff >= 1,500 tokens whose context cropping saves < 250 net tokens
+    //    (e.g., realistic `-U3` diff with many changed lines and minimal context)
+    //    also skips Stage 2 context cropping with zero Stash writes.
+    let mut large_marginal = String::from(GIT_HEAD);
+    large_marginal.push_str("@@ -1,90 +1,90 @@ fn process_batch()\n");
+    for i in 1..=6 {
+        let _ = writeln!(large_marginal, " let ctx_{i:02} = \"{}\";", "m".repeat(70));
+    }
+    for i in 1..=83 {
+        let _ = writeln!(large_marginal, "-let old_{i:02} = \"{}\";", "a".repeat(32));
+        let _ = writeln!(large_marginal, "+let new_{i:02} = \"{}\";", "b".repeat(32));
+    }
+    large_marginal.push_str(" let tail = true;\n");
+    let marginal_out = DiffCompressor.compress(&large_marginal, Some(&store));
+    assert_eq!(marginal_out.output, large_marginal);
+    assert!(marginal_out.operations.is_empty());
+    assert_eq!(marginal_out.recoverability, Recoverability::Lossless);
+    assert!(marginal_out.stash_writes.is_empty());
+    assert_eq!(store.len(), 0);
+
+    // 3. Unambiguous colored diff >= 1,500 Stage 1 tokens with marginal crop
+    //    (< 250 tokens saved) stays in lossless Stage 1 ANSI cleanup (0 Stash).
+    let mut colored_marginal = String::from(
+        "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
+         \x1b[1mindex 1234567..89abcde 100644\x1b[m\n\
+         \x1b[1m--- a/src/lib.rs\x1b[m\n\
+         \x1b[1m+++ b/src/lib.rs\x1b[m\n\
+         \x1b[36m@@ -1,90 +1,90 @@\x1b[m\n",
+    );
+    for i in 1..=6 {
+        let _ = writeln!(
+            colored_marginal,
+            " let ctx_{i:02} = \"{}\";\x1b[m",
+            "m".repeat(70)
+        );
+    }
+    for i in 1..=83 {
+        let _ = writeln!(
+            colored_marginal,
+            "\x1b[31m-let old_{i:02} = \"{}\";\x1b[m",
+            "a".repeat(32)
+        );
+        let _ = writeln!(
+            colored_marginal,
+            "\x1b[32m+let new_{i:02} = \"{}\";\x1b[m",
+            "b".repeat(32)
+        );
+    }
+    colored_marginal.push_str(" let tail = true;\x1b[m\n");
+    let colored_marginal_out = DiffCompressor.compress(&colored_marginal, Some(&store));
+    assert_eq!(
+        colored_marginal_out.operations,
+        [DiffOperation::TerminalCleanup]
+    );
+    assert_eq!(
+        colored_marginal_out.recoverability,
+        Recoverability::Lossless
+    );
+    assert!(colored_marginal_out.stash_writes.is_empty());
+    assert!(!colored_marginal_out.output.contains('\x1b'));
+    assert!(colored_marginal_out.output.contains("let ctx_01 ="));
+    assert_eq!(store.len(), 0);
+
+    // 4. Default colored Git diff (`+` sign-split) >= 1,500 post-ANSI tokens
+    //    where ANSI stripping saves >= 16 tokens but context cropping would
+    //    save < 250 extra tokens: Stage 2 cleans ALL ANSI (zero residual SGR)
+    //    while leaving code context 100% uncropped!
+    let sign_split_marginal = colored_marginal.replace("\x1b[32m+", "\x1b[32m+\x1b[m\x1b[32m");
+    let ss_out = DiffCompressor.compress(&sign_split_marginal, Some(&store));
+    assert_eq!(ss_out.operations, [DiffOperation::TerminalCleanup]);
+    assert_eq!(ss_out.recoverability, Recoverability::Retrievable);
+    assert_eq!(ss_out.stash_writes.len(), 1);
+    assert!(!ss_out.output.contains('\x1b'));
+    assert!(!ss_out.output.contains("[Diff context reduced"));
+    assert!(ss_out.output.contains("let ctx_01 ="));
+    assert!(ss_out.output.contains("let ctx_06 ="));
+    assert_eq!(
+        store
+            .retrieve(&ss_out.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(sign_split_marginal.as_str())
+    );
+
+    // 5. Large diff (>= 1,500 tokens AND >= 250 net tokens saved) enters Stage 2
+    //    context cropping cleanly and round-trips exact bytes from Stash.
+    let large_diff = format!("{GIT_HEAD}{}", large_croppable_hunk(80));
+    let large_out = DiffCompressor.compress(&large_diff, Some(&store));
+    assert_eq!(large_out.operations, [DiffOperation::Reduction]);
+    assert_eq!(large_out.recoverability, Recoverability::Retrievable);
+    assert_eq!(large_out.stash_writes.len(), 1);
+    assert!(large_out.output.contains("@@ -79,4 +79,4 @@ fn demo()"));
+    assert_eq!(
+        store
+            .retrieve(&large_out.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(large_diff.as_str())
+    );
+}
+
+#[test]
+fn stage2_mixed_diff_folds_large_sections_without_cropping_small_or_marginal_code() {
+    let lock_section = synthetic_modified_file_section("Cargo.lock", 40);
+
+    // 1. Folded Cargo.lock + small croppable code diff (< 1,500 non-folded
+    //    tokens): folds ONLY Cargo.lock with 1 per-file Stash key and ZERO top
+    //    Stash key, leaving all code context 100% verbatim.
+    let small_code = format!("{GIT_HEAD}{}", croppable_hunk(80));
+    let mixed_small = format!("{small_code}{lock_section}");
+    let store_small = InMemoryStore::new();
+    let res_small = DiffCompressor.compress(&mixed_small, Some(&store_small));
+    assert_eq!(res_small.operations, [DiffOperation::Reduction]);
+    assert_eq!(res_small.recoverability, Recoverability::Retrievable);
+    assert_eq!(res_small.stash_writes.len(), 1);
+    assert_eq!(store_small.len(), 1);
+    assert!(
+        res_small
+            .output
+            .starts_with("[1 large section folded; retrieve per file if needed.]\n")
+    );
+    assert!(res_small.output.contains(&small_code));
+    assert!(res_small.output.contains("[Folded lockfile:"));
+    assert_eq!(
+        store_small
+            .retrieve(&res_small.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(lock_section.as_str())
+    );
+
+    // 2. Folded Cargo.lock + medium code diff (>= 1,500 non-folded tokens, but
+    //    cropping saves < 250 extra tokens): still folds ONLY Cargo.lock with
+    //    ZERO top Stash key and code 100% verbatim.
+    let mut marginal_code = String::from(GIT_HEAD);
+    marginal_code.push_str("@@ -1,90 +1,90 @@ fn run()\n");
+    for i in 1..=6 {
+        let _ = writeln!(marginal_code, " let keep_{i:02} = \"{}\";", "k".repeat(70));
+    }
+    for i in 1..=83 {
+        let _ = writeln!(
+            marginal_code,
+            "-let before_{i:02} = \"{}\";",
+            "a".repeat(32)
+        );
+        let _ = writeln!(marginal_code, "+let after_{i:02} = \"{}\";", "b".repeat(32));
+    }
+    marginal_code.push_str(" let end = true;\n");
+    let mixed_marginal = format!("{marginal_code}{lock_section}");
+    let store_marginal = InMemoryStore::new();
+    let res_marginal = DiffCompressor.compress(&mixed_marginal, Some(&store_marginal));
+    assert_eq!(res_marginal.operations, [DiffOperation::Reduction]);
+    assert_eq!(res_marginal.stash_writes.len(), 1);
+    assert_eq!(store_marginal.len(), 1);
+    assert!(res_marginal.output.contains(&marginal_code));
+    assert!(res_marginal.output.contains("[Folded lockfile:"));
+
+    // 3. Folded Cargo.lock + small colored `+` sign-split croppable code file:
+    //    drops marginal context cropping while still cleaning ALL ANSI on the
+    //    code file with zero residual SGR (2 Stash keys: top ANSI + lockfile).
+    let colored_small_code = colored_git_diff(80);
+    let mixed_colored = format!("{colored_small_code}{lock_section}");
+    let store_colored = InMemoryStore::new();
+    let res_colored = DiffCompressor.compress(&mixed_colored, Some(&store_colored));
+    assert_eq!(
+        res_colored.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!res_colored.output.contains('\x1b'));
+    assert!(res_colored.output.contains("ANSI styling removed."));
+    assert!(!res_colored.output.contains("Diff context reduced"));
+    assert_eq!(res_colored.output.matches(&"c".repeat(80)).count(), 10);
+    assert_eq!(res_colored.stash_writes.len(), 2);
+    let hashes = tokenless_ccr::recovery_hashes(&res_colored.output, &RecoveryMethod::Shell);
+    assert_eq!(hashes.len(), 2);
+    assert_eq!(
+        store_colored.retrieve(hashes[0]).unwrap().as_deref(),
+        Some(colored_small_code.as_str())
+    );
+    assert_eq!(
+        store_colored.retrieve(hashes[1]).unwrap().as_deref(),
+        Some(lock_section.as_str())
+    );
+
+    // 4. Folded Cargo.lock + genuinely large croppable code diff (>= 1,500
+    //    non-folded tokens AND >= 250 extra crop savings): folds AND crops.
+    let large_code = format!("{GIT_HEAD}{}", large_croppable_hunk(80));
+    let mixed_large = format!("{large_code}{lock_section}");
+    let store_large = InMemoryStore::new();
+    let res_large = DiffCompressor.compress(&mixed_large, Some(&store_large));
+    assert_eq!(res_large.operations, [DiffOperation::Reduction]);
+    assert_eq!(res_large.stash_writes.len(), 2);
+    assert!(
+        res_large
+            .output
+            .contains("[Diff context reduced; 1 large section folded.")
+    );
+    assert!(res_large.output.contains("@@ -79,4 +79,4 @@ fn demo()"));
+    assert!(res_large.output.contains("[Folded lockfile:"));
+}
+
+#[test]
+fn stage2_non_folded_size_gate_measures_post_ansi_content_not_escape_overhead() {
+    // Build a colored Git diff (`+` sign-split) whose raw ANSI-laden text
+    // exceeds 1,500 estimated tokens (> 6,200 bytes) while its cleaned content
+    // stays below 1,500 tokens (~1,050 tokens). ANSI escape overhead must NOT
+    // trigger context cropping; Stage 2 runs `TerminalCleanup` only with zero
+    // residual SGR and every context line intact.
+    let mut input = String::from(
+        "\x1b[1mdiff --git a/src/ansi.rs b/src/ansi.rs\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/src/ansi.rs\x1b[m\n\
+         \x1b[1m+++ b/src/ansi.rs\x1b[m\n\
+         \x1b[36m@@ -1,22 +1,182 @@\x1b[m\n",
+    );
+    for i in 1..=20 {
+        let _ = writeln!(input, " let ctx_{i:02} = \"{}\";\x1b[m", "c".repeat(60));
+    }
+    for i in 1..=160 {
+        let _ = writeln!(input, "\x1b[32m+\x1b[m\x1b[32mlet v_{i:03} = {i};\x1b[m");
+    }
+    input.push_str(" let tail_1 = 1;\x1b[m\n let tail_2 = 2;\x1b[m\n");
+    assert!(tokenless_protocol::estimate_tokens(&input) >= 1_500);
+
+    let store = InMemoryStore::new();
+    let outcome = DiffCompressor.compress(&input, Some(&store));
+    assert_eq!(outcome.operations, [DiffOperation::TerminalCleanup]);
+    assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+    assert_eq!(outcome.stash_writes.len(), 1);
+    assert!(!outcome.output.contains('\x1b'));
+    assert!(!outcome.output.contains("[Diff context reduced"));
+    assert!(outcome.output.contains("let ctx_01 ="));
+    assert!(outcome.output.contains("let ctx_20 ="));
+    assert_eq!(
+        store
+            .retrieve(&outcome.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(input.as_str())
+    );
 }
