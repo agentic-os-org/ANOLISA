@@ -53,6 +53,7 @@ from probe_paths import (
 
 try:
     import yaml
+    from yaml_safety import UniqueKeyLoader
 except ImportError:
     print("Error: pyyaml required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(2)
@@ -108,7 +109,7 @@ def collect_targets_from_config(path: Path | str) -> list[dict]:
     if not resolved.exists():
         raise FileNotFoundError(resolved)
     with open(resolved, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=UniqueKeyLoader)
     if data is None:
         data = {}
     if not isinstance(data, dict):

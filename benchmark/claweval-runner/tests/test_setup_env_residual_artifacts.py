@@ -103,6 +103,14 @@ def _run_check_mode(
         patch("httpx.get", return_value=SimpleNamespace(status_code=200)),
         patch("socket.socket", return_value=_FreeSocket()),
         patch("importlib.import_module", return_value=MagicMock()),
+        patch.dict(
+            sys.modules,
+            {
+                "ce_runner.preflight": SimpleNamespace(
+                    check_openclaw_plugins=list, check_docker=list
+                )
+            },
+        ),
     ):
         setup_env.run_check_mode(config_path=config)
 
@@ -150,6 +158,33 @@ def test_setup_check_uses_runner_model_ids(
         assert f"{missing} config missing: ['model_id']" in output
     else:
         assert "Model + judge config complete" in output
+
+
+def test_setup_check_rejects_repeated_model_config_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_env = _load_script("setup_env_duplicate_config", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    _write_openclaw_config(config)
+    claw_eval = _prepare_claw_eval(tmp_path)
+    model_config = claw_eval / "config.yaml"
+    text = (
+        "model:\n  api_key: fixture-first\n  api_key: fixture-second\n"
+        "  base_url: https://example.org\n  model_id: m\n"
+        "judge:\n  api_key: fixture\n  base_url: https://example.org\n  model_id: j\n"
+    )
+    model_config.write_text(text, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exit_info:
+        _run_check_mode(setup_env, config, claw_eval)
+
+    output = capsys.readouterr().out
+    assert exit_info.value.code == 1, output
+    assert "duplicate key at line 3, column 3 (first used at line 2)" in output
+    assert "Model + judge config complete" not in output
+    for private_text in ("api_key", "fixture-first", "fixture-second"):
+        assert private_text not in output
+    assert model_config.read_text(encoding="utf-8") == text
 
 
 def test_setup_env_check_reports_residual_agent_dirs_and_mcporter_files(
