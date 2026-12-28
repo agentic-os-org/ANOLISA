@@ -148,3 +148,25 @@ def test_summary_and_report_keep_original_session_after_collector_mutation(monke
     assert summary["session_id"] == "sess-1"
     assert summary["custom"] == "1"
     assert report.metadata_mappings == {"session_ids": {"inst-1": "sess-1"}}
+
+
+def test_collect_result_metadata_gives_collectors_a_deepcopyable_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    snapshots: list[object] = []
+
+    def snapshot_collector(metadata: Mapping[str, object]) -> CollectedMetadata:
+        snapshots.append(copy.deepcopy(metadata))
+        return CollectedMetadata(instance_result_fields={"custom": "1"})
+
+    monkeypatch.setattr(metadata_module, "iter_metadata_collectors", lambda: (snapshot_collector,))
+    monkeypatch.setattr(metadata_module, "_LEGACY_REGISTERED_COLLECTORS", [])
+
+    raw = {"session_id": "sess-1", "nested": {"k": [1, 2]}}
+    collected = collect_result_metadata(raw)
+
+    assert snapshots == [{"session_id": "sess-1", "nested": {"k": [1, 2]}}]
+    assert collected.instance_result_fields == {"session_id": "sess-1", "custom": "1"}
+    assert raw == {"session_id": "sess-1", "nested": {"k": [1, 2]}}

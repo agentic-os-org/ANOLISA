@@ -19,9 +19,9 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import cast
 
+from swe_runner.agents.readonly_mapping import ReadOnlyMapping
 from swe_runner.agents.registry import _dedupe, iter_metadata_collectors
 
 
@@ -58,7 +58,7 @@ def collect_result_metadata(metadata: Mapping[str, object]) -> CollectedMetadata
     )
     collected_items = [_collect_common_metadata(metadata)]
     for collector in collectors:
-        readonly_metadata: Mapping[str, object] = MappingProxyType(copy.deepcopy(dict(metadata)))
+        readonly_metadata: Mapping[str, object] = ReadOnlyMapping(copy.deepcopy(dict(metadata)))
         result = collector(readonly_metadata)
         if not isinstance(result, CollectedMetadata):
             raise TypeError(
