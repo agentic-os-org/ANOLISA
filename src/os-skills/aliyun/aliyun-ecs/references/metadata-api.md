@@ -78,7 +78,12 @@ curl http://100.100.100.200/latest/meta-data/
 ./scripts/get-metadata.sh --v2 instance-id
 ```
 
-路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符、`?`、`#`、`%` 或反斜杠；否则脚本在调用 `curl` 前以退出码 2 拒绝。
+路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符、`?`、`#`、`%`、反斜杠或 curl 通配符 `[`、`]`、`{`、`}`；否则脚本在调用 `curl` 前以退出码 2 拒绝。脚本调用 `curl` 时始终传入 `-g`（`--globoff`），因此 `METADATA_BASE` 或 `TOKEN_URL` 中的通配符字符也按字面处理。
+
+```bash
+# 路径中的通配符字符会在请求前被拒绝
+./scripts/get-metadata.sh 'foo[1-2]'   # exit 2: Invalid metadata path
+```
 
 ---
 

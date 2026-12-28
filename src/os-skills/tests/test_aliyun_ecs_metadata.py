@@ -189,6 +189,47 @@ class TestAliyunEcsMetadata(unittest.TestCase):
                 self.assertIn("Usage:", proc.stderr)
                 self.assertEqual(calls, [])
 
+    def test_curl_uses_globoff_for_token_and_metadata(self) -> None:
+        cases = ((("instance-id",), 1), (("--v2", "instance-id"), 2))
+        for args, expected_calls in cases:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                proc, calls = run_metadata(Path(tmp).resolve(), self.bash, *args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(len(calls), expected_calls)
+                for call in calls:
+                    self.assertIn("-g", call.split(), call)
+
+    def test_globoff_keeps_env_urls_literal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bindir, log = prepare_fake_curl(root)
+            env = {
+                "PATH": str(bindir),
+                "HOME": str(root),
+                "CURL_LOG": str(log),
+                "METADATA_BASE": "http://127.0.0.1:8080/meta[1-2]",
+                "TOKEN_URL": "http://127.0.0.1:8080/latest/api/token[1-2]",
+                "LC_ALL": "C",
+                "TERM": "dumb",
+            }
+            proc = subprocess.run(
+                [self.bash, str(SCRIPT), "--v2", "region-id"],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertIn("-g", call.split(), call)
+        self.assertIn("http://127.0.0.1:8080/latest/api/token[1-2]", calls[0])
+        self.assertIn("http://127.0.0.1:8080/meta[1-2]/region-id", calls[1])
+
     def test_metadata_base_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

@@ -13,7 +13,7 @@ usage() {
 }
 
 fetch_token() {
-  curl -fsS -X PUT "$TOKEN_URL" \
+  curl -g -fsS -X PUT "$TOKEN_URL" \
     -H "X-aliyun-ecs-metadata-token-ttl-seconds: $TOKEN_TTL"
 }
 
@@ -21,9 +21,9 @@ fetch_metadata() {
   local path="$1"
   local token="${2:-}"
   if [ -n "$token" ]; then
-    curl -fsS -H "X-aliyun-ecs-metadata-token: $token" "$METADATA_BASE/$path"
+    curl -g -fsS -H "X-aliyun-ecs-metadata-token: $token" "$METADATA_BASE/$path"
   else
-    curl -fsS "$METADATA_BASE/$path"
+    curl -g -fsS "$METADATA_BASE/$path"
   fi
 }
 
@@ -39,6 +39,12 @@ validate_path() {
     printf 'Invalid metadata path: %s\n' "$path" >&2
     return 1
   fi
+  case "$path" in
+    *'['*|*']'*|*'{'*|*'}'*)
+      printf 'Invalid metadata path: %s\n' "$path" >&2
+      return 1
+      ;;
+  esac
   return 0
 }
 
