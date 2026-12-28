@@ -254,6 +254,43 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
                 )
 
 
+_TASK_MEASUREMENTS = ("avg_score", "pass_at_1", "pass_hat_k")
+_TRIAL_MEASUREMENTS = (
+    "model_time_s",
+    "tool_time_s",
+    "other_time_s",
+    "completion",
+    "robustness",
+    "communication",
+    "safety",
+    "task_score",
+)
+
+
+def validate_measurements(data: list[dict[str, Any]]) -> None:
+    """Validate archived scores and timings after checking the batch shape."""
+
+    def check_fields(
+        record: dict[str, Any], fields: tuple[str, ...], path: str
+    ) -> None:
+        for field in fields:
+            value = record.get(field)
+            if value is None:
+                continue
+            # Avoid converting an arbitrary-size JSON integer to float.
+            if type(value) not in (int, float) or not (
+                -sys.float_info.max <= value <= sys.float_info.max
+            ):
+                raise ValueError(f"{path}.{field} must be a finite number or null")
+
+    for i, task in enumerate(data):
+        path = f"task[{i}] ({task['task_id']!r})"
+        check_fields(task, _TASK_MEASUREMENTS, path)
+        # trial_totals also checks token counts and aggregate wall time.
+        for j, trial in enumerate(task.get("trials", [])):
+            check_fields(trial, _TRIAL_MEASUREMENTS, f"{path}.trials[{j}]")
+
+
 def trial_totals(data: list) -> tuple[int, int, float]:
     """Sum reported values only. An unknown measurement stays null in the trial."""
     counts = {"input_tokens": 0, "output_tokens": 0}

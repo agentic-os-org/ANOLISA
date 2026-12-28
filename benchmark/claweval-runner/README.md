@@ -1636,6 +1636,12 @@ Pass@1 and PassHatK when rounding would make a different value look like
 `0`, `0.75` or `1`. For example, a failing average of `0.7499` stays
 `0.7499`. Timing columns keep their usual formatting.
 
+Both summary commands reject nonnumeric or nonfinite archived scores and
+measurements, including booleans and numbers outside the finite floating-point
+range for scores and timings. The error identifies the affected task or trial
+field. Existing exports are left untouched. Zero, `null`, and missing values
+remain valid where a measurement may be absent.
+
 If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
 show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
