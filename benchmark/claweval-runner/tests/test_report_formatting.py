@@ -869,6 +869,16 @@ def test_valid_task_ids_preserved_exact_without_trimming_or_case_folding(
         )
 
 
+@pytest.mark.parametrize("invalid", [False, 0, [], {"file": "T002_a.jsonl"}])
+def test_bad_trace_rejected_before_export(entrypoint, tmp_path, monkeypatch, invalid):
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    batch = [{"task_id": "T001", "trials": [{"trace": None}, {"trace": invalid}]}]
+    _expect_rejected_archive(
+        entrypoint, trace, tmp_path, monkeypatch, batch, r"task\[0\]\.trials\[1\]\.trace"
+    )
+
+
 def test_null_trace_keeps_trial_like_missing_trace(entrypoint: ModuleType) -> None:
     batch = [
         {
