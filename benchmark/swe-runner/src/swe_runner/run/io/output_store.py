@@ -115,12 +115,25 @@ def _read_predictions(source: TextIO) -> Any:
             if not buffer:
                 return ""
 
+    def decode() -> tuple[Any, int]:
+        try:
+            return decoder.raw_decode(buffer, pos)
+        except json.JSONDecodeError:
+            raise  # A partial token may need another chunk.
+        except (ValueError, RecursionError) as exc:
+            # A conversion limit says nothing about whether the file was
+            # truncated. Never recover by replacing a complete prediction map.
+            raise RunResumeError(
+                f"{_PREDICTIONS_FILE} exceeds a JSON decoder limit. "
+                "Check large integers and nesting or use a new --output directory."
+            ) from exc
+
     def value() -> Any:
         nonlocal buffer, pos
         peek()
         while True:
             try:
-                item, end = decoder.raw_decode(buffer, pos)
+                item, end = decode()
             except json.JSONDecodeError:
                 pass  # A key, escape or nested value may span chunks.
             else:
@@ -132,7 +145,7 @@ def _read_predictions(source: TextIO) -> Any:
             # it from the beginning after every fixed-size read.
             more = source.read(max(chunk_size, len(buffer) - pos))
             if not more:
-                item, pos = decoder.raw_decode(buffer, pos)
+                item, pos = decode()
                 return item
             buffer, pos = buffer[pos:] + more, 0
 
