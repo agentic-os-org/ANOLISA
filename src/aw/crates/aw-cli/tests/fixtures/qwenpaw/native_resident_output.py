@@ -3,6 +3,7 @@
 from native_resident_support import *
 from agentscope.message import ToolCallState
 from agentscope.permission import PermissionBehavior, PermissionDecision
+from qwenpaw.agents.middlewares import ToolResultPruningMiddleware
 
 
 class OutputResidentTests(NativeFixture):
@@ -34,6 +35,109 @@ class OutputResidentTests(NativeFixture):
 
     def deltas(self, events):
         return [event["delta"] for event in events if "delta" in event]
+
+    async def test_pruning_only_shortens_the_reviewed_context(self):
+        for header in ("p4-line-1", "SENSITIVE"):
+            with self.subTest(header=header), tempfile.TemporaryDirectory(dir=OUTPUT) as directory:
+                raw = header + "\n" + "B" * 50_000
+                safe = raw.replace("SENSITIVE", "[MASKED!]")
+                async def tool(tool_call):
+                    yield ToolChunk(content=[TextBlock(text=raw)], is_last=False)
+                    yield response(raw)
+
+                async def review(hook, payload):
+                    result = payload["tool_response"]
+                    self.assertEqual(result["content"][0]["text"], raw)
+                    if raw == safe:
+                        return 0, b""
+                    result["content"][0]["text"] = safe
+                    return 0, json.dumps({"aw_replacement": result}).encode()
+
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[self.strict(replace_result=True)])
+                mw.scope.invoke = review
+                retired = []
+                retire = mw.retire
+
+                async def record_retire(invocation):
+                    await retire(invocation)
+                    retired.append(invocation)
+
+                mw.retire = record_retire
+                agent._acting_middlewares.insert(1, ToolResultPruningMiddleware(
+                    recent_max_bytes=50_000, tool_results_dir=directory))
+                events, contexts = [], []
+                call = self.call()
+                try:
+                    await self.event_request(mw, agent, call, events, contexts)
+                    self.assertEqual(self.deltas(events), [safe])
+                    pruned = contexts[0].output[0].text
+                    self.assertEqual(pruned[:50_000], safe[:50_000])
+                    self.assertIn("<<<TRUNCATED>>>", pruned[50_000:])
+                    self.assertEqual([p.read_text() for p in Path(directory).glob("*.txt")], [safe])
+                    entry = coordinator.get(call.id)
+                    self.assertIsNotNone(entry)
+                    self.assertIn("<<<TRUNCATED>>>", entry.final_response.content[0].text)
+                    self.assertEqual(len(retired), 1)
+                    self.assertIsNone(retired[0].reviewed_response)
+                finally:
+                    await coordinator.shutdown()
+
+        from aw_resident_test import aw_resident
+        import gc
+        from unittest.mock import patch
+
+        for cancel in (True, False):
+            with self.subTest(retire_cancel=cancel), tempfile.TemporaryDirectory(dir=OUTPUT) as directory, patch.object(
+                aw_resident, "cleanup_failed", False
+            ):
+                raw = "p4-line-1\n" + "B" * 50_000
+                async def tool(tool_call):
+                    yield response(raw)
+
+                async def review(hook, payload):
+                    return 0, b""
+
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[self.strict(replace_result=True)])
+                mw.scope.invoke = review
+                entered, release = asyncio.Event(), asyncio.Event()
+                original_finish = mw.scope.finish
+
+                async def finish(*args):
+                    entered.set()
+                    await release.wait()
+                    if not cancel:
+                        raise RuntimeError("finish unavailable")
+                    await original_finish(*args)
+
+                mw.scope.finish = finish
+                agent._acting_middlewares.insert(1, ToolResultPruningMiddleware(
+                    recent_max_bytes=50_000, tool_results_dir=directory))
+                events, contexts = [], []
+                call = self.call()
+                task = asyncio.create_task(self.event_request(mw, agent, call, events, contexts))
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    if cancel:
+                        task.cancel()
+                    release.set()
+                    expected_exc = asyncio.CancelledError if cancel else Exception
+                    with self.assertRaises(expected_exc):
+                        await asyncio.wait_for(task, 3)
+                    self.assertEqual(self.deltas(events), [])
+                    entry = coordinator.get(call.id)
+                    self.assertIsNotNone(entry)
+                    self.assertIn("<<<TRUNCATED>>>", entry.final_response.content[0].text)
+                    cached_calls = [
+                        obj.get(aw_resident.current_call)
+                        for obj in __import__("gc").get_referents(entry.background_task)
+                        if hasattr(obj, "get") and obj.get(aw_resident.current_call) is not None
+                    ]
+                    self.assertEqual(len(cached_calls), 1)
+                    self.assertIsNone(cached_calls[0].reviewed_response)
+                finally:
+                    release.set()
+                    await asyncio.gather(task, return_exceptions=True)
+                    await coordinator.shutdown()
 
     async def test_checked_output_reaches_native_events_and_context_once(self):
         for sensitive, assurance in ((False, None), (True, None), (True, "best_effort")):

@@ -134,6 +134,7 @@ class Invocation:
     identity: str = field(default_factory=lambda: str(uuid4()))
     hooks: set[asyncio.Task] = field(default_factory=set)
     buffer_output: bool = False
+    reviewed_response: tuple[ToolResponse, ToolResponse] | None = None
     native_done: bool = False
     skip_registration: bool = False
     local_only: bool = False
@@ -660,20 +661,32 @@ class ResidentMiddleware(MiddlewareBase):
             raise
         finally:
             try:
-                if stream is not None:
-                    await settle(self.owned(invocation, stream.aclose()), stage="tool_stream_close")
-            finally:
-                invocation.foreground_done = True
-                if (self.active.get(invocation.identity) is invocation and invocation.native_done
-                        and (not invocation.offloaded or invocation.background_done)):
-                    try:
-                        await settle(self.owned(invocation, invocation.close_coordinator()), stage="coordinator_close")
-                    finally:
-                        if invocation.drained():
-                            await settle(self.retire(invocation), stage="invocation_retire")
-        if terminal is not None:
-            if invocation.failure or self.failed:
-                raise ResidentFailure("AW rejected unverified native delivery")
-            if not invocation.offloaded and (invocation.rejection or invocation.buffer_output):
-                yield final_chunk(terminal)
-            yield terminal
+                try:
+                    if stream is not None:
+                        await settle(self.owned(invocation, stream.aclose()), stage="tool_stream_close")
+                finally:
+                    invocation.foreground_done = True
+                    if (self.active.get(invocation.identity) is invocation and invocation.native_done
+                            and (not invocation.offloaded or invocation.background_done)):
+                        try:
+                            await settle(self.owned(invocation, invocation.close_coordinator()), stage="coordinator_close")
+                        finally:
+                            if invocation.drained():
+                                await settle(self.retire(invocation), stage="invocation_retire")
+                    if terminal is None or invocation.failure or self.failed:
+                        invocation.reviewed_response = None
+            except BaseException:
+                invocation.reviewed_response = None
+                raise
+        try:
+            if terminal is not None:
+                if invocation.failure or self.failed:
+                    raise ResidentFailure("AW rejected unverified native delivery")
+                reviewed = invocation.reviewed_response
+                invocation.reviewed_response = None
+                if not invocation.offloaded and (invocation.rejection or invocation.buffer_output):
+                    yield final_chunk(reviewed[1] if reviewed is not None and reviewed[0] is terminal else terminal)
+                del reviewed
+                yield terminal
+        finally:
+            invocation.reviewed_response = None
