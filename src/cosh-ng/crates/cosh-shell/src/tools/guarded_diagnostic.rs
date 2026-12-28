@@ -122,6 +122,8 @@ fn parse_simple(command: &str) -> Result<Vec<String>, GuardedDiagnosticError> {
         if let Some(quote_ch) = quote {
             if ch == quote_ch {
                 quote = None;
+            } else if quote_ch == '"' && matches!(ch, '\\' | '$' | '`') {
+                return Err(error("unsupported-shell-syntax", ch.to_string()));
             } else {
                 token.push(ch);
             }
@@ -192,6 +194,10 @@ mod tests {
             "df .env.local",
             "df ~/.npmrc",
             "/bin/ps aux",
+            r#"df "a\""; reboot; echo \" "b""#,
+            r#"df "$(reboot)""#,
+            r#"df "`id`""#,
+            r#"df $'a\''; reboot; echo \' 'b'"#,
         ] {
             assert!(
                 validate_guarded_diagnostic(command).is_err(),
