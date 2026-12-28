@@ -450,6 +450,14 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("I cannot say TASK_COMPLETE. Never emit TASK_COMPLETE early. TASK_COMPLETE", True),
         ("Do not say TASK_COMPLETE. TASK_COMPLETE: false", False),
         ("Do not say TASK_COMPLETE. The example is `TASK_COMPLETE`.", False),
+        ("- [ ] TASK_COMPLETE", False),
+        ("1. [ ] **TASK_COMPLETE**", False),
+        ("  + [ ] Emit TASK_COMPLETE after verifying.", False),
+        ("  2) [ ] TASK_COMPLETE: true", False),
+        ("- [x] TASK_COMPLETE", True),
+        ("1. [X] **TASK_COMPLETE**", True),
+        ("- [ ] TASK_COMPLETE\nTASK_COMPLETE", True),
+        ("- [ ] TASK_COMPLETE\nNot TASK_COMPLETE before. TASK_COMPLETE", True),
     ],
 )
 def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
@@ -487,8 +495,10 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
     "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
     "> TASK_COMPLETE\nThat was the example. Running step 2 next.",
+    "- [x] Build\n- [ ] TASK_COMPLETE\nStill verifying.",
+    "1. [ ] **TASK_COMPLETE**",
 ])
-def test_negated_task_complete_reprompts_instead_of_exiting_early(
+def test_nonaffirmative_task_complete_reprompts_instead_of_exiting_early(
     runner: Any, monkeypatch: pytest.MonkeyPatch, intermediate: str
 ) -> None:
     monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "5")
@@ -507,6 +517,7 @@ def test_negated_task_complete_reprompts_instead_of_exiting_early(
     )
     result = asyncio.run(agent._run_agent_loop("task", object()))
     assert result["returncode"] == 0
+    assert not replies
     assert [e["command"] for e in result["harbor_executions"]] == [
         "echo step1",
         "echo step2",
