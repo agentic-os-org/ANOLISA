@@ -29,6 +29,7 @@ Exit codes:
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -290,6 +291,30 @@ def _load_json_noting_rewrite_problems(stream: Any, rewrite_problems: list[str])
     )
 
 
+def _read_config_document(config_path: Path) -> str:
+    """Return the config text decoded as UTF-8, dropping a leading UTF-8 BOM.
+
+    Windows PowerShell 5 ``Set-Content -Encoding UTF8`` and several editors
+    prepend a BOM; plain ``encoding="utf-8"`` would leak it into ``json.load``
+    and make a valid config look like invalid JSON.
+    """
+    with open(config_path, "rb") as stream:
+        return stream.read().decode("utf-8-sig")
+
+
+def _describe_config_error(
+    exc: OSError | UnicodeDecodeError | json.JSONDecodeError,
+    config_path: Path,
+) -> str:
+    """Build the same human-readable failure line for each load error kind."""
+    kind = (
+        "not valid UTF-8" if isinstance(exc, UnicodeDecodeError)
+        else "invalid JSON" if isinstance(exc, json.JSONDecodeError)
+        else "unreadable"
+    )
+    return f"config is {kind} ({config_path}): {exc}"
+
+
 def _load_config(
     resolved_config: Path, rewrite_problems: list[str] | None = None
 ) -> tuple[dict | None, str | None]:
@@ -308,19 +333,14 @@ def _load_config(
     if resolved_config.is_dir():
         return None, f"config path is a directory: {resolved_config}"
     try:
-        with open(resolved_config, encoding="utf-8") as f:
-            config = _load_json_noting_rewrite_problems(
-                f, [] if rewrite_problems is None else rewrite_problems
-            )
+        text = _read_config_document(resolved_config)
+        config = _load_json_noting_rewrite_problems(
+            io.StringIO(text), [] if rewrite_problems is None else rewrite_problems
+        )
     except RecursionError:
         return None, f"config is nested too deeply to inspect ({resolved_config})"
     except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
-        kind = (
-            "not valid UTF-8" if isinstance(exc, UnicodeDecodeError)
-            else "invalid JSON" if isinstance(exc, json.JSONDecodeError)
-            else "unreadable"
-        )
-        return None, f"config is {kind} ({resolved_config}): {exc}"
+        return None, _describe_config_error(exc, resolved_config)
     if not isinstance(config, dict):
         return None, f"config root must be a JSON object ({resolved_config}), got {type(config).__name__}"
     return config, None
