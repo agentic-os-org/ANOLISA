@@ -680,8 +680,14 @@ uses that split when there is no `<split>.parquet`. The runner checks
 the selected IDs across shards and records a combined digest of the
 saved state, dataset information and backing Arrow files in load order.
 Changing those files requires a new run ID. Unrelated cache files and
-other splits do not affect the check. It does not cover Hub datasets,
-other directory layouts or older runs without a digest.
+other splits do not affect the check.
+
+For other local layouts such as `data/test-00000-of-00002.parquet`,
+Datasets discovers the split before grading. The runner checks selected
+IDs across the split and hashes its backing Arrow files in load order.
+Rebuilding the cache with different bytes requires a fresh `--run-id`.
+These checks do not establish a digest for Hub datasets or older runs
+without one.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
