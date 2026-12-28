@@ -303,6 +303,10 @@ Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take pre
 When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comments while preserving `#` inside quoted or escaped command text.
 Heredocs end only on an exact delimiter line. With `<<-`, the parser strips
 leading tabs from the body and delimiter line but preserves spaces.
+For a simple overwrite (`cat > file` or `tee file`), the generated Approach
+step can use a short write hint. For appends (`cat >> file`, `tee -a file`)
+and transformations (`sort -u > file`), the step keeps the receiving command
+so the reader can see how it uses the heredoc input.
 
 ---
 

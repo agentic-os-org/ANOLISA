@@ -51,7 +51,7 @@ def _skill(solve: str, tmp_path: Path) -> str:
 
 
 class TestHeredocForms:
-    def test_append_redirect_targets_the_file(self, tmp_path):
+    def test_append_redirect_keeps_operator_and_target(self, tmp_path: Path) -> None:
         skill = _skill(
             "#!/bin/bash\n"
             "cat <<'EOF' >> /var/log/app.log\n"
@@ -61,7 +61,8 @@ class TestHeredocForms:
             "systemctl restart app\n",
             tmp_path,
         )
-        assert "Write /var/log/app.log" in skill
+        assert "Provide heredoc input to `cat >> /var/log/app.log`:" in skill
+        assert "Write /var/log/app.log" not in skill
         assert "Write >" not in skill
 
     def test_append_body_not_leaked_as_commands(self, tmp_path):
@@ -187,3 +188,43 @@ def test_escaped_heredoc_operator_does_not_swallow_later_steps(tmp_path):
     assert "heredoc input" not in skill
     assert "`echo step2`" in skill
     assert "`echo step3`" in skill
+
+
+def test_redirected_heredoc_keeps_the_receiving_command(tmp_path: Path) -> None:
+    for header, command in (
+        ("sort -u <<'DATA' > names.txt", "sort -u > names.txt"),
+        ("sort -u > names.txt <<'DATA'", "sort -u > names.txt"),
+        ("cat -n <<'DATA' >> names.txt", "cat -n >> names.txt"),
+        ("cat <<'DATA' | sort -u > out", "cat | sort -u > out"),
+        ("tee copy <<'DATA' > 'other file'", "tee copy > 'other file'"),
+    ):
+        skill = _skill(f"{header}\nzoe\nada\nzoe\nDATA\nwc -l names.txt\n", tmp_path)
+        assert (
+            f"1. Provide heredoc input to `{command}`:\n"
+            "zoe\nada\nzoe\n2. `wc -l names.txt`"
+        ) in skill, header
+
+
+def test_plain_cat_redirect_before_heredoc_keeps_write_hint(tmp_path: Path) -> None:
+    skill = _skill("cat >names.txt <<'DATA'\nzoe\nDATA\nwc -l names.txt\n", tmp_path)
+    assert "1. Write names.txt with heredoc:\nzoe\n2. `wc -l names.txt`" in skill
+
+
+def test_append_and_tee_options_keep_the_command(tmp_path: Path) -> None:
+    for header, command in (
+        ("tee -a names.txt <<'DATA'", "tee -a names.txt"),
+        ("tee <<'DATA' --append names.txt", "tee --append names.txt"),
+        ("sudo tee -i names.txt <<'DATA'", "sudo tee -i names.txt"),
+        ("cat >>names.txt <<'DATA'", "cat >>names.txt"),
+        ("cat <<'DATA' >> names.txt", "cat >> names.txt"),
+    ):
+        skill = _skill(f"{header}\nada\nDATA\nwc -l names.txt\n", tmp_path)
+        assert (
+            f"1. Provide heredoc input to `{command}`:\nada\n2. `wc -l names.txt`"
+        ) in skill, header
+        assert "Write names.txt" not in skill
+
+
+def test_plain_tee_keeps_write_hint(tmp_path: Path) -> None:
+    skill = _skill("tee names.txt <<'DATA'\nada\nDATA\n", tmp_path)
+    assert "1. Write names.txt with heredoc:\nada" in skill
