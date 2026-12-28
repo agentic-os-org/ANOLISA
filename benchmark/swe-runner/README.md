@@ -453,9 +453,14 @@ the runner stops before replacing the log or the predictions. Restore a
 copy with unique keys or use a new `--output` directory. This also applies
 to `--redo` and `--retry-failed`.
 
-By default, resume skips instances with readable results. Each new result
-stores the dataset row hash (`row_sha256`) alongside the outcome. An
-interrupted `--redo` can replace the input manifest while the previous
+By default, resume skips instances with readable results. If a result records
+both success and a produced patch but its prediction is missing from
+`preds.json`, the runner retries that instance, including with `--retry-failed`.
+Failed attempts and older results without the patch-produced field keep their
+existing resume behavior.
+
+Each new result stores the dataset row hash (`row_sha256`) alongside the outcome.
+An interrupted `--redo` can replace the input manifest while the previous
 result is still on disk. Before skipping a selected case, the runner checks
 the row hashes available in both the result and the current input manifest.
 If either differs, for example after a base commit change, the batch stops

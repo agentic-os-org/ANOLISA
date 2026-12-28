@@ -19,11 +19,12 @@ from __future__ import annotations
 import json as _json
 import logging
 import os
+import shutil
 import stat
 import tempfile
 import threading
 from collections.abc import Iterator, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 _PREDICTIONS_FILE = "preds.json"
 _RESULTS_DIR = "results"
 _RUN_METADATA_FILE = "run_metadata.json"
-_predictions_lock = threading.Lock()
+_predictions_lock = threading.RLock()
 _run_metadata_lock = threading.Lock()
 
 
@@ -318,7 +319,8 @@ class RunOutputStore:
     ) -> set[str]:
         """Check the agent across the run and the dataset rows selected for reuse."""
         try:
-            return self._check_resume(agent_name, successful_only=successful_only, candidates=candidates)
+            with _predictions_lock:
+                return self._check_resume(agent_name, successful_only=successful_only, candidates=candidates)
         except ResultScanError:
             raise
         except OSError as exc:
@@ -333,7 +335,8 @@ class RunOutputStore:
                 _check_agent(previous, agent_name, self.run_metadata_path)
 
         # An interrupted attempt can leave a manifest or prediction without a result.
-        for prediction in self._load_predictions().values():
+        predictions = self._load_predictions()
+        for prediction in predictions.values():
             if isinstance(prediction, dict):
                 _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
         selected = {case.instance_id: case for case in candidates}
@@ -357,7 +360,7 @@ class RunOutputStore:
                     manifests[instance_id] = dataset
 
         attempted: set[str] = set()
-        for instance_id, result in self._attempted_results(successful_only, agent_name):
+        for instance_id, result in self._attempted_results(successful_only, agent_name, predictions=predictions):
             if instance_id in selected:
                 self._check_row(selected[instance_id], result, manifests.get(instance_id, {}))
             attempted.add(instance_id)
@@ -382,11 +385,14 @@ class RunOutputStore:
 
     def load_attempted_instance_ids(self, *, successful_only: bool = False, agent_name: str | None = None) -> set[str]:
         """Load saved result IDs, optionally restricted to explicitly successful runs."""
-        ids = {instance_id for instance_id, _ in self._attempted_results(successful_only, agent_name)}
+        with _predictions_lock:
+            ids = {instance_id for instance_id, _ in self._attempted_results(successful_only, agent_name)}
         logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=%s results_dir=%s", len(ids), self.results_dir)
         return ids
 
-    def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
+    def _attempted_results(
+        self, successful_only: bool, agent_name: str | None, *, predictions: dict[str, Any] | None = None
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
         for result_file in _result_files(self.results_dir):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8-sig"))
@@ -403,13 +409,22 @@ class RunOutputStore:
                     _check_agent(data.get("agent_name"), agent_name, result_file)
                 if successful_only and data.get("success") is not True:
                     continue
-                yield instance_id, data
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-
                 # byte unchanged) like any other unreadable file, instead of
                 # aborting the whole batch resume.
                 logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                continue
+
+            # Older runs could leave a successful summary without its prediction.
+            if data.get("success") is True and data.get("patch_produced") is True:
+                if predictions is None:
+                    predictions = self._load_predictions()
+                if not isinstance(predictions.get(instance_id), dict):
+                    logger.warning("OUTPUT_RESUME_MISSING_PREDICTION instance=%s", instance_id)
+                    continue
+            yield instance_id, data
 
     def save_instance_result(self, result: InstanceResult) -> None:
         """Persist one instance result and its prediction when present."""
@@ -420,22 +435,56 @@ class RunOutputStore:
             result.prediction is not None,
             self.output_dir,
         )
-        if result.prediction:
-            self.write_prediction(result.prediction)
-        else:
-            self._remove_prediction(result.instance.instance_id)
-        self.write_instance_result_file(result)
+        with _predictions_lock, self._prediction_backup() as backup:
+            if result.prediction:
+                self.write_prediction(result.prediction)
+                prediction_changed = True
+            else:
+                prediction_changed = self._remove_prediction(result.instance.instance_id)
+            try:
+                self.write_instance_result_file(result)
+            except BaseException:
+                if prediction_changed:
+                    try:
+                        if backup is None:
+                            self.predictions_path.unlink(missing_ok=True)
+                        else:
+                            os.replace(backup, self.predictions_path)
+                    except BaseException:
+                        # Resume must not trust a summary whose prediction could not be restored.
+                        marker = self.results_dir / f"{result.instance.instance_id}.json"
+                        marker.unlink(missing_ok=True)
+                        raise
+                raise
         logger.info("OUTPUT_SAVE_END instance=%s", result.instance.instance_id)
 
-    def _remove_prediction(self, instance_id: str) -> None:
+    @contextmanager
+    def _prediction_backup(self) -> Iterator[Path | None]:
+        try:
+            self.predictions_path.lstat()
+        except FileNotFoundError:
+            yield None
+            return
+
+        with tempfile.TemporaryDirectory(prefix=".prediction-rollback-", dir=self.output_dir) as directory:
+            backup = Path(directory) / self.predictions_path.name
+            try:
+                # Prediction writes replace the inode; linking avoids buffering a large patch map.
+                os.link(self.predictions_path, backup, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                shutil.copy2(self.predictions_path, backup, follow_symlinks=False)
+            yield backup
+
+    def _remove_prediction(self, instance_id: str) -> bool:
         """Remove an obsolete prediction when the latest saved attempt has none."""
         with _predictions_lock:
             predictions = self._load_predictions()
             if instance_id not in predictions:
-                return
+                return False
             del predictions[instance_id]
             _write_json_atomic(self.predictions_path, predictions, stream=True)
         logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
+        return True
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
         try:

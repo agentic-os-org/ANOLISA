@@ -32,8 +32,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from swe_runner.agents.cosh.adapter import CoshAdapter
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.agents.openclaw.adapter import OpenClawAdapter
-from swe_runner.common.models import AgentConfig, AgentResult, InstanceResult, Settings, SWEInstance
+from swe_runner.common.models import AgentConfig, AgentResult, InstanceResult, Prediction, Settings, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
+from swe_runner.run.io.output_store import RunOutputStore
 
 SAMPLE_DIFF = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-old\n+new\n"
 
@@ -488,8 +489,9 @@ def test_run_batch_concurrent_docker_cleanup(tmp_path: Path) -> None:
     assert mock_docker_manager.return_value.cleanup.call_count == 3
 
 
-def test_run_batch_skips_attempted(tmp_path: Path) -> None:
-    """Instances with existing result files are skipped when redo=False."""
+@pytest.mark.parametrize("has_prediction", [True, False])
+def test_run_batch_skips_attempted(tmp_path: Path, has_prediction: bool) -> None:
+    """Skip completed attempts, but retry a successful summary missing its prediction."""
     results_dir = tmp_path / "results"
     results_dir.mkdir()
     # Write result files for instance-0 (success) and instance-1 (failure)
@@ -518,7 +520,12 @@ def test_run_batch_skips_attempted(tmp_path: Path) -> None:
         )
     )
 
-    agent = SequenceAdapter(outputs=[SAMPLE_DIFF])
+    if has_prediction:
+        RunOutputStore(tmp_path).write_prediction(
+            Prediction(instance_id="instance-0", model_name_or_path="fake", model_patch="existing patch")
+        )
+    expected = ["instance-2"] if has_prediction else ["instance-0", "instance-2"]
+    agent = SequenceAdapter(outputs=[SAMPLE_DIFF] * len(expected))
     orchestrator = Orchestrator(agent)
     instances = [make_instance(f"instance-{i}") for i in range(3)]
 
@@ -529,15 +536,13 @@ def test_run_batch_skips_attempted(tmp_path: Path) -> None:
         make_mock_docker(mock_docker_manager)
         results = orchestrator.run_batch(instances, tmp_path)
 
-    # Only instance-2 should have been run (instance-0 and instance-1 already attempted)
-    assert len(results) == 1
-    assert results[0].instance.instance_id == "instance-2"
-    assert mock_docker_manager.call_count == 1
+    assert [result.instance.instance_id for result in results] == expected
+    assert mock_docker_manager.call_count == len(expected)
 
-    # preds.json should contain instance-2 (the only newly run instance)
-    preds_file = tmp_path / "preds.json"
-    preds = json.loads(preds_file.read_text())
-    assert "instance-2" in preds
+    preds = json.loads((tmp_path / "preds.json").read_text(encoding="utf-8"))
+    assert set(preds) == {"instance-0", "instance-2"}
+    assert preds["instance-0"]["model_patch"] == ("existing patch" if has_prediction else SAMPLE_DIFF)
+    assert preds["instance-2"]["model_patch"] == SAMPLE_DIFF
 
 
 def test_run_batch_redo_flag(tmp_path: Path) -> None:
