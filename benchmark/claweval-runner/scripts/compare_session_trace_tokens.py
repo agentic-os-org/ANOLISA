@@ -281,6 +281,7 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
     missing = object()
     trace_id: Any = missing
     trace_id_conflict = False
+    starts = 0
     for rec in _iter_jsonl_records(path):
         if rec is None:
             readable = False
@@ -297,7 +298,13 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                     trace_id_conflict = True
                     print(f"{path}: conflicting trace_id", file=sys.stderr)
         t = rec.get("type")
-        if t == "message":
+        if t == "trace_start":
+            starts += 1
+            if starts == 2:
+                # Keep measuring for diagnostics without certifying a joined trace.
+                readable = False
+                print(f"{path}: second trace_start", file=sys.stderr)
+        elif t == "message":
             msg = rec.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 n_assist += 1

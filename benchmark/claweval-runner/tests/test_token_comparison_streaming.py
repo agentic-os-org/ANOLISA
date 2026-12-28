@@ -858,3 +858,22 @@ def test_per_turn_leaves_unaligned_counts_blank(tmp_path: Path, missing: str) ->
     _, row = _turn_report(tmp_path, session, trace, "--per-turn")
     assert row["status"] == expected
     assert row["mismatched_turns"] == row["first_mismatch_turn"] == ""
+
+
+@pytest.mark.parametrize("flags", [(), ("--per-turn",)])
+@pytest.mark.parametrize("header", [{"type": "trace_start"}, {"type": "trace_start", "trace_id": "A"}])
+def test_repeated_trace_start_keeps_counts_without_certifying_usage(
+    tmp_path: Path, flags: tuple[str, ...], header: dict
+) -> None:
+    session = [_turn((3, 2)), _turn((4, 1))]
+    trace = [header, _turn((3, 2), trace=True), header, _turn((4, 1), trace=True)]
+    summary, row = _turn_report(tmp_path, session, trace, *flags)
+    assert row["status"] == "insufficient_evidence"
+    assert (row["trace_input"], row["trace_output"]) == ("7", "3")
+    assert "  matched: 0\n" in summary
+    if flags:
+        assert row["mismatched_turns"] == ""
+
+    del trace[2]
+    _, recovered = _turn_report(tmp_path, session, trace, *flags)
+    assert recovered["status"] == "ok"
