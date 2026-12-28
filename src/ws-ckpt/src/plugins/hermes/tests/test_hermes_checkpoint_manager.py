@@ -356,6 +356,27 @@ class TestCheckpointManager:
             assert not result.success and "0.8.0" in result.message
             run.assert_called_once_with(["--version"])
 
+    def test_silent_version_probe_failure_has_nonempty_message(self) -> None:
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(
+            mgr, "_run", return_value=CommandOutput(1, "", "")
+        ) as run:
+            result = mgr.create_checkpoint("test")
+        assert not result.success
+        assert result.message.strip()
+        assert "1" in result.message
+        run.assert_called_once_with(["--version"])
+
+    def test_version_probe_uses_stdout_when_stderr_empty(self) -> None:
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(
+            mgr, "_run", return_value=CommandOutput(2, "version probe failed", "")
+        ) as run:
+            result = mgr.create_checkpoint("test")
+        assert not result.success
+        assert "version probe failed" in result.message
+        run.assert_called_once_with(["--version"])
+
     def test_checkpoint_json_outcomes(self) -> None:
         def response(exit_code: int, **fields: object) -> CommandOutput:
             payload = json.dumps({"schema": "ws-ckpt.checkpoint.v1", **fields})

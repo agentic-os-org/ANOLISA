@@ -194,6 +194,33 @@ class TestRunWsCkptCmd:
         assert output == "err msg"
 
     @patch("hermes.tools.subprocess.run")
+    def test_failure_prefers_stderr_over_partial_stdout(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="partial\n",
+            stderr="Error [WorkspaceNotFound]: workspace not found: /ws\n",
+        )
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "status"])
+        assert ok is False
+        assert output == "Error [WorkspaceNotFound]: workspace not found: /ws"
+
+    @patch("hermes.tools.subprocess.run")
+    def test_failure_with_no_output_reports_exit_code(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=7, stdout="", stderr="")
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "status"])
+        assert ok is False
+        assert output
+        assert "7" in output
+
+    @patch("hermes.tools.subprocess.run")
+    def test_failure_by_signal_reports_signal(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=-9, stdout="", stderr="")
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "status"])
+        assert ok is False
+        assert "signal" in output.lower()
+        assert "9" in output
+
+    @patch("hermes.tools.subprocess.run")
     def test_timeout(self, mock_run):
         import subprocess
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="ws-ckpt", timeout=240)

@@ -145,9 +145,13 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     # failures still stop the hook before a baseline can be created.
     init_output = manager.init_workspace(workspace=resolved_workspace)
     if init_output.exit_code != 0 and not _init_already_registered(init_output):
-        emit_diagnostic(
-            f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}"
-        )
+        reason = init_output.stderr.strip() or init_output.stdout.strip()
+        if not reason:
+            if init_output.exit_code < 0:
+                reason = f"terminated by signal {-init_output.exit_code}"
+            else:
+                reason = f"exit code {init_output.exit_code}"
+        emit_diagnostic(f"[ws-ckpt] init failed ✗ {reason}")
         return
 
     snapshot_id = secrets.token_hex(4)

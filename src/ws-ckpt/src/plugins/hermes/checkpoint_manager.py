@@ -270,7 +270,12 @@ class CheckpointManager:
             if self._checkpoint_cli_supported is None:
                 version = self._run(["--version"])
                 if version.exit_code != 0:
-                    return map_error_to_message(version.stderr)
+                    diagnostic = version.stderr.strip() or version.stdout.strip()
+                    if diagnostic:
+                        return map_error_to_message(diagnostic)
+                    if version.exit_code < 0:
+                        return f"ws-ckpt --version terminated by signal {-version.exit_code}."
+                    return f"ws-ckpt --version exited with code {version.exit_code}."
                 match = re.fullmatch(
                     r"ws-ckpt ([0-9]+)\.([0-9]+)\.[0-9]+", version.stdout.strip()
                 )

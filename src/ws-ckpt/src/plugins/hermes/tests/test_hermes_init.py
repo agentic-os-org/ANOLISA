@@ -549,6 +549,26 @@ class TestOnSessionStart:
 
     @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
     @patch("hermes.get_manager")
+    def test_init_failure_without_output_reports_exit_code(
+        self, mock_get_mgr, _, capsys: pytest.CaptureFixture[str]
+    ):
+        cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.return_value = CommandOutput(
+            exit_code=3, stdout="", stderr=""
+        )
+        mock_get_mgr.return_value = mgr
+        import hermes as h
+
+        h._on_session_start()
+        output = capsys.readouterr().out
+        assert "init failed" in output
+        assert "exit code 3" in output
+        mgr.create_checkpoint.assert_not_called()
+
+    @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
+    @patch("hermes.get_manager")
     def test_success(self, mock_get_mgr, _):
         cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
         mgr = MagicMock(spec=CheckpointManager)
