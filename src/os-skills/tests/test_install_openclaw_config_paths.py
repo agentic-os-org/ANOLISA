@@ -236,6 +236,66 @@ class OpenClawConfigPathsTestCase(unittest.TestCase):
                     self.installer.openclaw_env(args)[CONFIG_ENV_VAR], str(link)
                 )
 
+    def test_config_cannot_depend_on_its_own_backup_slot(self):
+        self._require_symlinks()
+        for kind in ("direct", "chain", "directory"):
+            with self.subTest(kind=kind):
+                parent = self.root / kind
+                parent.mkdir()
+                link = parent / "openclaw.json"
+                backup = parent / "openclaw.json.bak"
+                if kind == "direct":
+                    target = backup
+                    link.symlink_to(backup.name)
+                elif kind == "chain":
+                    target = parent / "settings.json"
+                    backup.symlink_to(target.name)
+                    hop = parent / "hop.json"
+                    hop.symlink_to(backup.name)
+                    link.symlink_to(hop)
+                else:
+                    folder = parent / "profiles"
+                    folder.mkdir()
+                    target = folder / "settings.json"
+                    backup.symlink_to(folder.name, target_is_directory=True)
+                    link.symlink_to(Path(backup.name) / target.name)
+                original = b'{"gateway": {"port": 18789}}\n'
+                target.write_bytes(original)
+                links = {p: os.readlink(p) for p in parent.iterdir() if p.is_symlink()}
+                entries = set(parent.iterdir())
+
+                for flags in ((), ("--dry-run",)):
+                    result = self._run_cli(link, *flags)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("backup path", result.stderr)
+                    self.assertIn("--config", result.stderr)
+                    self.assertNotIn(NEW_KEY, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(set(parent.iterdir()), entries)
+                    self.assertEqual(target.read_bytes(), original)
+                    self.assertEqual(link.resolve(), target.resolve())
+                    for path, destination in links.items():
+                        self.assertEqual(os.readlink(path), destination)
+
+    def test_independent_backup_link_to_the_same_target_is_replaceable(self):
+        self._require_symlinks()
+        target = self.root / "settings.json"
+        original = b'{"gateway": {"port": 18789}}\n'
+        target.write_bytes(original)
+        link = self.root / "openclaw.json"
+        backup = self.root / "openclaw.json.bak"
+        link.symlink_to(target.name)
+        backup.symlink_to(target.name)
+
+        result = self._run_cli(link)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(link), target.name)
+        self.assertFalse(backup.is_symlink())
+        self.assertEqual(backup.read_bytes(), original)
+        updated = json.loads(link.read_text(encoding="utf-8"))
+        self.assertEqual(updated["gateway"]["port"], 18789)
+        self.assertIn("bailian", updated["models"]["providers"])
+
     def test_symlink_and_direct_target_share_lock_serialization(self):
         self._require_symlinks()
         for holder_mode in ("symlink_holds_direct_competes", "direct_holds_symlink_competes"):
