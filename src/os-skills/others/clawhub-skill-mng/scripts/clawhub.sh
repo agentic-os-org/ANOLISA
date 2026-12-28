@@ -19,6 +19,11 @@ needs_flags() {
   esac
 }
 
+missing_value() {
+  echo "missing value for $1" >&2
+  return 2
+}
+
 main() {
   if [ "$#" -eq 0 ]; then
     usage >&2
@@ -29,20 +34,26 @@ main() {
   local has_dir=0
   local has_registry=0
   local skip_flags=0
-  local expect_value=0
+  local expect_value=""
   local after_dd=0
   local before_args=()
   local dd_args=()
-  local arg
+  local arg option value
 
   for arg in "$@"; do
     if [ "$after_dd" -eq 1 ]; then
       dd_args+=("$arg")
       continue
     fi
-    if [ "$expect_value" -eq 1 ]; then
+    if [ -n "$expect_value" ]; then
+      case "$arg" in
+        ""|-*)
+          missing_value "$expect_value"
+          return 2
+          ;;
+      esac
       before_args+=("$arg")
-      expect_value=0
+      expect_value=""
       continue
     fi
 
@@ -52,12 +63,21 @@ main() {
         dd_args+=("$arg")
         continue
         ;;
-      --dir) has_dir=1; expect_value=1 ;;
-      --dir=*) has_dir=1 ;;
-      --registry) has_registry=1; expect_value=1 ;;
-      --registry=*) has_registry=1 ;;
-      --workdir|--site) expect_value=1 ;;
-      --workdir=*|--site=*) ;;
+      --dir) has_dir=1; expect_value="--dir" ;;
+      --registry) has_registry=1; expect_value="--registry" ;;
+      --workdir|--site) expect_value="$arg" ;;
+      --dir=*|--registry=*|--workdir=*|--site=*)
+        option=${arg%%=*}
+        value=${arg#*=}
+        if [ -z "$value" ]; then
+          missing_value "$option"
+          return 2
+        fi
+        case "$option" in
+          --dir) has_dir=1 ;;
+          --registry) has_registry=1 ;;
+        esac
+        ;;
       -h|--help) skip_flags=1 ;;
       -V|--version|--cli-version)
         if [ -z "$cmd" ]; then
@@ -74,7 +94,12 @@ main() {
     before_args+=("$arg")
   done
 
-  if [ "$skip_flags" -eq 0 ] && [ "$expect_value" -eq 0 ] && needs_flags "$cmd"; then
+  if [ -n "$expect_value" ]; then
+    missing_value "$expect_value"
+    return 2
+  fi
+
+  if [ "$skip_flags" -eq 0 ] && needs_flags "$cmd"; then
     if [ "$has_dir" -eq 0 ]; then
       before_args+=(--dir "$CLAWHUB_DIR")
     fi
