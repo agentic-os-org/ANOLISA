@@ -184,7 +184,10 @@ run_backup() {
     if [ "$tar_rc" -ne 0 ]; then
         return "$tar_rc"
     fi
-    $SUDO mv -fT -- "$TMP_BACKUP" "$backup_file"
+    # Publish without replacing an existing archive; a same-second retry
+    # must not overwrite the previous backup.
+    $SUDO ln -T -- "$TMP_BACKUP" "$backup_file"
+    $SUDO rm -f -- "$TMP_BACKUP"
     TMP_BACKUP=""
     printf '%s\n' "$backup_file"
 }

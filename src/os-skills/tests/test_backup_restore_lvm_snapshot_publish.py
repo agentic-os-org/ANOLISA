@@ -93,10 +93,22 @@ class LvmSnapshotPublishTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"previous complete backup")
             self.assertEqual(self._backup_entries(root), [ARCHIVE])
 
+    def test_success_keeps_an_existing_archive_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            backups = root / "backups"
+            backups.mkdir()
+            existing = backups / ARCHIVE
+            existing.write_bytes(b"previous complete backup")
+            result = self._run(root)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(existing.read_bytes(), b"previous complete backup")
+            self.assertEqual(self._backup_entries(root), [ARCHIVE])
+
     def test_publish_failure_removes_the_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            result = self._run(root, stubs={"mv": "exit 9\n"})
+            result = self._run(root, stubs={"ln": "exit 9\n"})
             self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
             self.assertEqual(self._backup_entries(root), [])
 
