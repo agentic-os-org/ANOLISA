@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from ._common import _PYTHON, log
 from .grader_paths import validate_grader_file_path
+from .trace_json import read_trace_header
 from .worker_paths import has_control_chars, validate_file_path
 
 if TYPE_CHECKING:
@@ -152,18 +153,11 @@ def _grading_source(trace_file: str) -> tuple[tuple[int, int] | None, str | None
     try:
         with open(trace_file, "rb") as source:
             info = os.fstat(source.fileno())
-            first = next((line for line in source if line.strip()), b"{}")
+            trace_id, is_trace_start = read_trace_header(source)
     except OSError:
         return None, None
 
-    identity = (info.st_dev, info.st_ino)
-    try:
-        header = json.loads(first)
-    except ValueError:
-        return identity, None
-    if isinstance(header, dict) and header.get("type") == "trace_start":
-        return identity, header.get("trace_id")
-    return identity, None
+    return (info.st_dev, info.st_ino), trace_id if is_trace_start else None
 
 
 def _read_grading_scores(
@@ -178,7 +172,9 @@ def _read_grading_scores(
     The trace JSONL is written by ``ce_runner.session_trace_converter`` as
     UTF-8, so it is decoded explicitly; the process default would otherwise
     raise under a legacy ANSI code page and silently report an all-zero
-    grading result.  Returns ``(scores, grading_result_seen)``.
+    grading result.  A leading UTF-8 BOM is dropped so a BOM-prefixed trace
+    keeps the same trace identity and grade as a plain one.
+    Returns ``(scores, grading_result_seen)``.
     """
     scores = {
         "completion": 0.0, "robustness": 0.0, "communication": 0.0,
@@ -191,17 +187,21 @@ def _read_grading_scores(
     header_pending = expected_trace_id is not None
     empty = scores.copy()
     try:
-        with open(trace_file, encoding="utf-8") as f:
+        with open(trace_file, "rb") as f:
             use_grade = True
             if ignore_grade_from is not None:
                 info = os.fstat(f.fileno())
                 use_grade = (info.st_dev, info.st_ino) != ignore_grade_from
-            for line in f:
-                if not line.strip():
+            for raw_line in f:
+                if not raw_line.strip():
                     continue
+                # A leading UTF-8 BOM would otherwise hide the JSON object.
+                if raw_line.startswith(b"\xef\xbb\xbf"):
+                    raw_line = raw_line[3:]
+                text = raw_line.decode("utf-8")
                 try:
-                    event = json.loads(line)
-                except Exception:
+                    event = json.loads(text)
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(event, dict):
                     continue
