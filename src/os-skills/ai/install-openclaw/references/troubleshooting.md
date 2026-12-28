@@ -62,7 +62,9 @@ When probing for the optional `tokenless` adapter (`ANOLISA_TOKENLESS_ADAPTER_DI
 
 If the installer reports `Invalid --config path`, pass a file path rather than an empty or whitespace-only string, a path containing NUL bytes, a trailing directory separator (such as `/tmp/cfgdir/`), or a directory target like `.`, `..`, or `~`. Validation runs before preflight checks, directory creation, locking, or `--dry-run` output.
 
-During the model endpoint pre-flight check, if an HTTP error response body cannot be decoded or re-serialized as JSON (for example, malformed JSON, deeply nested payloads, or integers exceeding Python's digit conversion limit), `extract_error_message()` falls back to the raw response text truncated to 500 characters so the installer still reports the HTTP status code and actionable hint instead of aborting with a traceback.
+If the model endpoint returns an HTTP error during pre-flight, check the status code and the hint that follows it. The installer shows up to 500 characters of the provider message. If the response body exceeds 64 KiB or the read fails, the installer omits the message and keeps the status and hint.
+
+For a complete body that cannot be decoded or re-serialized as JSON (for example, malformed JSON, deeply nested payloads, or integers exceeding Python's digit conversion limit), `extract_error_message()` falls back to the first 500 characters of the stripped response text.
 
 Pre-flight also refuses to follow HTTP redirects (3xx) so `x-api-key` is never forwarded to another endpoint or host. If an endpoint responds with a redirect, pass the final endpoint URL via `--base-url`.
 

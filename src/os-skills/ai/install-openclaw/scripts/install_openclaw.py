@@ -1216,10 +1216,16 @@ def preflight_model_call(args, metadata):
             )
     except urllib.error.HTTPError as exc:
         try:
-            error_body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                error_body, truncated = _read_preflight_reply(exc)
+                # A sized read can return early without raising IncompleteRead.
+                # HTTPResponse tracks unconsumed Content-Length in length.
+                if isinstance(exc.fp, http.client.HTTPResponse) and exc.fp.length:
+                    truncated = True
         except (OSError, http.client.HTTPException):
-            error_body = ""
-        message = extract_error_message(error_body)
+            message = ""
+        else:
+            message = "" if truncated else extract_error_message(error_body)[:500]
         raise SystemExit(
             _preflight_failure_text(exc.code, display_url, metadata, message)
         ) from exc
