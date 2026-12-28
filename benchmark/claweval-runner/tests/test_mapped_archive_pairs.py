@@ -163,6 +163,52 @@ def _mapped(tmp_path):
     return run
 
 
+@pytest.mark.parametrize("separator", ["/", "\\"])
+@pytest.mark.parametrize(("trace_tokens", "status"), [(11, "ok"), (25, "input")])
+def test_worker_mapping_accepts_both_separator_styles(
+    tmp_path: Path, separator: str, trace_tokens: int, status: str
+) -> None:
+    run = _mapped(tmp_path)
+    _trace(run / "T001_converted.jsonl", tokens=trace_tokens)
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_text(encoding="utf-8"))
+    data["entries"][0]["session_file"] = separator.join(
+        ["sessions", "T001_t1_saved.session.jsonl"]
+    )
+    mapping.write_text(json.dumps(data), encoding="utf-8")
+
+    (row,) = _rows(run)
+    assert (row["trial"], row["status"]) == ("T001_converted", status)
+    assert (row["session_input"], row["trace_input"]) == ("11", str(trace_tokens))
+
+
+@pytest.mark.parametrize("first", ["/", "\\"])
+def test_mixed_separators_count_as_same_worker_in_an_ambiguous_map(
+    tmp_path: Path, first: str
+) -> None:
+    run = _mapped(tmp_path)
+    _trace(run / "T001_second.jsonl")
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_text(encoding="utf-8"))
+    (item,) = data["entries"]
+    item["session_file"] = f"sessions{first}T001_t1_saved.session.jsonl"
+    second = "\\" if first == "/" else "/"
+    data["entries"].append(
+        dict(
+            item,
+            trace_file="T001_second.jsonl",
+            session_file=f"sessions{second}T001_t1_saved.session.jsonl",
+        )
+    )
+    mapping.write_text(json.dumps(data), encoding="utf-8")
+
+    assert {row["trial"]: row["status"] for row in _rows(run)} == {
+        "T001_converted": "missing_session",
+        "T001_second": "missing_session",
+        "T001_t1_saved": "missing_trace",
+    }
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)
