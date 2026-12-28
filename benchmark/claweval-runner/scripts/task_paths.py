@@ -43,12 +43,14 @@ def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by leading ``~`` is usable."""
     seps = _platform_separators()
     is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if not is_current and (os.name == "nt" or raw.startswith("~\\")):
+        return False
     if os.name == "nt":
         if "USERPROFILE" in os.environ:
             return _valid_home(os.environ["USERPROFILE"])
         if "HOMEPATH" in os.environ:
             return _valid_home(os.environ["HOMEPATH"]) and not has_control_chars(os.environ.get("HOMEDRIVE", ""))
-        return is_current and _valid_home(os.environ.get("HOME", ""))
+        return _valid_home(os.environ.get("HOME", ""))
     if is_current and "HOME" in os.environ:
         return _valid_home(os.environ["HOME"])
     try:
@@ -78,29 +80,28 @@ def expand_script_path(path: str | os.PathLike[str], *, label: str, anchor_relat
     if not raw.strip():
         raise ValueError(f"{label} must not be empty")
     if raw.startswith("~"):
-        if not has_available_home(raw):
-            raise _home_error(label, raw)
-        try:
-            expanded = os.path.expanduser(raw)
-        except RuntimeError as exc:
-            raise _home_error(label, raw) from exc
-        if expanded.startswith("~"):
-            home_env, seps = os.environ.get("HOME", ""), _platform_separators()
-            if os.name == "nt" and _valid_home(home_env) and (raw == "~" or any(raw.startswith(f"~{s}") for s in seps)):
-                suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-                return Path(home_env) / suffix if suffix else Path(home_env)
-            raise _home_error(label, raw)
-        if not _valid_home(expanded):
-            raise _home_error(label, raw)
-        return Path(expanded)
+        seps = _platform_separators()
+        is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not has_available_home(raw):
+                raise _home_error(label, raw)
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise _home_error(label, raw) from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and _valid_home(home_env) and is_current:
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    return Path(home_env) / suffix if suffix else Path(home_env)
+                raise _home_error(label, raw)
+            if not _valid_home(expanded):
+                raise _home_error(label, raw)
+            return Path(expanded)
     resolved = Path(raw)
     if anchor_relative_tilde and not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
         return Path.cwd() / resolved
     return resolved
-
-
-def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
-    return stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir())
 
 
 def _check_ancestors(path: Path, *, label: str) -> None:
@@ -111,7 +112,12 @@ def _check_ancestors(path: Path, *, label: str) -> None:
             continue
         except NotADirectoryError as exc:
             raise NotADirectoryError(f"{label} has a non-directory ancestor: {ancestor}") from exc
-        if not _is_dir_entry(ancestor, anc_st):
+        if stat.S_ISLNK(anc_st.st_mode):
+            try:
+                anc_st = os.stat(ancestor)
+            except FileNotFoundError as exc:
+                raise NotADirectoryError(f"{label} has a non-directory ancestor: {ancestor}") from exc
+        if not stat.S_ISDIR(anc_st.st_mode):
             raise NotADirectoryError(f"{label} has a non-directory ancestor: {ancestor}")
         break
 
@@ -119,10 +125,13 @@ def _check_ancestors(path: Path, *, label: str) -> None:
 def validate_file_target(
     path: Path, *, label: str, raw: str | os.PathLike[str] | None = None, must_exist: bool = False
 ) -> Path:
-    """Reject directory targets, trailing platform separators, and bad ancestors."""
+    """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
     seps = _platform_separators()
     raw_text = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
-    if raw_text.endswith(seps) or raw_text in ("~", ".", "..") or any(raw_text.endswith((f"{s}.", f"{s}..")) for s in seps):
+    bare_home = raw_text == "~" or (
+        os.name != "nt" and raw_text.startswith("~") and not raw_text.startswith("~\\") and "/" not in raw_text
+    )
+    if raw_text.endswith(seps) or bare_home or raw_text in (".", "..") or any(raw_text.endswith((f"{s}.", f"{s}..")) for s in seps):
         raise IsADirectoryError(f"{label} is a directory, expected a file: {raw_text}")
     try:
         st = os.lstat(path)
@@ -138,9 +147,7 @@ def validate_file_target(
         try:
             target_st = os.stat(path)
         except FileNotFoundError as exc:
-            if must_exist:
-                raise FileNotFoundError(f"{label} not found (broken symlink): {path}") from exc
-            return path
+            raise FileNotFoundError(f"{label} is a broken symlink: {path}") from exc
     if stat.S_ISDIR(target_st.st_mode):
         raise IsADirectoryError(f"{label} is a directory, expected a file: {path}")
     if not stat.S_ISREG(target_st.st_mode):
@@ -149,7 +156,7 @@ def validate_file_target(
 
 
 def validate_dir_target(path: Path, *, label: str, must_exist: bool = False) -> Path:
-    """Reject non-directory targets, missing required directories, and bad ancestors."""
+    """Reject non-directory targets, broken symlinks, missing required dirs, and bad ancestors."""
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError) as exc:
@@ -159,6 +166,12 @@ def validate_dir_target(path: Path, *, label: str, must_exist: bool = False) -> 
         if must_exist:
             raise NotADirectoryError(f"{label} is not a directory: {path}") from exc
         return path
-    if not _is_dir_entry(path, st):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise NotADirectoryError(f"{label} is a broken symlink: {path}") from exc
+    if not stat.S_ISDIR(target_st.st_mode):
         raise NotADirectoryError(f"{label} is not a directory: {path}")
     return path

@@ -80,11 +80,13 @@ POSIX 下的 `~\...`）锚定在当前工作目录。同样地，
 子进程、HTTP 调用或容器启动前预先校验 `config_path`（含 `OPENCLAW_CONFIG` 与默认
 `~/.openclaw/openclaw.json`）、`task_yaml`/`task_yamls`、`task_dir`、`trace_path`、
 `trace_dir` 及 `preserve_session_file`：仅在主目录可用、非空白且无控制字符时展开前导
-`~`，将 `./~/...` 锚定在当前目录，保留字面空格并允许尚不存在的输出文件路径，同时拒绝
-显式空白路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录/文件类型不匹配、非目录祖先及
-已存在的损坏符号链接；不过保留两项回退行为：空的 `preserve_session_file`（`""`）仍与
-`None` 一样表示不保留会话（仅空白字符的 `preserve_session_file` 会被拒绝），空或仅含空白的
-`OPENCLAW_CONFIG`（不含其他 `Cc` 控制字符时）仍回退到 `~/.openclaw/openclaw.json`。`ce_runner.pipeline`（`archive_session_alongside_trace`、`phase_convert`）、`ce_runner.mcp_mock_services`（`MockServiceManager` 与 `--task-yaml`）、`ce_runner.mcp_sandbox_tools`（`--task-yaml`）及 `scripts/debug_task.py`（`OPENCLAW_CONFIG` 解析与 `verify_mcp_tools`）在创建归档目录、读取 YAML、探测网关或启动 MCP 桥接进程前同样执行上述路径校验：会先于空/空格回退拒绝 Unicode `Cc` 控制字符；同时保留 `archive_session_alongside_trace` 中 `session_file` 与 `phase_convert` 中 `audit_data_path` 的 `None`/`""` 空回退、`mcp_sandbox_tools` 省略或指向不存在普通文件的 `--task-yaml` 回退为 `"sandbox"`（已存在的损坏符号链接仍被拒绝），以及 `scripts/debug_task.py` 中空或仅含 ASCII 空格的 `OPENCLAW_CONFIG` 环境变量回退到 `~/.openclaw/openclaw.json`。`OPENCLAW_CONFIG` / `OPENCLAW_SESSIONS_DIR` 仅在未设置、为空或仅含 ASCII 空格时回退到 `~/.openclaw/...`（仅含控制空白字符的值如 `\n`、`\r`、`\t` 或 `\x85` 会被直接拒绝而不会静默回退到默认路径），`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 均按 UTF-8 读取解析后的 OpenClaw 配置。清理阶段回收孤儿 Agent 进程时，仅匹配经参数解析确认的
+`~`，将 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）锚定在当前目录，
+保留字面空格并允许尚不存在的输出文件路径，同时拒绝显式空白路径、Unicode `Cc` 控制字符
+（含制表符，且先于空白回退校验）、尾随平台路径分隔符、目录型路径语法、目录/文件类型不匹配、
+非普通文件、非目录祖先及已存在的损坏符号链接；不过保留两项回退行为：空的
+`preserve_session_file`（`""`）仍与 `None` 一样表示不保留会话（仅空白字符的
+`preserve_session_file` 会被拒绝），空或仅含 ASCII 空格的 `OPENCLAW_CONFIG` 仍回退到
+`~/.openclaw/openclaw.json`。`ce_runner.pipeline`（`archive_session_alongside_trace`、`phase_convert`）、`ce_runner.mcp_mock_services`（`MockServiceManager` 与 `--task-yaml`）、`ce_runner.mcp_sandbox_tools`（`--task-yaml`）及 `scripts/debug_task.py`（`OPENCLAW_CONFIG` 解析与 `verify_mcp_tools`）在创建归档目录、读取 YAML、探测网关或启动 MCP 桥接进程前同样执行上述路径校验：会先于空/空格回退拒绝 Unicode `Cc` 控制字符；同时保留 `archive_session_alongside_trace` 中 `session_file` 与 `phase_convert` 中 `audit_data_path` 的 `None`/`""` 空回退、`mcp_sandbox_tools` 省略或指向不存在普通文件的 `--task-yaml` 回退为 `"sandbox"`（已存在的损坏符号链接仍被拒绝），以及 `scripts/debug_task.py` 中空或仅含 ASCII 空格的 `OPENCLAW_CONFIG` 环境变量回退到 `~/.openclaw/openclaw.json`。`OPENCLAW_CONFIG` / `OPENCLAW_SESSIONS_DIR` 仅在未设置、为空或仅含 ASCII 空格时回退到 `~/.openclaw/...`（仅含控制空白字符的值如 `\n`、`\r`、`\t` 或 `\x85` 会被直接拒绝而不会静默回退到默认路径），`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 均按 UTF-8 读取解析后的 OpenClaw 配置。清理阶段回收孤儿 Agent 进程时，仅匹配经参数解析确认的
 `openclaw agent` 进程（含 `env` 与 `node` / `--eval ... --` 启动包装）及带有非空标记的调用和
 MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具、编辑器或测试运行器；停止网关
 遇到超时或命令/系统错误时仅记录警告并返回，确保批次 chunk 清理流程继续执行。
@@ -1048,7 +1050,7 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 统计。没有可用说明时，仍省略该字段。
 
 向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用且不含控制字符时展开开头的
-`~` 并保留原始路径（不裁剪首尾空格），同时将 `./~/...` 锚定到当前目录；若主目录不可用、为空白或含控制字符则直接拒绝，空白值、Unicode `Cc` 控制字符（含制表符、换行符及 `U+0085` 等 C1 字符）、尾随平台路径分隔符、目录、非目录父路径或含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
+`~` 并保留原始路径（不裁剪首尾空格），同时将 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）锚定到当前目录；若主目录不可用、为空白或含控制字符则直接拒绝，空白值、Unicode `Cc` 控制字符（含制表符、换行符及 `U+0085` 等 C1 字符）、尾随平台路径分隔符、目录型语法（`.`、`..`、`~`）、目录、已存在的损坏符号链接、非普通文件、非目录父路径或含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
 `defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`
 中以 `~` 开头的路径同样在主目录可用且无控制字符时正确展开，而不是拼接在配置文件目录之下。
 在 YAML `defaults.*` 与直接参数覆盖中，只有空字符串或纯 ASCII 空格才会触发回退；含控制字符（包括仅由制表符或换行符组成的值）会直接报错。
