@@ -35,7 +35,7 @@ clawhub whoami
 
 ## Wrapper
 
-`scripts/clawhub.sh` parses leading global options (`--dir`, `--registry`, `--workdir`, `--site`, `--no-input`) before identifying the subcommand, injects only missing `--dir` and `--registry` defaults for skill operations before any `--` operand separator, and leaves auth, version, `--help`/`-h`, and subcommand-less invocations untouched:
+`scripts/clawhub.sh` parses leading global options (`--dir`, `--registry`, `--workdir`, `--site`, `--no-input`) before identifying the subcommand, injects only missing `--dir` and `--registry` defaults for skill operations before any `--` operand separator, and leaves auth, version, `--help`/`-h`, and subcommand-less invocations untouched.
 
 ```bash
 ./scripts/clawhub.sh search <关键词>
@@ -46,3 +46,5 @@ clawhub whoami
 ./scripts/clawhub.sh logout
 ./scripts/clawhub.sh search -- --dir
 ```
+
+A missing or empty value for `--dir`, `--registry`, `--workdir`, or `--site` is rejected with exit 2 before invoking `clawhub`.
