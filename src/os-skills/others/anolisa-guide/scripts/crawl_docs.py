@@ -882,6 +882,7 @@ def _convert_guide(html: str) -> str:
         and not has_lists and not ordered_markup and not has_placeholders
         and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
         and "`" not in html and not has_emphasis_in_alt
+        and not ("<p" in html and re.search(r">\s*(?:#|&gt;)", html))
     ):
         return markdownify.markdownify(html, **options)
 
@@ -899,6 +900,16 @@ def _convert_guide(html: str) -> str:
             if parent_tags and "code" in parent_tags and "pre" not in parent_tags:
                 parent_tags = parent_tags | {"pre"}
             return super().process_text(el, parent_tags)
+
+        def convert_p(self, el: Any, text: str, parent_tags: Any) -> str:
+            paragraph = super().convert_p(el, text, parent_tags)
+            if "_inline" in parent_tags:
+                return paragraph
+            # A literal prompt can start a paragraph or follow a hard break.
+            # Real headings and blockquotes add their markers outside this step.
+            return re.sub(
+                r"(?m)^([ \t]*)(>|#{1,6}(?=[ \t]|$))", r"\1\\\2", paragraph
+            )
 
         def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
             if "_inline" in parent_tags or el.find("code") is None:
