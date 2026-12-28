@@ -164,6 +164,11 @@ swe-runner run \
 JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正则表达式
 和切片过滤用例。
 
+指定本地目录时，`run --subset ./cases --split dev` 会先查找 `cases/dev.parquet`，
+再查找用 Datasets 的 `save_to_disk` 保存在 `cases/dev/` 下的分片，顺序与
+SWE-bench 评测时一致。两者都不存在时，仍由 Datasets 自动查找分片。
+生成补丁和评测时请使用相同的目录和分片名。
+
 自定义数据集需要提供 SWE-bench 兼容字段：`instance_id`、`repo`、
 `version`、`base_commit`、`problem_statement`、`patch`、`test_patch`。
 `image_name` 和 `docker_image` 为可选字段。
@@ -226,10 +231,15 @@ swe-runner run --agent cosh --subset lite --redo
 重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
 条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
 
+批量更新时，runner 会分段读取和写入 JSON。内存仍需容纳解码后的所有
+prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转义后的文件
+可能比这些数据大得多。
+
 如果批次在保存部分结果后中止，运行器仍会报错。退出前，它会尝试把已完成的
 尝试写入 `run/run_metadata.json`，以免续跑跳过这些实例时丢失追踪关联。
 排队但未开始的实例不计入尝试次数。如果进程被强制终止或元数据文件不可写，
-记录仍可能不完整。
+记录仍可能不完整。如果该元数据写入失败，运行器会记录日志，但不会替换
+原始批次错误。
 
 ### Docker registry
 
@@ -246,6 +256,19 @@ swe-runner run \
   --subset lite \
   --docker-pull-registry registry.example.com
 ```
+
+### Docker 镜像名称
+
+工作区接口会在启动 Docker 或重置 checkout 前校验镜像名称。全为空白的
+名称会抛出 `ValueError("Docker image name must not be empty")`。非空名称只要
+包含 Unicode 控制字符（类别 `Cc`）就会抛出 `ValueError`，包括名称开头或
+结尾的控制字符。例如 `"org/image:v1\n"` 会失败，而 `"  org/image:v1  "`
+会拉取规范化后的 `org/image:v1`。
+
+该校验覆盖 `pull_docker_image()`、`prepare_workspace_from_image()` 和
+`DockerManager`。如果调用方在构造对象后修改镜像名称，manager 会在
+`start()` 时再次校验。registry 和镜像代理规则仍记录在
+[`DOCKER_REFS.md`](DOCKER_REFS.md) 中。
 
 ### Prompt 资源目录
 
@@ -401,6 +424,8 @@ ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和�
 如果无法列出结果目录或其子目录的内容，续跑会在准备 agent 之前停止。
 请恢复目录访问权限后重试，避免重复执行已成功的实例。首次运行时允许结果目录
 尚不存在。单个无法读取或格式错误的结果文件仍按原规则跳过。
+含重复字段的已保存结果同样属于格式错误：它们会像其他无法读取的结果文件一样
+被跳过并给出相同警告，因此续跑和 `--retry-failed` 的决定不取决于哪个值排在最后。
 
 ## Agent adapter
 
@@ -449,6 +474,9 @@ OpenClaw profile、session 和 sandbox agent。
 `plugins.load.paths` 中移除对应路径。为防止自动加载，运行器还会将该插件加入
 `plugins.deny`，并从中移除本次指定的插件。
 
+Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完全一致的记录。
+代理、实例与时间戳使用生成列时，也按普通列的规则校验。
+
 基础 OpenClaw 配置路径解析顺序：
 
 1. adapter 显式传入的配置路径
@@ -456,6 +484,34 @@ OpenClaw profile、session 和 sandbox agent。
 3. `$OPENCLAW_STATE_DIR/openclaw.json`、`$OPENCLAW_HOME/openclaw.json` 或 `~/.openclaw/openclaw.json`
 
 以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
+
+直接调用 OpenClaw 辅助接口与 `RunReport` 时，也会在磁盘写入、子进程启动或结果汇总前
+校验路径与标识符：`write_evidence_json` 和 `write_headroom_evidence` 要求合法的
+`output_dir` 路径及单层安全的 `subdir` 名称（不允许 `.`、`..`、路径分隔符或 `:`）；
+`resolve_proxy_url` 与 `RunReport` / `RunReport.from_results` 会拒绝空白、控制字符、
+主目录不可用的 `~` 路径、目录路径、非目录祖先路径以及末尾带分隔符的文件路径；
+`OpenClawClient` 会拒绝 `profile`、`agent_id`、`session_id` 与 `cli_path` 中的空白和
+Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留裸命令名用于 `PATH` 查找）；
+`build_openclaw_prompt` 即使在 `use_per_case_prompt=False` 时也会前置校验
+`instance_id` 与 `prompts_dir`。类似地，`check_disk_space`、`check_agent_binary`、
+`OpenClawCaseProfileManager`、`OpenClawSandboxManager`、
+`validate_staged_openclaw_profile` 和 `install_repo_exclude_rules` 也会在磁盘或
+子进程副作用之前拒绝空白值、Unicode `Cc` 控制字符、主目录不可用的 `~` 路径、悬空
+符号链接、非目录祖先路径以及文件/目录类型不匹配。共享路径校验辅助函数
+（`resolve_file_path`、`resolve_directory_path`、`resolve_filesystem_path` 与
+`expand_home_path`）、OpenClaw 宿主机状态目录与配置解析（`OPENCLAW_STATE_DIR`、
+`OPENCLAW_HOME`、`OPENCLAW_CONFIG_PATH` 与 `load_openclaw_config`）以及
+Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件路径（如 `.` / `..` /
+尾随分隔符）、非目录祖先路径、主目录环境变量或 `proxyUrl` 中的控制字符（含首尾 C0/C1
+`Cc` 字符）以及 Windows 下的 `~user` 前缀。同样地，`CoshAdapter` 会在初始化时
+前置拒绝控制字符及目录语法的 `cosh_path`（`.`、`..`、`~`、`*/.`、`*/..` 与尾随
+分隔符），同时保留裸命令名用于 `PATH` 查找和启动期错误分类；提示词与技能资源解析
+（`resolve_builtin_skill_path`、`resolve_custom_prompt_path` 与
+`validate_prompt_resources`）会拒绝非目录技能子目录、目录形态的目标文件以及目录内
+悬空符号链接；`write_input_manifest` 会在执行 git 元数据采集前拒绝
+`input-manifests` 下的文件/目录路径冲突；`load_dataset` 也会在调用 HuggingFace
+`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径。相对路径
+`./~/...` 仍锚定到当前工作目录，合法路径中的字面空格会原样保留。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。
@@ -465,10 +521,18 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+SWE-bench 在生成容器名时会将实例 ID 转为小写。如果两个待评估的实例 ID 只有大小写
+不同，请使用 `--workers 1` 串行评估，或用不同的运行 ID 分开评估。并行评估会在调用
+Docker 前拒绝这组输入，避免一个工作线程移除另一个线程正在使用的容器。
+
 每次评估只使用一个 `model_name_or_path`。SWE-bench 按第一个模型命名汇总报告。
 为避免把其他模型的结果算在它名下，如果待评估补丁的模型名缺失、为空白、不是
 字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
 跳过的空补丁不参与此检查。
+
+如果 `evaluate/swe-runner.evaluate.log` 指向 `--predictions` 或本地 `--subset`
+文件，请更换 `--output`。运行器会在打开日志前检查冲突，包括两个路径是同一文件的
+硬链接的情况。
 
 SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
 `/` 会替换为 `__`。如果报告会覆盖预测文件或本地数据集，请更换
@@ -497,8 +561,13 @@ SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变�
 也要换用新的 `--run-id`。指定的本地目录含有 `<split>.parquet` 时，工具会校验
 所选分片的实例 ID 和文件摘要。例如，使用 `--subset ./dataset --split dev` 时，
 修改 `dev.parquet` 需要新的运行 ID，修改 `test.parquet` 则不影响续跑。
-评测过程中请勿修改所选文件。摘要校验不适用于 Hub 数据集、其他目录布局
-或未记录摘要的旧运行。
+评测过程中请勿修改所选文件。
+
+若没有 `<split>.parquet`，SWE-bench 可读取 Hugging Face Datasets 在
+`<split>/` 下保存的数据。工具会跨分片检查选中的实例 ID，并按加载顺序
+为保存状态、数据集信息和实际使用的 Arrow 文件计算组合摘要。修改这些文件
+需要新的运行 ID。无关缓存和其他数据划分不影响校验。摘要校验不适用于
+Hub 数据集、其他目录布局或未记录摘要的旧运行。
 
 使用单个 Parquet 文件进行评测需要 SWE-bench 5.0.0 或更高版本。
 使用 SWE-bench 4.x 时，请为 `evaluate` 提供本地 JSON 数组或 JSONL 文件。
@@ -525,6 +594,14 @@ SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变�
 swe-runner evaluate
 ```
 
+使用 UTF-8 编码（可带 BOM），每个 `instance_id` 只提供一个非空补丁。评估会跳过空白的映射键，
+也会跳过数组或 JSONL 中缺少 ID、ID 为空白或 ID 不是字符串的记录。使用 JSON 对象时，键必须与有效预测记录中的
+实例 ID 一致。使用 JSON 数组或 JSONL 时，空补丁不会覆盖非空补丁。若 JSON
+键重复、实例 ID 不一致，或同一任务有多个非空补丁，评估会在生成快照或替换
+`predictions.normalized.json` 前停止。重试记录较多时，建议使用 JSONL，评估器可以逐行读取并跳过空补丁。
+两个非空补丁冲突时，错误信息会标出两条记录在数组中的位置或在 JSONL 文件中的原始行号。
+位置和行号均从 1 开始，空行也计入行号。
+
 指定预测文件和输出目录：
 
 ```bash
@@ -540,6 +617,10 @@ swe-runner evaluate \
 主目录路径都会按调用目录展开并锚定，不受 `--output` 位置影响）。使用 Hub
 数据集时，给 `run` 和 `evaluate` 传入相同的 `--subset` 值，例如
 `--subset your-org/your-swe-dataset`。
+如果存在 `<output>/evaluate/your-org/your-swe-dataset/`，评测框架可能会读到本地数据。
+此时评测会在发布预测前停止。要使用 Hub 数据集，请更换 `--output`。
+要使用本地数据，请用 `--subset` 明确指定目录。此检查也适用于展开后的别名，
+例如 `lite` 对应的 `SWE-bench/SWE-bench_Lite`。
 
 `evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
@@ -596,12 +677,17 @@ CSV 统计。没有父子关系的会话仍按文件顺序读取。对于带有�
 请将每个 OpenClaw 会话保存在单独的 JSONL 文件中。如果选中的文件中出现另一个
 会话 ID，且后面还有消息或用量记录，补录会报告文件路径，并在写入 trace 和 CSV
 之前停止。请按会话头拆分文件后重试。同一 ID 的会话头可以重复出现。
+文件末尾只有会话头、没有后续对话时，仍按原会话处理。带父子链接的记录也遵循此规则。
 
 从 OpenClaw JSONL 还原会话时，若 token 计数为负数，读取器会继续查找该计数的
 其他支持字段。没有可用值时按零计算。显式记录的零仍然优先。
 
 JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
 按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
+
+统计 pytest、git diff 和搜索命令时，读取器会忽略完整且带引号的 `cat` heredoc
+正文，避免把 README 示例计为已执行的检查。结束符之后的命令以及传给 shell 的
+脚本仍会计数；不完整或会展开变量的 heredoc 沿用原有启发式行为。
 
 对于 OpenClaw 的 `exec` 和 `process` 结果，如果 `details.exitSignal` 记录了信号名
 或正整数信号编号，即使进程没有返回退出码，也会计为失败。同一条结果在会话和
@@ -639,7 +725,8 @@ CSV 的均值和截尾均值按准确计数计算，保留两位小数。正好�
 文件路径和字段名。正常运行和 `--dry-run` 都会在收集会话前检查元数据。同一用例
 可以同时出现在 `session_ids` 和 `openclaw_profile_dirs` 中，但在每个对象中只能出现一次。
 
-同一用例中，多个文件名指向同一份轨迹时，分析只计一次。符号链接以及文件系统
+同一用例中，多个文件名指向同一份轨迹时，分析只计一次。如果目录链接指向同一份轨迹且
+恢复出的实例 ID 相同，扫描目录或显式选择文件时也只计一次。符号链接以及文件系统
 提供文件标识时的硬链接都按此规则处理。内容相同的独立文件仍分别计为一次执行。
 显式选择文件时，会解析用例目录末尾的 `..`。在不区分大小写的文件系统上，
 同一目录的不同拼写统一使用排序后的第一个名称。
@@ -662,8 +749,9 @@ Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。�
 
 统计每次 `exec` 调用的测试、差异对比和搜索命令时，分析器会检查
 `bash -lc 'pytest -q'` 中的脚本。`grep "run pytest here" notes.md`
-中的引号内容是搜索词，因此这条命令只计入搜索。这些统计依据命令文本，
-无法证明测试通过。
+中的引号内容是搜索词，因此这条命令只计入搜索。在 `pwd # pytest -q` 中，
+`pytest` 位于 Shell 注释中，不计入测试次数。下一行的命令仍会计入。
+这些统计依据命令文本，无法证明测试通过。
 
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
@@ -674,6 +762,9 @@ Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、无�
 
 会话记录中的无效时间戳会触发警告，并在可用时采用其他支持的时间字段。
 即使记录没有有效时间戳，消息和 token 用量仍会保留；显式分析时间范围仍会校验。
+按时间范围筛选时，优先使用第一条带有效时间戳的助手步骤。如果所有步骤都没有
+有效时间戳，则使用与该会话 ID 匹配的会话头中的首个有效时间戳。时间范围包含
+两个端点。两者都没有有效时间戳的会话仍会保留，显式指定会话 ID 时仍跳过时间筛选。
 
 分析已有 trace：
 
@@ -691,6 +782,9 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+有运行元数据时，默认的 `--end now` 会在已记录的结束时间上加十秒（如有）。
+`now` 的大小写和首尾空格不影响这一行为。可指定时间戳来覆盖记录的结束时间。
+
 显式指定 OpenClaw profiles：
 
 ```bash
@@ -702,6 +796,10 @@ swe-runner analyze-traces \
 与 `--run-metadata` 同时指定 `--openclaw-profiles-dir` 时，trace 采集会直接扫描该目录，
 覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
 `session_ids` 与实例绑定关系。
+
+使用 `--run-metadata` 时，每个已绑定的会话 ID 在选中的配置目录中应只对应一份会话记录。
+如果两个文件匹配同一绑定，采集会列出两个路径并停止，保留原有的编号轨迹和 CSV。
+请将备份移出扫描范围后重试。仅按时间窗口采集时，仍会分别统计不同配置目录中的记录。
 
 `--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。

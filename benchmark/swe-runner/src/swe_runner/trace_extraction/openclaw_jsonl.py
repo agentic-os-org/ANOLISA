@@ -111,7 +111,10 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
         leaf: str | None = None
         for entry in _records(handle, path):
             if entry.get("type") == "session":
-                yield entry
+                # Once links start, replay headers with their surrounding turns.
+                # Yielding them here moves even a trailing header before all messages.
+                if not linked:
+                    yield entry
                 continue
             if linked is None:
                 linked = "parentId" in entry
@@ -139,9 +142,15 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
         # Reuse the descriptor so a renamed file cannot supply a different suffix.
         handle.seek(0)
+        in_history = False
         for entry in _records(handle, path, warn=False):
+            if entry.get("type") == "session":
+                if in_history:
+                    yield entry
+                continue
+            in_history = True
             key = entry.get("id")
-            if entry.get("type") != "session" and isinstance(key, str) and key in active:
+            if isinstance(key, str) and key in active:
                 yield entry
         final = os.fstat(handle.fileno())
         if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
@@ -475,14 +484,138 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
+def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
+    """Return heredoc delimiters and whether each belongs to a literal ``cat``."""
+    specs: list[tuple[str, bool, bool, bool]] = []
+    quote: str | None = None
+    segment_start = 0
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote == "'":
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if quote == '"':
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if (
+            ch in ";&|"
+            and not (i > 0 and line[i - 1] in "<>")
+            and not (ch == "&" and i + 1 < len(line) and line[i + 1] == ">")
+        ):
+            i += 2 if i + 1 < len(line) and line[i + 1] == ch else 1
+            segment_start = i
+            continue
+        if line.startswith("<<<", i):
+            i += 3
+            continue
+        if not line.startswith("<<", i):
+            i += 1
+            continue
+        is_cat = bool(re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$)", line[segment_start:i]))
+        start = i
+        strip_tabs = i + 2 < len(line) and line[i + 2] == "-"
+        pos = i + 3 if strip_tabs else i + 2
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        delimiter: list[str] = []
+        quoted = False
+        if pos < len(line) and line[pos] in ("'", '"'):
+            quoted = True
+            end_quote = line[pos]
+            pos += 1
+            while pos < len(line) and line[pos] != end_quote:
+                delimiter.append(line[pos])
+                pos += 1
+            if pos >= len(line):
+                return None
+            pos += 1
+            if pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
+                return None
+        else:
+            while pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
+                delimiter.append(line[pos])
+                pos += 1
+        if not delimiter:
+            return None
+        specs.append(("".join(delimiter), strip_tabs, quoted, is_cat))
+        i = max(pos, start + 2)
+    return specs or None
+
+
+def _strip_literal_cat_heredocs(command: str) -> str:
+    """Remove complete quoted ``cat`` heredoc bodies from command-metric input."""
+    lines = command.splitlines(keepends=True)
+    index = 0
+    while index < len(lines):
+        specs = _heredoc_specs(lines[index])
+        if specs is None:
+            index += 1
+            continue
+        body_index = index + 1
+        removals: list[tuple[int, int]] = []
+        complete = True
+        for delimiter, strip_tabs, quoted, is_cat in specs:
+            body_start = body_index
+            while body_index < len(lines):
+                candidate = lines[body_index].rstrip("\r\n")
+                if strip_tabs:
+                    candidate = candidate.lstrip("\t")
+                if candidate == delimiter:
+                    break
+                body_index += 1
+            else:
+                complete = False
+                break
+            if is_cat and quoted:
+                removals.append((body_start, body_index))
+            body_index += 1
+        if not complete:
+            index += 1
+            continue
+        for body_start, body_end in removals:
+            for body_line in range(body_start, body_end):
+                lines[body_line] = ""
+        index += 1
+    return "".join(lines)
+
+
 def _matches_command(command: str, pattern: str) -> bool:
+    # A comment starts at a word boundary. Consume quotes and escapes
+    # first so a literal hash cannot hide a later command on the line.
+    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+    if "#" in command:
+        parameter = r"\$\{[^{}]*\}"
+        words = rf"""(?:{quoted}|{parameter}|[^ \t\n;&|()<>'"\\])+"""
+        command = re.sub(rf"\\\n|#[^\n]*|({words})", r"\1", command, flags=re.DOTALL)
     # A raw search misses quoted shell scripts and counts examples in
     # arguments. Only fall back to it for command substitutions.
     if "$(" in command or "`" in command:
-        return bool(re.search(pattern, command))
+        # Single-quoted scripts are parsed by the inner shell. Let the
+        # recursive call remove its comments before checking substitutions.
+        expanding = re.sub(
+            quoted, lambda m: "" if m[0].startswith("'") else m[0], command, flags=re.DOTALL
+        )
+        if "$(" in expanding or "`" in expanding:
+            # Leave word boundaries around simple substitutions.
+            if re.search(pattern, re.sub(r"\$\(([^()]*)\)", r" \1 ", expanding)):
+                return True
+            # Other segments can still contain a quoted shell script.
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
-    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
     parents: list[str] = []
     current = ""
 
@@ -537,6 +670,7 @@ def reconstruct_openclaw_jsonl_session(
 ) -> dict[str, Any] | None:
     """Reconstruct one transcript, checking session boundaries only for selected traces."""
     session_id: str | None = None
+    header_ns: int | None = None
     selected_header = False
     conflicting_header = False
     mixed_sessions = False
@@ -575,15 +709,17 @@ def reconstruct_openclaw_jsonl_session(
 
     with closing(_iter_jsonl(path)) as entries:
         for entry in entries:
+            timestamp_ns = _timestamp_ns(entry)
             if entry.get("type") == "session":
                 raw_id = entry.get("id")
                 if isinstance(raw_id, str) and raw_id:
                     session_id = session_id or raw_id
+                    if raw_id == session_id and header_ns is None:
+                        header_ns = timestamp_ns
                     if session_ids is not None and raw_id in session_ids:
                         selected_header = True
                     if raw_id != session_id:
                         conflicting_header = True
-            timestamp_ns = _timestamp_ns(entry)
             if timestamp_ns is not None:
                 first_ts = timestamp_ns if first_ts is None else min(first_ts, timestamp_ns)
                 last_ts = timestamp_ns if last_ts is None else max(last_ts, timestamp_ns)
@@ -676,6 +812,7 @@ def reconstruct_openclaw_jsonl_session(
                 if command is None:
                     continue
                 exec_command_count += 1
+                command = _strip_literal_cat_heredocs(command)
                 if _is_pytest_command(command):
                     pytest_command_count += 1
                 if _is_git_diff_command(command):
@@ -716,7 +853,7 @@ def reconstruct_openclaw_jsonl_session(
             return None
         if instance_ids is not None and issue_id not in instance_ids:
             return None
-        if not _trace_started_in_window(steps, *window):
+        if not _trace_started_in_window(steps, *window, header_ns=header_ns):
             return None
     if mixed_sessions:
         raise ExtractionError(f"Found multiple OpenClaw sessions in {path}. Split the file and retry.")
@@ -868,18 +1005,17 @@ def _iter_session_files(
     return sorted(session_files)
 
 
-def _trace_started_in_window(steps: list[dict[str, Any]], start_ns: int, end_ns: int) -> bool:
-    first_step_ts: int | None = None
+def _trace_started_in_window(
+    steps: list[dict[str, Any]], start_ns: int, end_ns: int, *, header_ns: int | None = None
+) -> bool:
     for step in steps:
         if not isinstance(step, dict):
             continue
         timestamp_ns = step.get("timestamp_ns")
         if isinstance(timestamp_ns, int):
-            first_step_ts = timestamp_ns
-            break
-    if first_step_ts is None:
-        return True
-    return start_ns <= first_step_ts <= end_ns
+            return start_ns <= timestamp_ns <= end_ns
+    # A header can date the session without assigning a time to any step.
+    return header_ns is None or start_ns <= header_ns <= end_ns
 
 
 def iter_openclaw_jsonl_traces(

@@ -168,6 +168,12 @@ For a single local file, pass its path directly, for example
 array (`.json`), one object per line (`.jsonl`), or a Parquet table
 (`.parquet`). The usual ID, regex and slice filters still apply.
 
+For a local directory, `run --subset ./cases --split dev` first looks for
+`cases/dev.parquet`, then for a Datasets split saved in `cases/dev/` with
+`save_to_disk`. This matches the order used by SWE-bench during evaluation.
+If neither exists, Datasets uses its usual split discovery. Use the same
+directory and split for both commands.
+
 Custom datasets must expose SWE-bench-compatible fields: `instance_id`, `repo`,
 `version`, `base_commit`, `problem_statement`, `patch`, and `test_patch`.
 `image_name` and `docker_image` are optional.
@@ -235,11 +241,17 @@ When a rerun fails to produce a prediction, its previous entry is removed from
 `run/preds.json` so evaluation reflects the latest saved attempt. Predictions
 for other instances are retained.
 
+When updating the batch, the runner reads and writes the JSON incrementally.
+Memory still needs to fit the decoded predictions and the largest individual
+entry. Escaping non-ASCII patches can make the file much larger than that.
+
 If a batch aborts after saving results, the runner still reports the error.
 It tries to include completed attempts in `run/run_metadata.json` before
 exiting so a resume can skip them without losing their trace bindings.
 Queued cases that never started do not count as attempts. A hard process
 kill or an unwritable metadata file can still leave the record incomplete.
+If that metadata write fails, the runner logs the failure without replacing
+the original batch error.
 
 ### Docker Registry
 
@@ -258,6 +270,20 @@ swe-runner run \
   --subset lite \
   --docker-pull-registry registry.example.com
 ```
+
+### Docker image names
+
+Workspace APIs validate the image name before starting Docker or resetting the
+checkout. A name consisting only of whitespace raises
+`ValueError("Docker image name must not be empty")`. A nonblank name containing
+any Unicode control character (category `Cc`) raises `ValueError`, including a
+control character at the beginning or end. For example, `"org/image:v1\n"`
+fails, while `"  org/image:v1  "` pulls `org/image:v1`.
+
+The check applies to `pull_docker_image()`, `prepare_workspace_from_image()`,
+and `DockerManager`. The manager validates the name again at `start()` in case
+the caller changed it after construction. Registry and mirror rules remain in
+[`DOCKER_REFS.md`](DOCKER_REFS.md).
 
 ### Prompt Resource Directories
 
@@ -432,6 +458,9 @@ If the runner cannot list the results directory or one of its subdirectories,
 resume stops before preparing the agent. Restore access and retry rather than
 rerunning a saved success. A missing results directory is normal on the first
 run. Individual unreadable or malformed result files are still skipped.
+Saved results with duplicate fields are malformed as well: they are skipped
+with the same warning as other unreadable result files, so resume and
+`--retry-failed` decisions do not depend on which value comes last.
 
 ## Agent Adapters
 
@@ -485,6 +514,10 @@ from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
 `plugins.deny` to prevent rediscovery. Requested plugins are removed from
 `plugins.deny` in the per-instance profile.
 
+When Headroom falls back to SQLite for session evidence, it counts only
+rows with the exact text session ID. Generated agent, instance and timestamp
+columns participate in the same checks as ordinary columns.
+
 Base OpenClaw config resolution order:
 
 1. Adapter-provided config path
@@ -498,6 +531,40 @@ of falling back to `/`), reject Unicode control characters, and keep relative
 Tokenless helper discovery resolves home paths lazily rather than freezing
 `Path.home()` at import time.
 
+Direct OpenClaw helpers and `RunReport` also validate paths and identifiers
+before disk, subprocess, or aggregation work: `write_evidence_json` and
+`write_headroom_evidence` require valid `output_dir` paths and single-component
+`subdir` names (no `.`, `..`, path separators, or `:`); `resolve_proxy_url` and
+`RunReport` / `RunReport.from_results` reject blank, control-character,
+unavailable `~`, directory, non-directory-ancestor, or trailing-separator file
+paths; `OpenClawClient` rejects blank or Unicode `Cc` control characters in
+`profile`, `agent_id`, `session_id`, and `cli_path` and validates path-like
+`cli_path` values while keeping bare command names for `PATH` lookup; and
+`build_openclaw_prompt` validates `instance_id` and `prompts_dir` up front even
+when `use_per_case_prompt=False`. Similarly, `check_disk_space`,
+`check_agent_binary`, `OpenClawCaseProfileManager`, `OpenClawSandboxManager`,
+`validate_staged_openclaw_profile`, and `install_repo_exclude_rules` reject
+blank values, Unicode `Cc` control characters, unavailable `~` homes,
+broken symlinks, non-directory ancestors, and file/directory mismatches before
+disk or subprocess side effects. Shared path helpers (`resolve_file_path`,
+`resolve_directory_path`, `resolve_filesystem_path`, and `expand_home_path`),
+OpenClaw host state/config resolution (`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`,
+`OPENCLAW_CONFIG_PATH`, and `load_openclaw_config`), and Headroom `proxyUrl`
+validation likewise reject broken symlinks, directory-only file syntax
+(`.`), non-directory ancestors, control characters in home variables or
+`proxyUrl` (including leading/trailing C0 and C1 `Cc` characters), and
+Windows `~user` home prefixes. Likewise, `CoshAdapter` rejects control
+characters and directory-only `cosh_path` syntax (`.`, `..`, `~`, `*/.`, `*/..`,
+and trailing separators) up front while preserving bare `PATH` commands and
+launch-time error classification, prompt and skill resource resolution
+(`resolve_builtin_skill_path`, `resolve_custom_prompt_path`, and
+`validate_prompt_resources`) rejects non-directory skill subdirectories,
+directory file targets, and in-bounds broken symlinks, `write_input_manifest`
+rejects file/directory collisions under `input-manifests` before running git
+metadata probes, and `load_dataset` validates local broken symlinks and `*/.` /
+`*/..` subset paths before calling HuggingFace `datasets`. Relative `./~/...`
+paths stay anchored to the working directory and literal spaces are preserved.
+
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
 
@@ -506,11 +573,20 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+SWE-bench lowercases instance IDs in container names. When two submitted
+IDs differ only in case, use `--workers 1` or evaluate them with separate
+run IDs. Parallel evaluation rejects the pair before starting Docker
+so one worker cannot remove the other's container.
+
 Use one `model_name_or_path` per evaluation. SWE-bench names the combined
 report after the first model. To avoid attributing other models' results to
 it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
+
+Choose a different `--output` if `evaluate/swe-runner.evaluate.log` points to
+`--predictions` or a local `--subset` file. The runner checks this before
+opening the log, including when two paths are hard links to the same file.
 
 SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
 `/` in the model name with `__`. Choose a different `--run-id` or `--output` if
@@ -553,8 +629,15 @@ For a local directory containing `<split>.parquet`, the runner checks
 the selected file's instance IDs and digest. For example, with
 `--subset ./dataset --split dev`, changing `dev.parquet` requires a new
 run ID, but changing `test.parquet` does not. Keep the file unchanged
-while grading. The digest check does not cover Hub datasets, other
-directory layouts or older runs without a digest.
+while grading.
+
+For a split saved with Hugging Face Datasets in `<split>/`, SWE-bench
+uses that split when there is no `<split>.parquet`. The runner checks
+the selected IDs across shards and records a combined digest of the
+saved state, dataset information and backing Arrow files in load order.
+Changing those files requires a new run ID. Unrelated cache files and
+other splits do not affect the check. It does not cover Hub datasets,
+other directory layouts or older runs without a digest.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
@@ -585,6 +668,17 @@ Default evaluation:
 swe-runner evaluate
 ```
 
+Use UTF-8 with or without a BOM and supply one non-empty patch per `instance_id`.
+The runner skips blank mapping keys and list or JSONL records with missing,
+blank or non-string IDs. In a JSON mapping,
+each usable record must have an instance ID equal to its key. In a JSON array or JSONL file,
+an empty patch does not replace a non-empty one. Repeated JSON keys, conflicting
+IDs or two non-empty patches for one task stop evaluation before the runner
+writes a snapshot or replaces `predictions.normalized.json`. For long retry logs,
+use JSONL so the runner can discard empty retries as it reads each line.
+If two patches conflict, the error identifies both records by their one-based
+array positions or original JSONL line numbers, including blank lines in the count.
+
 Specify predictions and output:
 
 ```bash
@@ -599,6 +693,11 @@ swe-runner evaluate \
 and `multilingual`, a custom Hugging Face dataset ID, or a local dataset path.
 For a Hub dataset, pass the same `--subset` value to `run` and `evaluate`,
 for example `--subset your-org/your-swe-dataset`.
+If `<output>/evaluate/your-org/your-swe-dataset/` exists, the harness can
+read local data instead. Evaluation stops before publishing predictions.
+Choose another `--output` for the Hub dataset or pass the local directory
+explicitly with `--subset`. This also applies to expanded aliases such as
+`SWE-bench/SWE-bench_Lite` for `lite`.
 
 Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling
@@ -663,6 +762,8 @@ Keep each OpenClaw session in its own JSONL file. If a selected file
 contains messages or usage after a second, different session ID, collection
 reports the path and stops before writing traces or CSVs. Split the file at
 the session headers and retry. A repeated header with the same ID is valid.
+A trailing header without a new turn does not start a second conversation,
+including in sessions with parent links.
 
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
@@ -671,6 +772,12 @@ to zero if none is usable. An explicit zero still takes precedence.
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
+
+For pytest, git diff, and search command metrics, the reader ignores literal
+bodies of complete quoted `cat` heredocs so README examples do not count as
+executed checks. Commands after the closing delimiter and scripts passed to
+shells still count. Incomplete or expanding heredocs keep the previous
+heuristic behavior.
 
 For OpenClaw `exec` and `process` results, a signal name or positive signal
 number in `details.exitSignal` counts as a failure even when the process
@@ -719,7 +826,9 @@ can appear in both `session_ids` and `openclaw_profile_dirs`, but only once
 in each object.
 
 Within each case, analysis counts a trace file once even if several names
-point to it. This covers symbolic links and, on file systems that expose
+point to it. A directory link that exposes the same file under the same
+recorded ID also counts only once, for both scans and explicit selections.
+This covers symbolic links and, on file systems that expose
 file IDs, hard links. Separate files with identical contents still count
 as separate executions. Explicit file selections resolve a trailing
 `..` in the case directory and reuse the first sorted spelling of the
@@ -750,8 +859,9 @@ concurrent exports into the same directory.
 
 For each recorded `exec` call, the test, diff and search counters inspect the
 script in commands such as `bash -lc 'pytest -q'`. A quoted search term such as
-`grep "run pytest here" notes.md` counts as a search. These are command
-heuristics and do not establish that a test passed.
+`grep "run pytest here" notes.md` counts as a search. Shell comments such as
+`pwd # pytest -q` do not count as tests. Commands on the next line still
+count. These heuristics do not establish that a test passed.
 
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
@@ -764,6 +874,10 @@ the metadata path.
 Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
 an entry has no usable timestamp; explicit analysis time bounds remain validated.
+Window selection uses the first timestamped assistant step. If no step has a
+usable time, the first valid timestamp on a matching session header is used
+instead. Both endpoints are inclusive. Sessions without either clock remain
+eligible, and explicit session IDs still bypass the window.
 
 Analyze existing traces:
 
@@ -781,6 +895,10 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+With run metadata, the default `--end now` uses the recorded end plus ten
+seconds when available. Letter case and surrounding spaces do not change
+that choice. Pass an explicit timestamp to override the recorded end.
+
 Specify OpenClaw profiles explicitly:
 
 ```bash
@@ -793,6 +911,12 @@ When `--openclaw-profiles-dir` is passed with `--run-metadata`, trace collection
 scans that directory instead of the `openclaw_profile_dirs` paths recorded in
 `run_metadata.json`, while keeping the recorded `session_ids` and instance
 bindings.
+
+With `--run-metadata`, keep one transcript per bound session ID in the
+selected profiles. If two files match the same binding, collection reports
+both paths before writing any numbered traces or replacing CSVs. Move
+backup copies outside the scanned profiles and retry. Time-window scans
+without metadata still count distinct profiles separately.
 
 `--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
 Both normal and `--dry-run` invocations reject invalid collection options before
