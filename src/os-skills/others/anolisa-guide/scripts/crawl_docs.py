@@ -719,8 +719,18 @@ def extract_markdown(html, url, final_url=None):
 
     # Cached Markdown no longer has the source page's URL context.
     link_base = _link_base(soup, final_url or BASE_URL + url)
-    for element, attribute in (("a", "href"), ("img", "src")):
+    # markdownify also emits links from a video or its first source and
+    # uses the poster as the linked image.
+    for element, attribute in (
+        ("a", "href"),
+        ("img", "src"),
+        ("video", "src"),
+        ("video", "poster"),
+        ("source", "src"),
+    ):
         for tag in markdown_body.find_all(element):
+            if element == "source" and tag.parent.name != "video":
+                continue
             alt = tag.get("alt") if element == "img" else None
             if isinstance(alt, str):
                 # Normalize before either markdownify conversion path.
@@ -746,7 +756,7 @@ def extract_markdown(html, url, final_url=None):
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
             link_title = tag.get("title")
-            if isinstance(link_title, str):
+            if element in ("a", "img") and isinstance(link_title, str):
                 tag["title"] = _escape_literal_references(
                     _sanitize_link_title(link_title)
                 )
