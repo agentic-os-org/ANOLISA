@@ -176,6 +176,35 @@ sudo systemctl enable --now agentsight.service
 
 ## Containers and sidecars
 
+### Preview session file protection
+
+Session protection defaults to off. An unset or empty `AGENTSIGHT_SESSION_ENABLED`,
+`0`, or `false` keeps PID and cgroup enforcement unchanged. The daemon warns and
+ignores inherited `AGENTSIGHT_SESSION_CONFIG` and `AGENTSIGHT_SESSION_BOOTSTRAP_FD`
+in this mode.
+
+To enable session protection, build `agentsight-enforcer` with
+`--no-default-features --features actplane,cgroup-session-guard` and set
+`AGENTSIGHT_SESSION_ENABLED=1` (or `true`) on the holder. Existing preview deployments
+must add this switch. Any other nonempty value is invalid. When enabled, startup
+fails if the feature, holder configuration, or session configuration is missing.
+Provide the holder with a private `AGENTSIGHT_CGROUP_CONFIG` and an owner-only
+`AGENTSIGHT_SESSION_CONFIG`. The deployment must supply a verified runtime process
+identity for each registration. Share only the carrier socket with that runtime.
+Set `runtime_uid` and an absolute `carrier_socket` path for direct delivery.
+AW maps the file descriptor and acknowledges receipt over the same Unix socket.
+
+Check `coverage_ready` on each applied policy. The session rules add restrictions
+to the container baseline. Unconfigured sessions with valid markers retain that
+baseline. The holder checks file mappings at `mmap` and checks new permissions
+at `mprotect`, including write access to shared mappings. A policy change cannot
+revoke permissions already granted to an existing mapping.
+
+Register the runtime again after it restarts. If registration fails after the
+holder reserves the runtime identity, a retry can hit the retained reservation.
+Keep the workload stopped, restart the holder, then restore the container
+baseline and session policies. Verify `coverage_ready` before resuming work.
+
 eBPF probes need capabilities the default container profile does not grant:
 
 ```bash

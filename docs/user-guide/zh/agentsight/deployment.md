@@ -161,6 +161,25 @@ sudo systemctl enable --now agentsight.service
 
 ## 容器与 Sidecar
 
+### 会话文件防护预览
+
+会话防护默认关闭。`AGENTSIGHT_SESSION_ENABLED` 未设置、为空、为 `0` 或 `false` 时，PID 和 cgroup 防护沿用原有行为。
+此时若环境中存在 `AGENTSIGHT_SESSION_CONFIG` 或 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`，守护进程会记录警告并忽略这两项配置。
+
+启用时，从源码构建 `agentsight-enforcer` 并指定 `--no-default-features --features actplane,cgroup-session-guard`，
+在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1` 或 `true`。已使用预览版的部署也需要补上这个开关。
+其他非空值会导致启动失败。开启后，缺少编译能力、容器配置或会话配置都会导致启动失败。
+为 holder 提供私有的 `AGENTSIGHT_CGROUP_CONFIG` 和仅属主可读写的 `AGENTSIGHT_SESSION_CONFIG`。
+部署方需为每次登记提供已核验的 Runtime 进程身份，只向该 Runtime 共享载体套接字。
+直连时设置 `runtime_uid` 和绝对路径 `carrier_socket`。AW 映射收到的文件描述符，并通过同一个 Unix 套接字确认接收。
+
+请检查每份策略的 `coverage_ready`。会话规则在容器基线之上增加限制。有有效标记、未配置会话策略的请求仍受基线约束。
+holder 在 `mmap` 时检查文件映射，在 `mprotect` 时检查新申请的权限，包括共享映射的写权限。
+策略变更无法撤销已有映射已经获得的权限。
+
+Runtime 重启后必须重新登记。如果 holder 已预留 Runtime 身份，后续登记步骤失败，重试可能因身份仍被占用而失败。
+请暂停业务，重启 holder，恢复容器基线和会话策略，确认 `coverage_ready` 后再恢复业务。
+
 eBPF 探针需要默认容器配置不会授予的能力：
 
 ```bash

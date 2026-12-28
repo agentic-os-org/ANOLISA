@@ -6,6 +6,8 @@
 
 Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独立 PID 树策略与它共存，用于原有 PID 路径；不把 PID 树 ID 当作会话身份，也不自动把 Session 授权绑定到 PID 树。
 
+**启用条件。** 仅在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1` 或 `true`，并同时提供 `AGENTSIGHT_CGROUP_CONFIG` 和 `AGENTSIGHT_SESSION_CONFIG`。旧版联调环境也要补上开关。未设置、空值、`0` 或 `false` 表示关闭，此时只注入 Session 配置路径或预连接 FD 不会启用会话防护。其他非空值无效。显式开启后缺少构建特性或必要配置时启动失败，禁止回退到仅提供 PID 防护的服务。
+
 ## 一个容器基线，多份会话授权
 
 **有策略的会话分别下发，不需要创建多个容器 Binding。** 同一 Runtime 的 A、B 共用一个进程和一张线程表。SecCore 对需要策略的会话分别调用 `session.apply`，使用同一个 `registration_id`；每份策略有自己的 `authorization_id`、版本和期限。无策略的会话不需要下发空黑名单。
@@ -151,7 +153,7 @@ B：提交空黑名单，仍受容器基线和 Linux 权限约束。A 的禁止�
 
 ## AW：线程载体 ABI v3（候选）
 
-**当前实现用于本地联调，不是生产交付方式。** 测试夹具经 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD` 给 Sight 提供实例证明和预连接的私有 `AF_UNIX/SOCK_SEQPACKET` 通道。Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。夹具代接收方完成映射结果确认，并回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。回执只确认交付，不代表 Session 策略已生效。下文的直连模式与这个预连接夹具互斥。普通策略控制 socket 不传 FD。
+**当前实现用于本地联调，不是生产交付方式。** 测试夹具设置 `AGENTSIGHT_SESSION_ENABLED=1`，经 `AGENTSIGHT_SESSION_CONFIG` 和 `AGENTSIGHT_SESSION_BOOTSTRAP_FD` 给 Sight 提供实例证明和预连接的私有 `AF_UNIX/SOCK_SEQPACKET` 通道。Sight 通过 `SCM_RIGHTS` 发送一个真实 Map FD 和 JSON `[3,1024,64,instance_status]`。夹具代接收方完成映射结果确认，并回传 `{registration_id,carrier_abi,map_id}`，不附带 FD。回执只确认交付，不代表 Session 策略已生效。下文的直连模式与这个预连接夹具互斥。普通策略控制 socket 不传 FD。
 
 **Agent 容器不需要 eBPF 权限。** Sight 在有权限的一侧创建带 `BPF_F_MMAPABLE` 的 ARRAY。AW 核对登记与 ABI 后，用 `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` 映射 64 KiB，再用内存原子操作写标，无需调用 `bpf()`、读取 Map 的 `fdinfo` 或挂载 bpffs、cgroupfs。规则表、其他实例的标记表和策略控制 socket 不交给 Agent。交付的 FD 应设为 close-on-exec，映射成功后可关闭原 FD；不要把 FD 或映射交给普通任务。映射失败不得报告就绪，不以增加 Agent 权限作为回退。ABI v3 的身份编码与 v2 不兼容。
 
@@ -207,7 +209,7 @@ python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGE
 
 直连启动时，holder 实际触发并检查 `file_open` 和 `socket_getsockopt` 回调。缺少回调时启动失败，禁止仅凭 UID 或 session ID 交付 FD。
 
-1. 使用 `cgroup-session-guard` 构建。直连部署将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有、权限 `0600` 的私有 JSON 文件，保留 `instances` 中原有的 [SessionInstanceProof](../../crates/agentsight-enforcer/src/session_guard/proof.rs)，把 `bootstrap_uid` 换成实际进程的 `runtime_uid` 和绝对路径 `carrier_socket`（建议 `/run/agent-sec-core/carrier.sock`），移除 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`。共享目录由 holder 所有，组和其他用户不可写，业务侧只读挂载且可遍历。策略 socket 留在私有目录。若同名节点已存在，holder 拒绝启动。
+1. 使用 `cgroup-session-guard` 构建，在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1`。直连部署将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有、权限 `0600` 的私有 JSON 文件，保留 `instances` 中原有的 [SessionInstanceProof](../../crates/agentsight-enforcer/src/session_guard/proof.rs)，把 `bootstrap_uid` 换成实际进程的 `runtime_uid` 和绝对路径 `carrier_socket`（建议 `/run/agent-sec-core/carrier.sock`），移除 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`。共享目录由 holder 所有，组和其他用户不可写，业务侧只读挂载且可遍历。策略 socket 留在私有目录。若同名节点已存在，holder 拒绝启动。
 2. SecCore 按原流程登记容器并调用 `register_instance`。首次返回 `coverage_ready=false`。部署侧向 AW 提供可信的监听方 UID，可选提供 `registration_id` 和 `instance_key` 供 SDK 核对。AW 的 SDK 实例 ID 只用于本地派发核对。
 3. AW 用 `AF_UNIX/SOCK_SEQPACKET` 连接并核对服务端 UID，随后等待首包。holder 在已接受的连接上查询 `SO_PEERCRED`。BPF LSM 的 `socket_getsockopt` 钩子用内核保留的对端进程对象核对 TGID、启动纳秒、PID namespace 和 cgroup 域，查出该进程唯一的实例登记。holder 另查登记存活性、实例生命周期及实际安装的 Map ID 和布局。核验失败即关闭连接。
 4. holder 通过 `SCM_RIGHTS` 主动发送一个 FD 和 JSON `[3,1024,64,status]`。其中 `status` 提供非零 UUID `registration_id`、`instance_key` 和 `carrier_abi=3`。AW 映射成功后在同一连接回传 `{"registration_id":"<UUID>","carrier_abi":3}`，随即关闭连接和收到的 FD。holder 复核连接、登记和回执，确认交付后直接关闭连接。同一登记只允许一条在途交付，确认后拒绝重复领取。

@@ -159,6 +159,11 @@ sudo agentsight audit --last 1 --exclude agent-sec-cli --exclude observability_h
 
 ## agentsight-enforcer: risk enforcement
 
+PID and cgroup enforcement do not require a session switch. For per-session
+file policies, set `AGENTSIGHT_SESSION_ENABLED=1` on the holder and follow the
+[deployment instructions](deployment.md#preview-session-file-protection).
+Check session capabilities and policy readiness separately from daemon health.
+
 Pre-operation `block` rules for exec without argv conditions, file open/write, and connect require
 an active BPF LSM and the matching loaded hooks. Without that support, initial policies and runtime
 policy updates are rejected with a missing-hook error. A full hook profile alone cannot enable
