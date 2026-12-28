@@ -24,7 +24,11 @@ def _write_stub(bin_dir: Path, name: str, body: str) -> None:
 
 def _make_stubs(bin_dir: Path) -> None:
     _write_stub(bin_dir, "date", 'printf "%s\\n" "20261226_120000"\n')
-    _write_stub(bin_dir, "blkid", 'printf "%s\\n" "${BLKID_TYPE:-ext4}"\n')
+    _write_stub(
+        bin_dir,
+        "blkid",
+        'printf "%s\\n" "${BLKID_TYPE-ext4}"\nexit "${BLKID_RC:-0}"\n',
+    )
     _write_stub(bin_dir, "sudo", 'printf "sudo %s\\n" "$*" >> "$LOG_FILE"\nexec "$@"\n')
     for name, rc_var in (
         ("lvcreate", "LVCREATE_RC"),
@@ -106,6 +110,35 @@ class BackupRestoreLvmSnapshotTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("-o ro ", lines[1])
             self.assertNotIn("nouuid", lines[1])
+
+    def test_blkid_failure_stops_before_mount_and_preserves_status(self) -> None:
+        cases = (("2", "", "0"), ("8", "xfs", "5"))
+        for probe_rc, output, remove_rc in cases:
+            with self.subTest(rc=probe_rc), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines = self._run_script(
+                    tmpdir, BLKID_RC=probe_rc, BLKID_TYPE=output, LVREMOVE_RC=remove_rc
+                )
+                self.assertEqual(result.returncode, int(probe_rc), result.stderr)
+                self.assertIn("blkid", result.stderr)
+                self.assertIn("/dev/aliyun_vg/root_snap", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    [s.split()[0] for s in lines], ["lvcreate", "lvremove"]
+                )
+                self.assertEqual(os.listdir(Path(tmpdir) / "backups"), [])
+                if remove_rc != "0":
+                    self.assertIn("lvremove failed", result.stderr)
+
+    def test_blank_blkid_type_stops_before_mount(self) -> None:
+        for output in ("", " \t"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines = self._run_script(tmpdir, BLKID_TYPE=output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("blkid", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    [s.split()[0] for s in lines], ["lvcreate", "lvremove"]
+                )
 
     def test_tar_failure_preserves_status_and_still_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
