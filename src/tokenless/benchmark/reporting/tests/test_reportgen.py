@@ -311,7 +311,9 @@ def test_l3_different_source_runs_are_never_merged(tmp_path):
     assert len({row.source_run for row in rows}) == 2
 
 
-@pytest.mark.parametrize("value", [None, [], {}, [None], [""]])
+@pytest.mark.parametrize(
+    "value", [None, [], {}, [None], [""], [" "], ["\t"], ["\u3000"], ["PostTool json", "  "]]
+)
 def test_missing_l3_entry_points_do_not_publish_full_marks(tmp_path, value):
     path = data(tmp_path)["l3"]
     doc = json.loads(path.read_text())
@@ -319,6 +321,8 @@ def test_missing_l3_entry_points_do_not_publish_full_marks(tmp_path, value):
     save(path, doc)
     row = next(row for row in l3(path) if row.side == "tokenless")
     assert not row.applicable and row.facts is None
+    assert (row.before, row.after) == (10, 5)
+    assert row.rate is None and summary([row])["measured"] == 0
     row.semantic = {"inline": {"information_retained": 1, "task_original": 1}}
     text = report([row])
     assert "100.0%" not in text and "不适用" in text

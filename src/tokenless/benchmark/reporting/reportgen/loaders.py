@@ -395,7 +395,7 @@ def l3(path):
                     not gap
                     and isinstance(points, list)
                     and bool(points)
-                    and all(isinstance(point, str) and bool(point) for point in points)
+                    and all(isinstance(point, str) and point.strip() for point in points)
                 )
                 if not row.applicable:
                     row.facts = None
