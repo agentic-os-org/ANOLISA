@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.3`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.4`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -86,7 +86,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.3` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.4` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -285,6 +285,11 @@ and `generic_secret_field`, the default mask in `evidence_redacted` and `redacte
 is `[REDACTED]` for values up to 16 Unicode characters. Longer values keep the first and
 last four characters separated by `...[REDACTED]...`. Rules that require full masking
 still replace the entire value, regardless of length.
+
+When you scan masked output again, the V2 generic secret and Alibaba Cloud
+assignment rules skip complete built-in masks such as `token=[REDACTED]` and
+`token=abcd...[REDACTED]...5678`. Extra characters around a mask keep the
+value subject to detection. Other rules still scan the text.
 
 `--raw-evidence` is intended only for local troubleshooting. Raw evidence is never written to
 Security Events. Host integrations consume the same verdict and finding schema; whether a host

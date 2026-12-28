@@ -62,10 +62,19 @@ Builtin word and decimal classes are frozen to Python 3.11 / Unicode 14; exhaust
 scalar classification and case-folding fixtures protect the V1 boundary semantics.
 Elapsed time, additive V2 metadata and the explicitly upgraded engine identity are excluded from comparisons.
 
-Detection semantics are versioned as `summary.scanner_version=2.2.3`, included in `ruleset_id`
+Detection semantics are versioned as `summary.scanner_version=2.2.4`, included in `ruleset_id`
 and successful/failed reports and audit results. Built-in engine identity is `regex_v2`; custom
 identity is `fancy_regex`. This version is independent of the package version.
 Scanner 2.2.3 treats `Cookie`, `Set-Cookie` and `set_cookie` fields as secret fields.
+Scanner 2.2.4 excludes complete built-in masks from generic secret and Alibaba Cloud
+assignment findings. A middle mask must retain exactly four Unicode characters at
+each end. A card mask with a suffix must contain exactly four decimal digits.
+The generic rule checks both the captured value and the span that includes quotes,
+because the redactor can retain those quotes. In compact JSON, the Alibaba Cloud
+rule recognizes a closing string delimiter after a bare assignment. This keeps
+the mask consistent with the decoded tool result. Other detectors run independently.
+`tests/redaction_rescan.rs` checks this V2 change against synthetic assignments.
+
 Version 2.0.0 fixes
 empty-claims JWT detection, retains nonrecursive structural checks for large integers/deep JSON,
 normalizes Chinese ID decimal dates/check digits and fullwidth X, and rejects all-zero card
@@ -255,7 +264,7 @@ and bounded shutdown; PII adds no second propagation or output pipeline.
 | Identity | UID/GID/PID from UDS peer; trace and `agent_name` never confer authority |
 | Trace | Top-level CLI `--trace-context`, V1 aliases/trim/256-character limits; shared Context/top-level carrier; opaque labels are not OTel IDs |
 | Rules | Versioned change from V1 per-user/next-scan reload to central/startup load |
-| Detection version | `scanner_version=2.2.3`. Builtin quality changes and native custom syntax have separate cases. |
+| Detection version | `scanner_version=2.2.4`. Builtin quality changes and native custom syntax have separate cases. |
 | Regex | Native fancy-regex; actual invalid syntax, YAML alias/multiple-document rejection, execution budgets/engine limits |
 | Runtime | Rust detector/client/daemon; retained V1 is an independent rollback oracle |
 

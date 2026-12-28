@@ -42,7 +42,7 @@ V2 保留原有顶层结果字段，在 `summary` 中增加证据元数据：
 | `coverage.reasons` | 输入截断、规则无效、匹配受限或扫描失败的安全错误码 |
 | `input_sha256` | 检测器收到文本的 SHA-256，不代表未收到的原始内容 |
 | `scanned_input_sha256`、`scanned_bytes` | 实际扫描前缀的摘要及字节数 |
-| `scanner_version` | 检测语义版本，V2 当前为 `2.2.3` |
+| `scanner_version` | 检测语义版本，V2 当前为 `2.2.4` |
 | `ruleset_id` | scanner 版本及不可变内置/自定义规则配置的标识 |
 
 `bytes_scanned` 保留 V1 前缀计数，可能包含被 `scanned_bytes` 排除的不完整 UTF-8 尾部。
@@ -75,7 +75,7 @@ coverage `unavailable`，CLI 退出 `1`。单次正则调用受引擎回溯上�
 ## 检测语义版本
 
 `summary.scanner_version` 标识检测行为，独立于 AgentSecCore 包版本和 RPC schema。
-V2 的成功/失败扫描报告及审计结果均记录 `2.2.3`；内置 finding 的 engine 为 `regex_v2`，
+V2 的成功/失败扫描报告及审计结果均记录 `2.2.4`；内置 finding 的 engine 为 `regex_v2`，
 自定义 finding 为 `fancy_regex`。`ruleset_id` 包含此版本、内置模式及自定义配置，
 即使 YAML 内容不变，引擎行为变化仍可追溯。CI 的 commit SHA 标识被测构建，不是检测语义版本。检测器 2.2.3 将
 `Cookie`、`Set-Cookie` 与 `set_cookie` 字段按密钥字段识别。
@@ -238,6 +238,10 @@ Scanner 将 findings 聚合为一个 verdict：
 和 `generic_secret_field`，`evidence_redacted` 和 `redacted_text` 默认将不超过 16 个 Unicode
 字符的值整体替换为 `[REDACTED]`。更长的值保留首尾各 4 个字符，中间用 `...[REDACTED]...`
 替换。要求完全脱敏的规则仍会替换整个值，不受长度影响。
+
+复扫脱敏输出时，V2 通用密钥和阿里云凭据赋值规则会跳过值为完整内置掩码的字段，
+例如 `token=[REDACTED]` 和 `token=abcd...[REDACTED]...5678`。掩码前后有额外字符时，
+这两条规则仍会检测该值。其他规则照常扫描全文。
 
 `--raw-evidence` 仅用于本地排查，原始 evidence 永远不会写入 Security Event。各宿主集成消费相同的
 verdict 和 finding schema；宿主只观察 finding 还是阻断操作，由该宿主配置的 PII policy 决定。

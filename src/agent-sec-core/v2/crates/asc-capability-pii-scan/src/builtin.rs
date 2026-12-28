@@ -826,6 +826,13 @@ fn secret<'a>(
         return Ok(None);
     }
     let matched = captures.name("quoted_value").ok_or(ScanError::Matching)?;
+    // Generic redaction includes the quotes in the span. A middle mask can
+    // therefore retain each quote as one of the four visible characters.
+    if crate::redact::is_mask(value.as_str())
+        || (value.start() != matched.start() && crate::redact::is_mask(matched.as_str()))
+    {
+        return Ok(None);
+    }
     // The dedicated cursor owns this assignment, including filtered values.
     // Use the actual key and content span; the legacy capture can include quotes.
     if aliyun::role(name).is_some()

@@ -5,6 +5,38 @@ use crate::report::{OMITTED_TEXT, REPORT_BYTES};
 use crate::validators::decimal;
 use std::ops::Range;
 
+// Only a complete mask can stand in for an assignment value. Extra characters
+// on either side can contain a credential that still needs redaction.
+pub(crate) fn is_mask(value: &str) -> bool {
+    const MIDDLE: &str = "...[REDACTED]...";
+    // Bound the search even for multi-MiB values with UTF-8 ends.
+    if value.len() > MIDDLE.len() + 8 * 4 {
+        return false;
+    }
+    match value {
+        "[REDACTED]"
+        | "[REDACTED_API_KEY]"
+        | "[REDACTED_TOKEN]"
+        | "[REDACTED_SECRET]"
+        | "[REDACTED_PRIVATE_KEY]"
+        | "[REDACTED_CARD]"
+        | "[REDACTED_PHONE]"
+        | "[REDACTED_EMAIL]"
+        | "[REDACTED_CN_ID]" => true,
+        _ => {
+            if let Some(last) = value
+                .strip_prefix("[REDACTED_CARD:")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                return last.chars().count() == 4 && last.chars().all(|c| decimal(c).is_some());
+            }
+            value
+                .split_once(MIDDLE)
+                .is_some_and(|(head, tail)| head.chars().count() == 4 && tail.chars().count() == 4)
+        }
+    }
+}
+
 pub(crate) fn value(value: &str, kind: &str, category: &str) -> String {
     if category == "custom" {
         return format!("[{}_REDACTED]", kind.to_ascii_uppercase());

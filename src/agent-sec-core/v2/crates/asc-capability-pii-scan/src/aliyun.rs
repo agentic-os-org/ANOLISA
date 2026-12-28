@@ -157,7 +157,13 @@ pub(crate) fn assignment_value(
                 });
             }
         } else if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '\'' | '"') {
-            let contents = (ch != '\'' && ch != '"').then_some(value_start..end);
+            // AW also scans the compact JSON envelope. Its closing string
+            // delimiter must leave the same value span as the decoded text.
+            let json_end = ch == '"'
+                && input.starts_with(['{', '['])
+                && !input[..end].ends_with('\\')
+                && input[end + 1..].starts_with([',', '}', ']']);
+            let contents = (json_end || !matches!(ch, '\'' | '"')).then_some(value_start..end);
             return Ok(ValueSpan {
                 contents,
                 next: end,
@@ -171,6 +177,9 @@ pub(crate) fn assignment_value(
 }
 
 pub(crate) fn placeholder(value: &str) -> bool {
+    if crate::redact::is_mask(value) {
+        return true;
+    }
     let value = value.trim();
     if value.is_empty() || variable_reference(value) {
         return true;
