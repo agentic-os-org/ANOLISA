@@ -210,6 +210,7 @@ run_backup() {
     SETUP_IN_PROGRESS=1
     set -m
     $SUDO tar -czf "$TMP_BACKUP" \
+        --acls --xattrs --xattrs-include='user.*' \
         --exclude='./proc/*' \
         --exclude='./sys/*' \
         -C "$MOUNT_POINT" . &

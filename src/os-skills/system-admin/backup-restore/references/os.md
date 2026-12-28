@@ -150,7 +150,8 @@ sudo restic -r /backups/system-repo \
 
 ## 方法二：tar 全量系统打包
 
-适合：无需额外工具、离线环境
+可离线执行。备份端和救援环境都需要支持 `--acls` 和 `--xattrs` 的 GNU tar，文件系统也要支持相应属性。
+例如，报表目录通过默认 ACL 限制新文件的访问权限。只保留权限位时，恢复后生成的新报表可能对更多用户可读。
 
 ```bash
 #!/bin/bash
@@ -165,8 +166,9 @@ umask 077
 TMP_BACKUP=$(mktemp "${DEST}/.system_${TIMESTAMP}.XXXXXX")
 trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
-# -p 保留文件权限；用 /proc/* 只排除目录内容，保留恢复时需要的挂载点
+# 保留访问 ACL、默认 ACL 和应用的 user.* 属性。保留 /proc 等空挂载点。
 sudo tar -czpf "$TMP_BACKUP" \
+    --acls --xattrs --xattrs-include='user.*' \
     --exclude='/proc/*' \
     --exclude='/sys/*' \
     --exclude='/dev/*' \
@@ -190,6 +192,10 @@ tar -tzf "$BACKUP_FILE" | tail -5
 
 ### 从 tar 恢复系统
 
+两种 tar 恢复方式都应使用可信归档，先核对目标系统的用户和组与源系统是否对应。
+旧归档未记录的 ACL 和扩展属性无法在解压时补回。
+此例只还原 `user.*` 扩展属性，SELinux 标签和文件能力要按目标系统策略另行核对。
+
 从 Live 环境执行。先把刚格式化的目标盘挂载到 `/mnt/newroot`。归档通过完整校验后才会写入，目标盘未挂载时也会停止。解压中途失败时，不要继续安装引导，请重新格式化目标盘后再试。
 
 ```bash
@@ -205,7 +211,7 @@ tar -tzf "$BACKUP_FILE" | tail -5
         echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
         exit 1
     }
-    sudo tar -xzpf "$BACKUP" -C "$TARGET" || {
+    sudo tar -xzpf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C "$TARGET" || {
         echo "解压失败，目标盘上的系统不完整，请重新格式化后再试" >&2
         exit 1
     }
@@ -298,6 +304,10 @@ gzip -dc -- "$IMAGE" \
 ## 方法四：LVM 快照（适用于 LVM 环境）
 
 若根分区在 LVM 逻辑卷上，可创建即时快照，不影响系统运行。
+脚本从只读挂载点打包文件，保留访问 ACL、默认 ACL 和 `user.*` 扩展属性。
+备份端和救援环境都需要支持 `--acls` 和 `--xattrs` 的 GNU tar，快照中的文件系统和恢复目标也要支持这些属性。
+按方法二恢复时，先核对源系统和目标系统的用户与组是否对应。
+旧版脚本生成的归档仍可解压，但未记录的 ACL 和扩展属性无法从归档中恢复。
 
 ```bash
 # 查看当前 LVM 卷组和逻辑卷
@@ -358,7 +368,7 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 
 ### 方式 A：从 tar 归档恢复系统文件
 
-替换为已确认的归档路径。未显示 `[OK]` 时请停止。成功后跳过方式 B。
+先按上文“从 tar 恢复系统”核对用户、组和文件系统要求，替换为已确认的归档路径。未显示 `[OK]` 时请停止。成功后跳过方式 B。
 
 ```bash
 (
@@ -369,7 +379,7 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
         echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
         exit 1
     }
-    sudo tar -xzpf "$BACKUP" -C /mnt && echo "[OK] 系统文件已恢复"
+    sudo tar -xzpf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C /mnt && echo "[OK] 系统文件已恢复"
 )
 ```
 
