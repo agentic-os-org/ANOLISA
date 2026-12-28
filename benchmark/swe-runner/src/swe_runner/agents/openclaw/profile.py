@@ -81,10 +81,14 @@ def _profile_candidates(root: Path, instance_id: str, *, owned: set[str] | None 
 
     # A redo must find its previous allocation even if a lower slot was vacated.
     prefix = f"{fallback}-"
-    retries = (n for n in names if n.startswith(prefix) and n[len(prefix) :].isdigit())
+    retries = (
+        n
+        for n in names
+        if n.startswith(prefix) and (suffix := n[len(prefix) :]).isascii() and suffix.isdigit()
+    )
     if fallback in names:
         yield root / fallback
-    for name in sorted(retries):
+    for name in sorted(retries, key=lambda n: int(n[len(prefix) :])):
         yield root / name
     if slug in names or (owned is None and slug.casefold() not in occupied):
         yield root / slug
