@@ -79,7 +79,12 @@ and retains the agent directory and any directory links needed to reach an
 unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
-task continues without the ClawEval defaults. When resolving runtime OpenClaw
+task continues without the ClawEval defaults. When `ce_runner.tool_injector`
+invokes the `openclaw` CLI (`openclaw agents add` and its MCP CLI helpers), it
+pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the
+absolute resolved config path and its parent state directory so custom-profile
+runs do not inherit stale profile environment variables or write into
+`~/.openclaw`. When resolving runtime OpenClaw
 config, session, or shared CLI paths in `ce_runner._common`, `ce_runner.infra`,
 and `ce_runner.skill_generator`, explicit blank paths, Unicode `Cc` control
 characters (including tabs, newlines, and `U+0085`, checked before blank

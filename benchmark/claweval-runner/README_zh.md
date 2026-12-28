@@ -69,7 +69,11 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `tools.profile` 恢复为 `"coding"`），在删除目录前校验 `claweval-*` 智能体目录 ID，
 批量清理时会保留已有的目录链接，并保留包含或用于访问未归档会话记录的智能体目录及其链接。`ce-runner` 在每个任务前也会针对当前生效的
 `openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
-在未应用 ClawEval 默认设置的情况下继续。`ce_runner._common`、`ce_runner.infra` 与
+在未应用 ClawEval 默认设置的情况下继续。当 `ce_runner.tool_injector` 调用
+`openclaw` CLI（`openclaw agents add` 及 MCP CLI 辅助方法）时，会将
+`OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH` 和 `OPENCLAW_STATE_DIR` 固定为解析后
+的绝对配置文件路径及其父状态目录，避免自定义配置运行继承陈旧环境变量或写入
+`~/.openclaw`。`ce_runner._common`、`ce_runner.infra` 与
 `ce_runner.skill_generator` 解析运行时 OpenClaw 配置、会话目录及共享 CLI 路径时，
 会在探测网关、启动子进程、创建目录或写入配置/备份前，拒绝空白显式路径、Unicode `Cc`
 控制字符（含制表符、换行符和 `U+0085`，且先于空白回退校验）、尾随平台路径分隔符、目录、
