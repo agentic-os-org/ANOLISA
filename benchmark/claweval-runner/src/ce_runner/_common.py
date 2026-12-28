@@ -20,6 +20,7 @@ circular import issues.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -378,12 +379,72 @@ def task_grader_path(directory: Path, task_id: str) -> Path:
     return grader
 
 
-def task_grader_digest(directory: Path, task_id: str) -> str | None:
-    grader = task_grader_path(directory, task_id)
-    if not grader.is_file():
-        return None
-    with grader.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+def _peer_grader_ids(source: bytes) -> list[str]:
+    """Find pinned task-to-task grader references in a grader source file."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, UnicodeDecodeError):
+        return []
+    peer_ids: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        else:
+            continue
+        if name != "load_peer_grader":
+            continue
+        arg = node.args[0] if node.args else None
+        if arg is None:
+            for keyword in node.keywords:
+                if keyword.arg == "task_id":
+                    arg = keyword.value
+                    break
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            if arg.value not in peer_ids:
+                peer_ids.append(arg.value)
+    return peer_ids
+
+
+def _grader_digest(directory: Path, source: bytes) -> str:
+    own = hashlib.sha256(source).hexdigest()
+    peers = _peer_grader_ids(source)
+    if not peers:
+        return own
+    parts = [own]
+    for peer_id in peers:
+        try:
+            safe_peer = validate_task_id(peer_id)
+        except ValueError:
+            peer_digest = "invalid"
+        else:
+            peer_path = directory.parent / safe_peer / "grader.py"
+            try:
+                if peer_path.is_file():
+                    with peer_path.open("rb") as stream:
+                        peer_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                else:
+                    peer_digest = "missing"
+            except OSError:
+                peer_digest = "missing"
+        parts.append(f"{peer_id}:{peer_digest}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def task_grader_digest(
+    directory: Path, task_id: str, *, source: bytes | None = None
+) -> str | None:
+    if source is None:
+        grader = task_grader_path(directory, task_id)
+        if not grader.is_file():
+            return None
+        with grader.open("rb") as stream:
+            source = stream.read()
+    return _grader_digest(directory, source)
 
 
 def task_agent_id(task_id: str) -> str:

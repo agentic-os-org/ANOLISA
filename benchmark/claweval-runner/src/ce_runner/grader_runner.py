@@ -110,7 +110,7 @@ def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
         source = spec.loader.get_data(str(path))
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise changed from exc
-    if hashlib.sha256(source).hexdigest() != expected:
+    if task_grader_digest(directory, task_id, source=source) != expected:
         raise changed
 
     # Mirror the pinned registry's class lookup without reopening the source.
