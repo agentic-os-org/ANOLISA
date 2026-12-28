@@ -210,6 +210,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         tar_status: int = 0,
         umount_status: int = 0,
         lvremove_status: int = 0,
+        backup_dir: Path | None = None,
     ) -> tuple[subprocess.CompletedProcess, list[str]]:
         self.log.write_text("", encoding="utf-8")
         for name in ("lvs", "vgs", "lvcreate"):
@@ -225,7 +226,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         proc = self._run(
             script,
             {
-                "BACKUP_DIR": str(self.root / "backups/system"),
+                "BACKUP_DIR": str(backup_dir or (self.root / "backups/system")),
                 "MOUNT_POINT": str(self.mount_point),
                 "SNAPSHOT_NAME": "root_snap",
                 "SNAPSHOT_SIZE": "5G",
@@ -238,7 +239,8 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
     def test_snapshot_uses_nouuid_only_for_xfs(self) -> None:
         for fs_type, options in (("xfs", "ro,nouuid"), ("ext4", "ro")):
             with self.subTest(fs_type=fs_type):
-                proc, lines = self._snapshot_backup(fs_type)
+                backup_dir = self.root / "backups" / fs_type / "system"
+                proc, lines = self._snapshot_backup(fs_type, backup_dir=backup_dir)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(
                     lines,
