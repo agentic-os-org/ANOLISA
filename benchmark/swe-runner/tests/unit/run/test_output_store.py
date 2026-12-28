@@ -28,7 +28,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
 from swe_runner.run.io.output_store import RunOutputStore, _write_json_atomic
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
@@ -68,6 +67,197 @@ def test_save_instance_result_writes_result_and_prediction(tmp_path: Path) -> No
     assert result_payload["instance_id"] == "inst-1"
     assert result_payload["session_id"] == "sess-1"
     assert predictions["inst-1"]["model_patch"] == "diff"
+
+
+def _attempt(instance_id: str, model_patch: str | None) -> InstanceResult:
+    prediction = (
+        Prediction(instance_id=instance_id, model_name_or_path="cosh", model_patch=model_patch)
+        if model_patch is not None
+        else None
+    )
+    return InstanceResult(
+        instance=_instance(instance_id),
+        prediction=prediction,
+        agent_result=AgentResult(
+            raw_output="done", patch=model_patch, success=prediction is not None, duration_seconds=1.0
+        ),
+        success=prediction is not None,
+    )
+
+
+@pytest.mark.parametrize("successful_only", [False, True])
+def test_resume_retries_successful_summary_missing_prediction(tmp_path: Path, successful_only: bool) -> None:
+    store = RunOutputStore(tmp_path)
+    incomplete = _attempt("team/job/missing", "missing patch")
+    store.write_instance_result_file(incomplete)
+    store.save_instance_result(_attempt("complete", "saved patch"))
+    store.save_instance_result(_attempt("failed", None))
+    (store.results_dir / "legacy.json").write_text('{"instance_id":"legacy","success":true}', encoding="utf-8")
+
+    expected = {"complete", "legacy"} if successful_only else {"complete", "legacy", "failed"}
+    assert store.load_attempted_instance_ids(successful_only=successful_only) == expected
+    assert store.check_resume("cosh", successful_only=successful_only, candidates=[incomplete.instance]) == expected
+
+    store.save_instance_result(incomplete)
+    assert store.check_resume("cosh", successful_only=successful_only) == expected | {"team/job/missing"}
+
+
+@pytest.mark.parametrize("previous_patch", [None, "old patch"])
+def test_prediction_publish_error_does_not_change_summary(
+    tmp_path: Path, previous_patch: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RunOutputStore(tmp_path)
+    marker = store.results_dir / "inst-1.json"
+    old_prediction = None
+    old_summary = None
+    if previous_patch is not None:
+        store.save_instance_result(_attempt("inst-1", previous_patch))
+        old_prediction = store.predictions_path.read_bytes()
+        old_summary = marker.read_bytes()
+    replace = os.replace
+
+    def fail_prediction_replace(src: Path, dst: Path) -> None:
+        if dst == store.predictions_path:
+            raise OSError("prediction publish failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_prediction_replace)
+    with pytest.raises(OSError, match="prediction publish failed"):
+        store.save_instance_result(_attempt("inst-1", "new patch"))
+
+    if old_summary is None:
+        assert not marker.exists()
+        assert not store.predictions_path.exists()
+        assert store.check_resume("cosh") == set()
+    else:
+        assert marker.read_bytes() == old_summary
+        assert store.predictions_path.read_bytes() == old_prediction
+        assert store.check_resume("cosh") == {"inst-1"}
+    assert not list(tmp_path.glob("**/.*"))
+
+
+@pytest.mark.parametrize(
+    ("previous_patch", "new_patch", "use_copy"),
+    [
+        (None, "new patch", False),
+        ("old patch", "new patch", False),
+        ("old patch", None, False),
+        ("old patch", None, True),
+    ],
+)
+def test_summary_publish_error_restores_previous_output(
+    tmp_path: Path, previous_patch: str | None, new_patch: str | None, use_copy: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RunOutputStore(tmp_path)
+    marker = store.results_dir / "inst-1.json"
+    old_prediction = None
+    old_summary = None
+    if previous_patch is not None:
+        store.save_instance_result(_attempt("inst-1", previous_patch))
+        store.save_instance_result(_attempt("other", "other patch"))
+        old_prediction = store.predictions_path.read_bytes()
+        old_summary = marker.read_bytes()
+    replace = os.replace
+
+    def fail_summary_replace(src: Path, dst: Path) -> None:
+        if dst == marker:
+            current = json.loads(store.predictions_path.read_text(encoding="utf-8"))
+            if new_patch is None:
+                assert "inst-1" not in current
+            else:
+                assert current["inst-1"]["model_patch"] == new_patch
+            raise OSError("summary publish failed")
+        replace(src, dst)
+
+    def no_hard_links(*args: Any, **kwargs: Any) -> None:
+        raise NotImplementedError("no hard links")
+
+    monkeypatch.setattr(os, "replace", fail_summary_replace)
+    if use_copy:
+        monkeypatch.setattr(os, "link", no_hard_links)
+    with pytest.raises(OSError, match="summary publish failed"):
+        store.save_instance_result(_attempt("inst-1", new_patch))
+
+    if old_summary is None:
+        assert not marker.exists()
+        assert not store.predictions_path.exists()
+        assert store.check_resume("cosh") == set()
+    else:
+        assert marker.read_bytes() == old_summary
+        assert store.predictions_path.read_bytes() == old_prediction
+        assert store.check_resume("cosh") == {"inst-1", "other"}
+    assert not list(tmp_path.glob("**/.*"))
+
+
+def test_rollback_failure_invalidates_only_the_affected_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.save_instance_result(_attempt("inst-1", "old patch"))
+    store.save_instance_result(_attempt("other", "other patch"))
+    marker = store.results_dir / "inst-1.json"
+    replace = os.replace
+
+    def fail_summary_and_rollback(src: Path, dst: Path) -> None:
+        if dst == marker:
+            raise OSError("summary publish failed")
+        if dst == store.predictions_path and src.name == dst.name:
+            raise OSError("prediction restore failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_summary_and_rollback)
+    with pytest.raises(OSError, match="prediction restore failed") as failure:
+        store.save_instance_result(_attempt("inst-1", "new patch"))
+
+    assert isinstance(failure.value.__context__, OSError)
+    assert str(failure.value.__context__) == "summary publish failed"
+    assert not marker.exists()
+    assert store.check_resume("cosh") == {"other"}
+    assert not list(tmp_path.glob("**/.*"))
+
+
+def test_concurrent_writer_is_not_lost_on_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RunOutputStore(tmp_path)
+    store.save_instance_result(_attempt("inst-1", "old patch"))
+    replace = os.replace
+    summary_started = threading.Event()
+    release_summary = threading.Event()
+    other_started = threading.Event()
+    other_published = threading.Event()
+
+    def fail_first_summary(src: Path, dst: Path) -> None:
+        if dst == store.results_dir / "inst-1.json":
+            summary_started.set()
+            assert release_summary.wait(timeout=5)
+            raise OSError("summary publish failed")
+        replace(src, dst)
+
+    def save_other() -> None:
+        other_started.set()
+        RunOutputStore(tmp_path).save_instance_result(_attempt("other", "other patch"))
+        other_published.set()
+
+    monkeypatch.setattr(os, "replace", fail_first_summary)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        failing = executor.submit(store.save_instance_result, _attempt("inst-1", "new patch"))
+        try:
+            assert summary_started.wait(timeout=5)
+            other = executor.submit(save_other)
+            assert other_started.wait(timeout=5)
+            assert not other_published.wait(timeout=0.1)
+        finally:
+            release_summary.set()
+        with pytest.raises(OSError, match="summary publish failed"):
+            failing.result(timeout=5)
+        other.result(timeout=5)
+
+    predictions = json.loads(store.predictions_path.read_text(encoding="utf-8"))
+    assert {case: prediction["model_patch"] for case, prediction in predictions.items()} == {
+        "inst-1": "old patch",
+        "other": "other patch",
+    }
+    assert store.check_resume("cosh") == {"inst-1", "other"}
+    assert not list(tmp_path.glob("**/.*"))
 
 
 @pytest.mark.parametrize("success", [True, False])

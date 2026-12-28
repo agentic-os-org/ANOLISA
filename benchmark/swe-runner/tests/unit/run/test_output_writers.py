@@ -329,7 +329,9 @@ class TestLoadAttemptedInstanceIds:
                 )
             )
 
-            ids = RunOutputStore(output_dir).load_attempted_instance_ids()
+            store = RunOutputStore(output_dir)
+            store.write_prediction(Prediction(instance_id="inst-a", model_name_or_path="cosh", model_patch="diff"))
+            ids = store.load_attempted_instance_ids()
             assert ids == {"inst-a", "inst-b"}
 
     def test_includes_failed_instances(self) -> None:
