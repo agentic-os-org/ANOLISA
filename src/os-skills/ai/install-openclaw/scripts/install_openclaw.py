@@ -1931,7 +1931,10 @@ def command_output(
 
 
 _OPENCLAW_VERSION = re.compile(
-    r"(?:openclaw[ \t]+)?v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*"
+    r"(?:(?i:openclaw)[ \t]+)?"
+    r"(?:(?:(?i:cli)[ \t]+)?(?i:version)[ \t]+)?"
+    r"[vV]?[0-9]+([.][0-9]+)+"
+    r"(?:[-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)*"
     r"(?:[ \t]+\([^)]*\))?"
 )
 

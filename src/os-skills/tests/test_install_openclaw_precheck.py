@@ -548,6 +548,11 @@ class OpenClawVersionBannerTests(unittest.TestCase):
             "2026.2.25",
             "v2026.12.1",
             "openclaw 2026.12",
+            "OpenClaw 2026.9.4 (abcdefg)",
+            "OpenClaw 2026.8.2 (0965053)",
+            "OpenClaw version V2026.9.1-1",
+            "OpenClaw CLI version 2026.9.1",
+            "2026.9.4+build.7",
             "2026.12 (build 5)",
             "2026.12\nwarning: update available",
         ):
