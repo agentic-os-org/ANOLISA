@@ -121,6 +121,42 @@ def test_run_and_evaluate_reject_target_mismatches_and_bad_home(tmp_path: Path, 
             assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and "cannot expand home directory" in res.output
 
 
+@pytest.mark.parametrize("option", ["--instances-file", "--base-config", "--subset"])
+def test_run_preserves_inputs_that_alias_log(tmp_path: Path, option: str) -> None:
+    log = tmp_path / "run" / "swe-runner.run.log"
+    log.parent.mkdir()
+    source = log if option == "--instances-file" else tmp_path / "input.json"
+    source.write_text("case-1\n" if source == log else "{}", encoding="utf-8")
+    if source != log:
+        log.hardlink_to(source)
+    before = source.read_bytes()
+    result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path), option, str(source)])
+    assert result.exit_code == 1
+    assert option in result.output and log.name in result.output
+    assert source.read_bytes() == before
+
+
+def test_analysis_preserves_metadata_that_aliases_log(tmp_path: Path) -> None:
+    log = tmp_path / "analyze-traces" / "swe-runner.analyze-traces.log"
+    log.parent.mkdir()
+    metadata = tmp_path / "metadata.json"
+    data = {
+        "started_at_ns": 1,
+        "ended_at_ns": 2,
+        "instance_ids": ["case-1"],
+        "session_ids": {"case-1": "s1"},
+        "openclaw_profile_dirs": {"case-1": str(tmp_path)},
+    }
+    metadata.write_text(json.dumps(data), encoding="utf-8")
+    log.symlink_to(metadata)
+    args = ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)]
+    assert _invoke_guarded([*args, "--dry-run"]).exit_code == 0
+    result = _invoke_guarded(args)
+    assert result.exit_code == 1
+    assert "--run-metadata" in result.output and log.name in result.output
+    assert json.loads(metadata.read_bytes()) == data
+
+
 @pytest.mark.parametrize("target", ["direct", "predictions", "subset"])
 def test_evaluate_preserves_inputs_that_alias_log(tmp_path: Path, target: str) -> None:
     log = tmp_path / "evaluate" / "swe-runner.evaluate.log"

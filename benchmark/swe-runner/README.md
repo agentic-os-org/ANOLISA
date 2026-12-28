@@ -641,6 +641,10 @@ Choose a different `--output` if `evaluate/swe-runner.evaluate.log` points to
 `--predictions` or a local `--subset` file. The runner checks this before
 opening the log, including when two paths are hard links to the same file.
 
+The same check protects `--instances-file`, `--base-config` and local `--subset`
+files from the `run` log, and `--run-metadata` from the `analyze-traces` log.
+Trace analysis with `--dry-run` does not open the log.
+
 SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
 `/` in the model name with `__`. Choose a different `--run-id` or `--output` if
 the report would overwrite the predictions or a local dataset. The runner

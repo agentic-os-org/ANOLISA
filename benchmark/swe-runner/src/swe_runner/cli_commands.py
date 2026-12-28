@@ -166,6 +166,15 @@ def run_instances_command(
     )
     # File logging truncates the previous log before the batch can check its output.
     RunOutputStore(settings.output.output_dir).check_resume(settings.agent.name)
+    _check_log_inputs(
+        settings.output.output_dir / log_filename(RUN_OUTPUT_SUBDIR),
+        (
+            "--instances-file",
+            _resolve_cli_path(instances_file, option="--instances-file") if instances_file is not None else None,
+        ),
+        ("--base-config", settings.agent.base_config),
+        ("--subset", _local_dataset(settings.dataset.subset)),
+    )
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
     return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
@@ -297,11 +306,14 @@ def build_evaluation_config(
         raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
-def _check_evaluation_log(output: Path, predictions: Path, subset: str) -> None:
-    log = output / log_filename(EVALUATE_OUTPUT_SUBDIR)
+def _local_dataset(subset: str) -> Path | None:
     dataset = Path(resolve_dataset_source(subset, anchor_local=True))
-    for option, source in (("--predictions", predictions), ("--subset", dataset)):
-        if not source.is_absolute():  # A remote dataset ID.
+    return dataset if dataset.is_absolute() else None
+
+
+def _check_log_inputs(log: Path, *inputs: tuple[str, Path | None]) -> None:
+    for option, source in inputs:
+        if source is None:
             continue
         try:
             collision = log.samefile(source)
@@ -310,7 +322,9 @@ def _check_evaluation_log(output: Path, predictions: Path, subset: str) -> None:
         except OSError as exc:
             raise CommandUsageError(f"Cannot check {option} against {log}: {exc}") from exc
         if collision:
-            raise CommandUsageError(f"Choose a different --output: {log} would overwrite {option}.")
+            raise CommandUsageError(
+                f"{log.name} would overwrite {option}. Choose a different --output. Log path: {log}"
+            )
 
 
 def evaluate_patches_command(
@@ -346,7 +360,11 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
     resolved_predictions = expanded_predictions.resolve()
-    _check_evaluation_log(evaluate_output, resolved_predictions, config.subset)
+    _check_log_inputs(
+        evaluate_output / log_filename(EVALUATE_OUTPUT_SUBDIR),
+        ("--predictions", resolved_predictions),
+        ("--subset", _local_dataset(config.subset)),
+    )
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
@@ -417,6 +435,10 @@ def analyze_traces_command(
     if dry_run:
         return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
 
+    _check_log_inputs(
+        analyze_output / log_filename(ANALYZE_TRACES_OUTPUT_SUBDIR),
+        ("--run-metadata", expanded_run_metadata),
+    )
     setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     trace_files = plan.collect(effective_trace_root)
