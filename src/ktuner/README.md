@@ -37,6 +37,9 @@ sudo ktuner tune --only vm.swappiness   # apply only the named parameters
 # Fix a single parameter (requires root)
 sudo ktuner fix <param>        # e.g. sudo ktuner fix vm.swappiness
 
+# List disk queue readings without running a diagnosis
+ktuner disks
+
 # Explain why one or more parameters should change (one diagnosis per run)
 ktuner why <param> [<param>…]  # e.g. ktuner why net.core.somaxconn vm.swappiness
 
@@ -259,6 +262,21 @@ name. The `added` and `removed` objects contain the respective advice. Each
 entry in `changed` has `before` and `after` values. The command exits `0` if all
 three objects are empty, `1` if any contains changes and `2` on input errors. Use the
 same filters for both runs. See the [comparison guide](../../docs/user-guide/en/ktuner/index.md).
+
+### disks output
+
+Run `ktuner disks` without root to collect the disk inventory alone. The
+command skips process discovery, rule evaluation and the rollback ledger.
+It prints a JSON object with one `disks` array sorted by device name. Each
+row uses the fields of `check`'s `system.disks` array.
+
+For `nr_requests`, `read_ahead_kb` and `rq_affinity`, a measured zero is
+`0`. A missing, unreadable or malformed value is `null`. Existing `check`
+reports still use `0` in that case.
+
+A readable block directory with no matching devices returns `{"disks":[]}`
+and exit code 0. If the directory cannot be listed completely, the command
+exits with code 2 and writes a JSON error to stderr.
 
 ### why output
 

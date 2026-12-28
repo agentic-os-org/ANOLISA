@@ -1278,8 +1278,21 @@ fn effective_cpu_cores(host_cores: usize, cgroup_cores: u64) -> usize {
     }
 }
 
+const BLOCK_DIR: &str = "/sys/block";
+
 fn read_disk_info() -> Result<Vec<DiskInfo>> {
-    read_disk_info_from(Path::new("/sys/block"))
+    read_disk_info_from(Path::new(BLOCK_DIR))
+}
+
+/// List the disks that a diagnosis would inspect, without gathering other
+/// system information. A failed listing must not look like an empty host.
+pub fn disk_inventory() -> Result<Vec<DiskInfo>> {
+    scan_disks(Path::new(BLOCK_DIR), DiskScan::Inventory)
+}
+
+enum DiskScan {
+    Diagnosis,
+    Inventory,
 }
 
 /// Path-injectable form of [`read_disk_info`] (the `_at` idiom): `block_dir` is
@@ -1287,55 +1300,72 @@ fn read_disk_info() -> Result<Vec<DiskInfo>> {
 /// from, so the entry filter and the per-disk reads are assertable against a
 /// synthetic tree.
 pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
+    scan_disks(block_dir, DiskScan::Diagnosis)
+}
+
+fn scan_disks(block_dir: &Path, mode: DiskScan) -> Result<Vec<DiskInfo>> {
+    // Diagnosis can still report on CPU and memory without a block tree.
+    // An inventory consumer needs to know about even a partial listing.
+    let listing_error = || format!("cannot list {}", block_dir.display());
+    let entries = match fs::read_dir(block_dir) {
+        Ok(entries) => entries,
+        Err(_) if matches!(mode, DiskScan::Diagnosis) => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(listing_error),
+    };
     let mut disks = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if matches!(mode, DiskScan::Diagnosis) => continue,
+            Err(error) => return Err(error).with_context(listing_error),
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
 
-    if let Ok(entries) = fs::read_dir(block_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            // Storage that is not a disk of its own: loop is a file, ram and
-            // zram are memory, sr a removable CD, nbd a remote block device
-            // whose userspace server does the reading, and dm-* recomputes its
-            // window from the stacked limits on every table load
-            // (`disk_update_readahead()` from `dm_table_set_restrictions`,
-            // v6.6 drivers/md/dm-table.c:2029). An md array stays: it is the
-            // device its filesystem is mounted on, its members are the ones
-            // `holders` excludes, and no md code recomputes its window (that
-            // dm call is the only one in drivers/md).
-            if name.starts_with("loop")
-                || name.starts_with("ram")
-                || name.starts_with("dm-")
-                || name.starts_with("sr")
-                || name.starts_with("zram")
-                || name.starts_with("nbd")
-            {
-                continue;
-            }
-
-            let dir = entry.path();
-            let disk_type = detect_disk_type(&dir, &name);
-            let (scheduler, available_schedulers) = read_scheduler_info(&dir);
-            let nr_requests = read_nr_requests(&dir);
-            let read_ahead_kb = read_read_ahead_kb(&dir);
-            let rq_affinity = read_rq_affinity(&dir);
-            let hidden = read_disk_hidden(&dir.join("hidden"));
-            let holders = read_disk_holders(&dir.join("holders"));
-
-            disks.push(DiskInfo {
-                name,
-                disk_type,
-                scheduler,
-                available_schedulers,
-                nr_requests,
-                read_ahead_kb,
-                rq_affinity,
-                hidden,
-                holders,
-            });
+        // Storage that is not a disk of its own: loop is a file, ram and
+        // zram are memory, sr a removable CD, nbd a remote block device
+        // whose userspace server does the reading, and dm-* recomputes its
+        // window from the stacked limits on every table load
+        // (`disk_update_readahead()` from `dm_table_set_restrictions`,
+        // v6.6 drivers/md/dm-table.c:2029). An md array stays: it is the
+        // device its filesystem is mounted on, its members are the ones
+        // `holders` excludes, and no md code recomputes its window (that
+        // dm call is the only one in drivers/md).
+        if name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("dm-")
+            || name.starts_with("sr")
+            || name.starts_with("zram")
+            || name.starts_with("nbd")
+        {
+            continue;
         }
+
+        let dir = entry.path();
+        let disk_type = detect_disk_type(&dir, &name);
+        let (scheduler, available_schedulers) = read_scheduler_info(&dir);
+        let nr_requests = read_nr_requests(&dir);
+        let read_ahead_kb = read_read_ahead_kb(&dir);
+        let rq_affinity = read_rq_affinity(&dir);
+        let hidden = read_disk_hidden(&dir.join("hidden"));
+        let holders = read_disk_holders(&dir.join("holders"));
+
+        disks.push(DiskInfo {
+            name,
+            disk_type,
+            scheduler,
+            available_schedulers,
+            nr_requests,
+            read_ahead_kb,
+            rq_affinity,
+            hidden,
+            holders,
+        });
     }
 
     resolve_md_array_types(&mut disks, block_dir);
+    if matches!(mode, DiskScan::Inventory) {
+        disks.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
     Ok(disks)
 }
 
@@ -3067,6 +3097,38 @@ mod tests {
         assert_eq!(medium()?, DiskType::HDD);
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn disk_inventory_distinguishes_a_failed_listing_from_an_empty_one() {
+        let root = std::env::temp_dir().join(format!(
+            "ktuner_inventory_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let block = root.join("block");
+        let inventory = || scan_disks(&block, DiskScan::Inventory);
+        let error = inventory().unwrap_err();
+        assert!(error.to_string().contains(&block.display().to_string()));
+        assert!(read_disk_info_from(&block).unwrap().is_empty());
+
+        fs::create_dir_all(block.join("loop0")).unwrap();
+        assert!(inventory().unwrap().is_empty());
+        for name in ["sdb", "nvme0n1", "sda"] {
+            let queue = block.join(name).join("queue");
+            fs::create_dir_all(&queue).unwrap();
+            fs::write(queue.join("nr_requests"), "0\n").unwrap();
+            fs::write(queue.join("read_ahead_kb"), "128\n").unwrap();
+            fs::write(queue.join("rq_affinity"), [0xff]).unwrap();
+        }
+        let disks = inventory().unwrap();
+        let names: Vec<_> = disks.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["nvme0n1", "sda", "sdb"]);
+        assert_eq!(disks[0].nr_requests, Some(0));
+        assert_eq!(disks[0].read_ahead_kb, Some(128));
+        assert_eq!(disks[0].rq_affinity, None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A virtual-disk member of an md array reports `rotational=1`, so the
