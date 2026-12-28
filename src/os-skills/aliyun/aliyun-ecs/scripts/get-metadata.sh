@@ -15,7 +15,7 @@ usage() {
 }
 
 curl_imds() {
-  curl -fsS --noproxy '*' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$@"
+  curl -g -fsS --noproxy '*' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$@"
 }
 
 validate_positive_int() {
@@ -65,6 +65,17 @@ fetch_metadata() {
   fi
 }
 
+validate_glob_characters() {
+  local path="$1"
+  case "$path" in
+    *'['*|*']'*|*'{'*|*'}'*)
+      printf 'Invalid metadata path: %s\n' "$path" >&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 validate_path() {
   local path="$1"
   case "$path" in
@@ -77,7 +88,7 @@ validate_path() {
     printf 'Invalid metadata path: %s\n' "$path" >&2
     return 1
   fi
-  return 0
+  validate_glob_characters "$path"
 }
 
 main() {
