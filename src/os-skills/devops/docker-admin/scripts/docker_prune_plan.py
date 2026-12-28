@@ -3,7 +3,7 @@
 
 Docker CLI rejects `docker system prune --filter until=... --volumes` with
 `ERROR: The "until" filter is not supported with "--volumes"` before pruning
-anything. This planner keeps the time-bounded prune and the anonymous-volume
+anything. This planner keeps the time-bounded prune and the volume
 prune in separate steps and never executes docker.
 """
 
@@ -45,16 +45,14 @@ INVENTORY_COMMANDS = [
     "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
     "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50",
 ]
-VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}\\t{{.Driver}}'"
+_VOLUME_FORMAT = "'{{.Name}}\\t{{.Driver}}'"
+VOLUME_INVENTORY = "docker volume ls --format " + _VOLUME_FORMAT
+UNUSED_VOLUMES = "docker volume ls --filter dangling=true --format " + _VOLUME_FORMAT
 
 
 def _volume_inventory_commands():
     """Return direct Docker queries for all volumes and dangling candidates."""
-    volume_format = "{{.Name}}\\t{{.Driver}}"
-    return (
-        VOLUME_INVENTORY,
-        "docker volume ls --filter dangling=true --format '%s'" % volume_format,
-    )
+    return VOLUME_INVENTORY, UNUSED_VOLUMES
 
 
 def _volume_review_notes():
@@ -62,15 +60,21 @@ def _volume_review_notes():
     return (
         "# Volume output may be empty and still represents a successful query.",
         "# dangling=true identifies unreferenced candidates; a name is not a volume type.",
-        "# Name-only output such as `docker volume ls --format '{{.Name}}'` is insufficient.",
-        "# Check each candidate for container references before pruning named data:",
-        "docker ps -a --filter volume=<name> --format '{{.Names}}\\t{{.Mounts}}'",
+        "# Client API below 1.42 can also prune unused named volumes.",
+        "# Check all container mounts. Removing stopped containers can release more volumes.",
+        "# Stop if the API or affected volumes are unclear. Confirm the scope before pruning.",
     )
 
 
 def _append_volume_inventory(inventory, volumes):
     """Append volume queries only when the plan includes volume pruning."""
     if volumes:
+        inventory.append(
+            "docker version --format 'client={{.Client.APIVersion}} server={{.Server.APIVersion}}'"
+        )
+        inventory.append(
+            "docker ps -a --no-trunc --format '{{.Names}}\\t{{.Status}}\\t{{.Mounts}}'"
+        )
         inventory.extend(_volume_inventory_commands())
 
 
@@ -269,12 +273,11 @@ def render_plan(plan):
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
     for index, command in enumerate(plan["steps"], 1):
         lines.append("# step %d" % index)
+        if command == "docker volume prune":
+            lines.append("# Volume prune has no time filter. Recheck unused volumes and confirm again.")
+            lines.append(UNUSED_VOLUMES)
         lines.append(command)
         lines.append("docker system df")
-    if plan["split_volumes"]:
-        lines.append("")
-        lines.append("# `docker volume prune` has no time filter: it prunes every unused")
-        lines.append("# anonymous volume, so confirm the inventory before running it.")
     return "\n".join(lines)
 
 
@@ -301,7 +304,7 @@ def parse_args(argv):
     parser.add_argument(
         "--volumes",
         action="store_true",
-        help="include anonymous volume pruning",
+        help="include volume pruning (API below 1.42 also prunes unused named volumes)",
     )
     parser.add_argument(
         "--build-cache",

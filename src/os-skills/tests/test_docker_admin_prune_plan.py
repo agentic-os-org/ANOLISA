@@ -83,11 +83,13 @@ class PrunePlanUnitTests(unittest.TestCase):
             plan["steps"], ["docker system prune", "docker builder prune"]
         )
 
-    def test_inventory_lists_anonymous_volumes_only_when_requested(self) -> None:
+    def test_volume_checks_only_run_in_volume_plans(self) -> None:
         without = self.planner.build_plan(until="24h")
         with_volumes = self.planner.build_plan(until="24h", volumes=True)
         self.assertNotIn(self.planner.VOLUME_INVENTORY, without["inventory"])
         self.assertIn(self.planner.VOLUME_INVENTORY, with_volumes["inventory"])
+        self.assertNotIn("docker version", self.planner.render_plan(without))
+        self.assertNotIn("{{.Mounts}}", self.planner.render_plan(without))
 
     def test_invalid_until_values_are_rejected(self) -> None:
         for value in (
@@ -195,12 +197,44 @@ class PrunePlanUnitTests(unittest.TestCase):
         plan = self.planner.build_plan(until="24h", volumes=True)
         rendered = self.planner.render_plan(plan)
         self.assertIn("docker system df", rendered)
-        self.assertIn("docker volume ls --format '{{.Name}}'", rendered)
+        self.assertIn(self.planner.VOLUME_INVENTORY, rendered.splitlines())
         self.assertLess(
             rendered.index("docker system prune --filter until=24h"),
             rendered.index("docker volume prune"),
         )
         self.assertIn("has no time filter", rendered)
+
+    def test_review_shows_client_api_and_full_mounts_before_pruning(self) -> None:
+        for until in (None, "24h"):
+            with self.subTest(until=until):
+                plan = self.planner.build_plan(until=until, volumes=True)
+                lines = self.planner.render_plan(plan).splitlines()
+                review = lines[:lines.index(plan["steps"][0])]
+                versions = [line for line in review if line.startswith("docker version ")]
+                self.assertEqual(len(versions), 1)
+                self.assertIn("{{.Client.APIVersion}}", versions[0])
+                self.assertIn("{{.Server.APIVersion}}", versions[0])
+                self.assertTrue(any("1.42" in line and "named" in line for line in review))
+                mounts = [line for line in review if "{{.Mounts}}" in line]
+                self.assertEqual(len(mounts), 1)
+                args = shlex.split(mounts[0])
+                self.assertEqual(args[:2], ["docker", "ps"])
+                self.assertIn("-a", args)
+                self.assertIn("--no-trunc", args)
+                self.assertNotIn("<name>", mounts[0])
+
+    def test_split_plan_refreshes_unused_volumes_after_container_cleanup(self) -> None:
+        plan = self.planner.build_plan(until="24h", volumes=True, build_cache=True)
+        lines = self.planner.render_plan(plan).splitlines()
+        start = lines.index("docker system prune --filter until=24h")
+        end = lines.index("docker volume prune")
+        checks = [
+            line for line in lines if line.startswith("docker volume ls --filter dangling=true")
+        ]
+        self.assertEqual(len(checks), 2)
+        self.assertIn(checks[0], lines[:start])
+        self.assertIn(checks[1], lines[start + 1 : end])
+        self.assertIn("confirm", "\n".join(lines[start + 1 : end]).lower())
 
 
 class PrunePlanCliTests(unittest.TestCase):
