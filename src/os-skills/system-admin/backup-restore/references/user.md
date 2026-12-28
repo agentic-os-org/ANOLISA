@@ -140,21 +140,41 @@ fi
 
 ### 方法五：rsync 同步到远程服务器
 
-```bash
-# 首次运行建议加 --dry-run（-n）预览，不实际执行
-rsync -avzn \
-    --exclude='.cache' \
-    --exclude='.local/share/Trash' \
-    "$HOME/" \
-    backup_user@192.168.1.100:/backup/home/$(hostname)/
+用要备份的账号运行，先核实 `HOME` 和源主机名。将 `BACKUP_REMOTE` 设为已确认的
+SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含私钥，请使用
+加密存储，并预先在备份端准备仅供该账号使用的私有目录
+`/backup/home-by-user/<源主机名>/<用户名>/`。同名主机请先分配不同的备份路径。
 
-# 确认无误后去掉 -n 执行同步
-rsync -avz \
-    --exclude='.cache' \
-    --exclude='.local/share/Trash' \
-    "$HOME/" \
-    backup_user@192.168.1.100:/backup/home/$(hostname)/
+```bash
+(
+    set -euo pipefail
+    : "${BACKUP_REMOTE:?请先设置备份目标}" "${HOME:?请先核对家目录}"
+    host=$(hostname) || exit "$?"
+    owner=$(id -un) || exit "$?"
+    for part in "$host" "$owner" "$BACKUP_REMOTE"; do
+        if [[ ! $part =~ ^[[:alnum:]_][[:alnum:]_.@-]*$ ]]; then
+            echo "请核对主机名、用户名和备份目标" >&2
+            exit 1
+        fi
+    done
+    if [[ $HOME != /* || ! -d $HOME || $HOME -ef / ]]; then
+        echo "请核对家目录路径" >&2
+        exit 1
+    fi
+
+    target="$BACKUP_REMOTE:/backup/home-by-user/$host/$owner/home/"
+    args=(-avz --exclude='.cache' --exclude='.local/share/Trash' -- "$HOME/" "$target")
+    printf '预览同步：%s/ → %s\n' "$HOME" "$target"
+    rsync --dry-run "${args[@]}" || exit "$?"
+    printf '确认同步以上内容？输入 yes 继续：'
+    IFS= read -r answer || exit 1
+    [[ $answer == yes ]] || exit 1
+    rsync "${args[@]}"
+)
 ```
+
+确认后会更新目标中同名的文件。同步完成后，请从该账号的 `home/` 子目录取回样本核对。
+旧版按主机名共用的 `/backup/home/<源主机名>/` 可能混有多个账号的文件，请单独核实归属。
 
 ---
 
