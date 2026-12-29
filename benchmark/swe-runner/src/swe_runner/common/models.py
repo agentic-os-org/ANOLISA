@@ -75,7 +75,9 @@ _REGISTRY_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 _REPOSITORY_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$")
 
 
-def _is_valid_ascii_port(port: str) -> bool:
+def _is_valid_ascii_port(port: str, *, allow_padding: bool = False) -> bool:
+    if allow_padding:
+        port = port.lstrip("0")
     return (
         1 <= len(port) <= 5
         and not port.startswith("0")
@@ -99,7 +101,7 @@ def _is_valid_registry_host(host: str) -> bool:
     return True
 
 
-def _is_valid_registry(segment: str) -> bool:
+def _is_valid_registry(segment: str, *, allow_padded_port: bool = False) -> bool:
     if not segment:
         return False
     if segment.startswith("["):
@@ -112,14 +114,14 @@ def _is_valid_registry(segment: str) -> bool:
             return False
         if not rest:
             return True
-        return rest.startswith(":") and _is_valid_ascii_port(rest[1:])
+        return rest.startswith(":") and _is_valid_ascii_port(rest[1:], allow_padding=allow_padded_port)
     if "[" in segment or "]" in segment:
         return False
     if ":" in segment:
         if segment.count(":") != 1:
             return False
         host, port = segment.split(":", 1)
-        return _is_valid_registry_host(host) and _is_valid_ascii_port(port)
+        return _is_valid_registry_host(host) and _is_valid_ascii_port(port, allow_padding=allow_padded_port)
     return _is_valid_registry_host(segment)
 
 
@@ -426,7 +428,9 @@ class EvaluationConfig(BaseModel):
         if value.lower() == "none":
             return None
         registry, repository_segments = _split_namespace_parts(value)
-        if registry is not None and not _is_valid_registry(registry):
+        # The harness receives the original namespace. Only pull mirrors need
+        # canonical ports for registry detection in docker_refs.
+        if registry is not None and not _is_valid_registry(registry, allow_padded_port=True):
             raise ValueError(error_msg)
         if not all(_is_valid_repository_segment(segment) for segment in repository_segments):
             raise ValueError(error_msg)

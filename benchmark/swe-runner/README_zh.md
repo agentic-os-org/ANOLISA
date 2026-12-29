@@ -713,6 +713,9 @@ swe-runner evaluate \
 `..` 或首尾空白），以及 `--namespace`（`none` 表示本地构建，或包含可选
 registry `host[:port]` 与全小写 repository 路径段的合法 Docker 镜像命名空间）。
 
+评测时，命名空间中取值为 1 到 65535 的十进制端口会保留原写法，包括前导零
+（如 `registry:05000/team`）。拉取镜像的镜像源端口仍不允许前导零。
+
 如果要本地构建 evaluation 镜像，使用：
 
 ```bash
