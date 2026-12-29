@@ -200,26 +200,29 @@ def _create_temp_tasks_dir(task_ids: list[str]) -> str:
     """
     tmpdir = tempfile.mkdtemp(prefix="ce-integ-")
     base = Path(tmpdir)
+    try:
+        # Symlink sibling directories that claw-eval resolves relative to tasks/../
+        for sibling in ("mock_services", "config"):
+            src = CLAW_EVAL_DIR / sibling
+            if src.exists():
+                (base / sibling).symlink_to(src)
 
-    # Symlink sibling directories that claw-eval resolves relative to tasks/../
-    for sibling in ("mock_services", "config"):
-        src = CLAW_EVAL_DIR / sibling
-        if src.exists():
-            (base / sibling).symlink_to(src)
+        # Create tasks/ subdirectory with symlinks to selected tasks only
+        tasks_sub = base / "tasks"
+        tasks_sub.mkdir()
+        tasks_base = CLAW_EVAL_DIR / "tasks"
+        for tid in task_ids:
+            src = tasks_base / tid
+            dst = tasks_sub / tid
+            if src.exists():
+                dst.symlink_to(src)
+            else:
+                print(f"  \u26a0\ufe0f  \u4efb\u52a1\u76ee\u5f55\u4e0d\u5b58\u5728: {src}", file=sys.stderr)
 
-    # Create tasks/ subdirectory with symlinks to selected tasks only
-    tasks_sub = base / "tasks"
-    tasks_sub.mkdir()
-    tasks_base = CLAW_EVAL_DIR / "tasks"
-    for tid in task_ids:
-        src = tasks_base / tid
-        dst = tasks_sub / tid
-        if src.exists():
-            dst.symlink_to(src)
-        else:
-            print(f"  \u26a0\ufe0f  \u4efb\u52a1\u76ee\u5f55\u4e0d\u5b58\u5728: {src}", file=sys.stderr)
-
-    return str(tasks_sub)
+        return str(tasks_sub)
+    except BaseException:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
 
 
 def _create_temp_tasks_file(task_ids: list[str]) -> str:
