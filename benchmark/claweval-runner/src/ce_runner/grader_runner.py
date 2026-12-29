@@ -240,6 +240,26 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
             )
 
 
+def _has_probe_result(code: Any, stdout: Any) -> bool:
+    """Check the pinned quiet JSON probe, including its negative result."""
+    if type(code) is not int or not isinstance(stdout, str):
+        return False
+    try:
+        report = json.loads(stdout)
+    except ValueError:
+        return False
+    # ffprobe still emits an empty object for missing or invalid inputs.
+    if code == 1:
+        return report == {}
+    return (
+        code == 0
+        and isinstance(report, dict)
+        and isinstance(report.get("format"), dict)
+        and isinstance(report.get("streams"), list)
+        and all(isinstance(stream, dict) for stream in report["streams"])
+    )
+
+
 # These pinned verifiers print a report even for missing agent outputs.
 # Other commands may legitimately exit nonzero without writing anything.
 _VERIFIER_FIELDS = {
@@ -970,6 +990,17 @@ def grade_trace(
                 raise RuntimeError(
                     f"Sandbox snapshot command {index} failed for {task.task_id}. "
                     "See env_snapshot.json for details."
+                )
+
+            if re.fullmatch(
+                r"ffprobe -v quiet -print_format json -show_format -show_streams "
+                r"/workspace/[\w./-]+",
+                command,
+            ) and not _has_probe_result(code, entry.get("stdout")):
+                raise RuntimeError(
+                    f"Sandbox snapshot command {index} for {task.task_id} "
+                    "has no reliable ffprobe result. Check env_snapshot.json "
+                    "and retry the trial."
                 )
 
             path = command.removeprefix("python /workspace/")

@@ -480,6 +480,13 @@ replacing any previous score. Check the verifier's stdout and stderr in
 `env_snapshot.json`. Restore the matching snapshot for a regrade or
 retry the trial. A valid report with zero correct results still counts.
 
+Video tasks such as M097 request JSON format and stream metadata from
+`ffprobe`. If the tool cannot run or the report is incomplete, grading
+stops before replacing the score. Check the command in `env_snapshot.json`,
+restore `ffprobe` in the sandbox and retry the trial. A missing or invalid
+clip still goes to the grader when the probe exits with 1 and returns
+an empty JSON object.
+
 For `env_snapshot_files`, a failed request or unreadable response from
 `/glob` or `/read` leaves the trace ungraded. Look for `capture_failed` in
 `env_snapshot.json` and retry with `--resume-from DIR --retry-failed`.
