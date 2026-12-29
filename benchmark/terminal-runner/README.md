@@ -160,6 +160,10 @@ the runner uses the newest regular session JSONL in the trial profile.
 It ignores `*.trajectory.jsonl` files even if they were written later.
 If the selected transcript has no usable rounds, the runner omits usage
 instead of borrowing it from an older session.
+If the selected transcript contains conflicting session headers, or a header
+for a different session than the requested ID, the runner omits `session_tokens`
+rather than combining or misattributing usage. Repeated headers for the same
+session remain valid.
 
 Only assistant messages count toward model usage. The runner also accepts
 older records without a `message.role` field. It skips malformed records

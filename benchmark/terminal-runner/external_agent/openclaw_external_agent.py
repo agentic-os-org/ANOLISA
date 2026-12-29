@@ -743,6 +743,24 @@ def _session_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _session_header_id(line: bytes) -> tuple[bool, str | None]:
+    """Return whether a JSONL record is a session header and its session ID."""
+    try:
+        event = json.loads(
+            line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
+        )
+    except (ValueError, RecursionError, InvalidOperation):
+        return False, None
+    if not isinstance(event, dict) or event.get("type") != "session":
+        return False, None
+    raw_id = event.get("id")
+    if raw_id is _DUPLICATE_FIELD:
+        return True, ""
+    if isinstance(raw_id, str) and raw_id.strip():
+        return True, raw_id.strip()
+    return True, None
+
+
 def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     """Validate a whole round before either running total can change."""
     try:
@@ -1377,10 +1395,23 @@ class OpenClawExternalAgent(BaseAgent):
         total_output = 0
         prev_input = 0
         seen_event_ids: set[str] = set()
+        expected_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+        header_ids: set[str] = set()
 
         try:
             with open(jsonl_path, "rb") as f:
                 for line in f:
+                    is_header, header_id = _session_header_id(line)
+                    if is_header:
+                        if header_id == "":
+                            return None
+                        if header_id is not None:
+                            if expected_session is not None and header_id != expected_session:
+                                return None
+                            header_ids.add(header_id)
+                            if len(header_ids) > 1:
+                                return None
+                        continue
                     counts = _session_usage(line)
                     if counts is None:
                         continue
