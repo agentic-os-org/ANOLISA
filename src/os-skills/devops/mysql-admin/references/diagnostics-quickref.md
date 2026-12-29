@@ -25,7 +25,7 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `mysql --batch --raw -e "SHOW PROCESSLIST;" \| head -40` | Current sessions; bound the output (global mutex on busy servers - I_S implementation) |
-| `SELECT id,user,host,db,TIME AS seconds,state,LEFT(info,120) FROM performance_schema.processlist WHERE command<>'Sleep' AND TIME>60 ORDER BY TIME DESC LIMIT 20;` | Long runners only, oldest first (P_S form: 8.0.22+ with P_S on, probe in step zero; otherwise the I_S fallback - deprecated, global mutex) |
+| `SELECT id,user,host,db,TIME AS seconds,state,LEFT(info,120) FROM performance_schema.processlist WHERE command<>'Sleep' AND info IS NOT NULL AND TIME>60 ORDER BY TIME DESC LIMIT 20;` | Active statements with visible SQL, highest processlist TIME first. Probe P_S in step zero (8.0.22+ with P_S on). Otherwise use I_S (global mutex, deprecated in MySQL). |
 | `SELECT @@max_connections AS cap;` + `SHOW GLOBAL STATUS LIKE 'Threads_connected';` | Connection picture: cap vs currently connected - count via Threads_connected (no privilege, no P_S dependency, all versions; P_S COUNT(*) can silently undercount, see source gate) |
 | `SHOW GLOBAL STATUS LIKE 'Max_used_connections%';` | High-water mark plus `Max_used_connections_time` - whether (and when) the cap was truly hit |
 | `SHOW GLOBAL STATUS LIKE 'Aborted_connect%';` | Failing/aborted connection history |

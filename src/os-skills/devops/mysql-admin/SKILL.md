@@ -203,15 +203,17 @@ mysql --batch --raw -e "SELECT @@performance_schema_max_thread_instances, @@max_
 # What is running right now (bounded, unformatted listing of long runners)
 mysql --batch --raw -e "SHOW PROCESSLIST;" | head -40
 
-# Long-running queries only (> 60s), oldest first. Prefer
-# performance_schema.processlist (no global mutex - probe it in step
-# zero); where unavailable (pre-8.0.22, P_S off, MariaDB) fall back to
+# Long-running statements with visible SQL (processlist TIME > 60s).
+# Idle event schedulers and binlog senders can have a high TIME but NULL
+# INFO. Exclude them before LIMIT so they cannot hide active statements.
+# Prefer performance_schema.processlist (no global mutex, probe in step
+# zero). When unavailable (pre-8.0.22, P_S off, MariaDB), fall back to
 # information_schema.processlist and note it is deprecated and takes a
 # global mutex on busy servers - exactly when this query is needed
 mysql --batch --raw -e "
 SELECT id, user, host, db, TIME AS seconds, state, LEFT(info, 120) AS query
 FROM performance_schema.processlist
-WHERE command <> 'Sleep' AND TIME > 60
+WHERE command <> 'Sleep' AND info IS NOT NULL AND TIME > 60
 ORDER BY TIME DESC LIMIT 20;"
 
 # Connection picture: current load plus the high-water mark. Count via
