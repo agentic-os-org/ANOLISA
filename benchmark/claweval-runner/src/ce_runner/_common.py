@@ -524,7 +524,10 @@ def log(msg: str):
                 pass
 
 
-def init_config_defaults(config_path: str | Path | None = None):
+_CONFIG_INIT_TIMEOUT = 60
+
+
+def init_config_defaults(config_path: str | Path | None = None, *, timeout: float = _CONFIG_INIT_TIMEOUT):
     """Initialize openclaw config with ce-runner defaults.
 
     Sets contextWindow=256000, reserveTokensFloor=40000 (or CE_RESERVE_TOKENS),
@@ -552,10 +555,15 @@ def init_config_defaults(config_path: str | Path | None = None):
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    result = subprocess.run(
-        [_PYTHON, script, f"--config={target_str}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+    try:
+        result = subprocess.run(
+            [_PYTHON, script, f"--config={target_str}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"[WARNING] OpenClaw defaults init timed out after {timeout}s")
+        return
     if result.returncode != 0:
         reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]
         log(f"[WARNING] OpenClaw defaults were not applied: {reason}")
