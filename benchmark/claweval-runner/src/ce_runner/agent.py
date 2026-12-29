@@ -401,7 +401,7 @@ def _session_updates(
     import math
 
     try:
-        with open(directory / "sessions.json", encoding="utf-8") as f:
+        with open(directory / "sessions.json", encoding="utf-8-sig") as f:
             index = json.load(f)
     except (OSError, ValueError, RecursionError):
         return

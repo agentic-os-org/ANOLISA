@@ -113,6 +113,17 @@ def test_loopback_post_ignores_proxy_set_after_import(
     assert agent.last_agent_error() == ""
 
 
+def test_session_updates_accept_bom_prefixed_index(tmp_path):
+    index = {
+        PREFIX + "bom": {"updatedAt": 7, "sessionId": "bom"},
+        "other:session": {"updatedAt": 9},
+    }
+    (tmp_path / "sessions.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(index).encode("utf-8")
+    )
+    assert [ts for ts, _ in agent._session_updates(tmp_path, PREFIX)] == [7]
+
+
 def _rejected(tmp_path, monkeypatch, field):
     factory = Mock(side_effect=AssertionError("unexpected HTTP client"))
     monkeypatch.setattr(agent.httpx, "Client", factory)
