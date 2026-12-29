@@ -162,6 +162,20 @@ class TestKernelDevVerifyEnvControl(unittest.TestCase):
         self.assertNotIn("must not contain newlines or control characters", proc.stdout)
         self.assertIn("Build directory not found:", proc.stdout)
 
+    def test_multiline_kernel_release_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_release="6.6.102-5.3.1.alnx4.x86_64\n5.10.0-INJECTED",
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "Failed to detect valid running kernel version (uname -r)", proc.stdout
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

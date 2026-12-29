@@ -117,7 +117,6 @@ fi
 KERNEL_VER=""
 KERNEL_VER_VALID=0
 if KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
-    KERNEL_VER="${KERNEL_VER%%$'\n'*}"
     KERNEL_VER="${KERNEL_VER%$'\r'}"
     is_valid_kernel_ver "$KERNEL_VER" && KERNEL_VER_VALID=1
 fi
