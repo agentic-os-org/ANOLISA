@@ -57,6 +57,12 @@ from .batch_resume import (
     validate_resume_args,
     write_batch_checkpoint,
 )
+from .mcp_mock_services import (
+    _resolve_task_env_path,
+    _validate_service_env,
+    _validate_service_name,
+    _validate_services_list,
+)
 from .mcp_names import mock_mcp_name, sandbox_mcp_name
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
@@ -173,6 +179,49 @@ def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     return digests
 
 
+def _service_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Mirror worker path resolution without launching services or walking directories."""
+    root = Path(task_yaml).parent.resolve()
+    digests: list[str | None] = []
+    missing = False
+    for service in _validate_services_list(task.get("services")):
+        if not isinstance(service, dict):
+            continue
+        name = _validate_service_name(service)
+        env = _validate_service_env(service, name)
+        # The task digest ignores YAML mapping order. Keep file positions
+        # stable across key reordering, including directory placeholders.
+        for key in sorted(env, key=str):
+            value = str(env[key])
+            if not value.startswith("tasks/"):
+                continue
+            target = _resolve_task_env_path(
+                str(root.parent.parent),
+                value,
+                name,
+                str(key),
+                task_dir=str(root),
+                task_id=task["task_id"],
+                require_selected_input=False,
+            )
+            try:
+                mode = os.stat(target).st_mode
+            except FileNotFoundError:
+                # A missing file cannot make a legacy grade reusable.
+                # Leave reporting missing inputs to preflight and startup.
+                missing = True
+                digests.append(None)
+                continue
+            if stat.S_ISDIR(mode):
+                digests.append(None)
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"{task_yaml}: invalid service input for {name}.{key}")
+            with open(target, "rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return digests if missing or any(digests) else []
+
+
 def _sandbox_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     """Match SandboxRunner's upload order and task-local precedence."""
     files = _extract_declared_fixtures(task)
@@ -286,6 +335,9 @@ def _collect_task_inputs(
             inputs = _sandbox_file_digests(task, task_yaml)
             if inputs:
                 metadata[task_id]["task_sandbox_files_sha256"] = inputs
+            services = _service_file_digests(task, task_yaml)
+            if services:
+                metadata[task_id]["task_service_files_sha256"] = services
             references = _grader_file_digests(task, task_yaml)
             if references:
                 metadata[task_id]["task_grader_files_sha256"] = references
@@ -615,6 +667,13 @@ def _run_batch(
     def checked_task(path: str) -> dict:
         task = checked_definition(path)
         expected = yaml_to_task_id[path]
+        if _service_file_digests(task, path) != task_meta[expected].get(
+            "task_service_files_sha256", []
+        ):
+            raise ValueError(
+                f"Service inputs changed for {expected} after selection. "
+                "Restore the original files or start a new batch."
+            )
         if _grader_file_digests(task, path) != task_meta[expected].get(
             "task_grader_files_sha256", []
         ):

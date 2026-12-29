@@ -289,6 +289,7 @@ def _resolve_task_env_path(
     *,
     task_dir: str | None = None,
     task_id: str | None = None,
+    require_selected_input: bool = True,
 ) -> str:
     tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
     candidate = os.path.realpath(os.path.join(project_root, raw_value))
@@ -314,7 +315,7 @@ def _resolve_task_env_path(
                         f"mock service '{name}' env '{key}' escapes tasks directory: "
                         f"{raw_value!r}"
                     )
-                if not os.path.exists(target):
+                if require_selected_input and not os.path.exists(target):
                     raise ValueError(
                         f"mock service '{name}' env '{key}' configured input is "
                         f"unavailable: {raw_value!r}"

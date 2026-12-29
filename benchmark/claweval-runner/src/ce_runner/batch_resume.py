@@ -492,6 +492,7 @@ def load_resume_state(
     saved_attachments = None
     saved_grader_files = None
     saved_inputs = None
+    saved_services = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -547,6 +548,13 @@ def load_resume_state(
             if not isinstance(saved_inputs, dict):
                 raise ValueError(
                     f"{checkpoint_path}: expected task_sandbox_files_sha256 mapping"
+                )
+
+        if "task_service_files_sha256" in data:
+            saved_services = data["task_service_files_sha256"]
+            if not isinstance(saved_services, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_service_files_sha256 mapping"
                 )
 
         if "task_grader_files_sha256" in data:
@@ -712,6 +720,16 @@ def load_resume_state(
             if saved_inputs is not None and saved_inputs.get(tid) != inputs:
                 raise ValueError(
                     f"Sandbox input mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
+                )
+            services = task_meta[tid].get("task_service_files_sha256", [])
+            if saved_services is None and services:
+                raise ValueError(
+                    f"Missing service input digests for {tid}. Start a new batch."
+                )
+            if saved_services is not None and saved_services.get(tid) != services:
+                raise ValueError(
+                    f"Service input mismatch for {tid}. Restore the original "
                     "files or start a new trace directory."
                 )
         if task_meta is not None:
@@ -947,6 +965,10 @@ def write_batch_checkpoint(
         }
         checkpoint_payload["task_sandbox_files_sha256"] = {
             tid: meta.get("task_sandbox_files_sha256", [])
+            for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_service_files_sha256"] = {
+            tid: meta.get("task_service_files_sha256", [])
             for tid, meta in task_meta.items()
         }
         checkpoint_payload["task_grader_files_sha256"] = {
