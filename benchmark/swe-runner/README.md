@@ -190,6 +190,9 @@ For a single local file, pass its path directly, for example
 `--subset ./cases.jsonl`. The file supplies the requested split. Use a JSON
 array (`.json`), one object per line (`.jsonl`), or a Parquet table
 (`.parquet`). The usual ID, regex and slice filters still apply.
+For local JSON and JSONL files, `run` checks every row for duplicate keys
+before applying those filters. As in `evaluate`, each field must appear
+only once per object, including in nested metadata.
 
 For a symbolic link such as `tasks.jsonl` pointing to a cache object without
 an extension, both `run` and `evaluate` use the format named by the link.

@@ -25,6 +25,7 @@ from pathlib import Path
 
 import datasets as hf_datasets
 
+from swe_runner.common.dataset_json import iter_dataset_json
 from swe_runner.common.dataset_registry import DATASET_MAPPING, resolve_dataset_source
 from swe_runner.common.models import DatasetConfig, SWEInstance
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_filesystem_path
@@ -105,8 +106,13 @@ def _load_split(path: str, split: str) -> hf_datasets.Dataset:
 
     if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
         # The file supplies the requested split. Datasets expands glob patterns.
-        reader = hf_datasets.Dataset.from_parquet if path.endswith(".parquet") else hf_datasets.Dataset.from_json
-        return reader(glob.escape(path), split=split)
+        if path.endswith(".parquet"):
+            return hf_datasets.Dataset.from_parquet(glob.escape(path), split=split)
+        # Check the original objects before Arrow or a cached table can hide duplicate keys.
+        for number, row in enumerate(iter_dataset_json(source), start=1):
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected an object in {source} at row {number}")
+        return hf_datasets.Dataset.from_json(glob.escape(path), split=split)
     return hf_datasets.load_dataset(path, split=split)
 
 
