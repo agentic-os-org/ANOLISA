@@ -506,6 +506,10 @@ def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
             continue
         if ch == "#" and (i == 0 or line[i - 1].isspace()):
             break
+        if ch == "(":
+            i += 1
+            segment_start = i
+            continue
         if (
             ch in ";&|"
             and not (i > 0 and line[i - 1] in "<>")
