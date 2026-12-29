@@ -105,6 +105,45 @@ class TestDeferredMalformedBackup(unittest.TestCase):
             self.assertEqual(backup.read_bytes(), b"concurrent-backup")
             self._assert_untouched(root, config, ["settings.json", "settings.json.bak"])
 
+    def test_competing_backup_wins_during_backup_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, config, backup = self._make_config(tmp)
+            copy = MODULE.shutil.copyfileobj
+
+            def competing_writer(src, dst):
+                copy(src, dst)
+                backup.write_bytes(b"another recovery copy")
+
+            with mock.patch.object(MODULE.shutil, "copyfileobj", side_effect=competing_writer):
+                stderr = self._merge_expect_exit(config)
+            self.assertIn("Cannot back up", stderr)
+            self.assertEqual(backup.read_bytes(), b"another recovery copy")
+            self._assert_untouched(root, config, ["settings.json", "settings.json.bak"])
+
+    def test_failed_publish_leaves_an_independent_backup_in_place(self) -> None:
+        for changed in ("replace", "edit"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                root, config, backup = self._make_config(tmp)
+                replace = os.replace
+                newer = b"x" * len(MALFORMED)
+
+                def fail_publish(src, dst):
+                    if Path(dst) == config:
+                        if changed == "replace":
+                            other = root / "other"
+                            other.write_bytes(newer)
+                            replace(other, backup)
+                        else:
+                            backup.write_bytes(newer)
+                        raise OSError("config busy")
+                    return replace(src, dst)
+
+                with mock.patch.object(MODULE.os, "replace", side_effect=fail_publish):
+                    stderr = self._merge_expect_exit(config)
+                self.assertIn("config busy", stderr)
+                self.assertEqual(backup.read_bytes(), newer)
+                self._assert_untouched(root, config, ["settings.json", "settings.json.bak"])
+
     def test_cleanup_oserror_preserves_write_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root, config, backup = self._make_config(tmp)
