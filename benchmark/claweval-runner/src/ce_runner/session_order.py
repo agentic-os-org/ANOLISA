@@ -188,12 +188,20 @@ def decode_event(line: str, line_number: int) -> Any:
     return json.loads(line, object_pairs_hook=unique_fields)
 
 
+def decode_session_event(line: str, line_number: int) -> Any:
+    """Older sessions omit the message tag. Explicit event types take precedence."""
+    event = decode_event(line, line_number)
+    if isinstance(event, dict) and isinstance(event.get("message"), dict):
+        event.setdefault("type", "message")
+    return event
+
+
 def _dialogue_records(path: str) -> Iterator[dict]:
     boundary = SessionBoundary()
     with open(path, encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, start=1):
             try:
-                event = decode_event(line, number)
+                event = decode_session_event(line, number)
             except json.JSONDecodeError:
                 continue
             if not isinstance(event, dict):

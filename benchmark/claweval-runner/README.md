@@ -314,6 +314,13 @@ If the simulated user's response ends with `finish_reason` set to
 and skips grading. It neither forwards the partial reply nor accepts a
 `[DONE]` marker in that reply. Use `--retry-failed` when resuming the batch.
 
+When an older session record contains a message object without a top-level
+`type`, the dialogue reader and trace converter treat it as a message, just
+as the token audit does. A failed reply or an unanswered follow-up prevents
+the converter from saving an earlier draft as the final answer. Explicit
+event types still take precedence, so a custom event quoting a reply adds
+no turn.
+
 OpenClaw can shorten a tool result by appending a replacement branch to the
 session file. ClawEval follows `parentId` from the last entry back to the
 root before reading the dialogue, grading tool calls or comparing token
