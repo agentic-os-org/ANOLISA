@@ -101,6 +101,18 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
             self.crawl_docs.save_markdown_file(page, path)
             return path.read_text(encoding="utf-8")
 
+    def test_cached_commands_keep_literal_spacing_in_all_inline_code_tags(self) -> None:
+        command = 'printf "a  b\tc"'
+        for tag in ("code", "kbd", "samp"):
+            label = f"Run   <{tag}>{command}</{tag}>"
+            for body in (
+                f"<p>{label}</p>",
+                f"<h2>{label}</h2>",
+                f"<table><tr><th>Example</th></tr><tr><td>{label}</td></tr></table>",
+            ):
+                with self.subTest(tag=tag, body=body):
+                    self.assertIn(f"Run `{command}`", self._saved(body))
+
     def test_adjacent_command_fragments_share_one_delimiter_pair(self):
         saved = self._saved(
             "<p>Set <code>--mode=</code><code>fast</code> now.</p>"
