@@ -131,14 +131,14 @@ class IncompleteTokenlessAdapterTests(unittest.TestCase):
     def test_incomplete_install_directory_falls_back_to_source_adapter(self) -> None:
         for installer in SCRIPTS:
             with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                source_adapter_dir = root / "src/tokenless/adapters/tokenless"
                 with self.subTest(installer=installer):
-                    root = Path(tmp).resolve()
                     override = self._adapter(
                         root / "override", installer, install_is_dir=True
                     )
                     home = root / "home"
                     home.mkdir()
-                    source_adapter_dir = root / "src/tokenless/adapters/tokenless"
                     source_adapter = self._adapter(source_adapter_dir, installer)
                     result = self._run(installer, root, home, override=override)
                     self.assertEqual(result.returncode, 0, result.stderr)
