@@ -46,6 +46,7 @@ HELPERS = block("reference.md", "### 云盘查询函数")
 # consumes one response name from the same input stream, even in a subshell.
 STUBS = r"""
 exec 3>&1
+findmnt() { echo /dev/vda1; }
 curl() { case "$2" in */instance-id) echo i-test ;; *) echo cn-test ;; esac; }
 date() { echo FIXED; }
 cat() { echo test-uuid; }
@@ -362,6 +363,9 @@ resize2fs() { echo "EXT $*"; }
         ):
             with self.subTest(heading=heading):
                 script = re.split(r"(?m)^# =+ 步骤 \d+: 扩容分区 =+$", block(page, heading))[1]
+                if page == "reference.md":
+                    # Step 1 resolves these from the root mount before the cloud calls.
+                    script = f"PART_DEV=/dev/{dev} ROOT_PARTITION=3\n" + script
                 mount = f"25 1 252:17 / {target} rw - xfs /dev/{dev} rw\n"
                 for wrong in (
                     mount.replace(dev, "vdc1"),

@@ -322,7 +322,15 @@ if ! MOUNTPOINT=$(findmnt --list --noheadings --output TARGET \
 fi
 
 # 扩容分区
-growpart "/dev/$DEVICE" "$PARTITION"
+# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$PARTITION"); then
+    if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
+        echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+fi
+printf '%s\n' "$GROW_OUTPUT"
 
 # 扩容文件系统
 if [ "$FS_TYPE" = "xfs" ]; then

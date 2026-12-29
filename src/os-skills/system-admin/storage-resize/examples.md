@@ -35,7 +35,7 @@ echo "   当前容量：${CURRENT_SIZE}GB"
 # ========== 步骤 3: 执行云平台扩容 ==========
 NEW_SIZE=90
 if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
-    echo "系统盘容量已达标，跳过扩容"
+    echo "系统盘容量已达标，跳过云端扩容；若系统内尚未扩容，请从 SKILL.md 的“步骤 2: 操作系统内扩容”继续"
     exit 0
 fi
 echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
@@ -83,7 +83,15 @@ if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint /) ||
     exit 1
 fi
 
-growpart "/dev/$DEVICE" "$PARTITION"
+# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$PARTITION"); then
+    if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
+        echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+fi
+printf '%s\n' "$GROW_OUTPUT"
 
 # ========== 步骤 7: 扩容文件系统 ==========
 echo -e "\n📁 扩容文件系统..."
@@ -138,7 +146,7 @@ echo "   挂载点：$MOUNTPOINT"
 
 # ========== 步骤 2: 执行云平台扩容 ==========
 if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
-    echo "数据盘容量已达标，跳过扩容"
+    echo "数据盘容量已达标，跳过云端扩容；若系统内尚未扩容，请用 SKILL.md 的 auto-expand-disk.sh 继续"
     exit 0
 fi
 echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
@@ -215,7 +223,15 @@ if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint "$MOUNTPOINT") ||
     exit 1
 fi
 PARTITION_NUM=$(printf '%s\n' "$PART_DEV" | grep -o '[0-9]*$')
-growpart "/dev/$BASE_DEVICE" "$PARTITION_NUM"
+# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+if ! GROW_OUTPUT=$(growpart "/dev/$BASE_DEVICE" "$PARTITION_NUM"); then
+    if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
+        echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+fi
+printf '%s\n' "$GROW_OUTPUT"
 
 # ========== 步骤 6: 扩容文件系统 ==========
 echo -e "\n📁 扩容文件系统..."
