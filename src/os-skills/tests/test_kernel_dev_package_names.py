@@ -55,6 +55,11 @@ class KernelDevPackageNameTests(unittest.TestCase):
         self.assertIn("elfutils-libelf-devel", packages)
         self.assertNotIn("libelf-devel", packages)
         self.assertNotIn("ccache", common)
+        self.assertIn("bc", packages)
+        self.assertIn("bc", common)
+        self.assertEqual(packages.count("bc"), 1)
+        self.assertEqual(common.count("bc"), 1)
+        self.assertEqual(len(common), len(set(common)))
         self.assertIn("dwarves", packages)
         self.assertNotIn("pahole", packages)
 
@@ -82,10 +87,10 @@ class KernelDevPackageNameTests(unittest.TestCase):
         self.assertEqual(lists["KERNEL_PACKAGES"], [f"linux-headers-{KERNEL}"])
 
     def test_apt_and_rpm_common_lists_include_shared_tools(self) -> None:
-        for manager in ("apt-get", "dnf"):
+        for manager in ("apt-get", "dnf", "yum"):
             with self.subTest(manager=manager):
                 common = self.package_lists(manager)["COMMON_PACKAGES"]
-                for tool in ("git", "dwarves", "wget", "curl"):
+                for tool in ("bc", "git", "dwarves", "wget", "curl"):
                     self.assertIn(tool, common)
 
 

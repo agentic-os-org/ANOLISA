@@ -9,7 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "devops/kernel-dev/scripts"
+SKILL_DIR = Path(__file__).resolve().parents[1] / "devops/kernel-dev"
+SCRIPTS = SKILL_DIR / "scripts"
 KERNEL = "6.8.0-51-generic"
 INSTALLERS = ("install-deps.sh", "build-kernel.sh")
 DEB_TOOLS = {
@@ -383,17 +384,23 @@ esac""",
         self.stub("rpm", "exit 0")
         for manager in ("yum", "dnf"):
             self.stub(manager, MANAGER)
-            for script in INSTALLERS:
-                with self.subTest(manager=manager, script=script):
-                    proc = self.run_script(script)
+            for script, method in (
+                ("install-deps.sh", "upstream"),
+                ("build-kernel.sh", "upstream"),
+                ("build-kernel.sh", "srpm"),
+            ):
+                with self.subTest(manager=manager, script=script, method=method):
+                    proc = self.run_script(script, method=method)
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     install, *rest = self.calls()
                     self.assertTrue(
                         install.startswith(f"{manager} default install -y ")
                     )
                     self.assertIn("gcc-c++", install)
-                    tokens = install.split()
+                    tokens = install.split()[4:]
                     self.assertIn("elfutils-libelf-devel", tokens)
+                    self.assertIn("bc", tokens)
+                    self.assertEqual(tokens.count("bc"), 1)
                     self.assertIn("dwarves", tokens)
                     self.assertNotIn("libelf-devel", tokens)
                     self.assertNotIn("pahole", tokens)
@@ -409,7 +416,191 @@ esac""",
                             ],
                         )
                     else:
-                        self.assertIn("rpm-build", install)
+                        self.assertIn("rpm-build", tokens)
+            (self.bin / manager).unlink()
+
+    def test_rpm_setup_installs_bc(self) -> None:
+        setup_source = (SCRIPTS / "setup.sh").read_text(encoding="utf-8")
+        setup_source = setup_source.replace(
+            "/lib/modules/", str(self.root / "modules") + "/"
+        )
+        setup_source = setup_source.replace(
+            "/etc/os-release", str(self.root / "os-release")
+        )
+        (self.root / "setup.sh").write_text(setup_source, encoding="utf-8")
+        (self.root / "os-release").write_text(
+            'ID="alinux"\nPRETTY_NAME="Alibaba Cloud Linux 4"\n',
+            encoding="utf-8",
+        )
+        self.stub("make", "echo 'GNU Make 4.3'")
+        self.stub("kmod", "echo 'kmod version 28'")
+
+        for manager in ("yum", "dnf"):
+            self.stub(manager, MANAGER)
+            with self.subTest(manager=manager):
+                proc = self.run_script("setup.sh")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                install, *rest = self.calls()
+                self.assertTrue(
+                    install.startswith(f"{manager} default install -y "),
+                    install,
+                )
+                tokens = install.split()[4:]
+                self.assertIn("bc", tokens)
+                self.assertEqual(tokens.count("bc"), 1)
+                self.assertEqual(
+                    rest,
+                    [
+                        (
+                            f"{manager} default install -y kernel-devel-{KERNEL} "
+                            f"kernel-headers-{KERNEL}"
+                        )
+                    ],
+                )
+            (self.bin / manager).unlink()
+
+    def test_rpm_check_env_and_verify_env_require_bc(self) -> None:
+        (self.root / "os-release").write_text(
+            'ID="alinux"\nPRETTY_NAME="Alibaba Cloud Linux 4"\n',
+            encoding="utf-8",
+        )
+        headers = self.root / "headers"
+        headers.mkdir()
+        (headers / "version.h").write_text(
+            "#define LINUX_VERSION_CODE 0\n", encoding="utf-8"
+        )
+        verify_source = (SCRIPTS / "verify-env.sh").read_text(encoding="utf-8")
+        verify_source = verify_source.replace(
+            "/lib/modules/", str(self.root / "modules") + "/"
+        )
+        verify_source = verify_source.replace(
+            "/etc/os-release", str(self.root / "os-release")
+        )
+        verify_source = verify_source.replace("/usr/include/linux", str(headers))
+        (self.root / "verify-env.sh").write_text(verify_source, encoding="utf-8")
+
+        for tool in ("mktemp", "cat", "rm", "ls", "wc"):
+            target = self.bin / tool
+            if not target.exists():
+                target.symlink_to(shutil.which(tool))
+        self.stub(
+            "gcc",
+            'if [ "$1" = "-print-file-name=plugin" ]; then echo plugin; exit 0; fi\n'
+            "echo 'gcc (test) 13'",
+        )
+        self.stub("cc", "exit 0")
+        self.stub(
+            "make",
+            'if [ "$1" = "--version" ]; then echo "GNU Make 4.3"; exit 0; fi\n'
+            "echo module > test_module.ko",
+        )
+        self.stub("kmod", "echo 'kmod version 28'")
+        self.stub("git", "echo 'git version 2.43.0'")
+        self.stub("dnf", MANAGER)
+        rpm_missing_bc = (
+            'for arg in "$@"; do\n'
+            '    [ "$arg" = bc ] && exit 1\n'
+            "done\n"
+            "echo 1.0"
+        )
+        rpm_all_installed = "echo 1.0"
+
+        with self.subTest(script="check-env.sh", bc="missing"):
+            self.stub("rpm", rpm_missing_bc)
+            proc = self.run_script("check-env.sh")
+            output = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, output)
+            self.assertIn("bc (missing)", proc.stdout)
+            self.assertEqual(
+                self._install_lines(proc.stdout),
+                ["sudo dnf install -y bc"],
+                output,
+            )
+
+        with self.subTest(script="check-env.sh", bc="installed"):
+            self.stub("rpm", rpm_all_installed)
+            proc = self.run_script("check-env.sh")
+            output = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("bc (1.0)", proc.stdout)
+            self.assertIn("All dependencies are installed!", proc.stdout)
+
+        with self.subTest(script="verify-env.sh", bc="missing"):
+            self.stub("rpm", rpm_missing_bc)
+            proc = self.run_script("verify-env.sh")
+            output = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 1, output)
+            self.assertIn("bc (missing)", proc.stdout)
+            self.assertNotIn("Environment is ready", proc.stdout)
+
+        with self.subTest(script="verify-env.sh", bc="installed"):
+            self.stub("rpm", rpm_all_installed)
+            proc = self.run_script("verify-env.sh")
+            output = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("bc (1.0)", proc.stdout)
+            self.assertIn("Environment is ready for kernel development!", proc.stdout)
+
+    @staticmethod
+    def _rpm_toolchain_install_commands(doc_path: Path) -> list[list[str]]:
+        logical_lines: list[str] = []
+        buf = ""
+        for raw in doc_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw.strip()
+            if buf:
+                if stripped.endswith("\\"):
+                    buf = f"{buf} {stripped[:-1].strip()}"
+                else:
+                    logical_lines.append(f"{buf} {stripped}".strip())
+                    buf = ""
+            elif stripped.endswith("\\"):
+                buf = stripped[:-1].strip()
+            else:
+                logical_lines.append(stripped)
+        if buf:
+            logical_lines.append(buf)
+        commands: list[list[str]] = []
+        for line in logical_lines:
+            if (
+                line.startswith(("sudo yum install ", "sudo dnf install "))
+                and "elfutils-libelf-devel" in line
+            ):
+                commands.append(line.split())
+        return commands
+
+    def test_rpm_manual_install_docs_include_bc(self) -> None:
+        build_kernel_doc = SKILL_DIR / "examples" / "build-kernel.md"
+        build_kernel_cmds = self._rpm_toolchain_install_commands(build_kernel_doc)
+        self.assertEqual(len(build_kernel_cmds), 3, build_kernel_cmds)
+        for tokens in build_kernel_cmds:
+            self.assertIn("bc", tokens)
+        self.assertIn(
+            "rpmbuild -bc kernel.spec",
+            build_kernel_doc.read_text(encoding="utf-8"),
+        )
+
+        troubleshooting_doc = SKILL_DIR / "docs" / "troubleshooting.md"
+        troubleshooting_cmds = self._rpm_toolchain_install_commands(troubleshooting_doc)
+        self.assertEqual(len(troubleshooting_cmds), 1, troubleshooting_cmds)
+        self.assertIn("bc", troubleshooting_cmds[0])
+
+        skill_doc = SKILL_DIR / "SKILL.md"
+        skill_cmds = self._rpm_toolchain_install_commands(skill_doc)
+        self.assertEqual(len(skill_cmds), 1, skill_cmds)
+        self.assertIn("bc", skill_cmds[0])
+        skill_text = skill_doc.read_text(encoding="utf-8")
+        check_loops = [
+            line.strip()
+            for line in skill_text.splitlines()
+            if line.strip().startswith("for pkg in ") and "elfutils-libelf-devel" in line
+        ]
+        self.assertEqual(len(check_loops), 1, check_loops)
+        self.assertIn("bc", check_loops[0].replace(";", " ").split())
+
+        readme_doc = SKILL_DIR / "README.md"
+        readme_cmds = self._rpm_toolchain_install_commands(readme_doc)
+        self.assertEqual(len(readme_cmds), 1, readme_cmds)
+        self.assertIn("bc", readme_cmds[0])
 
     def test_missing_manager_and_failed_operations_stop_both_scripts(self) -> None:
         for manager, fail, expected_calls in (

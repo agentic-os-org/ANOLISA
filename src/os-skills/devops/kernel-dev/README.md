@@ -51,7 +51,7 @@ sudo make unload
 # 安装依赖包（包含 kmod）
 sudo yum install -y gcc gcc-c++ make binutils \
   flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
-  dwarves perl python3 git kmod
+  bc dwarves perl python3 git kmod
 
 # 安装内核 devel 包
 sudo yum install kernel-devel-$(uname -r) kernel-headers-$(uname -r)
@@ -92,7 +92,7 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 gcc, gcc-c++, make, binutils
 flex, bison
 elfutils-libelf-devel, openssl-devel, ncurses-devel
-dwarves, perl, python3, kmod
+bc, dwarves, perl, python3, kmod
 ```
 
 可选工具：
