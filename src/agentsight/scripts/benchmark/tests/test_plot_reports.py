@@ -347,6 +347,36 @@ def test_rolling_rss_slope_keeps_both_window_boundaries(
     assert slopes == pytest.approx([10800.0, 10800.0, 10800.0])
 
 
+def test_rolling_slope_matches_direct_fits_across_window_changes() -> None:
+    from plot_metrics import slope_per_hour, warmup_slope
+
+    # Include a repeated right edge, a missing reading and two disjoint windows.
+    times = [0.0, 2.0, 3.5, 4.0, 5.0, 5.0, 6.0, 6.5, 7.0, 9.0, 22.0, 24.0, 25.0]
+    rss = [900.0, 20.0, 18.0, None, 14.0, 27.0, 19.0, 24.0, 22.0, 24.0, 8.0, 9.0, 7.0]
+    post, endpoints, slopes = warmup_slope(times, rss, 2.0, 3.0)
+    assert post == slope_per_hour(times[1:], rss[1:])
+    assert endpoints == [5.0, 5.0, 6.0, 6.5, 7.0, 9.0, 25.0]
+    for end, slope in zip(endpoints, slopes, strict=True):
+        indices = [i for i, t in enumerate(times) if end - 3.0 <= t <= end]
+        expected = slope_per_hour([times[i] for i in indices], [rss[i] for i in indices])
+        assert slope == pytest.approx(expected, abs=1e-9)
+
+    # A window containing many samples but only one time has no slope.
+    assert warmup_slope([4.0] * 5, [1.0] * 5, 0.0, 1.0) == (None, [], [])
+
+
+def test_rolling_slope_preserves_small_changes_at_large_offsets() -> None:
+    from plot_metrics import warmup_slope
+
+    # A moving fit based on raw sums of squares loses the variance here.
+    start = float(2**40)
+    times = [start + i / 4 for i in range(128)]
+    rss = [2**32 - i / 64 for i in range(128)]
+    _, endpoints, slopes = warmup_slope(times, rss, start, 2.0)
+    assert endpoints == times[8:]
+    assert slopes == pytest.approx([-225.0] * len(endpoints))
+
+
 def test_duplicate_times_use_one_reading_for_both_adjacent_segments():
     from plot_ab_comparison import align_series
 
