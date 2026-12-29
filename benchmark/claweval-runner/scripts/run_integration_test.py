@@ -315,15 +315,19 @@ def _check_batch_artifacts(
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
-        task_count = len(data)
         requested = set(task_ids)
+        seen = set()
         by_id = {}
         for row in data:
             task_id = row["task_id"]
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("expected a non-empty task_id")
+            if task_id in seen:
+                raise ValueError(f"duplicate task {task_id}")
+            seen.add(task_id)
             if task_id in requested:
-                if task_id in by_id:
-                    raise ValueError(f"duplicate task {task_id}")
                 by_id[task_id] = row
+        task_count = len(seen)
         # Only an absent or null verdict can still go either way. Check
         # the requested rows before computing bounds for either backend.
         validate_pass_flags(list(by_id.values()))
@@ -379,6 +383,9 @@ def _check_batch_artifacts(
         )
         if not isinstance(data, dict) or all_key not in data:
             raise ValueError(f"expected a summary object containing {all_key}")
+        for key, expected in (("tasks", task_count), ("total_tasks", task_count), ("trials_per_task", trials)):
+            if key in data and expected is not None and (type(data[key]) is not int or data[key] != expected):
+                raise ValueError(f"{key} must match the expected count of {expected}")
         keys = [all_key, any_key] if any_key in data else [all_key]
         for key in keys:
             passed = data[key]
