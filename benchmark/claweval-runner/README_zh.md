@@ -1052,6 +1052,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 一次通过、一次失败，只计入 `pass_at_2`。若计数与试验结果矛盾，命令以
 状态码 1 退出。请检查两个批次文件是否来自同一次运行。
 
+每个任务必须有唯一且非空白的 ID，包括原生模式额外匹配的任务。若汇总包含 `tasks` 或 `total_tasks`，其值须等于全部结果行数；`trials_per_task` 若存在，须与 `--trials` 一致。
+
 通过标记应使用 JSON 布尔值，错误消息应使用字符串。只有试验通过标记缺失或为
 `null` 时，结果才可视为未知。例如，即使汇总显示全部通过，`"passed": "false"`
 也会导致检查失败。若任一批次文件中的同一 JSON 对象出现重复键，检查也会失败。

@@ -254,6 +254,26 @@ def test_integration_requires_unambiguous_pass_evidence(
         assert problem in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("extra", ["A_extra", "", None, 7])
+def test_extra_task_identity_cannot_inflate_passes(tmp_path, monkeypatch, extra):
+    def produce(command):
+        rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "A_extra", extra)]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 3})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce) == 1
+
+
+@pytest.mark.parametrize("key", ["tasks", "total_tasks", "trials_per_task"])
+@pytest.mark.parametrize("value", [2, True, 1.0, None, 1])
+def test_declared_batch_dimensions(tmp_path, monkeypatch, key, value):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{}]}]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 1, key: value})
+
+    status = _run_cli(tmp_path, monkeypatch, "ce-runner", produce)
+    assert status == (0 if type(value) is int and value == 1 else 1)
+
+
 def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "T001_extra")]

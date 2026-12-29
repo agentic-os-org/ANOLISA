@@ -1320,6 +1320,10 @@ one pass and one failure counts toward `pass_at_2` only. If the counts
 contradict the trial results, the command exits with status 1. Check that
 both batch files come from the same run.
 
+Each task needs a distinct, nonblank ID, including extra native matches.
+If present, `tasks` and `total_tasks` must count all result rows, and
+`trials_per_task` must match `--trials`.
+
 Use JSON booleans for recorded pass flags and strings for error messages.
 Only a missing or `null` trial verdict leaves the outcome open. For example,
 `"passed": "false"` makes the check fail even if the batch summary claims
