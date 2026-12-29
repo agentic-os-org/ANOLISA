@@ -166,6 +166,15 @@ lockfiles）和文档（`docs/**`、`doc/**`、`*.md`、`*.rst`），与根目�
 `tests/check.py` 的修改。只有暂存改动和提取补丁时调用的 Git 命令会
 忽略这些设置。
 
+### 子进程组隔离与超时清理
+
+在 POSIX 系统上，`swe-runner` 调用的外部命令（如 `cosh`、`openclaw`、`docker`、
+`git` 与环境检查）会在独立进程组（`start_new_session=True`）中运行。当命令超时
+或被中断（如 `KeyboardInterrupt`）时，运行器会先向该隔离进程组发送 `SIGTERM` 并
+等待短暂宽限期，再升级为 `SIGKILL` 以回收残留子孙进程（包括忽略 `SIGTERM` 的孙
+进程），在有界时间内收集部分输出、关闭管道描述符并回收子进程后再向上抛出超时或中断
+异常。
+
 ### 数据集
 
 `--subset` 支持四个内置别名：
