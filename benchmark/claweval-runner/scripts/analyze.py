@@ -385,9 +385,14 @@ def _check_task_grades(data: list) -> None:
                 seen.add(number)
         # A single timeout counts toward the batch's errored total, but
         # aggregate_trials marks the task itself only if every attempt failed.
-        if "error" in task and all("error" in trial for trial in trials):
-            all_errored = all(trial["error"] for trial in trials)
-            if bool(task["error"]) != all_errored:
+        if "error" in task:
+            # A missing field leaves that attempt unknown. One explicit
+            # non-error still rules out an error on every attempt.
+            if task["error"]:
+                conflict = any("error" in t and not t["error"] for t in trials)
+            else:
+                conflict = all(t.get("error") for t in trials)
+            if conflict:
                 raise ValueError(
                     f"error disagrees with trials for task {task['task_id']!r}"
                 )

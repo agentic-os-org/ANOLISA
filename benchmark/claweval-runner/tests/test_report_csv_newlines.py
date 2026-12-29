@@ -349,8 +349,17 @@ class TestReportCsvNewlines(unittest.TestCase):
         task.update(error="old timeout", avg_score=1.0)
         task["trials"][0]["error"] = None
         task["trials"][1].update(error="timeout", task_score=0)
+        self._assert_stale_task_error_rejected(data, errored=1)
+
+    def test_stale_task_error_with_one_missing_trial_error(self) -> None:
+        data = json.loads(self.input_file.read_text(encoding="utf-8"))
+        data[0]["error"] = "old timeout"
+        data[0]["trials"][0]["error"] = None
+        self._assert_stale_task_error_rejected(data, errored=0)
+
+    def _assert_stale_task_error_rejected(self, data: list, errored: int) -> None:
         self.input_file.write_text(json.dumps(data), encoding="utf-8")
-        summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "errored": 1}
+        summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "errored": errored}
         (self.trace_dir / "batch_summary.json").write_text(
             json.dumps(summary), encoding="utf-8"
         )

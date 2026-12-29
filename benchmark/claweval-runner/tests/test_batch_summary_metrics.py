@@ -236,6 +236,31 @@ def test_runner_task_error_requires_all_trials_to_error(
         _check(tmp_path, module, [task], summary)
 
 
+@pytest.mark.parametrize("clear_error", [None, ""])
+@pytest.mark.parametrize("index", [0, 1])
+def test_one_explicit_non_error_rules_out_a_task_error(
+    tmp_path, monkeypatch, clear_error, index
+):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    trials = [{}, {}]
+    trials[index]["error"] = clear_error
+    task = {"task_id": "A", "trials": trials, "error": "old timeout"}
+    _check(tmp_path, module, [task], {"trials_per_task": 2})
+    with pytest.raises(ValueError, match="error.*task 'A'"):
+        _check(tmp_path, module, [task], summary)
+
+
+@pytest.mark.parametrize("task_error", [None, "timeout"])
+def test_missing_trial_error_leaves_all_errored_uncertain(
+    tmp_path, monkeypatch, task_error
+):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    task = {"task_id": "A", "trials": [{"error": "timeout"}, {}], "error": task_error}
+    _check(tmp_path, module, [task], summary)
+
+
 @pytest.mark.parametrize("keep_first", [True, False])
 def test_pass_counts_cannot_restore_an_archived_task_mean(
     tmp_path, monkeypatch, keep_first
