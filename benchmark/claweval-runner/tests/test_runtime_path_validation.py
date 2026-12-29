@@ -83,3 +83,107 @@ def test_validate_and_converter_cli_preflight(
     monkeypatch.setattr(rp.os, "lstat", lambda _p: SimpleNamespace(st_mode=stat.S_IFIFO))
     with pytest.raises(ValueError, match="regular file"):
         rp.validate_runtime_file_path(session, label="--session")
+
+
+def _set_runtime_home(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", value)
+
+
+def test_runtime_helpers_reject_relative_home_before_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session = tmp_path / "session.jsonl"
+    session.write_text("{}\n", encoding="utf-8")
+    for home in (".", "relative", "C:relative"):
+        _set_runtime_home(monkeypatch, home)
+        for raw in ("~/session.jsonl", "~/nested/out.jsonl"):
+            with pytest.raises(ValueError, match="home directory"):
+                rp.normalize_runtime_file_path(raw, label="--output")
+            with pytest.raises(ValueError, match="home directory"):
+                rp.validate_runtime_file_path(raw, label="--output", must_exist=False)
+            with pytest.raises(ValueError, match="home directory"):
+                rp.validate_output_file_path(raw, session, label="--output")
+
+
+def test_converter_cli_reports_relative_home_before_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = tmp_path / "session.jsonl"
+    session.write_text('{"type":"session","id":"s1"}\n', encoding="utf-8")
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: T001\n", encoding="utf-8")
+    output = tmp_path / "trace.jsonl"
+    monkeypatch.chdir(tmp_path)
+    _set_runtime_home(monkeypatch, ".")
+    monkeypatch.setattr(stc, "convert_session_to_trace", lambda *a, **k: pytest.fail("must not convert"))
+    cases = (
+        (["--session", "~/session.jsonl", "--task-yaml", str(task), "--output", str(output)], "--session"),
+        (["--session", str(session), "--task-yaml", str(task), "--output", "~/trace.jsonl"], "--output"),
+        (
+            ["--session", str(session), "--task-yaml", str(task), "--output", str(output), "--audit-data", "~/audit.json"],
+            "--audit-data",
+        ),
+    )
+    for argv, expected in cases:
+        monkeypatch.setattr(stc.sys, "argv", ["session_trace_converter.py", *argv])
+        with pytest.raises(SystemExit) as exc:
+            stc.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "home directory" in err and expected in err
+
+
+def test_relative_home_output_cannot_overwrite_cwd_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "source.jsonl"
+    source.write_text("[]\n", encoding="utf-8")
+    for home in (".", "relative", "C:relative"):
+        _set_runtime_home(monkeypatch, home)
+        with pytest.raises(ValueError, match="home directory"):
+            rp.validate_output_file_path("~/source.jsonl", source, label="--output")
+
+
+def test_absolute_home_paths_keep_working_across_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    _set_runtime_home(monkeypatch, str(home))
+    existing = home / "session.jsonl"
+    existing.write_text("{}\n", encoding="utf-8")
+    for raw, expected in (
+        ("~/session.jsonl", existing),
+        ("~/new.jsonl", home / "new.jsonl"),
+        ("~/nested/out.json", home / "nested" / "out.json"),
+    ):
+        assert rp.normalize_runtime_file_path(raw, label="--output") == str(expected)
+        assert rp.validate_runtime_file_path(raw, label="--output", must_exist=False) == expected
+        assert rp.validate_output_file_path(raw, tmp_path / "input.jsonl", label="--output") == expected
+
+
+def test_literal_relative_and_literal_tilde_paths_stay_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    _set_runtime_home(monkeypatch, str(home))
+    assert rp.normalize_runtime_file_path("./~/trace.jsonl", label="--output") == str(tmp_path / "~" / "trace.jsonl")
+    for raw in ("trace.jsonl", "nested/out.json", " spaced.jsonl "):
+        assert rp.normalize_runtime_file_path(raw, label="--output") == raw
+
+
+def test_home_env_values_must_be_absolute_and_nonblank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for bad in ("", "   ", ".", "relative", "C:relative", "/tmp/bad\x85home"):
+        _set_runtime_home(monkeypatch, bad)
+        assert not rp._has_available_home()
+        with pytest.raises(ValueError, match="home directory"):
+            rp.normalize_runtime_file_path("~/trace.jsonl", label="--session")

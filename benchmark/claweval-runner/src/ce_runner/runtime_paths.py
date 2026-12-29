@@ -30,8 +30,49 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
+def _is_complete_unc_share(drive: str) -> bool:
+    """Return whether a UNC drive names both a server and a share."""
+    parts = drive[2:].split("\\")
+    return len(parts) >= 2 and bool(parts[0]) and bool(parts[1])
+
+
 def _valid_home(value: str) -> bool:
-    return bool(value.strip()) and not _has_control_chars(value)
+    """Return whether *value* is an absolute, nonblank home without control characters."""
+    if not isinstance(value, str) or not value.strip() or _has_control_chars(value):
+        return False
+    if os.name == "nt":
+        import ntpath
+
+        if not ntpath.isabs(value):
+            return False
+        drive, _tail = ntpath.splitdrive(value)
+        if drive.startswith("\\\\") and not _is_complete_unc_share(drive):
+            return False
+        return True
+    return os.path.isabs(value)
+
+
+def _valid_expanded_home(expanded: str) -> bool:
+    """Return whether an expanded home path is absolute and still a file target."""
+    if not isinstance(expanded, str) or expanded.startswith("~"):
+        return False
+    return _valid_home(expanded) and not expanded.endswith(_platform_separators())
+
+
+def _home_env_keys() -> tuple[str, ...]:
+    return ("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)
+
+
+def _valid_home_env(key: str) -> bool:
+    """Validate one home environment variable, including the HOMEDRIVE/HOMEPATH pair."""
+    value = os.environ.get(key)
+    if value is None or not _valid_home(value):
+        return False
+    if key == "HOMEPATH":
+        drive = os.environ.get("HOMEDRIVE", "")
+        if _has_control_chars(drive) or not _valid_home(drive + value):
+            return False
+    return True
 
 
 def _is_current_user_tilde(raw: str) -> bool:
@@ -52,19 +93,19 @@ def _has_available_home(raw: str = "~") -> bool:
             import pwd
 
             getpwnam = getattr(pwd, "getpwnam", None)
-            return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
+            if not callable(getpwnam):
+                return False
+            return _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
         except (ImportError, KeyError, AttributeError):
             return False
-    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+    for key in _home_env_keys():
         if key in os.environ:
-            if not _valid_home(os.environ[key]):
-                return False
-            if key == "HOMEPATH" and _has_control_chars(os.environ.get("HOMEDRIVE", "")):
+            if not _valid_home_env(key):
                 return False
             break
     try:
         home_str = str(Path.home())
-    except RuntimeError:
+    except (RuntimeError, OSError):
         return False
     return _valid_home(home_str)
 
@@ -99,7 +140,7 @@ def normalize_runtime_file_path(raw_path: str | os.PathLike[str], *, label: str)
                     expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
                 else:
                     raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
-            if not _valid_home(expanded):
+            if not _valid_expanded_home(expanded):
                 raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
             if expanded.endswith(seps):
                 raise ValueError(f"{label} must be a file path, not a directory: {raw}")

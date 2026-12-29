@@ -60,3 +60,23 @@ summaries instead of printing identical replacement characters.
 cd benchmark/claweval-runner
 uv run pytest --noconftest -q tests/test_task_scripts_ascii_stdio.py
 ```
+
+## Runtime path home expansion
+
+`ce_runner.runtime_paths` (used by trace conversion and MCP bridge
+entrypoints) rejects relative, blank, or control-character home directories
+before expanding `~`. A relative `HOME=.` previously turned `~/trace.jsonl`
+into a path relative to the working directory, allowing output validation to
+resolve or overwrite local files. Absolute homes, named-user homes with an
+absolute password-database entry, literal `./~/` paths, and plain relative
+paths keep their existing behavior.
+
+```bash
+cd benchmark/claweval-runner
+uv run pytest --noconftest -q \
+  tests/test_runtime_path_validation.py \
+  tests/test_runtime_home_paths.py
+```
+
+See [the runtime path home contract](references/runtime-path-home-contract.md)
+for accepted sources, expansion examples, and validation helper semantics.
