@@ -48,6 +48,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlsplit, urlunsplit
 from credential_validation import CredentialError, clean_credential
 from probe_paths import (
     expand_config_path as _expand_path,
@@ -85,9 +86,21 @@ def _mask(api_key: object) -> str:
     text = str(api_key).strip()
     if not text:
         return "<empty>"
-    if len(text) <= 8:
+    if len(text) <= 12:
         return "***"
     return f"{text[:4]}...{text[-4:]}"
+
+
+def _redact_url(url: str) -> str:
+    """Strip embedded userinfo credentials from a URL before logging."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if "@" not in parts.netloc:
+        return url
+    host = parts.netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
 
 
 def _clean_credential_field(role: str, field: str, value: object) -> str:
@@ -239,7 +252,7 @@ def run(targets: list[dict], timeout: float, max_tokens: int) -> int:
     failures = 0
     for t in targets:
         header = (
-            f"[{t['role']}] {t['model_id']} @ {t['base_url']} "
+            f"[{t['role']}] {t['model_id']} @ {_redact_url(t['base_url'])} "
             f"(key={_mask(t['api_key'])})"
         )
         print(header)
