@@ -9,7 +9,7 @@ import platform
 import sys
 from pathlib import Path
 
-from common import Cancellation, run
+from common import Cancellation, CommandTimeout, run
 from package import assemble, components, validate
 
 SOURCE = Path(__file__).resolve().parents[3]
@@ -64,7 +64,14 @@ def compile_target(
     ]
     for package in packages:
         command += ["-p", package]
-    run(command, directory, cancel)
+    raw = os.environ.get("AW_BUILD_TIMEOUT", "1200")
+    seconds = int(raw) if raw.isascii() and raw.isdecimal() else 0
+    if not 0 < seconds <= sys.maxsize:
+        raise ValueError("AW_BUILD_TIMEOUT must be a positive integer in seconds")
+    try:
+        run(command, directory, cancel, seconds)
+    except CommandTimeout as exc:
+        raise RuntimeError(f"{exc}. Increase AW_BUILD_TIMEOUT for slow builds.") from exc
 
 
 def build(
