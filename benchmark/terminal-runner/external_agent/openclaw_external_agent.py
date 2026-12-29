@@ -666,15 +666,47 @@ def _has_reply_fields(reply: dict[str, Any] | None) -> bool:
     return False
 
 
+class _RepeatedFields(dict[str, Any]):
+    """Keep source pairs alongside normal last-value dictionary lookup."""
+
+    pairs: list[tuple[str, Any]]
+
+
+def _reply_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) == len(pairs):
+        return fields
+    repeated = _RepeatedFields(fields)
+    repeated.pairs = pairs
+    return repeated
+
+
+def _status_values(obj: Any, key: str) -> list[Any]:
+    if isinstance(obj, _RepeatedFields):
+        return [value for name, value in obj.pairs if name == key]
+    return [_dict_or_empty(obj).get(key)]
+
+
+def _failed_stop_reason(reply: dict[str, Any] | None) -> str | None:
+    for meta in _status_values(reply, "meta"):
+        for reason in _status_values(meta, "stopReason"):
+            if reason in ("error", "aborted", "length"):
+                return reason
+    return None
+
+
 def _turn_failed(reply: dict[str, Any] | None) -> bool:
-    """The local CLI can exit zero even when the agent reports a failed turn."""
-    meta = _dict_or_empty((reply or {}).get("meta"))
-    kind = _dict_or_empty(meta.get("error")).get("kind")
-    return (
-        meta.get("aborted") is True
-        or meta.get("stopReason") in ("error", "aborted", "length")
-        or (isinstance(kind, str) and bool(kind.strip()))
-    )
+    """An explicit failure survives a later duplicate in the same envelope."""
+    if _failed_stop_reason(reply):
+        return True
+    for meta in _status_values(reply, "meta"):
+        if any(value is True for value in _status_values(meta, "aborted")):
+            return True
+        for error in _status_values(meta, "error"):
+            for kind in _status_values(error, "kind"):
+                if isinstance(kind, str) and kind.strip():
+                    return True
+    return False
 
 
 def _routing_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
@@ -2406,7 +2438,7 @@ class OpenClawExternalAgent(BaseAgent):
             return []
 
         results: list[dict[str, Any]] = []
-        decoder = json.JSONDecoder(strict=False)
+        decoder = json.JSONDecoder(strict=False, object_pairs_hook=_reply_object)
         pos = 0
         while match := _JSON_CONTAINER_RE.search(cleaned, pos):
             start = match.start()
@@ -2534,7 +2566,7 @@ class OpenClawExternalAgent(BaseAgent):
                 "provider": agent_meta.get("provider"),
                 "model": agent_meta.get("model"),
                 "session_id": _session_id(agent_meta),
-                "stop_reason": meta.get("stopReason"),
+                "stop_reason": _failed_stop_reason(parsed) or meta.get("stopReason"),
                 "workspace_dir": prompt_report.get("workspaceDir"),
             }
 

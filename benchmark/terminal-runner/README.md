@@ -266,6 +266,11 @@ complete JSON envelope can contain an unfinished answer.
 It records the reply and earlier command results in the trial metadata without
 running commands from that turn or accepting `TASK_COMPLETE`.
 
+If the same JSON reply repeats a status field, any explicit failure still
+stops the trial. For example, a second `stopReason` of `stop` cannot clear
+an earlier `length`. Harbor records the failing reason and keeps the original
+CLI output for diagnosis.
+
 Output collection continues after the direct OpenClaw process exits until both
 stdout and stderr reach EOF, subject to the same timeout and stdout-size guards.
 This also bounds waiting when a descendant keeps a pipe open. Trailing output is
