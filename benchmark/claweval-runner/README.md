@@ -602,6 +602,14 @@ failing one, restore the original inputs or start a new batch. If older
 results lack these digests, start a new batch for tasks with sandbox
 inputs. A retry retaining no grades can use newly downloaded files.
 
+Batch checkpoints also record the contents of regular files named by
+`tasks/...` values in `services[].env`, such as `NOTES_FIXTURES`. Workers
+recheck these inputs before running and before handing trials to the
+grader. Directory contents are outside this check. Restore changed
+files before resuming. For a task with service files and retained grades,
+start a fresh batch if older results lack these digests. A retry that
+retains no grades can use different files.
+
 New checkpoints also track files declared in `local_grader_files` and
 `sandbox_grader_files`. If a reference image or verification script changes,
 restore the original files or start a new batch before reusing grades.

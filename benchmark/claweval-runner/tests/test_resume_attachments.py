@@ -429,3 +429,88 @@ def test_sandbox_inputs_change_before_upload(batch, monkeypatch):
     assert not work
     result = json.loads((traces / "batch_results.json").read_bytes())[0]
     assert "Sandbox inputs changed" in result["trials"][0]["error"]
+
+
+def service_inputs(task):
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(
+            "services:\n"
+            "  - name: notes\n"
+            "    env:\n"
+            "      NOTES_FIXTURES: tasks/T001/notes.json\n"
+            "      CACHE_DIR: tasks/T001/cache\n"
+            "      LANG: en\n"
+            "  - name: todo\n"
+            "    env: {TODO_FIXTURES: tasks/shared.json}\n"
+        )
+    local = task / "notes.json"
+    shared = task.parent / "shared.json"
+    (task / "cache").mkdir()
+    local.write_bytes(b"[1]")
+    shared.write_bytes(b"[2]")
+    return local, shared
+
+
+@pytest.mark.parametrize(
+    "change", ["local", "shared", "legacy", "results", "legacy-missing"]
+)
+@pytest.mark.parametrize("passed", [True, False])
+def test_retained_grade_requires_original_service_files(batch, change, passed):
+    task, traces, work, gateway, outcomes, run = batch
+    local, shared = service_inputs(task)
+    outcomes["T001", 1] = {"task_score": float(passed), "passed": passed}
+    outcomes["T001", 2] = {"error": "offline", "passed": False, "task_score": 0.0}
+    run(trials=2)
+    moved = task.rename(task.with_name("renamed"))
+    (moved / "cache" / "entry").write_bytes(b"ignored")
+    run(resume=True, trials=2)
+    checkpoint = traces / "batch_checkpoint.json"
+    if change == "results":
+        checkpoint.unlink()
+    elif change in {"legacy", "legacy-missing"}:
+        if change == "legacy-missing":
+            (moved / local.name).unlink()
+            shared.unlink()
+        data = json.loads(checkpoint.read_bytes())
+        data.pop("task_service_files_sha256", None)
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    elif change == "shared":
+        shared.write_bytes(b"[3]")
+    else:
+        (moved / local.name).write_bytes(b"[3]")
+    gateway.clear()
+    before = snapshot(traces)
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=True, trials=2)
+    assert snapshot(traces) == before
+    assert work == [("T001", 1), ("T001", 2)]
+    assert not gateway
+
+
+def test_service_files_can_change_if_no_grade_is_retained(batch):
+    task, traces, work, _, outcomes, run = batch
+    local, _ = service_inputs(task)
+    outcomes["T001", 1] = {"error": "offline", "passed": False, "task_score": 0.0}
+    run()
+    outcomes.clear()
+    local.write_bytes(b"[3]")
+    run(resume=True, retry=True)
+    run(resume=True)
+    assert json.loads((traces / "batch_results.json").read_bytes())[0]["avg_passed"]
+    assert work == [("T001", 1), ("T001", 1)]
+
+
+def test_service_file_changes_while_queued(batch, monkeypatch):
+    task, _, work, _, _, run = batch
+    local, _ = service_inputs(task)
+    setup = batch_runner.setup_parallel_workers
+
+    def swap(*args, **kwargs):
+        slots = setup(*args, **kwargs)
+        local.write_bytes(b"[3]")
+        return slots
+
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", swap)
+    with pytest.raises(SystemExit):
+        run()
+    assert not work
