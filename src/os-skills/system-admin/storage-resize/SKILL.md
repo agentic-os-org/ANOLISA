@@ -60,7 +60,7 @@ which python3 findmnt growpart xfs_growfs resize2fs
 lsblk -f /dev/nvme0n1
 
 # 2. 云平台扩容（使用 aliyun-ecs skill）
-# aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --RegionId <region>
+# aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --Type online --RegionId <region>
 
 # 3. NVMe 设备重新扫描（让 OS 识别新容量）
 echo 1 > /sys/block/nvme0n1/device/rescan_controller
@@ -110,7 +110,7 @@ mount | grep "on / "
 
 系统盘查询要求 `Disks.Disk` 恰有一条记录。数据盘查询和扩容后复查要求指定的 `DiskId` 只匹配一条记录。`Size` 必须是同一条记录中的正整数。JSON 无效、记录不唯一或必需字段缺失时，停止并核对查询结果。
 
-当前容量达到或超过目标时，脚本跳过该盘的快照和扩容。若只需完成此前未做完的 OS 操作，请先核实云盘 ID 和容量，再继续步骤 2。
+当前容量达到或超过目标时，脚本跳过该盘的快照和扩容。若只需完成此前未做完的 OS 操作，请先核实云盘 ID 和容量，再继续步骤 2。在线扩容必须显式传入 `--Type online`（`ResizeDisk` 默认为 `offline` 离线扩容，需重启实例才能生效）。
 
 ```bash
 set -e
@@ -125,7 +125,7 @@ if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
     exit 0
 fi
 
-aliyun ecs ResizeDisk --DiskId "$DISK_ID" --NewSize "$NEW_SIZE" --RegionId "$REGION_ID"
+aliyun ecs ResizeDisk --DiskId "$DISK_ID" --NewSize "$NEW_SIZE" --Type online --RegionId "$REGION_ID"
 sleep 15
 verify_resize "$DISK_ID" "$NEW_SIZE" || exit 1
 ```

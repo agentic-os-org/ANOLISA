@@ -136,10 +136,121 @@ fi
 # ========== 步骤 3: 创建快照（可选但推荐）==========
 echo "📸 创建快照备份..."
 SNAPSHOT_NAME="pre-resize-$(date +%Y%m%d-%H%M%S)"
-aliyun ecs CreateSnapshot \
+SNAPSHOT_RESULT=$(aliyun ecs CreateSnapshot \
+  --region "$REGION_ID" \
   --DiskId "$SYSTEM_DISK_ID" \
-  --SnapshotName "$SNAPSHOT_NAME"
-echo "   ✅ 快照创建请求已提交：$SNAPSHOT_NAME"
+  --SnapshotName "$SNAPSHOT_NAME")
+
+SNAPSHOT_ID=$(python3 -B -c '
+import json
+import re
+import sys
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+def reject_constant(value):
+    raise ValueError("invalid JSON number " + value)
+
+try:
+    data = json.loads(
+        sys.stdin.read().lstrip("\ufeff"),
+        object_pairs_hook=unique_fields,
+        parse_constant=reject_constant,
+    )
+except (ValueError, RecursionError):
+    sys.exit(1)
+
+sid = data.get("SnapshotId") if isinstance(data, dict) else None
+if not isinstance(sid, str) or not re.fullmatch(r"s-[A-Za-z0-9][A-Za-z0-9_-]*", sid):
+    sys.exit(1)
+print(sid)
+' <<< "$SNAPSHOT_RESULT") || {
+  echo "❌ 无法确认快照 ID，请先核对云盘 $SYSTEM_DISK_ID 的快照 $SNAPSHOT_NAME" >&2
+  exit 1
+}
+echo "   ✅ 快照创建请求已提交：$SNAPSHOT_NAME ($SNAPSHOT_ID)"
+
+# 云盘创建快照期间 ECS 会拒绝 ResizeDisk，需等待快照完成
+echo "⏳ 等待快照完成..."
+SNAPSHOT_WAIT_ATTEMPTS="${SNAPSHOT_WAIT_ATTEMPTS:-120}"
+SNAPSHOT_WAIT_INTERVAL="${SNAPSHOT_WAIT_INTERVAL:-10}"
+case "$SNAPSHOT_WAIT_ATTEMPTS" in
+  ''|*[!0-9]*|0) echo "❌ SNAPSHOT_WAIT_ATTEMPTS 必须为正整数" >&2; exit 1 ;;
+esac
+case "$SNAPSHOT_WAIT_INTERVAL" in
+  ''|*[!0-9]*) echo "❌ SNAPSHOT_WAIT_INTERVAL 必须为非负整数" >&2; exit 1 ;;
+esac
+
+SNAPSHOT_STATUS=""
+for ((attempt = 1; attempt <= SNAPSHOT_WAIT_ATTEMPTS; attempt++)); do
+  SNAP_QUERY=$(aliyun ecs DescribeSnapshots \
+    --region "$REGION_ID" \
+    --SnapshotIds "[\"$SNAPSHOT_ID\"]")
+  SNAPSHOT_STATUS=$(python3 -B -c '
+import json
+import sys
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+def reject_constant(value):
+    raise ValueError("invalid JSON number " + value)
+
+try:
+    data = json.loads(
+        sys.stdin.read().lstrip("\ufeff"),
+        object_pairs_hook=unique_fields,
+        parse_constant=reject_constant,
+    )
+except (ValueError, RecursionError):
+    sys.exit(1)
+
+snaps = data.get("Snapshots") if isinstance(data, dict) else None
+rows = snaps.get("Snapshot") if isinstance(snaps, dict) else None
+if not isinstance(rows, list):
+    sys.exit(1)
+matches = [
+    row for row in rows
+    if isinstance(row, dict) and row.get("SnapshotId") == sys.argv[1]
+]
+if len(matches) != 1:
+    sys.exit(1)
+status = matches[0].get("Status")
+if status not in ("progressing", "accomplished", "failed"):
+    sys.exit(1)
+print(status)
+' "$SNAPSHOT_ID" <<< "$SNAP_QUERY") || {
+    echo "❌ 无法确认快照 $SNAPSHOT_ID 的状态，请先核对快照进度后再扩容" >&2
+    exit 1
+  }
+  case "$SNAPSHOT_STATUS" in
+    accomplished)
+      echo "   ✅ 快照已创建完成：$SNAPSHOT_ID"
+      break
+      ;;
+    failed)
+      echo "❌ 快照创建失败（$SNAPSHOT_ID），已中止扩容" >&2
+      exit 1
+      ;;
+    progressing)
+      if [ "$attempt" -lt "$SNAPSHOT_WAIT_ATTEMPTS" ]; then
+        sleep "$SNAPSHOT_WAIT_INTERVAL"
+      fi
+      ;;
+  esac
+done
+
+if [ "$SNAPSHOT_STATUS" != "accomplished" ]; then
+  echo "❌ 等待快照 $SNAPSHOT_ID 完成超时（最后状态：${SNAPSHOT_STATUS:-unknown}），已中止扩容" >&2
+  exit 1
+fi
 echo ""
 
 # ========== 步骤 4: 执行扩容 ==========
@@ -147,6 +258,7 @@ echo "💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 RESIZE_RESULT=$(aliyun ecs ResizeDisk \
   --DiskId "$SYSTEM_DISK_ID" \
   --NewSize "$NEW_SIZE" \
+  --Type online \
   --RegionId "$REGION_ID" \
   --ClientToken $(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "resize-$(date +%s)"))
 

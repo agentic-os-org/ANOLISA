@@ -43,6 +43,7 @@ echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 aliyun ecs ResizeDisk \
   --DiskId "$SYSTEM_DISK_ID" \
   --NewSize "$NEW_SIZE" \
+  --Type online \
   --RegionId "$REGION_ID"
 
 echo "   ✅ 云平台扩容请求已提交"
@@ -145,6 +146,7 @@ echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 aliyun ecs ResizeDisk \
   --DiskId "$DISK_ID" \
   --NewSize "$NEW_SIZE" \
+  --Type online \
   --RegionId "$REGION_ID"
 
 echo "   ✅ 云平台扩容请求已提交"
@@ -304,6 +306,7 @@ SNAPSHOT_NAME="pre-resize-backup-$(date +%Y%m%d-%H%M%S)"
 echo "📸 创建快照备份..."
 
 aliyun ecs CreateSnapshot \
+  --region "$REGION_ID" \
   --DiskId "$DISK_ID" \
   --SnapshotName "$SNAPSHOT_NAME"
 
@@ -342,6 +345,7 @@ for DISK_ID in "${DISK_IDS[@]}"; do
     aliyun ecs ResizeDisk \
       --DiskId "$DISK_ID" \
       --NewSize "$NEW_SIZE" \
+      --Type online \
       --RegionId "$REGION_ID"
     
     echo "   ✅ 云平台扩容请求已提交"
