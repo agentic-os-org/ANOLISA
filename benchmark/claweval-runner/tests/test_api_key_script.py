@@ -404,3 +404,45 @@ def test_main_trailing_backslash_uses_platform_separators(
             rc = script_mod.main(["--config", bad_cfg])
         assert rc == 2 and "directory" in capsys.readouterr().err
         mock_test.assert_not_called()
+
+
+def test_mask_redacts_short_keys_up_to_12_chars(script_mod):
+    assert script_mod._mask("123456789") == "***"
+    assert script_mod._mask("123456789012") == "***"
+    assert script_mod._mask("sk-1234567890abcd") == "sk-1...abcd"
+
+
+def test_run_redacts_embedded_url_credentials(script_mod, capsys):
+    targets = [{
+        "role": "model",
+        "api_key": "sk-1234567890abcd",
+        "base_url": "https://alice:s3cr3t@api.example.com:8443/v1",
+        "model_id": "m1",
+    }]
+    fake_result = {"ok": True, "error": "", "latency_ms": 1, "reply": "pong"}
+    with patch.object(script_mod, "test_one", return_value=fake_result):
+        rc = script_mod.run(targets, timeout=5.0, max_tokens=8)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "alice" not in out
+    assert "s3cr3t" not in out
+    assert "https://***@api.example.com:8443/v1" in out
+
+
+def test_run_fails_closed_when_url_parsing_fails(script_mod, capsys):
+    malformed = "https://alice:s3cr3t@[bad/v1"
+    assert script_mod._redact_url(malformed) == "<invalid-url>"
+    targets = [{
+        "role": "model",
+        "api_key": "sk-1234567890abcd",
+        "base_url": malformed,
+        "model_id": "m1",
+    }]
+    fake_result = {"ok": False, "error": "ValueError: invalid URL", "latency_ms": 1, "reply": ""}
+    with patch.object(script_mod, "test_one", return_value=fake_result):
+        rc = script_mod.run(targets, timeout=5.0, max_tokens=8)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "alice" not in out
+    assert "s3cr3t" not in out
+    assert "<invalid-url>" in out
