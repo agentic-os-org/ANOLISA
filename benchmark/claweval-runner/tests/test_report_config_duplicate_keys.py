@@ -22,6 +22,15 @@ sys.path.insert(0, str(SCRIPTS))
 from report_configuration import resolve_report_configuration
 
 
+def test_report_config_rejects_duplicate_keys_in_merge_source(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "defaults: {<<: {trace_dir: old, trace_dir: new}}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate key 'trace_dir'"):
+        resolve_report_configuration(config_path=str(config), repository_dir=tmp_path)
+
+
 def test_report_config_rejects_duplicate_judge_keys(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
