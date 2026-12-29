@@ -1816,6 +1816,11 @@ the table, CSV and `report.json`. Other non-string `trace` values remain
 invalid. Both commands identify the task and trial by zero-based index
 before generating reports or replacing previous output.
 
+When you summarize a POSIX archive on Windows, keep paths such as
+`//work/T001_abc123.jsonl` in the `trace` field. Both tools use
+`T001_abc123.jsonl` to find the saved report, preserving Trial ID
+`abc123` and any matching failure classification.
+
 After regrading, use reports from the same run as `batch_results.json`.
 Both summary tools omit a saved failure reason if the task score or any
 shared dimension score differs, even when both grades failed. The trial
