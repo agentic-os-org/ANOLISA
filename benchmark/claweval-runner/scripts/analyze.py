@@ -462,10 +462,9 @@ def _check_batch_average(summary: dict, groups: list, attempts: int) -> None:
         raise ValueError("avg_score disagrees with batch_results.json")
 
 
-def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
+def _check_runner_wall_time(summary: dict, groups: list, *, complete: bool) -> float | None:
     """Return the verified runner total when all trial times are available."""
-    # Native archives without mean_pass_at_1 can store unrounded totals.
-    if "mean_pass_at_1" not in summary or "total_wall_time_s" not in summary:
+    if "total_wall_time_s" not in summary:
         return None
     # Match batch_runner's addition order, including failed trials. Using
     # sum() can change the last digit after rounding to two decimal places.
@@ -474,7 +473,8 @@ def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
         for trial in group:
             seconds = trial.get("wall_time_s")
             if seconds is None:
-                return None
+                complete = False
+                continue
             if (
                 type(seconds) not in (int, float)
                 or not 0 <= seconds <= sys.float_info.max
@@ -483,13 +483,16 @@ def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
             total += seconds
     expected = round(total, 2)
     recorded = summary["total_wall_time_s"]
+    if not complete and recorded is None:
+        return None
     if (
         type(recorded) not in (int, float)
         or not math.isfinite(total)
-        or recorded != expected
+        or not expected <= recorded <= sys.float_info.max
+        or (complete and recorded != expected)
     ):
         raise ValueError("total_wall_time_s disagrees with batch_results.json")
-    return expected
+    return expected if complete else None
 
 
 def _task_pass_bounds(task: dict, *, check_estimates: bool) -> tuple[int, int]:
@@ -589,6 +592,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         check_estimates = summary.get("trial_score_sum") == "fsum"
+        marked = check_estimates or summary.get("task_mean_sum") == "fsum"
         if check_estimates:
             _check_task_grades(data)
         minimum, maximum = [], []
@@ -645,15 +649,15 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                 summary, groups, sum(minimum), sum(maximum) + missing_maximum,
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
             )
-        elif check_estimates or summary.get("task_mean_sum") == "fsum":
+        elif marked:
             # An empty runner batch has no denominator. Leave native archives alone.
             if summary.get("mean_pass_at_1") is not None:
                 raise ValueError("mean_pass_at_1 must be null for an empty batch")
             if "avg_score" in summary:
                 _check_batch_average(summary, groups, 0)
-            _check_runner_wall_time(summary, groups)
-        if groups and len(groups) == len(data):
-            verified_time = _check_runner_wall_time(summary, groups)
+        # Unmarked native archives without a pass rate can store unrounded totals.
+        if marked or (data and "mean_pass_at_1" in summary):
+            verified_time = _check_runner_wall_time(summary, groups, complete=not missing)
     return payload, verified_time
 
 

@@ -452,6 +452,23 @@ class TestReportCsvNewlines(unittest.TestCase):
         report = json.loads((self.run_output / "report.json").read_bytes())
         self.assertEqual(report["summary"]["total_time_s"], round(native, 2))
 
+    def test_partial_runner_time_cannot_erase_a_previous_report(self) -> None:
+        data = [{"task_id": "T1", "trials": [{}, {"wall_time_s": 7}]}]
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        metrics = {"trials_per_task": 2, "mean_pass_at_1": 0, "total_wall_time_s": 1}
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        previous.write_bytes(b"previous")
+        result = self.run_cli(
+            "analyze.py", "-t", str(self.trace_dir), "-o", str(self.output_base),
+            expected_returncode=1,
+        )
+        self.assertIn(b"total_wall_time_s", result.stderr)
+        self.assertEqual(previous.read_bytes(), b"previous")
+        self.assertFalse((self.run_output / summary.name).exists())
+
     def test_analyze_keeps_measured_time_with_a_null_duration(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         first, second = data[0]["trials"]

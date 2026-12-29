@@ -62,6 +62,30 @@ def test_empty_runner_batch_rejects_stale_metrics(
         _check(tmp_path, module, [], {**summary, field: stale})
 
 
+@pytest.mark.parametrize("marker", ["trial_score_sum", "task_mean_sum"])
+@pytest.mark.parametrize("missing", ["task", "duration", "none"])
+def test_runner_time_without_pass_rate(tmp_path, monkeypatch, marker, missing):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"wall_time_s": 7, "error": "timeout"}]}]
+    if missing == "task":
+        data.insert(0, {"task_id": "B"})
+    elif missing == "duration":
+        data.insert(0, {"task_id": "B", "trials": [{"wall_time_s": None}]})
+    summary = {"trials_per_task": 1, marker: "fsum", "total_wall_time_s": 1}
+    with pytest.raises(ValueError, match="total_wall_time_s"):
+        _check(tmp_path, module, data, summary)
+
+    summary["total_wall_time_s"] = 7
+    _, verified = _check(tmp_path, module, data, summary)
+    assert verified == (7 if missing == "none" else None)
+    summary["total_wall_time_s"] = 10
+    if missing == "none":
+        with pytest.raises(ValueError, match="total_wall_time_s"):
+            _check(tmp_path, module, data, summary)
+    else:
+        assert _check(tmp_path, module, data, summary)[1] is None
+
+
 def test_empty_runner_batch_keeps_null_rate_and_partial_archives(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
