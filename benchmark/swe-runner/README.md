@@ -854,7 +854,9 @@ If `<output>/evaluate/your-org/your-swe-dataset/` exists, the harness can
 read local data instead. Evaluation stops before publishing predictions.
 Choose another `--output` for the Hub dataset or pass the local directory
 explicitly with `--subset`. This also applies to expanded aliases such as
-`SWE-bench/SWE-bench_Lite` for `lite`.
+`SWE-bench/SWE-bench_Lite` for `lite`. The check follows the harness's
+case-insensitive shorthand expansion too. For example, `SWEbench-Lite`
+looks in that same directory and `swe_bench` looks in `SWE-bench/SWE-bench`.
 
 Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling

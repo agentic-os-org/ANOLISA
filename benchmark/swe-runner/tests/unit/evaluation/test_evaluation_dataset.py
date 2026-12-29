@@ -229,7 +229,18 @@ def test_reject_ambiguous_prior_parquet_run(tmp_path: Path, directory: bool) -> 
     assert not (tmp_path / "evaluate/predictions.normalized.json").exists()
 
 
-@pytest.mark.parametrize(("subset", "repo"), [("lite", get_dataset_name("lite")), ("org/tasks", "org/tasks")])
+@pytest.mark.parametrize(
+    ("subset", "repo"),
+    [
+        ("lite", get_dataset_name("lite")),
+        ("org/tasks", "org/tasks"),
+        *[(name, get_dataset_name("full")) for name in ("SWE-bench", "swebench", "swe_bench")],
+        *[
+            (name, get_dataset_name("lite"))
+            for name in ("swe-bench-lite", "SWEbench-Lite", "swe_bench_lite", "swe-bench_lite", "LITE")
+        ],
+    ],
+)
 def test_output_copy_cannot_shadow_hosted_dataset(tmp_path: Path, subset: str, repo: str) -> None:
     source = _predictions(tmp_path)
     output = tmp_path / "evaluate"
@@ -251,6 +262,18 @@ def test_output_copy_cannot_shadow_hosted_dataset(tmp_path: Path, subset: str, r
         result = CliRunner().invoke(app, [*args, str(local)])
         assert result.exit_code == 0, result.output
         assert backend.call_args.kwargs["dataset_name"] == str(local.resolve())
+
+
+@pytest.mark.parametrize("subset", ["SWEbench-Lite", "org/swebench"])
+def test_harness_shorthand_preserves_clean_run_identity(tmp_path: Path, subset: str) -> None:
+    source = _predictions(tmp_path)
+    # The full benchmark must not shadow Lite or a similarly named custom repository.
+    (tmp_path / "evaluate" / get_dataset_name("full")).mkdir(parents=True)
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "--subset", subset]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert backend.call_args.kwargs["dataset_name"] == subset
 
 
 def _write_cases(dataset: Path, rows: list[dict[str, str]]) -> None:

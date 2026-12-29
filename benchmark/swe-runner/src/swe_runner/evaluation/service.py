@@ -38,7 +38,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from swe_runner.common.dataset_registry import _has_available_home, resolve_dataset_source
+from swe_runner.common.dataset_registry import _has_available_home, get_dataset_name, resolve_dataset_source
 from swe_runner.common.models import EvaluationConfig
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 from swe_runner.evaluation.models import EvalReport
@@ -715,6 +715,16 @@ def _reserve_evaluation(output_dir: Path, run_id: str) -> Iterator[None]:
         yield
 
 
+def _harness_dataset_path(source: str) -> Path:
+    """Mirror load_swebench_dataset's local lookup without rewriting run.json."""
+    name = source.lower()
+    if name in {"swe-bench", "swebench", "swe_bench"}:
+        return Path(get_dataset_name("full"))
+    if name in {"swe-bench-lite", "swebench-lite", "swe_bench_lite", "swe-bench_lite", "lite"}:
+        return Path(get_dataset_name("lite"))
+    return Path(source)
+
+
 def run_evaluation(
     preds_path: Path | str,
     output_dir: Path | str,
@@ -779,10 +789,10 @@ def run_evaluation(
     source = resolve_dataset_source(subset, anchor_local=True)
     # Explicit local sources are absolute by now. The harness looks for
     # local splits again after _pushd, before consulting the Hub.
-    directory = Path(source)
+    directory = _harness_dataset_path(source)
     if not directory.is_absolute() and (output_dir / directory).is_dir():
         raise PredictionInputError(
-            f"A local directory under the evaluation output shadows Hub dataset {source!r}. "
+            f"A local directory under the evaluation output shadows Hub dataset {str(directory)!r}. "
             "Use a different --output or pass the local path explicitly with --subset."
         )
     # The harness also passes <directory>/<split>.parquet to a glob reader.
