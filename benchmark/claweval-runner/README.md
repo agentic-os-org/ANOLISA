@@ -1126,6 +1126,11 @@ For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
 An HTTP 200 response with an `error` field alone remains a successful dispatch.
+If a saved reply omits the duplicate server or tool name in its details,
+reconvert the session to recover an explicit HTTP error. The call and
+reply must name the same declared tool on the task's mock server. The
+details must still report an error and its 4xx or 5xx status, and any
+remaining names must agree.
 For `helpdesk_update_ticket`, `todo_update_task` and `scheduler_job_history`,
 the mock can return HTTP 200 when the requested ID does not exist. If the
 only result is a “not found” error for that ID, grading counts the call
