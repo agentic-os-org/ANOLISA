@@ -29,6 +29,20 @@ def _duplicate_task_yaml(tmp_path: Path) -> Path:
     return manifest
 
 
+def test_session_converter_preserves_merge_and_explicit_override(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "T001"
+    task.mkdir(parents=True)
+    manifest = task / "task.yaml"
+    manifest.write_text(
+        "base: &base\n  text: inherited\n"
+        "task_id: T001\n"
+        "prompt: {<<: *base, text: explicit}\n",
+        encoding="utf-8",
+    )
+    data = session_trace_converter.load_task_yaml(manifest)
+    assert data["prompt"]["text"] == "explicit"
+
+
 def test_session_converter_rejects_duplicate_task_yaml_keys(tmp_path: Path) -> None:
     manifest = _duplicate_task_yaml(tmp_path)
     with pytest.raises(ValueError, match="Duplicate key 'task_id'"):
