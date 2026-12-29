@@ -290,12 +290,33 @@ def load_task_yaml(path: str | os.PathLike[str]) -> dict:
     return data
 
 
+def _unique_audit_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate field {key!r} in audit JSON object")
+        obj[key] = value
+    return obj
+
+
+def _parse_audit_response(resp: Any) -> Any:
+    content = getattr(resp, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return json.loads(
+            content.decode("utf-8-sig"), object_pairs_hook=_unique_audit_object
+        )
+    text = getattr(resp, "text", None)
+    if isinstance(text, str):
+        return json.loads(text, object_pairs_hook=_unique_audit_object)
+    return resp.json()
+
+
 def _load_audit_data(path: str | os.PathLike[str]) -> dict:
     audit_path = validate_runtime_file_path(path, label="--audit-data", must_exist=True)
     try:
         with open(audit_path, encoding="utf-8-sig") as f:
-            preloaded = json.load(f)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            preloaded = json.load(f, object_pairs_hook=_unique_audit_object)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"Failed to read --audit-data {audit_path}: {exc}") from exc
     if not isinstance(preloaded, dict):
         raise ValueError(f"Audit data JSON must be an object: {audit_path}")
@@ -352,14 +373,15 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
             local = urlsplit(audit_url).hostname in _LOOPBACK_HOSTS
             resp = httpx.get(audit_url, timeout=10, trust_env=not local)
             resp.raise_for_status()
-            snapshot = resp.json()
+            snapshot = _parse_audit_response(resp)
         except Exception as e:
             if svc_name in required:
-                reason = (
-                    f"HTTP {e.response.status_code}"
-                    if isinstance(e, httpx.HTTPStatusError)
-                    else type(e).__name__
-                )
+                if isinstance(e, httpx.HTTPStatusError):
+                    reason = f"HTTP {e.response.status_code}"
+                elif isinstance(e, ValueError):
+                    reason = str(e) or type(e).__name__
+                else:
+                    reason = type(e).__name__
                 raise RequiredAuditError(f"audit {svc_name} failed ({reason})") from e
             print(
                 f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}",
