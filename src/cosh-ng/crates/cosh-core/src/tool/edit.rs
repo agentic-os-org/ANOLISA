@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -108,6 +110,21 @@ impl EditTool {
             .map_err(|e| format!("Failed to read {}: {e}", display_path.display()))?;
         after_snapshot().await;
 
+        // read_file shows CRLF lines without the \r, so copied lines end in a bare LF.
+        let mut old_string = Cow::Borrowed(old_string);
+        let mut new_string = Cow::Borrowed(new_string);
+        if !content.contains(&*old_string) && !old_string.contains('\r') {
+            let crlf = old_string.replace('\n', "\r\n");
+            if content.contains(&crlf) {
+                old_string = crlf.into();
+                new_string = new_string
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n")
+                    .into();
+            }
+        }
+        let (old_string, new_string) = (old_string.as_ref(), new_string.as_ref());
+
         let mut matches = content.match_indices(old_string).peekable();
         let Some(&(first, _)) = matches.peek() else {
             return Ok(ToolResult::error(format!(
@@ -187,6 +204,22 @@ mod tests {
             assert!(!result.is_error, "{}", result.output);
             assert_eq!(fs::read(&path).unwrap(), after.as_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn edit_matches_lf_lines_in_a_crlf_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.txt");
+        fs::write(&path, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let result = EditTool
+            .invoke(
+                serde_json::json!({"path": path, "old_string": "alpha\nbeta\n", "new_string": "one\ntwo\n"}),
+                &test_ctx(directory.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo\r\ngamma\r\n");
     }
 
     #[tokio::test]
