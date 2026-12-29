@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -232,6 +233,15 @@ def _pair_is_clean(clean, host, target):
     return clean[host]["a"] and clean[host][target]
 
 
+def _known_usage(value):
+    """A usage field is a finite nonnegative number, or unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
 def paired(runs, hosts_map, clean, target, clean_only):
     """Per-instance target/baseline ratios, pooled across hosts.
 
@@ -269,11 +279,15 @@ def paired(runs, hosts_map, clean, target, clean_only):
                 or b.get("aggregate_agrees") is False
             ):
                 continue
-            if not a.get("prompt_tokens"):
+            a_prompt = _known_usage(a.get("prompt_tokens"))
+            b_prompt = _known_usage(b.get("prompt_tokens"))
+            if not a_prompt or b_prompt is None:
                 continue
-            pt.append(b["prompt_tokens"] / a["prompt_tokens"])
-            if a.get("requests"):
-                rq.append(b["requests"] / a["requests"])
+            pt.append(b_prompt / a_prompt)
+            a_requests = _known_usage(a.get("requests"))
+            b_requests = _known_usage(b.get("requests"))
+            if a_requests and b_requests is not None:
+                rq.append(b_requests / a_requests)
     return {
         "n": len(pt),
         "prompt_token_ratio_median": round(st.median(pt), 4) if pt else None,

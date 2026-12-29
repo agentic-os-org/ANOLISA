@@ -499,6 +499,10 @@ commands; they do not connect to a host, invoke Docker or call a model.
 
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
+When either arm's per-instance `prompt_tokens` or `requests` is unknown
+(missing or `null`), that instance is skipped from the corresponding paired
+ratio instead of aborting the report. Known instances still pair normally, and
+absolute `totals_by_arm` values continue to pool the recorded totals.
 In `totals_by_arm`, the token counts, request counts and cache shares pool
 every host cell that produced a `report.json` (regardless of
 `guard_clean_map`) over its retained billing instances.
