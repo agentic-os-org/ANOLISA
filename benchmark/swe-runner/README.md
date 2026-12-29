@@ -473,6 +473,10 @@ one case in a session map, to preserve the previous run history. Restore a
 copy with unique keys or use a new `--output` directory. This also applies
 to `--redo` and `--retry-failed`.
 
+If a number or nesting depth in `run_metadata.json` exceeds the JSON decoder's
+limits, resume stops before overwriting earlier history. Restore readable
+metadata or use a separate output directory.
+
 If a number or nested value in `run/preds.json` exceeds the JSON decoder's
 limits, the runner preserves the file and stops. Check the indicated file
 or select a new output directory before retrying.
