@@ -43,7 +43,7 @@ def _database(tmp_path: Path, *, with_timestamp_ns: bool = True) -> Path:
     return db
 
 
-def _run(tmp_path: Path, db: Path) -> list[str]:
+def _capture(tmp_path: Path, db: Path, *extra: str) -> dict:
     instances = tmp_path / "instances.txt"
     instances.write_text("case\n", encoding="utf-8")
     output = tmp_path / "out.json"
@@ -56,13 +56,46 @@ def _run(tmp_path: Path, db: Path) -> list[str]:
             "--stats-db", str(db),
             "--instance-list", str(instances),
             "--output", str(output),
+            *extra,
         ],
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    document = json.loads(output.read_text(encoding="utf-8"))
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def _run(tmp_path: Path, db: Path) -> list[str]:
+    document = _capture(tmp_path, db)
     return [event["key"] for event in document["rows"][0]["recovery_events"]]
+
+
+def test_sqlite_dry_run_predictions_are_not_changes(tmp_path: Path) -> None:
+    db = _database(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE stats ADD COLUMN mode TEXT")
+        connection.execute("UPDATE stats SET mode = 'dry-run'")
+    document = _capture(tmp_path, db)
+    assert document["changed_results"] == 0
+    assert document["rows"] == []
+
+
+def test_sqlite_filters_predictions_before_sampling(tmp_path: Path) -> None:
+    db = _database(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE stats ADD COLUMN mode TEXT")
+        connection.execute("UPDATE stats SET mode = 'dryrun', operation = 'compress-toon'")
+        connection.executemany(
+            "INSERT INTO stats (timestamp_ns, operation, session_id, tool_use_id, "
+            "before_text, after_text, mode) VALUES (?, ?, 'case', ?, ?, 'short', ?)",
+            [
+                (_ns(SINCE), "compress-toon", "applied", "a" * 300, "active"),
+                (_ns(SINCE), "compress-response", "legacy", "b" * 300, None),
+            ],
+        )
+    document = _capture(tmp_path, db, "--max-rows", "1")
+    assert document["changed_results"] == 2
+    assert [row["call_id"] for row in document["rows"]] == ["applied"]
 
 
 def test_sqlite_recovery_since_compares_instants_not_offset_text(tmp_path: Path) -> None:
