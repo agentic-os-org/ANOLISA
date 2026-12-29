@@ -46,6 +46,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
             )
         first_lines = {}
         for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
             key = self.construct_object(key_node, deep=deep)
             try:
                 hash(key)
@@ -60,6 +62,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                     f"Duplicate key {key!r} at line {line} (first defined at line {first_lines[key]})"
                 )
             first_lines[key] = key_node.start_mark.line + 1
+        self.flatten_mapping(node)
         return super().construct_mapping(node, deep=deep)
 
 
