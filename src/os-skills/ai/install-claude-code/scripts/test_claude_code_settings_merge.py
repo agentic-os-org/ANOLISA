@@ -108,15 +108,19 @@ class SettingsMergeTests(unittest.TestCase):
         return result.stdout + result.stderr
 
     def without_python3(self):
-        """Every /usr/bin tool except python* — a host that has no python3."""
+        """Every /usr/bin and /bin tool except python* — a host without python3."""
         curated = self.root / "no-python3"
         curated.mkdir(exist_ok=True)
-        for entry in Path("/usr/bin").iterdir():
-            if entry.name.startswith("python"):
+        for directory in ("/usr/bin", "/bin"):
+            path = Path(directory)
+            if not path.is_dir():
                 continue
-            target = curated / entry.name
-            if not target.exists():
-                target.symlink_to(entry)
+            for entry in path.iterdir():
+                if entry.name.startswith("python"):
+                    continue
+                target = curated / entry.name
+                if not os.path.lexists(target):
+                    target.symlink_to(entry)
         return str(curated)
 
     def assert_dashscope_env(self, document, api_key):
@@ -210,7 +214,7 @@ class SettingsMergeTests(unittest.TestCase):
         self.write_settings(broken)
         result = self.run_installer("sk-broken")
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.settings.read_text(encoding="utf-8"), broken,
                          "a document the merge cannot read must not be overwritten")
         self.assertIn("untouched", self.output_of(result))
@@ -234,7 +238,7 @@ class SettingsMergeTests(unittest.TestCase):
         self.write_settings(json.dumps(EXISTING_SETTINGS))
         result = self.run_installer("sk-nopy", search_path=self.without_python3())
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.read_settings(), EXISTING_SETTINGS,
                          "without a JSON parser the four keys cannot be merged, so the file stays")
         self.assertIn("python3 not found", self.output_of(result))
@@ -252,7 +256,7 @@ class SettingsMergeTests(unittest.TestCase):
         # character would still produce a document Claude Code refuses to load,
         # so the fallback must refuse rather than write one.
         result = self.run_installer("sk-bad\tkey", search_path=self.without_python3())
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(self.settings.exists(),
                          "a key that cannot be escaped must not be written")
         self.assertIn("control characters", self.output_of(result))
