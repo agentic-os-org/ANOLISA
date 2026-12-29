@@ -170,8 +170,15 @@ sudo systemctl enable --now agentsight.service
 在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1` 或 `true`。已使用预览版的部署也需要补上这个开关。
 其他非空值会导致启动失败。开启后，缺少编译能力、容器配置或会话配置都会导致启动失败。
 为 holder 提供私有的 `AGENTSIGHT_CGROUP_CONFIG` 和仅属主可读写的 `AGENTSIGHT_SESSION_CONFIG`。
-部署方需为每次登记提供已核验的 Runtime 进程身份，只向该 Runtime 共享载体套接字。
-直连时设置 `runtime_uid` 和绝对路径 `carrier_socket`。AW 映射收到的文件描述符，并通过同一个 Unix 套接字确认接收。
+只向目标 Runtime 共享载体套接字。直连时设置 `runtime_uid` 和绝对路径 `carrier_socket`。
+AW 映射收到的文件描述符，并通过同一个 Unix 套接字确认接收。
+
+单 Runtime 的 AW SDK 应用可在会话配置中添加 `aw_socket`、`aw_target` 和 `managed_directories`，省去 `instances` 和 `register_instance`。
+先启动专用 AW Service，将私有 `aw.sock` 单独绑定挂载到 holder 控制的目录。
+AW Service 与应用必须同 UID、同 PID 命名空间，且只允许可信 Runtime 登记为该应用。
+holder 与 AW 的 UID 不同时，需允许子进程清空附加组并切换 GID、UID。
+应用应直接运行在已登记的 cgroup v1 memory 根中。AW 重启后需重新挂载并重建 holder。
+无法保证应用准入时，继续使用 `instances` 提供可信进程证明，并调用 `register_instance`。
 
 请检查每份策略的 `coverage_ready`。会话规则在容器基线之上增加限制。有有效标记、未配置会话策略的请求仍受基线约束。
 holder 在 `mmap` 时检查文件映射，在 `mprotect` 时检查新申请的权限，包括共享映射的写权限。

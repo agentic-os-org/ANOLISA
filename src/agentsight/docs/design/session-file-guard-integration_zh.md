@@ -8,6 +8,8 @@ Session 使用 #14377 的无挂载 cgroup 登记和文件视图。#14892 的独�
 
 **启用条件。** 仅在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1` 或 `true`，并同时提供 `AGENTSIGHT_CGROUP_CONFIG` 和 `AGENTSIGHT_SESSION_CONFIG`。旧版联调环境也要补上开关。未设置、空值、`0` 或 `false` 表示关闭，此时只注入 Session 配置路径或预连接 FD 不会启用会话防护。其他非空值无效。显式开启后缺少构建特性或必要配置时启动失败，禁止回退到仅提供 PID 防护的服务。
 
+**主干 AW 自动登记。** 使用专用 AW Service 的 SDK 应用可按[自动登记流程](#自动登记)对接。SecCore 只需登记业务 cgroup 和下发策略。ActPlane 自行生成 `instance_key`，无需第三方准备进程证明或调用 `register_instance`。显式证明模式继续兼容。
+
 ## 一个容器基线，多份会话授权
 
 **有策略的会话分别下发，不需要创建多个容器 Binding。** 同一 Runtime 的 A、B 共用一个进程和一张线程表。SecCore 对需要策略的会话分别调用 `session.apply`，使用同一个 `registration_id`；每份策略有自己的 `authorization_id`、版本和期限。无策略的会话不需要下发空黑名单。
@@ -41,7 +43,7 @@ AW 写标时使用与 SecCore 下发一致的会话标识原值；该标识只�
 | 会话操作 | `params` | 内层结果 |
 | --- | --- | --- |
 | `get_capabilities` | 省略 | `capabilities`：`carrier_abi`、`file_syscalls`、`shell_inheritance`、`gaps` |
-| `register_instance` | `registration_id`、`instance_key` | `instance`：`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
+| `register_instance`（仅显式证明模式） | `registration_id`、`instance_key` | `instance`：`registration_id`、`instance_key`、`carrier_abi`、`coverage_ready` |
 | `apply` | 见下表 | `policy`：`request`、`deadline_ns`（有限期限为十进制字符串，随实例有效为 `null`）、`state`、`policy_committed`、`coverage_ready`、`gaps` |
 | `get` | `authorization_id` | `policy` |
 | `list` | `registration_id` | `policies`：该登记所绑定 Runtime 的授权记录，包括终态 |
@@ -72,9 +74,9 @@ Session 黑名单以 Sight 在内核成功提交为生效点。SecCore 已配置
 
 ### A、B 两个会话如何下发
 
-1. **不挂载 cgroupfs，也不传递 cgroup 目录 FD。** 部署侧给 Sight 配置可信 Pod 和业务文件视图（`observed_kubernetes`），SecCore 用 `register_observed_cgroup_target` 登记同一 Pod 内的 cgroup v1 memory 容器根。按需要安装一份容器基线，再用返回的 `registration_id` 登记共享的 Runtime 实例。目标身份须由 Sight 在内核核验；核验失败不回退目录登记。业务文件视图独立于 cgroupfs，仍须由部署侧提供。
+1. **不挂载 cgroupfs，也不传递 cgroup 目录 FD。** 部署侧给 Sight 配置可信 Pod 和业务文件视图（`observed_kubernetes`），SecCore 用 `register_observed_cgroup_target` 登记同一 Pod 内的 cgroup v1 memory 容器根。按需要安装一份容器基线，保留返回的 `registration_id` 供下发会话策略使用。目标身份须由 Sight 在内核核验；核验失败不回退目录登记。业务文件视图独立于 cgroupfs，仍须由部署侧提供。
 
-   使用直连模式时，先登记 Runtime，再让 AW 在该进程中接收并确认 Map FD。让 Runtime 访问受管范围外的文件，供内核观察实例。用同一组参数重试 `register_instance`，等实例的 `coverage_ready=true`。Sight 下发会话授权前会复核容器登记；登记已释放或目标已换代时拒绝。
+   自动模式下，等待 AW 接入，使用 `registration_id` 和业务 `session_key` 调用 `session.apply`。显式证明模式下，先用 `register_instance` 登记 Runtime，交付后以相同参数查询实例就绪状态。两种模式均需要 Runtime 在映射后访问一次受管范围外的普通文件，供内核观察实例。每次下发时 Sight 复核容器登记，拒绝已释放或已换代的目标。
 2. SecCore 为 A 下发禁止规则；B 无策略时可不下发。下面的 B 请求仅演示如何显式提交空黑名单。示例假设 `/workspaces/a` 和 `/workspaces/b` 均已在可信实例配置中纳管，目录与实例 ID 都是示例值。发送时每条请求压成一行并以换行结束；示例的固定期限不是部署建议。
 
 A：策略随实例有效，禁止读 `/workspaces/a/private.txt`；其他访问不新增会话限制。
@@ -203,16 +205,50 @@ python3.11 crates/agentsight-enforcer/tests/session_holder_live.py "$CARGO_TARGE
 
 ## AW 与 ActPlane 直连交付 FD（开发验证）
 
-在 `18f898a408` 的单 Runtime 接口上，`agentsight-enforcer` 的 holder 按 [AW 主干的 v3 协议](https://github.com/agentic-os-org/ANOLISA/blob/30ff87ab0c456c9159cfcc816769195bdf79e06c/docs/developer-guide/zh/aw/deployment/native-sdk.md#L740-L780) 向 AW 交付一张线程表。测试夹具原有的预连接模式仍可单独使用。两种模式均默认关闭。
+holder 使用 [AW 主干 v3 协议](https://github.com/agentic-os-org/ANOLISA/blob/5bb1c0fd27df89af5ba139047bd3b607ceed15e8/src/aw/sdk/python/src/aw_sdk/sight_session_writer.py) 交付线程表。业务 session ID 若在每个会话生命周期内唯一且符合上文格式，可直接作为 `session_key`。AW 和 SecCore 必须使用相同原值。会话标识只用于查策略，不能证明哪个进程有权领取 FD。
 
-业务传入的 session ID 若在每个会话生命周期唯一且符合上文格式，可直接作为 `session_key`，由 AW 和 SecCore 使用完全相同的原值。多个会话复用同一 Runtime 的线程表。session ID 无法证明哪个进程有权领取这张表。部署侧仍须将目标 Runtime 的可信进程身份绑定到容器登记。
+### 自动登记
 
-直连启动时，holder 实际触发并检查 `file_open` 和 `socket_getsockopt` 回调。缺少回调时启动失败，禁止仅凭 UID 或 session ID 交付 FD。
+适用于单个 holder 对接一个可信 AW Service、一个指定 SDK 应用和一个 Runtime 生命周期。AW Service 和应用须在同一 PID namespace 中以相同 UID 运行，holder 可在另一 PID namespace。Runtime 直接位于已登记的 cgroup v1 memory 根中。holder 启动时实际触发并检查 `file_open` 和 `socket_getsockopt` 回调。
 
-1. 使用 `cgroup-session-guard` 构建，在 holder 上设置 `AGENTSIGHT_SESSION_ENABLED=1`。直连部署将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有、权限 `0600` 的私有 JSON 文件，保留 `instances` 中原有的 [SessionInstanceProof](../../crates/agentsight-enforcer/src/session_guard/proof.rs)，把 `bootstrap_uid` 换成实际进程的 `runtime_uid` 和绝对路径 `carrier_socket`（建议 `/run/agent-sec-core/carrier.sock`），移除 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`。共享目录由 holder 所有，组和其他用户不可写，业务侧只读挂载且可遍历。策略 socket 留在私有目录。若同名节点已存在，holder 拒绝启动。
-2. SecCore 按原流程登记容器并调用 `register_instance`。首次返回 `coverage_ready=false`。部署侧向 AW 提供可信的监听方 UID，可选提供 `registration_id` 和 `instance_key` 供 SDK 核对。AW 的 SDK 实例 ID 只用于本地派发核对。
-3. AW 用 `AF_UNIX/SOCK_SEQPACKET` 连接并核对服务端 UID，随后等待首包。holder 在已接受的连接上查询 `SO_PEERCRED`。BPF LSM 的 `socket_getsockopt` 钩子用内核保留的对端进程对象核对 TGID、启动纳秒、PID namespace 和 cgroup 域，查出该进程唯一的实例登记。holder 另查登记存活性、实例生命周期及实际安装的 Map ID 和布局。核验失败即关闭连接。
-4. holder 通过 `SCM_RIGHTS` 主动发送一个 FD 和 JSON `[3,1024,64,status]`。其中 `status` 提供非零 UUID `registration_id`、`instance_key` 和 `carrier_abi=3`。AW 映射成功后在同一连接回传 `{"registration_id":"<UUID>","carrier_abi":3}`，随即关闭连接和收到的 FD。holder 复核连接、登记和回执，确认交付后直接关闭连接。同一登记只允许一条在途交付，确认后拒绝重复领取。
-5. SDK 返回后仍须按上文复查实例和策略回执。确认超时或状态不明时，停止派发并核对控制面状态。停用前先停止派发、排空任务并关闭写入器。结束受保护实例后再移除直连配置，整个 holder 重启仍无恢复保证。
+1. 先启动 AW Service。将其权限为 `0600` 的管理 socket `aw.sock` 单独绑定挂载到 holder 私有目录，父目录归 holder 所有，组及其他用户不可写。保持整条挂载路径可信。将 `io.sock` 的应用准入限制到指定 Runtime，禁止不可信进程自行登记为同名应用。Status 反映 AW 的准入结果，无法证明应用代码来源。如果无法保障上述边界，使用显式证明模式。
+2. 按本文启用条件启动 holder。将 `AGENTSIGHT_SESSION_CONFIG` 指向 holder 所有、权限 `0600` 的 JSON 文件。不要设置 `instances`、`bootstrap_uid` 或 `AGENTSIGHT_SESSION_BOOTSTRAP_FD`。以下示例中的 `aw_target` 对应 AW 配置中的应用名。受管目录由 holder 在业务文件视图中解析。
 
-**尚待联合验收**。现有 AW 的本地 PID 和启动 tick 不足以替代内核进程身份。接入可信进程证明并确认目标 ACS 的钩子及锁定内存限额后，保持 `shareProcessNamespace=false`，用实际 AW、SecCore 和 holder 复测直连交付、同 UID 非目标进程、错误登记、旧实例和文件判权。
+```text
+{
+  "runtime_uid": 1000,
+  "aw_socket": "/run/holder-private/aw.sock",
+  "aw_target": "app",
+  "carrier_socket": "/run/agent-sec-core/carrier.sock",
+  "managed_directories": ["/workspaces/a", "/workspaces/b"]
+}
+```
+
+3. SecCore 调用 `register_observed_cgroup_target`，按需安装基线。AW SDK 使用 `availability="required"` 建立 `Instance` 和 `Task`。下面的 Python 调用只需指定 holder 的可信 UID 和载体路径，示例假设 holder 为 root。复用同一 Runtime 的写入器，在任务结束前关闭或按 SDK 生命周期管理。
+
+```python
+from aw_sdk.sight_session_writer import SightSessionWriter
+
+writer = SightSessionWriter.from_deployment(
+    task=task, socket_path="/run/agent-sec-core/carrier.sock", peer_uid=0
+)
+# Dispatch only after the required policy is ready.
+writer.run_tool_sync(task, session_id, tool)
+```
+
+4. ActPlane 在发出 FD 前及收到 ACK 后，通过固定的管理 socket 读取 `aw-service/v1alpha7` 的 `status`。只接受目标名下唯一、就绪且存活的 SDK 应用根实例，忽略子任务。核对 UID、namespace、进程号及启动 tick，复核 AW 服务代次和根实例 ID。内核使用真实 TGID 和原始启动纳秒建表。登记失败、状态歧义、进程换代或查询超时均不能确认就绪。若 holder 与 AW 的 UID 不同，holder 需要允许短生命周期子进程清空附加组并切换 GID、UID 建立管理连接。无需部署独立启动器。
+5. SDK 返回后执行一次受管范围外的普通文件访问。SecCore 按上文调用 `session.apply`。交付期间可能收到 `not_found` 或 `unsupported_environment`，仅在已确认父登记有效且启动仍在进行时有限重试同一请求。以策略回执的 `state=enforced`、`policy_committed=true` 和 `coverage_ready=true` 为派发条件。持续失败时暂停派发并查看 holder 日志。管理 socket 在启动时固定到原对象，AW 重启后须重新挂载、重建 holder 并恢复登记与策略。
+
+### 显式证明模式
+
+保留 `instances` 中的 [SessionInstanceProof](../../crates/agentsight-enforcer/src/session_guard/proof.rs)，同时配置 `runtime_uid` 和绝对路径 `carrier_socket`，不设置自动模式的 AW 字段或预连接 FD。SecCore 登记容器后调用 `register_instance`。首次返回 `coverage_ready=false`，确认交付并完成文件探测后再次查询。SDK 可选提供 `registration_id` 和 `instance_key`。预连接测试夹具仍使用 `instances`、`bootstrap_uid` 和专用 FD。
+
+### 两种直连模式共用的 FD 协议
+
+载体 socket 的父目录归 holder 所有，组和其他用户不可写。业务侧只读挂载该目录。策略 socket 与 AW 管理 socket 均保留在私有目录。若同名载体节点已存在，holder 拒绝启动。
+
+1. AW 用 `AF_UNIX/SOCK_SEQPACKET` 连接并核对服务端 UID，等待首包。holder 通过 `SO_PEERCRED` 触发 BPF LSM，核对内核保留的连接进程对象、启动身份、PID namespace、cgroup 域、登记存活性和实际安装的 Map。
+2. holder 通过 `SCM_RIGHTS` 发送一个 FD 和 JSON `[3,1024,64,status]`。其中 `status` 包含非零 UUID `registration_id`、`instance_key` 和 `carrier_abi=3`。自动模式的 UUID 由 ActPlane 内部生成，业务无需配置。AW 映射后在同一连接回传 `{"registration_id":"<UUID>","carrier_abi":3}`，关闭连接和收到的 FD。holder 复核连接、登记和回执，确认后拒绝重复领取。
+3. 停用前先停止派发、排空任务并关闭写入器。结束受保护实例后再移除直连配置。整个 holder 重启仍无恢复保证。
+
+**验证边界**。Linux x86_64 上的 [自动登记用例](../../crates/agentsight-enforcer/tests/session_aw_live.py) 实际启动主干 AW Service、非特权 Python SDK 和独立 PID namespace 的 holder，以测试客户端模拟 SecCore 控制请求。覆盖未登记、未接纳、同 UID 错误进程、重复领取、会话切换及容器基线。目标 ACS 仍需验证 BPF LSM 回调、锁定内存限额和真实 SecCore 联调。

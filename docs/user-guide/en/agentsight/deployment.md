@@ -189,10 +189,20 @@ To enable session protection, build `agentsight-enforcer` with
 must add this switch. Any other nonempty value is invalid. When enabled, startup
 fails if the feature, holder configuration, or session configuration is missing.
 Provide the holder with a private `AGENTSIGHT_CGROUP_CONFIG` and an owner-only
-`AGENTSIGHT_SESSION_CONFIG`. The deployment must supply a verified runtime process
-identity for each registration. Share only the carrier socket with that runtime.
+`AGENTSIGHT_SESSION_CONFIG`. Share the carrier socket only with the target runtime.
 Set `runtime_uid` and an absolute `carrier_socket` path for direct delivery.
 AW maps the file descriptor and acknowledges receipt over the same Unix socket.
+
+For one AW SDK application and one runtime, set `aw_socket`, `aw_target` and
+`managed_directories` in the session configuration. Omit `instances` and skip
+`register_instance`. Start the dedicated AW Service first and bind-mount its
+private `aw.sock` into a holder-controlled directory. The service and application
+must share a UID and PID namespace. Restrict admission to the trusted runtime.
+If the holder runs under a different UID, allow its child to clear supplementary
+groups and switch GID and UID. Run the application directly in the registered
+cgroup v1 memory root. Remount the socket and recreate the holder after AW restarts.
+If admission cannot be restricted, supply trusted process proofs in `instances`
+and call `register_instance`.
 
 Check `coverage_ready` on each applied policy. The session rules add restrictions
 to the container baseline. Unconfigured sessions with valid markers retain that
