@@ -47,9 +47,13 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                 self._validate_merge_node(item, deep, seen)
 
     def _validate_mapping_node(self, node, deep, seen):
-        if id(node) in seen:
+        validated = getattr(self, "_validated_mapping_ids", None)
+        if validated is None:
+            validated = set()
+            self._validated_mapping_ids = validated
+        if id(node) in validated:
             return
-        seen.add(id(node))
+        validated.add(id(node))
         first_lines = {}
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
