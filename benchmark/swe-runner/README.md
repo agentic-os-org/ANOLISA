@@ -1085,6 +1085,10 @@ on that message before moving to the next turn. For example, when
 `message.content` contains only spaces, an `Issue ID` in `message.text`
 still identifies the case. The first nonblank prompt takes precedence.
 
+Direct executable paths count too. For example, `.venv/bin/pytest -q`
+counts as a test command and `/usr/bin/git -C src diff` counts as a diff.
+Reading a file with `cat .venv/bin/pytest` does not count as a test.
+
 The diff counter recognizes Git global options such as `-C`, `-c` and
 `--no-pager`. For example, `git -C src diff` counts as a diff inspection,
 while `git -C diff status` selects a directory named `diff`.
