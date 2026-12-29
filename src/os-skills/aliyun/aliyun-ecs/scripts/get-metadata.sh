@@ -153,7 +153,10 @@ main() {
     validate_token_url || return 2
     local token=""
     local cr=$'\r'
-    token=$(fetch_token)
+    if ! token=$(fetch_token); then
+      printf 'Failed to obtain valid IMDSv2 token\n' >&2
+      return 1
+    fi
     token="${token%"$cr"}"
     validate_token "$token" || return 1
     fetch_metadata "$path" "$token"
