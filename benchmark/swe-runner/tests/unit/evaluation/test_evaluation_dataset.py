@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 
 from swe_runner.cli import app
 from swe_runner.common.dataset_registry import get_dataset_name
+from swe_runner.evaluation import PredictionInputError, run_evaluation
 
 _LITE = json.dumps(get_dataset_name("lite"))
 
@@ -34,6 +35,42 @@ def _predictions(root: Path) -> Path:
     row = {"instance_id": "case-1", "model_name_or_path": "model", "model_patch": "diff\n"}
     source.write_text(json.dumps([row]), encoding="utf-8")
     return source
+
+
+@pytest.mark.parametrize("kind", ["direct", "symlink", "hardlink", "separate"])
+def test_latest_predictions_cannot_replace_grading_data(tmp_path: Path, kind: str) -> None:
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    original = b'[{"instance_id":"case-1","base_commit":"abc"}]'
+    latest.write_bytes(original)
+    dataset = tmp_path / "cases.json"
+    if kind == "direct":
+        dataset = latest
+    elif kind == "separate":
+        dataset.write_bytes(original)
+    else:
+        try:
+            if kind == "symlink":
+                dataset.symlink_to(latest)
+            else:
+                dataset.hardlink_to(latest)
+        except OSError as exc:
+            pytest.skip(str(exc))
+
+    predictions = _predictions(tmp_path)
+    with patch("swebench.run_evaluation") as backend:
+        if kind == "separate":
+            run_evaluation(predictions, output, subset=str(dataset))
+            backend.assert_called_once()
+            assert json.loads(latest.read_bytes())["case-1"]["model_patch"] == "diff\n"
+        else:
+            with pytest.raises(PredictionInputError, match="predictions.normalized.json.*--output"):
+                run_evaluation(predictions, output, subset=str(dataset))
+            backend.assert_not_called()
+            assert list(output.iterdir()) == [latest]
+            assert latest.read_bytes() == original
+    assert dataset.read_bytes() == original
 
 
 @pytest.mark.parametrize(
