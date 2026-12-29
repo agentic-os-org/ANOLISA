@@ -66,7 +66,7 @@ aliyun() {
             read -r response || return 99
             printf '%s\n' "${!response}"
             return "$STATUS" ;;
-        ResizeDisk) echo '{"RequestId": "request"}' ;;
+        ResizeDisk) printf '%s\n' "$RESIZE_REPLY" ;;
         CreateSnapshot) : ;;
         *) return 98 ;;
     esac
@@ -76,7 +76,13 @@ aliyun() {
 
 class DescribeDisksTests(unittest.TestCase):
     def run_steps(
-        self, steps: str, initial: str, after: str = "", status: int = 0
+        self,
+        steps: str,
+        initial: str,
+        after: str = "",
+        status: int = 0,
+        *,
+        resize_reply: str = '{"RequestId": "request"}',
     ) -> subprocess.CompletedProcess:
         script = steps.replace("set -e\n", "set -e\n" + HELPERS, 1)
         result = subprocess.run(
@@ -84,6 +90,7 @@ class DescribeDisksTests(unittest.TestCase):
             env={
                 "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
                 "INITIAL": initial,
+                "RESIZE_REPLY": resize_reply,
                 "AFTER": after,
                 "STATUS": str(status),
             },
@@ -117,6 +124,42 @@ class DescribeDisksTests(unittest.TestCase):
                 self.assertIn("OS_STAGE", result.stdout)
                 self.assertIn("cloud_essd", result.stdout)
                 self.assertEqual(self.calls, [line.split() for line in expected])
+
+    def test_resize_reports_only_the_top_level_request_id(self) -> None:
+        for raw in (
+            '{"RequestId":"req-123"}',
+            '{"other":{"RequestId": "old"},"RequestId":"req-123"}',
+            json.dumps({"RequestId": "req-123"}, indent=2),
+        ):
+            with self.subTest(raw=raw):
+                result = self.run_steps(
+                    REFERENCE, reply(DISK), reply(dict(DISK, Size=90)), resize_reply=raw
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("RequestID: req-123\n", result.stdout)
+                self.assertNotIn("old", result.stdout)
+                self.assertIn("OS_STAGE", result.stdout)
+
+    def test_ambiguous_resize_reply_stops_before_os_changes(self) -> None:
+        for raw in (
+            "{}",
+            "not JSON",
+            '{"RequestId":null}',
+            '{"RequestId":""}',
+            '{"RequestId":42}',
+            '{"RequestId":" "}',
+            '{"RequestId":"one","RequestId":"two"}',
+        ):
+            with self.subTest(raw=raw):
+                result = self.run_steps(
+                    REFERENCE, reply(DISK), reply(dict(DISK, Size=90)), resize_reply=raw
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("d-demo", result.stderr)
+                self.assertNotIn("OS_STAGE", result.stdout)
+                self.assertEqual(
+                    self.actions, ["DescribeDisks", "CreateSnapshot", "ResizeDisk"]
+                )
 
     def test_at_or_above_target_stops_before_changes(self) -> None:
         cases = [
