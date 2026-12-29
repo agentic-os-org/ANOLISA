@@ -151,6 +151,61 @@ def test_named_reply_identifies_foreign_server_without_metadata(
     assert trace.read_bytes() == b"previous trace"
 
 
+@pytest.mark.parametrize(
+    "identity",
+    [{}, {"mcpTool": "lookup"}, {"mcpServer": "ce-mock-T001"}],
+)
+@pytest.mark.parametrize("status", [404, 503])
+def test_named_mock_preserves_partial_error_receipt(
+    tmp_path: Path, identity: dict, status: int
+) -> None:
+    details = {
+        **identity,
+        "status": "error",
+        "structuredContent": {"clawEvalStatus": status},
+    }
+    text = '{"detail":"Not Found"}'
+    dispatch = _dispatch(tmp_path, text, details)
+    assert dispatch["response_status"] == status
+    assert dispatch["response_body"] == text
+    events = map(json.loads, (tmp_path / "trace.jsonl").read_bytes().splitlines())
+    result = next(
+        block
+        for event in events
+        for block in event.get("message", {}).get("content", [])
+        if block["type"] == "tool_result"
+    )
+    assert result["is_error"] is True
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"mcpTool": "other"},
+        {"mcpServer": "ce-mock-T002"},
+        {"status": "ok"},
+        {"structuredContent": {}},
+        {"structuredContent": {"clawEvalStatus": 200}},
+        {"structuredContent": {"clawEvalStatus": "404"}},
+    ],
+)
+def test_named_mock_requires_consistent_error_receipt(
+    tmp_path: Path, overrides: dict
+) -> None:
+    details = {
+        "status": "error",
+        "structuredContent": {"clawEvalStatus": 404},
+        **overrides,
+    }
+    assert _dispatch(tmp_path, "{}", details)["response_status"] == 200
+
+
+@pytest.mark.parametrize("kwargs", [{"named": False}, {"server": "ce-sb-T001"}])
+def test_partial_receipt_needs_a_named_mock(tmp_path: Path, kwargs: dict) -> None:
+    details = {"status": "error", "structuredContent": {"clawEvalStatus": 404}}
+    assert _dispatch(tmp_path, "{}", details, **kwargs)["response_status"] == 200
+
+
 def test_unnamed_legacy_reply_still_matches_by_id(tmp_path: Path) -> None:
     event = _dispatch(tmp_path, "{}", None, server="ce-mock-test", named=False)
     assert event["tool_name"] == "lookup"

@@ -442,11 +442,21 @@ def _native_mcp_status(
             raise ValueError("MCP server does not match the task ID. Check the session and task YAML.")
 
     # OpenClaw records mock errors in details even when isError is false.
-    if not matched or not mock or details.get("status") != "error":
+    if not mock or details.get("status") != "error":
         return None
     data = details.get("structuredContent")
     status = data.get("clawEvalStatus") if isinstance(data, dict) else None
-    return status if isinstance(status, int) and 400 <= status < 600 else 500
+    # A named pair can supply missing identity fields, but cannot
+    # override conflicting details or imply an HTTP failure by itself.
+    if not matched and (
+        not task_id
+        or details.get("mcpServer", server) != server
+        or details.get("mcpTool", tool) != tool
+    ):
+        return None
+    if isinstance(status, int) and 400 <= status < 600:
+        return status
+    return 500 if matched else None
 
 
 def derive_response_status(
