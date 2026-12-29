@@ -1,4 +1,5 @@
 const { execFileSync } = require('node:child_process');
+const { runCompiler } = require('./local-tsc.cjs');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -6,8 +7,7 @@ const { join } = require('node:path');
 const outputDir = mkdtempSync(join(tmpdir(), 'agentsight-i18n-regression-'));
 
 try {
-  execFileSync(
-    'tsc',
+  runCompiler(
     [
       '--outDir',
       outputDir,

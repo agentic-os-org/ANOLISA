@@ -12,6 +12,7 @@
 // source passed as an absolute path and --rootDir pinning the output layout)
 // keeps the runner working on every compiler version.
 const { execFileSync } = require('node:child_process');
+const { runCompiler } = require('./local-tsc.cjs');
 const { mkdtempSync, mkdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -21,8 +22,7 @@ const outputDir = mkdtempSync(join(tmpdir(), 'agentsight-round-model-regression-
 try {
   const typeRoots = join(outputDir, 'types');
   mkdirSync(typeRoots);
-  execFileSync(
-    'tsc',
+  runCompiler(
     [
       '--typeRoots',
       typeRoots,
