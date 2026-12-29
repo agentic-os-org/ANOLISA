@@ -39,6 +39,9 @@ pub enum HolderError {
 /// # Errors
 /// 私有锁、配置、内核或工作进程启动失败时返回；既有pins不会被清理。
 pub fn serve(config: &Path, socket: &Path, stop: &AtomicBool) -> Result<(), HolderError> {
+    #[cfg(not(feature = "cgroup-session-guard"))]
+    crate::session_control::deployment_enabled()
+        .map_err(|error| HolderError::Configuration(error.message))?;
     let _lock = acquire_lock(socket)?;
     let mut deployment = CgroupDeployment::read(config)
         .map_err(|error| HolderError::Configuration(error.to_string()))?;
@@ -53,6 +56,18 @@ pub fn serve(config: &Path, socket: &Path, stop: &AtomicBool) -> Result<(), Hold
         None => CgroupRuntime::load(deployment.provider)?,
     };
     runtime.worker_restart_recovery = true;
+    #[cfg(feature = "cgroup-session-guard")]
+    if let Some(kernel) = crate::session_guard::NativeSessionKernel::from_deployment_env()
+        .map_err(|error| HolderError::Configuration(format!("{}: {}", error.code, error.message)))?
+    {
+        runtime
+            .attach_sessions(Box::new(crate::session_control::SessionController::new(
+                kernel,
+            )))
+            .map_err(|error| {
+                HolderError::Configuration(format!("{}: {}", error.code, error.message))
+            })?;
+    }
     log::warn!(
         "Sight cgroup holder active; worker restart preserves runtime; deletion and explicit file_syscalls protection enabled; full mapping admission and sidecar recovery unavailable"
     );
@@ -150,7 +165,10 @@ fn spawn_worker(executable: &Path, socket: &Path, uid: u32) -> io::Result<(UnixS
         .env(WORKER_ENV, "1")
         .env(TRUSTED_UID_ENV, uid.to_string())
         .env("AGENTSIGHT_ENFORCER_SOCKET", socket)
-        .env_remove("AGENTSIGHT_CGROUP_CONFIG");
+        .env_remove("AGENTSIGHT_CGROUP_CONFIG")
+        .env_remove("AGENTSIGHT_SESSION_ENABLED")
+        .env_remove("AGENTSIGHT_SESSION_CONFIG")
+        .env_remove("AGENTSIGHT_SESSION_BOOTSTRAP_FD");
     // SAFETY: exec前只调用固定参数syscall，不分配内存或访问父进程锁。
     unsafe {
         command.pre_exec(move || {

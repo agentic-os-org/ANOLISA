@@ -51,6 +51,9 @@ fn documented_examples_decode_as_real_wire_types() {
                             "detached"
                         }
                         CgroupResponse::Audit(_) => "audit",
+                        CgroupResponse::Session(_) => {
+                            panic!("container example decoded as a session response")
+                        }
                         CgroupResponse::Observed(_) => {
                             panic!("legacy response example decoded as an observed response")
                         }
@@ -104,6 +107,39 @@ fn observed_registration_document_decodes_as_a_v5_request() {
         panic!("documented request is not an observed registration");
     };
     target.kubernetes_identity().unwrap();
+}
+
+#[test]
+fn documented_session_requests_decode_as_real_wire_types() {
+    let document = include_str!("../../../docs/design/session-file-guard-integration_zh.md");
+    let mut keys = Vec::new();
+    for block in document.split("```json\n").skip(1) {
+        let (json, _) = block.split_once("\n```").unwrap();
+        let request: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+        let Command::Cgroup(request) = request.command else {
+            panic!("not a cgroup request");
+        };
+        request.validate().unwrap();
+        match request.operation {
+            CgroupOperation::Session(SessionOperation::Apply(policy)) => {
+                assert!(!policy.registration_id.is_nil());
+                if keys.is_empty() {
+                    assert_eq!(policy.lifetime, SessionLifetime::Instance);
+                    assert!(policy.valid_until_ms.is_none());
+                    assert!(policy.file_protection_policy.is_some());
+                } else {
+                    assert_eq!(policy.lifetime, SessionLifetime::Deadline);
+                    assert!(policy.valid_until_ms.is_some());
+                    assert!(policy.file_protection_policy.is_none());
+                }
+                keys.push(policy.session_key.0);
+            }
+            CgroupOperation::Session(SessionOperation::GetCapabilities) => {}
+            _ => panic!("unexpected session request"),
+        }
+    }
+    assert_eq!(keys, ["example-session-a", "example-session-b"]);
 }
 
 fn assert_documented_status(status: &CgroupBindingStatus) {

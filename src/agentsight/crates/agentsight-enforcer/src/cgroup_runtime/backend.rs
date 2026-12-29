@@ -14,6 +14,32 @@ impl<P: CgroupProvider> CgroupExecution for CgroupRuntime<P> {
     }
     fn tick(&mut self) {
         self.refresh_audit();
+        if let Some(sessions) = &mut self.sessions {
+            sessions.tick();
+            let live =
+                |id| self.targets.contains_key(&id) && self.guard.verify_registration(id).is_ok();
+            sessions.poll_carrier(&live, &mut |memory_id| {
+                let mut candidates = self.targets.values().filter(|target| {
+                    target.hierarchy == super::CgroupHierarchy::V1Memory
+                        && target.cgroup_id.get() == memory_id
+                });
+                let target = candidates
+                    .next()
+                    .filter(|target| candidates.next().is_none() && live(target.registration_id))
+                    .ok_or_else(|| {
+                        failure(
+                            "target_stale",
+                            "no unique live memory registration for carrier",
+                        )
+                    })?;
+                let view = self
+                    .provider
+                    .view(target)?
+                    .session_root()
+                    .map_err(super::guard_error)?;
+                Ok((target.clone(), view))
+            });
+        }
     }
 }
 use crate::{BackendError, EnforcementBackend, SubscriberClass};

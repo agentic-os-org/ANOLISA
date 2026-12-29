@@ -330,6 +330,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "uuid",
 ]
@@ -348,7 +349,9 @@ dependencies = [
  "libbpf-rs",
  "libc",
  "log 0.4.33",
+ "serde",
  "serde_json",
+ "socket2 0.6.5",
  "thiserror 1.0.69",
  "uuid",
 ]

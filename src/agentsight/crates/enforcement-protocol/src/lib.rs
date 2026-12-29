@@ -13,6 +13,7 @@ mod cgroup_objects;
 mod file_protection;
 mod replacement;
 pub mod security;
+mod session_control;
 pub use cgroup::{
     CgroupAdditionalAttributes, CgroupHierarchy, CgroupId, CgroupRegistrationRequest, CgroupTarget,
     CgroupValidationError, KubernetesCgroupIdentity, ObservedCgroupRegistrationRequest,
@@ -23,6 +24,7 @@ pub use cgroup_objects::*;
 pub use file_protection::*;
 pub use replacement::*;
 pub use security::*;
+pub use session_control::*;
 
 /// Wire protocol version implemented by this crate.
 pub const PROTOCOL_VERSION: u16 = 5;

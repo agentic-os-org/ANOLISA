@@ -37,6 +37,7 @@ fs2 = "0.4"
 futures = "0.3.32"
 libc = "0.2.155"
 libbpf-rs = "0.23.3"
+socket2 = { version = "0.6", features = ["all"] }
 log = "0.4.22"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }

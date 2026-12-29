@@ -92,8 +92,8 @@ pub enum GuardError {
 
 /// 已解析的精确文件句柄；由可信接入方在目标文件视图内打开。
 pub struct ExactFileProtection {
-    file: File,
-    mask: u32,
+    pub(crate) file: File,
+    pub(crate) mask: u32,
 }
 
 impl ExactFileProtection {
@@ -156,6 +156,16 @@ impl CgroupFileGuard {
         if !active.trim().split(',').any(|name| name == "bpf") {
             return Err(GuardError::Identity("BPF-LSM is not active"));
         }
+        Self::load_hooks()
+    }
+
+    /// A mountless sidecar must observe a real file hook even when securityfs is hidden.
+    pub(crate) fn load_observed() -> Result<Self, GuardError> {
+        verify_observed_lsm()?;
+        Self::load_hooks()
+    }
+
+    fn load_hooks() -> Result<Self, GuardError> {
         let mut object = ObjectBuilder::default()
             .open_memory(include_bytes!(concat!(
                 env!("OUT_DIR"),

@@ -52,7 +52,7 @@ def worker(base, group):
                 result['pid'] = os.getpid()
                 return result
             elif action == 'rename':
-                os.rename(str(path), str(base / 'renamed.txt'))
+                os.rename(str(path), str(base / req.get('destination', 'renamed.txt')))
             elif action == 'link':
                 os.link(str(path), str(base / req.get('destination', 'alias.txt')))
             elif action == 'symlink':

@@ -223,7 +223,8 @@ impl CgroupObjectChannel {
         Ok((data, descriptors))
     }
 
-    fn check_peer(&self) -> Result<(), ObjectChannelError> {
+    /// Query this socket synchronously so the holder can also verify its kernel peer.
+    pub(crate) fn check_peer(&self) -> Result<(), ObjectChannelError> {
         let credentials: libc::ucred = socket_option(self.socket.as_fd(), libc::SO_PEERCRED)?;
         if credentials.uid != self.trusted_uid {
             return Err(ObjectChannelError::Unauthorized);
@@ -257,7 +258,7 @@ fn collect_rights(message: &libc::msghdr) -> Result<Vec<OwnedFd>, ObjectChannelE
                     return Err(ObjectChannelError::InvalidPacket("short rights header"));
                 }
                 let length = (*header).cmsg_len - base;
-                if length % size_of::<libc::c_int>() != 0 {
+                if !length.is_multiple_of(size_of::<libc::c_int>()) {
                     unexpected = true;
                 }
                 let count = length / size_of::<libc::c_int>();

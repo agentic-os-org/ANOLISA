@@ -45,6 +45,8 @@ pub struct CgroupRequest {
 pub enum CgroupOperation {
     /// 查询接口和执行面能力，两者不混同。
     GetCapabilities,
+    /// 会话扩展保留原容器策略的语义。
+    Session(crate::SessionOperation),
     /// 目标描述须经受信对象核验才能成为有效登记。
     RegisterCgroupTarget(CgroupRegistrationRequest),
     /// 无挂载声明须经部署侧内核核验；不回退到目录登记。
@@ -270,6 +272,8 @@ pub struct CgroupAuditPage {
 pub enum CgroupResponse {
     /// 接口和实际执行能力。
     Capabilities(CgroupCapabilities),
+    /// 会话状态与容器状态独立。
+    Session(crate::SessionResponse),
     /// 核验成功的目标描述；不是策略生效确认。
     Registered(CgroupTarget),
     /// 提交后或查询时的实际状态。
@@ -324,6 +328,7 @@ impl CgroupRequest {
     /// 核验线协议边界；目标归属、路径解析和内核能力由后端核验。
     pub fn validate(&self) -> Result<(), CgroupControlError> {
         match &self.operation {
+            CgroupOperation::Session(operation) => operation.validate(),
             CgroupOperation::RegisterCgroupTarget(target) => target
                 .validate()
                 .map_err(|error| CgroupControlError::InvalidRequest(error.to_string())),
@@ -370,30 +375,39 @@ impl CgroupPolicyRequest {
         if self.policy_mode != PolicyMode::Enforce {
             return Err(invalid("enforce mode required"));
         }
-        let policy = &self.file_protection_policy;
-        if policy.version != FILE_PROTECTION_POLICY_VERSION {
-            return Err(invalid("unsupported file policy schema"));
-        }
-        if policy.targets.is_empty() || policy.targets.len() > 64 {
-            return Err(invalid("expected 1..=64 targets"));
-        }
-        for target in &policy.targets {
-            validate_path(&target.path)?;
-            if !(target.protections.read
-                || target.protections.delete
-                || target.protections.ordinary_write)
-            {
-                return Err(invalid("target requests no protections"));
-            }
-            if target.exclusions.len() > 64 {
-                return Err(invalid("too many exclusions"));
-            }
-            for exclusion in &target.exclusions {
-                validate_path(&exclusion.path)?;
-            }
-        }
-        Ok(())
+        validate_file_policy(&self.file_protection_policy, false)
     }
+}
+
+pub(crate) fn validate_file_policy(
+    policy: &crate::FileProtectionPolicy,
+    allow_empty: bool,
+) -> Result<(), CgroupControlError> {
+    if policy.version != FILE_PROTECTION_POLICY_VERSION {
+        return Err(invalid("unsupported file policy schema"));
+    }
+    if !allow_empty && policy.targets.is_empty() {
+        return Err(invalid("expected 1..=64 targets"));
+    }
+    if policy.targets.len() > 64 {
+        return Err(invalid("expected at most 64 targets"));
+    }
+    for target in &policy.targets {
+        validate_path(&target.path)?;
+        if !(target.protections.read
+            || target.protections.delete
+            || target.protections.ordinary_write)
+        {
+            return Err(invalid("target requests no protections"));
+        }
+        if target.exclusions.len() > 64 {
+            return Err(invalid("too many exclusions"));
+        }
+        for exclusion in &target.exclusions {
+            validate_path(&exclusion.path)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_ids(ids: &[Uuid]) -> Result<(), CgroupControlError> {
