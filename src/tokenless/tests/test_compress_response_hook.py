@@ -2239,6 +2239,90 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
         self.assertNotIn("updatedToolOutput", specific)
 
+    def test_qwenwork_json_string_bash_envelope_enforces_shell_gates(self) -> None:
+        long_out = "build output line\n" * 30
+        compress_bin = _create_mock_tokenless(self.tmpdir, "compress")
+        request_path = os.path.join(self.tmpdir, "request.json")
+
+        for label, bad_envelope in (
+            ("interrupted", {"kind": "completed", "interrupted": True, "stdout": long_out}),
+            ("interrupted_non_bool", {"kind": "completed", "interrupted": 0, "stdout": long_out}),
+            ("signal", {"kind": "completed", "signal": "SIGTERM", "stdout": long_out}),
+            ("aborted", {"kind": "aborted", "stdout": long_out, "stderr": "", "exitCode": 0}),
+            ("timeout", {"kind": "timeout", "stdout": long_out, "stderr": "", "exitCode": 0}),
+            ("is_image", {"stdout": long_out, "stderr": "", "isImage": True}),
+            ("is_error", {"stdout": long_out, "stderr": "", "isError": True}),
+            ("error_field", {"stdout": long_out, "stderr": "", "error": "execution failed"}),
+            ("conflicting_exit_codes", {"stdout": long_out, "exitCode": 0, "returncode": 1}),
+        ):
+            encoded = json.dumps(bad_envelope)
+            for encoding, payload in (
+                ("json_string", encoded),
+                ("double_json_string", json.dumps(encoded)),
+            ):
+                with self.subTest(case=label, encoding=encoding):
+                    if os.path.exists(request_path):
+                        os.remove(request_path)
+                    res = _run_hook(
+                        {"tool_name": "Bash", "tool_response": payload},
+                        agent_id="qwenwork",
+                        mock_tokenless_path=compress_bin,
+                        isolated_home=self.isolated_home,
+                    )
+                    self.assertEqual(res, {})
+                    with open(request_path) as captured:
+                        req = json.load(captured)
+                    self.assertFalse(req["capabilities"]["replace_output"])
+                    if label == "is_error":
+                        self.assertEqual(req["status"], "error")
+
+        # Defense in depth: even a misbehaving compressor returning applied cannot replace it.
+        with tempfile.TemporaryDirectory() as force_dir:
+            force_applied = _create_mock_tokenless(force_dir, "force-applied")
+            res = _run_hook(
+                {
+                    "tool_name": "Bash",
+                    "tool_response": json.dumps(
+                        {"kind": "completed", "interrupted": True, "stdout": long_out}
+                    ),
+                },
+                agent_id="qwenwork",
+                mock_tokenless_path=force_applied,
+                isolated_home=self.isolated_home,
+                stderr_sink=[],
+            )
+            self.assertEqual(res, {})
+
+        # Positive control: clean JSON-string Bash envelope remains replaceable.
+        clean_payload = json.dumps(
+            {
+                "kind": "completed",
+                "interrupted": False,
+                "stdout": long_out,
+                "stderr": "",
+                "exit_code": 0,
+            }
+        )
+        clean_res = _run_hook(
+            {"tool_name": "Bash", "tool_response": clean_payload},
+            agent_id="qwenwork",
+            mock_tokenless_path=compress_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertIn("updatedToolOutput", clean_res.get("hookSpecificOutput", {}))
+
+        # Non-envelope business JSON printed by Bash is not mistaken for a shell envelope.
+        business_json = json.dumps(
+            {"interrupted": True, "items": ["value_" * 8 for _ in range(10)]}
+        )
+        business_res = _run_hook(
+            {"tool_name": "Bash", "tool_response": business_json},
+            agent_id="qwenwork",
+            mock_tokenless_path=compress_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertIn("updatedToolOutput", business_res.get("hookSpecificOutput", {}))
+
     def test_error_stream_applied_forwards_exit_code_without_unread_fields(self) -> None:
         error_applied = _create_mock_tokenless(self.tmpdir, "error-applied")
         long_out = "Compiling dep v0.1.0\n" * 40
