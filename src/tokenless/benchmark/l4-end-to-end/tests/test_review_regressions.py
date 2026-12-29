@@ -2132,6 +2132,60 @@ def _write_report_host(host: Path, arms: str = "ab", failed: str | None = None) 
     (evidence / f"{case}.json").write_text('{"strong":true}', encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "totals",
+    [
+        None,
+        {"instances_with_disagreeing_aggregate": "bad"},
+        {"instances_with_disagreeing_aggregate": [None]},
+        {"instances_with_disagreeing_aggregate": [""]},
+    ],
+)
+def test_malformed_disputes_cannot_select_billing_rows(totals: object) -> None:
+    analysis = load_analysis()
+    with pytest.raises(ValueError, match="totals"):
+        analysis.disputed_instances({"totals": totals})
+
+
+@pytest.mark.parametrize("disputed_arm", ["a", "b"])
+@pytest.mark.parametrize("listed", ["bad", "other"])
+def test_dispute_list_filters_only_named_pairs_and_repeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed_arm: str, listed: str
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    analysis = load_analysis()
+    repro = load_analysis("analyze_reproducibility")
+    _write_report_host(tmp_path / "host1")
+    repeat = tmp_path / "host1" / "out" / "repeat-1"
+    for arm, tokens in (("a", 100), ("b", 800)):
+        base = repeat / f"arm-{arm}"
+        report = base / "report.json"
+        doc = json.loads(report.read_text())
+        doc["instances"]["bad"] = {"prompt_tokens": tokens, "requests": tokens // 10}
+        if arm == disputed_arm:
+            doc["totals"] = {"instances_with_disagreeing_aggregate": [listed]}
+        report.write_text(json.dumps(doc))
+        (base / "run/results/bad.json").write_text(
+            '{"instance_id":"bad","success":true,"patch_produced":true}'
+        )
+
+    runs = str(tmp_path)
+    hosts = {"host1": "host1"}
+    clean = {"host1": {"a": 1, "b": 1}}
+    pair = analysis.paired(runs, hosts, clean, "b", True)
+    cell = repro.read_cell(runs, "host1", 1, disputed_arm)
+    if listed == "bad":
+        assert pair["n"] == 1
+        assert pair["prompt_token_ratio_median"] == 0.5
+        assert pair["requests_ratio_median"] == 1
+        assert set(cell) == {"case-host1"}
+    else:
+        assert pair["n"] == 2
+        assert pair["prompt_token_ratio_median"] == 4.25
+        assert pair["requests_ratio_median"] == 4.5
+        assert set(cell) == {"case-host1", "bad"}
+
+
 @pytest.mark.parametrize("failed", [None, "b", "a"])
 def test_paired_report_reuses_only_identical_host_pools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: str | None
