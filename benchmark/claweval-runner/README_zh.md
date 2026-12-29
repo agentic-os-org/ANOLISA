@@ -1081,6 +1081,9 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 一次通过、一次失败，只计入 `pass_at_2`。若计数与试验结果矛盾，命令以
 状态码 1 退出。请检查两个批次文件是否来自同一次运行。
 
+对于 ce-runner 批次，第二阶段还会核对汇总中已有的 `errored`。所选任务只要有一次试验
+出错就计一次，即使其他试验通过也一样。仅判定为未通过的试验不算运行错误。
+
 每个任务必须有唯一且非空白的 ID，包括原生模式额外匹配的任务。若汇总包含 `tasks` 或 `total_tasks`，其值须等于全部结果行数；`trials_per_task` 若存在，须与 `--trials` 一致。
 
 通过标记应使用 JSON 布尔值，错误消息应使用字符串。只有试验通过标记缺失或为

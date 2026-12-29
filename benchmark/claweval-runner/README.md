@@ -1365,6 +1365,10 @@ one pass and one failure counts toward `pass_at_2` only. If the counts
 contradict the trial results, the command exits with status 1. Check that
 both batch files come from the same run.
 
+For ce-runner batches, Phase 2 also checks `errored` when present. Each
+requested task with at least one trial error counts once, even if another
+attempt passed. A failed verdict alone does not count as a trial error.
+
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
 `trials_per_task` must match `--trials`.

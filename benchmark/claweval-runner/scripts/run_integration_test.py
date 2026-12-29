@@ -370,6 +370,10 @@ def _check_batch_artifacts(
             mixed += confirmed > 0 and possible < trials
         bounds[all_key] = (min_all, max_all)
         bounds[any_key] = (min_any, max_any)
+        if not native:
+            # ce-runner counts tasks with any errored attempt, even on a partial success.
+            errors = sum(any(t.get("error") for t in row["trials"]) for row in by_id.values())
+            bounds["errored"] = (errors, errors + task_count - len(by_id))
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -387,17 +391,19 @@ def _check_batch_artifacts(
             if key in data and expected is not None and (type(data[key]) is not int or data[key] != expected):
                 raise ValueError(f"{key} must match the expected count of {expected}")
         keys = [all_key, any_key] if any_key in data else [all_key]
+        if not native and "errored" in data:
+            keys.append("errored")
         for key in keys:
-            passed = data[key]
-            if type(passed) is not int or passed < 0:
+            count = data[key]
+            if type(count) is not int or count < 0:
                 raise ValueError(f"{key} must be a nonnegative task count")
-            if task_count is not None and passed > task_count:
+            if task_count is not None and count > task_count:
                 raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
             if key in bounds:
                 low, high = bounds[key]
-                if not low <= passed <= high:
+                if not low <= count <= high:
                     raise ValueError(
-                        f"{key}={passed} contradicts recorded trials (expected {low}..{high})"
+                        f"{key}={count} contradicts recorded trials (expected {low}..{high})"
                     )
         if any_key in data:
             # A mixed task contributes to pass_at only, even when other
