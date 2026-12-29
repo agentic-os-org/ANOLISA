@@ -187,23 +187,45 @@ def _resolve_config_dir(config_dir: str | Path) -> Path:
     return resolved
 
 
+def _read_yaml_text(path: Path) -> str:
+    """Read a YAML file without exposing low-level I/O errors to callers."""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return stream.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigFileError(f"Failed to read YAML config {path}: {exc}") from exc
+
+
+def _parse_yaml_text(text: str, path: Path):
+    """Parse YAML and turn parser recursion failures into a clean config error."""
+    try:
+        return yaml.load(text, Loader=_UniqueKeyLoader)
+    except RecursionError as exc:
+        raise ConfigFileError(
+            f"Failed to read YAML config {path}: YAML nesting is too deep"
+        ) from exc
+    except yaml.YAMLError as exc:
+        raise ConfigFileError(f"Failed to read YAML config {path}: {exc}") from exc
+
+
+def _validate_yaml_mapping(loaded, path: Path) -> dict:
+    """Validate the top-level YAML value expected by the config updater."""
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigFileError(
+            f"Expected YAML mapping at top level of {path}, got {type(loaded).__name__}"
+        )
+    return loaded
+
+
 def load_yaml(path: Path | str) -> dict:
     expanded = _expand_path(path)
     _validate_config_file(expanded, raw=path)
     if not expanded.exists() and not expanded.is_symlink():
         return {}
-    try:
-        with open(expanded, encoding="utf-8") as f:
-            loaded = yaml.load(f, Loader=_UniqueKeyLoader)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ConfigFileError(f"Failed to read YAML config {expanded}: {exc}") from exc
-    if loaded is None:
-        return {}
-    if not isinstance(loaded, dict):
-        raise ConfigFileError(
-            f"Expected YAML mapping at top level of {expanded}, got {type(loaded).__name__}"
-        )
-    return loaded
+    text = _read_yaml_text(expanded)
+    return _validate_yaml_mapping(_parse_yaml_text(text, expanded), expanded)
 
 
 def save_yaml(path: Path | str, data: dict) -> None:
