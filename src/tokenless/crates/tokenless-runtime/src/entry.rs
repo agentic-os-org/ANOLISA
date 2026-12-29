@@ -1021,10 +1021,11 @@ fn is_js_linter_name(name: &str) -> bool {
     )
 }
 
-/// Returns the index of the inner runner within `npx` / `pnpx` arguments,
-/// consuming known value-less flags and `--package` / `-p` package selectors
-/// so options such as `npx --package jest node` resolve to `node` without
-/// mistaking the package name for the runner.
+/// Returns the index of the inner runner within `npx` / `pnpx` or
+/// `npm exec` / `npm x` / `pnpm exec` / `pnpm dlx` arguments, consuming
+/// value-bearing selectors (`-p`/`--package`, `-c`/`--call`, `-w`/`--workspace`,
+/// and their `=` forms) and skipping value-less flags so option values are
+/// never mistaken for the runner.
 pub(super) fn npx_runner_index(arguments: &[String]) -> Option<usize> {
     let mut index = 0;
     while let Some(arg) = arguments.get(index) {
@@ -1033,24 +1034,27 @@ pub(super) fn npx_runner_index(arguments: &[String]) -> Option<usize> {
         }
         if matches!(
             arg.as_str(),
-            "-y" | "--yes" | "-q" | "--quiet" | "--no" | "--no-install"
+            "-p" | "--package" | "-c" | "--call" | "-w" | "--workspace"
         ) {
-            index += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-p" | "--package") {
             if index + 1 >= arguments.len() {
                 return None;
             }
             index += 2;
             continue;
         }
-        if arg.starts_with("--package=") || arg.starts_with("-p=") {
+        if arg.starts_with("--package=")
+            || arg.starts_with("-p=")
+            || arg.starts_with("--call=")
+            || arg.starts_with("-c=")
+            || arg.starts_with("--workspace=")
+            || arg.starts_with("-w=")
+        {
             index += 1;
             continue;
         }
         if arg.starts_with('-') {
-            return None;
+            index += 1;
+            continue;
         }
         return Some(index);
     }
@@ -1061,6 +1065,14 @@ fn first_npx_runner(arguments: &[String]) -> Option<&str> {
     npx_runner_index(arguments).map(|index| arguments[index].as_str())
 }
 
+fn first_package_script(arguments: &[String]) -> Option<&str> {
+    arguments
+        .iter()
+        .skip(1)
+        .find(|word| !word.starts_with('-'))
+        .map(String::as_str)
+}
+
 fn package_command_is_lint_owned(arguments: &[String]) -> bool {
     let Some(action) = arguments.first().map(String::as_str) else {
         return false;
@@ -1069,19 +1081,14 @@ fn package_command_is_lint_owned(arguments: &[String]) -> bool {
         return true;
     }
     if matches!(action, "exec" | "x" | "dlx") {
-        return arguments
-            .iter()
-            .skip(1)
-            .find(|word| !word.starts_with('-'))
-            .is_some_and(|runner| is_js_linter_name(runner));
+        return first_npx_runner(&arguments[1..]).is_some_and(|runner| {
+            is_js_linter_name(&normalized_exclude_executable(runner).to_ascii_lowercase())
+        });
     }
     if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
-    arguments
-        .iter()
-        .skip(1)
-        .find(|word| !word.starts_with('-'))
+    first_package_script(arguments)
         .is_some_and(|script| is_js_linter_name(script) || script.starts_with("lint:"))
 }
 
@@ -1093,24 +1100,18 @@ fn package_command_is_build_log_owned(arguments: &[String]) -> bool {
         return true;
     }
     if matches!(action, "exec" | "x" | "dlx") {
-        return arguments
-            .iter()
-            .skip(1)
-            .find(|word| !word.starts_with('-'))
-            .is_some_and(|runner| runner == "jest");
+        return first_npx_runner(&arguments[1..]).is_some_and(|runner| {
+            normalized_exclude_executable(runner).eq_ignore_ascii_case("jest")
+        });
     }
     if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
-    arguments
-        .iter()
-        .skip(1)
-        .find(|word| !word.starts_with('-'))
-        .is_some_and(|script| {
-            matches!(script.as_str(), "build" | "jest" | "test")
-                || script.starts_with("build:")
-                || script.starts_with("test:")
-        })
+    first_package_script(arguments).is_some_and(|script| {
+        matches!(script, "build" | "jest" | "test")
+            || script.starts_with("build:")
+            || script.starts_with("test:")
+    })
 }
 
 fn is_environment_assignment(word: &str) -> bool {

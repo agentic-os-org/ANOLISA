@@ -2909,7 +2909,27 @@ fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
         ("npm x --yes jest", true),
         ("npm exec -y jest --runInBand", true),
         ("npm exec -- jest", true),
+        ("npm exec --package jest -- jest", true),
+        ("npm exec --package node jest", true),
+        ("npm exec -w packages/a jest", true),
+        ("npm exec --workspace=packages/a jest", true),
+        ("pnpm exec -w packages/a jest", true),
+        ("npx --prefer-offline jest", true),
+        ("npm x --prefer-offline jest", true),
+        ("pnpx --prefer-offline jest", true),
         ("pnpm dlx --prefer-offline jest", true),
+        ("npx --offline jest", true),
+        ("npm exec --offline jest", true),
+        ("npm exec --package jest -- node script.js", false),
+        ("npm exec -p jest -- node script.js", false),
+        ("npm exec --package=jest -- node script.js", false),
+        ("npm exec --package jest node -v", false),
+        ("npx --package jest node script.js", false),
+        ("npx -c jest", false),
+        ("npm exec -c jest", false),
+        ("npm exec --call=jest", false),
+        ("npx -p jest eslint src/", false),
+        ("npm exec -p jest -- eslint src/", false),
         ("npm rum lint", false),
         ("npm urn lint:fix", false),
         ("npm x --yes eslint src/", false),
@@ -2931,6 +2951,37 @@ fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
             pre.action == PreToolAction::Passthrough,
             expect_native,
             "build_test rollout: {command}"
+        );
+    }
+
+    // Ensure `-p jest` before a linter keeps routing to Lint on both spellings.
+    let lint_native = RtkRolloutConfig {
+        build_test: DomainRolloutMode::PretoolRtk,
+        lint: DomainRolloutMode::PosttoolNative,
+        ..RtkRolloutConfig::default()
+    };
+    for (command, expect_native) in [
+        ("npx -p jest eslint src/", true),
+        ("npm exec -p jest -- eslint src/", true),
+        ("npm exec -w packages/a eslint src/", true),
+        ("npm exec -p eslint -- node script.js", false),
+        ("npm exec -c eslint", false),
+    ] {
+        let req = bash_request(command);
+        let pre = pre_tool_with_options_and_rewriter(
+            &req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &lint_native,
+            &[],
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre.action == PreToolAction::Passthrough,
+            expect_native,
+            "lint rollout parity: {command}"
         );
     }
 }
