@@ -29,6 +29,20 @@ def _duplicate_task_yaml(tmp_path: Path) -> Path:
     return manifest
 
 
+def test_session_converter_allows_chained_merge_overrides(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "T001"
+    task.mkdir(parents=True)
+    manifest = task / "task.yaml"
+    manifest.write_text(
+        "base: &base\n  text: old\n"
+        "mid: &mid\n  <<: *base\n  text: new\n"
+        "task_id: T001\nprompt:\n  <<: *mid\n",
+        encoding="utf-8",
+    )
+    data = session_trace_converter.load_task_yaml(manifest)
+    assert data["prompt"]["text"] == "new"
+
+
 def test_session_converter_rejects_duplicate_keys_in_merge_source(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "T001"
     task.mkdir(parents=True)
