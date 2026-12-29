@@ -1179,9 +1179,13 @@ with the affected path. Over-nested run metadata is reported the same way with
 the metadata path. Boolean values in numeric usage or metric fields are
 excluded from integer summaries rather than counted as `0` or `1`.
 
-Malformed timestamps in session entries emit a warning and use another supported
-timestamp field when available. Messages and token usage are retained even when
-an entry has no usable timestamp; explicit analysis time bounds remain validated.
+A usable top-level record timestamp takes precedence over `message.timestamp`.
+When no top-level timestamp is usable, SWE Runner can use `message.timestamp`:
+integers represent Unix milliseconds, and numeric strings and ISO timestamps use
+the same parsing as other timestamp strings. Malformed timestamps in session
+entries emit a warning and use another supported timestamp field when available.
+Messages and token usage are retained even when an entry has no usable timestamp;
+explicit analysis time bounds remain validated.
 Window selection uses the first timestamped assistant step. If no step has a
 usable time, the first valid timestamp on a matching session header is used
 instead. Both endpoints are inclusive. Sessions without either clock remain

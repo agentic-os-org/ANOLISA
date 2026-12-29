@@ -107,6 +107,57 @@ def test_reconstruction_preserves_messages_and_usage(tmp_path: Path) -> None:
     assert trace["steps"][0]["assistant_output"] == [{"type": "text", "content": "I will inspect the repository."}]
 
 
+@pytest.mark.parametrize("envelope", [{}, {"timestamp": "invalid"}, {"timestampNs": 10**24}])
+def test_message_clock_filters_wrapped_sessions(tmp_path: Path, envelope: dict[str, object]) -> None:
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    for delta in (-1, 0, 1):
+        message = {
+            "role": "assistant",
+            "timestamp": 1_700_000_000_000 + delta,
+            "usage": {"input": 10, "output": 2},
+        }
+        event = {"type": "message", "message": message, **envelope}
+        (sessions / f"run{delta}.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = 1_700_000_000_000_000_000
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["run0"]
+    assert traces[0]["steps"][0]["timestamp_ns"] == instant
+    assert traces[0]["first_event_at"] == traces[0]["last_event_at"] == "2023-11-14T22:13:20+00:00"
+    assert (traces[0]["total_input_tokens"], traces[0]["total_output_tokens"]) == (10, 2)
+
+    selected = iter_openclaw_jsonl_traces(
+        profiles_root=tmp_path, start_ns=instant, end_ns=instant, session_ids={"run-1"}
+    )
+    assert [trace["session_id"] for trace in selected] == ["run-1"]
+    assert selected[0]["steps"][0]["timestamp_ns"] == instant - 1_000_000
+
+
+def test_envelope_fields_precede_message_clock() -> None:
+    message = {"timestamp": 1_700_000_000_000}
+    assert _timestamp_ns({"message": message, "time": "2026-01-01T00:00:00Z"}) == 1_767_225_600_000_000_000
+    assert _timestamp_ns({"message": message, "timestamp_ns": 0}) == 0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (123, 123_000_000),
+        ("1700000000000", 1_700_000_000_000_000_000),
+        ("2024-01-01T00:00:00.123456789Z", 1_704_067_200_123_456_789),
+    ],
+)
+def test_native_message_clocks_keep_units_and_precision(value: int | str, expected: int) -> None:
+    assert _timestamp_ns({"message": {"timestamp": value}}) == expected
+
+
+@pytest.mark.parametrize("value", [None, True, -1, 10**25, "invalid", " now "])
+def test_bad_message_clock_remains_undated(value: object) -> None:
+    assert _timestamp_ns({"message": {"timestamp": value}}) is None
+
+
 def test_window_collection_preserves_other_sessions(tmp_path: Path) -> None:
     sessions = tmp_path / "profile" / "agents" / "agent" / "sessions"
     _write_session(sessions / "a-malformed.jsonl", malformed=True)
