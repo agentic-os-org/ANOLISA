@@ -1381,6 +1381,11 @@ For ce-runner batches, Phase 2 also checks `errored` when present. Each
 requested task with at least one trial error counts once, even if another
 attempt passed. A failed verdict alone does not count as a trial error.
 
+If the summary includes `mean_pass_at_1`, Phase 2 checks that a whole
+number of passing trials can produce that rate. In a single task with
+two trials, one pass and one failure give `0.5`. Even if both verdicts
+are missing, `pass_at_2=1` and `pass_hat_2=0` still require that rate.
+
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
 `trials_per_task` must match `--trials`.

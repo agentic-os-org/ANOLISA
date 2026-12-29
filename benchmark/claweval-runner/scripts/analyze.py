@@ -61,6 +61,7 @@ from report_formatting import (
     fallback_failure_reason,
     fmt as fmt,
     index_trial_report,
+    pass_count_bounds,
     render_csv as render_csv,
     render_table as render_table,
     reported_trial_pass,
@@ -70,6 +71,7 @@ from report_formatting import (
     trial_totals as _trial_totals,
     unique_batch_fields,
     validate_pass_flags,
+    validate_pass_rate,
 )
 
 from report_paths import (
@@ -426,18 +428,7 @@ def _check_runner_means(
         min_passes = max(min_passes, implied_min)
     if implied_max is not None:
         max_passes = min(max_passes, implied_max)
-    rate = summary["mean_pass_at_1"]
-    if type(rate) not in (int, float) or not 0 <= rate <= 1:
-        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
-    # With equal trial counts, each pass contributes exactly 1 / attempts.
-    # Keep attempts in integer arithmetic for large task-only archives.
-    numerator, denominator = rate.as_integer_ratio()
-    nearest = (numerator * attempts + denominator // 2) // denominator
-    # A valid mean can round past a bound. Compare with the closest
-    # permitted count, allowing for roundoff in the per-task estimates.
-    passes = min(max_passes, max(min_passes, nearest))
-    if not math.isclose(rate, passes / attempts):
-        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+    validate_pass_rate(summary["mean_pass_at_1"], attempts, min_passes, max_passes)
 
     if not marked and min_passes == max_passes and "avg_score" in summary:
         _check_batch_average(summary, groups, attempts)
@@ -564,23 +555,6 @@ def _task_pass_bounds(task: dict, n: int, *, check_estimates: bool) -> tuple[int
     return low, high
 
 
-def _minimum_passes(
-    bounds: list[tuple[int, int]], k: int, any_passed: int | None, all_passed: int | None
-) -> int:
-    """Fewest passing trials consistent with the task counts."""
-    total = sum(low for low, _ in bounds)
-    if any_passed is not None:
-        # Count one pass for each additional passing task.
-        total += any_passed - sum(low > 0 for low, _ in bounds)
-    if all_passed is not None:
-        # Complete tasks with the most known passes first. With pass_at
-        # specified, each chosen task already contributes at least one pass.
-        first = 1 if any_passed is not None else 0
-        costs = sorted(k - max(first, low) for low, high in bounds if high == k)
-        total += sum(costs[:all_passed])
-    return total
-
-
 def _missing_trial_bounds(
     bounds: list[tuple[int, int]], k: int, extra_errored: int
 ) -> list[tuple[int, int]]:
@@ -672,14 +646,8 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                     f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
                 )
         if any_passed is not None or all_passed is not None:
-            implied_min = _minimum_passes(bounds, k, any_passed, all_passed)
-            # Maximize passes by minimizing failures. A task with at least
-            # one failure is precisely a task that did not pass every trial.
-            implied_max = len(data) * k - _minimum_passes(
-                [(k - high, k - low) for low, high in bounds],
-                k,
-                len(data) - all_passed if all_passed is not None else None,
-                len(data) - any_passed if any_passed is not None else None,
+            implied_min, implied_max = pass_count_bounds(
+                bounds, k, any_passed, all_passed
             )
         if len(data):
             _check_runner_means(

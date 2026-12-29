@@ -68,7 +68,12 @@ _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_SCRIPT_DIR))
 
-from report_formatting import unique_batch_fields, validate_pass_flags
+from report_formatting import (
+    pass_count_bounds,
+    unique_batch_fields,
+    validate_pass_flags,
+    validate_pass_rate,
+)
 from run_task_compare import (
     CLAW_EVAL_DIR,
     _resolve_config,
@@ -307,6 +312,7 @@ def _check_batch_artifacts(
     any_key = f"pass_at_{trials}"
     bounds: dict[str, tuple[int, int]] = {}
     mixed = 0
+    pass_ranges: list[tuple[int, int]] = []
     try:
         data = json.loads(
             results.read_text(encoding="utf-8-sig"),
@@ -355,14 +361,17 @@ def _check_batch_artifacts(
         # Extra native tasks and missing verdicts can still pass or fail.
         min_any = min_all = 0
         max_any = max_all = task_count - len(by_id)
+        pass_ranges = [(0, trials)] * (task_count - len(by_id))
         for row in by_id.values():
             if row.get("error"):
+                pass_ranges.append((0, 0))
                 continue
             confirmed = possible = 0
             for entry in row["trials"]:
                 if not entry.get("error"):
                     confirmed += entry.get("passed") is True
                     possible += entry.get("passed") is not False
+            pass_ranges.append((confirmed, possible))
             min_any += confirmed > 0
             max_any += possible > 0
             min_all += confirmed == trials
@@ -414,6 +423,14 @@ def _check_batch_artifacts(
                     f"{any_key}={data[any_key]} and {all_key}={data[all_key]} "
                     "cannot describe the same trials"
                 )
+        if ok and pass_ranges and "mean_pass_at_1" in data:
+            low, high = pass_count_bounds(
+                pass_ranges, trials, data.get(any_key), data[all_key]
+            )
+            validate_pass_rate(
+                data["mean_pass_at_1"], len(pass_ranges) * trials, low, high
+            )
+            keys.append("mean_pass_at_1")
         print(f"   ✅ {summary.name}: {', '.join(keys)}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
