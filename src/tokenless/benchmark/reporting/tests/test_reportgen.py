@@ -655,6 +655,50 @@ def test_duplicate_retention(tmp_path, layer, loader, scores, capsys):
             assert ("| 1/1 |" in text) == ((1, 1) in scores)
 
 
+@pytest.mark.parametrize(
+    "layer,loader,stored,lost",
+    [
+        ("l1", l1, "offloaded-with-marker", "unrecoverable-deletion"),
+        ("l2", l2, "retrievable", "unrecoverable"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_recovery(tmp_path, layer, loader, stored, lost, reverse, capsys):
+    missing = data(tmp_path)[layer]
+    doc = json.loads(missing.read_text(encoding="utf-8"))
+    row = doc["rows"][0]
+
+    def sample(value):
+        if layer == "l1":
+            row["retention_form"] = value
+        else:
+            row["row"]["entry"]["post_tool"]["recoverability"] = value
+        return save(tmp_path / f"obs-{value}.json", doc)
+
+    a, b = sample(stored), sample(lost)
+    padded = sample(f" {stored} "), sample(f" {lost} ")
+    out = tmp_path / "reports"
+    out.mkdir()
+    reports = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+    for target in reports:
+        target.write_bytes(b"previous")
+    # Match the whitespace handling of joined_choices in both reports.
+    for left, right in (padded, (a, b)):
+        paths = [right, left] if reverse else [left, right]
+        args = [arg for path in paths for arg in (f"--{layer}", str(path))]
+        assert main([*args, "--out", str(out)]) == 2
+        err = capsys.readouterr().err
+        assert f"{layer.upper()} 同一测量的可恢复状态不一致" in err
+        assert "original" not in err and "fixture" not in err
+        assert all(target.read_bytes() == b"previous" for target in reports)
+
+    for other in (missing, sample("unknown"), sample("future-mode"), a):
+        rows = loader(other) + loader(a)
+        (merged,) = combine(rows[::-1] if reverse else rows)
+        assert merged.recovery == stored
+        assert merged.observations == 2 and merged.latency_ms == [10, 10]
+
+
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())

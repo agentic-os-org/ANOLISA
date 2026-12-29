@@ -10,6 +10,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .terms import RECOVERY
+
 
 class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
@@ -132,6 +134,12 @@ class Row:
         )
 
 
+def _known_recovery(value: object) -> str | None:
+    """Only recognized labels count as recovery evidence."""
+    label = value.strip() if isinstance(value, str) else None
+    return label if label in RECOVERY else None
+
+
 def combine(rows):
     """同输入重复计时不增加样本数；不同输出仍显示并记录不一致。"""
     grouped = {}
@@ -148,6 +156,13 @@ def combine(rows):
                     f"{row.layer.upper()} 同一测量的重要信息检查计数不一致："
                     f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
                 )
+            if row.layer in ("l1", "l2") and row.evidence_kind == "row":
+                first = _known_recovery(existing.recovery)
+                later = _known_recovery(row.recovery)
+                if first and later and first != later:
+                    raise ReportError(f"{row.layer.upper()} 同一测量的可恢复状态不一致")
+                if later and not first:
+                    existing.recovery = later
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))
