@@ -104,14 +104,26 @@ snapshot_mount_opts() {
     fi
 }
 
+signal_tar_group() {
+    # Only address the private job started below, never the caller's group.
+    if [ -n "$SUDO" ]; then
+        $SUDO kill "-$1" -- "-$TAR_PID" 2>/dev/null && return 0
+    fi
+    kill "-$1" -- "-$TAR_PID" 2>/dev/null
+}
+
 stop_active_tar() {
+    local attempt
     if [ -n "$TAR_PID" ]; then
-        # Send TERM (not INT, which POSIX ignores for backgrounded commands)
-        # and reap tar so MOUNT_POINT is no longer busy when umount runs.
-        if [ -n "$SUDO" ]; then
-            $SUDO kill -TERM "$TAR_PID" 2>/dev/null || kill -TERM "$TAR_PID" 2>/dev/null || true
-        else
-            kill -TERM "$TAR_PID" 2>/dev/null || true
+        # A compressor may outlive tar and keep the snapshot busy. Allow a
+        # short grace period even if the group leader has already exited.
+        signal_tar_group TERM || true
+        for ((attempt = 0; attempt < 20; attempt++)); do
+            signal_tar_group 0 || break
+            sleep 0.05
+        done
+        if ((attempt == 20)); then
+            signal_tar_group KILL || true
         fi
         wait "$TAR_PID" 2>/dev/null || true
         TAR_PID=""
@@ -193,11 +205,17 @@ run_backup() {
     # partial archive at the final path. Run tar asynchronously and wait so
     # HUP/INT/TERM traps fire immediately instead of blocking until tar ends.
     TMP_BACKUP="$($SUDO mktemp "${BACKUP_DIR}/.${BACKUP_PREFIX}_${timestamp}.XXXXXX")"
+    # Bash gives the asynchronous job its own process group before exec.
+    # Defer traps until we have recorded the leader, as for snapshot setup.
+    SETUP_IN_PROGRESS=1
+    set -m
     $SUDO tar -czf "$TMP_BACKUP" \
         --exclude='./proc/*' \
         --exclude='./sys/*' \
         -C "$MOUNT_POINT" . &
     TAR_PID=$!
+    set +m
+    finish_setup_step
     tar_rc=0
     wait "$TAR_PID" || tar_rc=$?
     TAR_PID=""
