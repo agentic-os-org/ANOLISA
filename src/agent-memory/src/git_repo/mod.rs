@@ -53,12 +53,15 @@ const AUTHOR_EMAIL: &str = "anolisa@local";
 /// install a `.gitignore` that hides `.anolisa/`. Idempotent.
 pub fn init(root: &Path) -> Result<()> {
     if root.join(".git").exists() {
-        // Existing repo — only refresh .gitignore so .anolisa/ is hidden.
+        // Existing repo — refresh both ignore locations so .anolisa/ stays
+        // hidden even if a snapshot restore replaces .gitignore.
         ensure_gitignore(root)?;
+        ensure_git_exclude(root)?;
         return Ok(());
     }
     Repository::init(root).map_err(|e| MemoryError::Other(format!("git init: {e}")))?;
     ensure_gitignore(root)?;
+    ensure_git_exclude(root)?;
     // Create an initial commit so subsequent commits have a parent.
     commit_all(root, "initial commit")?;
     Ok(())
@@ -81,6 +84,34 @@ fn ensure_gitignore(root: &Path) -> Result<()> {
             joined.push_str(".anolisa/\n");
             std::fs::write(&p, joined)?;
         }
+    }
+    Ok(())
+}
+
+/// Keep `.anolisa/` ignored through `.git/info/exclude`, which lives inside
+/// the preserved `.git` directory and therefore survives snapshot restores.
+/// A restore may replace or remove the tracked `.gitignore`, but the meta
+/// directory must never enter auto-commit history.
+fn ensure_git_exclude(root: &Path) -> Result<()> {
+    let p = root.join(".git").join("info").join("exclude");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !p.exists() {
+        std::fs::write(&p, GITIGNORE_BODY)?;
+        return Ok(());
+    }
+    let body = std::fs::read_to_string(&p)?;
+    if !body
+        .lines()
+        .any(|l| l.trim() == ".anolisa/" || l.trim() == ".anolisa")
+    {
+        let mut joined = body;
+        if !joined.is_empty() && !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined.push_str(GITIGNORE_BODY);
+        std::fs::write(&p, joined)?;
     }
     Ok(())
 }

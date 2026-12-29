@@ -60,8 +60,10 @@ pub(crate) fn restore_lock(mount: &MountPoint) -> Result<Option<Flock<File>>> {
 }
 
 /// Archive-intrinsic entry gate shared by `restore_tarball` and the
-/// reclaim validator. `restore_tarball` refuses an entry, for reasons
-/// intrinsic to the archive, in exactly these cases:
+/// reclaim validator. Root `.git` metadata entries are ignored rather than
+/// refused: legacy snapshots may carry them, and restore skips them without
+/// touching the live repository. `restore_tarball` refuses other entries,
+/// for reasons intrinsic to the archive, in exactly these cases:
 ///
 /// 1. entry type outside {Regular, Directory} ("forbidden entry type");
 /// 2. the name has a `ParentDir` component — the only shape `unpack_in`
@@ -109,6 +111,13 @@ impl EntryGate {
     /// refuse it. `Err` names the refusal; runtime failures (I/O, ENOSPC)
     /// are not visible here and are not claimed.
     pub(crate) fn admit(&mut self, ty: ::tar::EntryType, path: &std::path::Path) -> Result<()> {
+        // Root `.git` metadata is live repository state, not snapshot
+        // content. Legacy archives may carry it; restore skips these entries
+        // and the validator must accept the same shapes without tracking
+        // them in the extraction sets.
+        if is_git_metadata_entry(path) {
+            return Ok(());
+        }
         // 1. entry type — restore's "forbidden entry type" rejection.
         if !matches!(ty, ::tar::EntryType::Regular | ::tar::EntryType::Directory) {
             return Err(MemoryError::InvalidArgument(format!(
@@ -470,6 +479,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
             // it) cannot drift from what restore actually refuses.
             let ty = entry.header().entry_type();
             let entry_path = entry.path()?.to_path_buf();
+            gate.admit(ty, &entry_path)?;
             // `.git` is live metadata, not snapshot content. Archives written
             // before create excluded it may still carry it; ignore those
             // entries so restore never rewinds history or removes the live
@@ -477,7 +487,6 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
             if is_git_metadata_entry(&entry_path) {
                 continue;
             }
-            gate.admit(ty, &entry_path)?;
             match ty {
                 ::tar::EntryType::Directory => directories.push(entry),
                 ::tar::EntryType::Regular => {
@@ -933,5 +942,15 @@ mod tests {
         assert!(validate_snapshot_id("/abs").is_err());
         // 128-byte limit is enforced.
         assert!(validate_snapshot_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn git_metadata_predicate_only_matches_root_git() {
+        for path in [".git", ".git/HEAD", "./.git/objects/x", "/.git/config"] {
+            assert!(is_git_metadata_entry(Path::new(path)), "{path}");
+        }
+        for path in [".gitignore", ".github/x", "notes/.git/x", "../.git/x"] {
+            assert!(!is_git_metadata_entry(Path::new(path)), "{path}");
+        }
     }
 }
