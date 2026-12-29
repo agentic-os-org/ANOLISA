@@ -43,11 +43,17 @@ def _is_bare_home_target(raw: str) -> bool:
 
 def _usable_home(value: str) -> bool:
     # A relative home would redirect cleanup into the working directory.
-    return not has_control_chars(value) and Path(value).is_absolute()
+    path = Path(value)
+    # Path.is_absolute() can accept a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return not has_control_chars(value) and path.is_absolute()
 
 
 def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
+    if not raw.startswith("~") or has_control_chars(raw):
+        return False
     is_current = _is_current_user_tilde(raw)
     if not is_current and (os.name == "nt" or raw.startswith("~\\")):
         return False
@@ -55,16 +61,13 @@ def has_available_home(raw: str = "~") -> bool:
         for key in ("USERPROFILE", "HOMEPATH"):
             if key in os.environ:
                 val = os.environ[key]
-                if not val.strip() or has_control_chars(val):
-                    return False
                 if key == "HOMEPATH":
                     drive = os.environ.get("HOMEDRIVE", "")
                     if has_control_chars(drive):
                         return False
                     val = os.path.join(drive, val)
                 return _usable_home(val)
-        if "HOME" in os.environ:
-            return _usable_home(os.environ["HOME"])
+        return _usable_home(os.environ.get("HOME", ""))
     elif is_current and "HOME" in os.environ:
         return _usable_home(os.environ["HOME"])
     elif not is_current:
@@ -77,7 +80,7 @@ def has_available_home(raw: str = "~") -> bool:
                 return False
             pw_dir = getpwnam(username).pw_dir
             return _usable_home(pw_dir)
-        except (ImportError, KeyError, AttributeError):
+        except (ImportError, KeyError, AttributeError, OSError):
             return False
     try:
         home_str = str(Path.home())
@@ -102,26 +105,23 @@ def expand_config_path(path: str | Path, *, label: str = "config path") -> Path:
                 raise ValueError(
                     f"cannot expand home directory in {label}: home directory is unavailable or blank"
                 )
+            if os.name == "nt" and os.path.splitdrive(raw[1:].lstrip("/\\"))[0]:
+                raise ValueError(f"{label} cannot specify a drive after '~': {raw!r}")
             try:
                 expanded = os.path.expanduser(raw)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 raise ValueError(
                     f"cannot expand home directory in {label}: home directory is unavailable or blank"
                 ) from exc
             if expanded.startswith("~"):
                 home_env = os.environ.get("HOME", "")
-                if (
-                    os.name == "nt"
-                    and home_env.strip()
-                    and not has_control_chars(home_env)
-                    and is_current
-                ):
+                if os.name == "nt" and is_current and _usable_home(home_env):
                     suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
                     return Path(home_env) / suffix if suffix else Path(home_env)
                 raise ValueError(
                     f"cannot expand home directory in {label}: home directory is unavailable or blank"
                 )
-            if not expanded.strip() or has_control_chars(expanded):
+            if not _usable_home(expanded):
                 raise ValueError(
                     f"cannot expand home directory in {label}: home directory is unavailable or blank"
                 )

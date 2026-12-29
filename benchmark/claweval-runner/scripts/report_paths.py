@@ -50,8 +50,18 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(s for s in (os.sep, os.altsep) if s)
 
 
+def _valid_home(value: str) -> bool:
+    path = Path(value)
+    # Path.is_absolute() can accept a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return not has_control_chars(value) and path.is_absolute()
+
+
 def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by *raw* is usable."""
+    if not raw.startswith("~") or has_control_chars(raw):
+        return False
     is_current = raw == "~" or any(raw.startswith(f"~{s}") for s in _platform_separators())
     if not is_current:
         if os.name == "nt" or sys.platform == "win32" or raw.startswith("~\\"):
@@ -62,23 +72,24 @@ def has_available_home(raw: str = "~") -> bool:
             import pwd
 
             pw_dir = pwd.getpwnam(user).pw_dir
-        except (ImportError, KeyError, AttributeError):
+        except (ImportError, KeyError, AttributeError, OSError):
             return False
-        return bool(pw_dir.strip()) and not has_control_chars(pw_dir)
+        return _valid_home(pw_dir)
 
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
             val = os.environ[key]
-            if not val.strip() or has_control_chars(val):
-                return False
-            if key == "HOMEPATH" and has_control_chars(os.environ.get("HOMEDRIVE", "")):
-                return False
-            break
+            if key == "HOMEPATH":
+                drive = os.environ.get("HOMEDRIVE", "")
+                if has_control_chars(drive):
+                    return False
+                val = os.path.join(drive, val)
+            return _valid_home(val)
     try:
         home_str = str(Path.home())
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and not has_control_chars(home_str)
+    return _valid_home(home_str)
 
 
 def expand_report_path(
@@ -94,16 +105,23 @@ def expand_report_path(
         raise ValueError(f"{flag} must not be empty")
     if raw.startswith("~"):
         tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
-        if raw == "~" or raw.startswith(tilde_prefixes) or (os.name != "nt" and not raw.startswith("~\\")):
+        is_current = raw == "~" or raw.startswith(tilde_prefixes)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
             if not has_available_home(raw):
                 raise ValueError(f"Cannot resolve {flag}: home directory is unavailable or blank")
+            if os.name == "nt" and os.path.splitdrive(raw[1:].lstrip("/\\"))[0]:
+                raise ValueError(f"{flag} cannot specify a drive after '~': {raw!r}")
             try:
                 expanded = os.path.expanduser(raw)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 raise ValueError(
                     f"Cannot resolve {flag}: home directory is unavailable or blank"
                 ) from exc
-            if not expanded.strip() or expanded.startswith("~") or has_control_chars(expanded):
+            if expanded.startswith("~") and os.name == "nt" and is_current:
+                home_env = os.environ.get("HOME", "")
+                if _valid_home(home_env):
+                    return Path(home_env) / raw[1:].lstrip("/\\")
+            if not _valid_home(expanded):
                 raise ValueError(f"Cannot resolve {flag}: home directory is unavailable or blank")
             return Path(expanded)
     resolved = Path(raw)
