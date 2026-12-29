@@ -87,6 +87,10 @@ main() {
       -*) ;;
       *)
         if [ -z "$cmd" ]; then
+          if [ -z "$arg" ]; then
+            usage >&2
+            return 2
+          fi
           cmd="$arg"
         fi
         ;;
