@@ -58,3 +58,14 @@ become `""`. The `analyze.py` summaries (`report.json`, `summary.txt`,
 
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
+
+# ClawEval model credentials
+
+Keep API keys, base URLs and model IDs on one line. A copied Unicode line
+separator (U+2028) or paragraph separator (U+2029) can look like padding.
+The shared validator rejects either character even at the ends of a field.
+For example, a separator alone in `JUDGE_BASE_URL` stops the vision check
+before it can send a request to the default endpoint.
+
+See the [credential validation contract](references/credential-validation-contract.md)
+for blank values, diagnostics and recovery steps.
