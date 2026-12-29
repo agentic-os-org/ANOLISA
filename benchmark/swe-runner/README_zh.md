@@ -589,6 +589,10 @@ Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完�
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`、`$OPENCLAW_HOME/openclaw.json` 或 `~/.openclaw/openclaw.json`
 
+OpenClaw 在拉取镜像或清空上一次的工作区前检查基础配置。显式指定的配置缺失、
+符号链接失效或路径指向非常规文件时，准备过程会停止。仅在默认配置缺失时，
+仍以 `{}` 初始化配置。
+
 上述宿主机环境变量仅用于定位基础配置模板与宿主机插件目录；每个实例启动的
 `openclaw` CLI 子进程（`sandbox recreate`、`sandbox explain` 与 `agent --local`）
 都会使用隔离的子进程环境，移除继承的 `OPENCLAW_CONFIG_PATH`、`OPENCLAW_STATE_DIR`、
