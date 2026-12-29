@@ -257,9 +257,11 @@ def test_calendar_date_rejection_is_not_availability(
         assert module._grading_dispatch(other) is other
 
 
-def test_node_warning_before_missing_record_does_not_earn_read_credit(
+@pytest.mark.parametrize("position", ["before", "after", "both"])
+def test_missing_record_with_node_warnings_gets_no_read_credit(
     grader_env: SimpleNamespace,
     sample_trace: Path,
+    position: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = grader_env.module
@@ -269,7 +271,11 @@ def test_node_warning_before_missing_record_does_not_earn_read_credit(
         "(Use `node --trace-warnings ...` to show where the warning was created)\n"
     )
     miss = {"error": "Note mem_missing not found"}
-    raw = warning + json.dumps(miss)
+    raw = json.dumps(miss, indent=2)
+    if position in ("before", "both"):
+        raw = warning + raw
+    if position in ("after", "both"):
+        raw = (raw + "\n\n" + warning).replace("\n", "\r\n")
     lookup = SimpleNamespace(
         tool_name="notes_get",
         request_body={"note_id": "mem_missing"},
@@ -293,11 +299,15 @@ def test_node_warning_before_missing_record_does_not_earn_read_credit(
 @pytest.mark.parametrize(
     "raw",
     [
-        "unrelated prose\n{\"error\": \"Note mem_missing not found\"}",
+        '{"error":"Note mem_missing not found"}\nextra text\n(node:7) Warning: x',
+        '{"error":"Note mem_missing not found"}\n{}\n(node:7) Warning: x',
+        '{\n(node:7) Warning: x\n"error":"Note mem_missing not found"}',
+        '{"note_id":"mem_missing","text":"ok"}\n(node:7) Warning: x',
+        'unrelated prose\n{"error": "Note mem_missing not found"}',
         "(node:95243) ExperimentalWarning: SQLite is an experimental feature\n"
         "(Use `node --trace-warnings ...` to show where the warning was created)\n"
-        "{\"error\": \"Note mem_missing not found\"}\n"
-        "{\"error\": \"Note other not found\"}",
+        '{"error": "Note mem_missing not found"}\n'
+        '{"error": "Note other not found"}',
     ],
 )
 def test_ambiguous_merged_output_keeps_recorded_status(

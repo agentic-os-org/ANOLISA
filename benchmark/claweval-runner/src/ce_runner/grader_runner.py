@@ -740,21 +740,22 @@ def _response_object(body: Any) -> dict | None:
         parsed = None
     if isinstance(parsed, dict):
         return parsed
+    # With 2>&1, Node can flush warnings after the tool writes stdout.
+    # Trim only complete lines at the edges. Never join two JSON
+    # fragments across a diagnostic or select one of several receipts.
+    def diagnostic(line: str) -> bool:
+        text = line.strip()
+        return bool(_NODE_WARNING_RE.match(text) or _NODE_TRACE_WARNING_RE.match(text))
+
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    warnings = 0
-    while lines and (
-        _NODE_WARNING_RE.match(lines[0].lstrip())
-        or _NODE_TRACE_WARNING_RE.match(lines[0].lstrip())
-    ):
-        warnings += 1
-        lines.pop(0)
-    if not warnings:
+    start, end = 0, len(lines)
+    while start < end and (not lines[start].strip() or diagnostic(lines[start])):
+        start += 1
+    while end > start and (not lines[end - 1].strip() or diagnostic(lines[end - 1])):
+        end -= 1
+    if start == end or (start == 0 and end == len(lines)):
         return None
-    payload = "\n".join(lines).strip()
-    if not payload:
-        return None
+    payload = "\n".join(lines[start:end])
     try:
         parsed = json.loads(payload)
     except (ValueError, RecursionError):
