@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import shutil
 import stat
 import subprocess
@@ -38,9 +39,13 @@ from swe_runner.run.workspace.repo_excludes import install_repo_exclude_rules
 logger = logging.getLogger(__name__)
 
 DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS = 1200
+DEFAULT_DOCKER_START_TIMEOUT_SECONDS = 120
+DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS = 300
 
 __all__ = [
+    "DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS",
     "DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS",
+    "DEFAULT_DOCKER_START_TIMEOUT_SECONDS",
     "DockerManager",
     "prepare_workspace_from_image",
     "pull_docker_image",
@@ -150,21 +155,33 @@ def _validated_image_name(image_name: str) -> str:
     return canonical
 
 
+def _validate_positive_timeout(value: int | float, name: str) -> int | float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"Docker {name} must be a positive finite number, got {value!r}")
+    return value
+
+
 def pull_docker_image(
     image_name: str,
     *,
     pull_registry: str | None = None,
-    pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+    pull_timeout: int | float = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
 ) -> None:
     """Use the requested image, allowing an identified local cache when the pull fails."""
     canonical_image = _validated_image_name(image_name)
     normalized_registry = validate_docker_pull_registry(pull_registry)
+    validated_pull_timeout = _validate_positive_timeout(pull_timeout, "pull_timeout")
     pull_image_name = build_pull_image_name(canonical_image, normalized_registry)
     pull_error: str | None = None
     try:
-        pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)
+        pull = run_command(["docker", "pull", pull_image_name], timeout=validated_pull_timeout)
     except subprocess.TimeoutExpired:
-        pull_error = f"timed out after {pull_timeout}s"
+        pull_error = f"timed out after {validated_pull_timeout}s"
     else:
         if pull.returncode:
             pull_error = pull.stderr.strip() or f"exit code {pull.returncode}"
@@ -209,9 +226,11 @@ def prepare_workspace_from_image(
     *,
     instance_id: str,
     work_dir: Path | str | None = None,
-    pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+    pull_timeout: int | float = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
     reset_workspace: Callable[[], None] | None = None,
+    create_timeout: int | float = DEFAULT_DOCKER_START_TIMEOUT_SECONDS,
+    copy_timeout: int | float = DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
     target_dir = (
@@ -222,10 +241,13 @@ def prepare_workspace_from_image(
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
 
     canonical_image = _validated_image_name(image_name)
+    validated_pull_timeout = _validate_positive_timeout(pull_timeout, "pull_timeout")
+    validated_create_timeout = _validate_positive_timeout(create_timeout, "create_timeout")
+    validated_copy_timeout = _validate_positive_timeout(copy_timeout, "copy_timeout")
     pull_docker_image(
         canonical_image,
         pull_registry=pull_registry,
-        pull_timeout=pull_timeout,
+        pull_timeout=validated_pull_timeout,
     )
     # Adapters may also own state outside the checkout. Keep it until
     # the requested image or a usable offline fallback is available.
@@ -246,10 +268,12 @@ def prepare_workspace_from_image(
         try:
             run_command(
                 ["docker", "create", "--name", container_name, canonical_image, "sleep", "1"],
+                timeout=validated_create_timeout,
                 check=True,
             )
             run_command(
                 ["docker", "cp", f"{container_name}:/testbed/.", str(target_dir)],
+                timeout=validated_copy_timeout,
                 check=True,
             )
         finally:
@@ -281,8 +305,10 @@ class DockerManager:
         instance_id: str = "unknown",
         work_dir: Path | str | None = None,
         container_timeout: str = "2h",
-        pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+        pull_timeout: int | float = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
         pull_registry: str | None = None,
+        start_timeout: int | float = DEFAULT_DOCKER_START_TIMEOUT_SECONDS,
+        copy_timeout: int | float = DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS,
     ) -> None:
         self.image_name = _validated_image_name(image_name)
         self.instance_id = instance_id
@@ -292,7 +318,9 @@ class DockerManager:
             else _default_work_dir(instance_id)
         )
         self.container_timeout = container_timeout
-        self.pull_timeout = pull_timeout
+        self.pull_timeout = _validate_positive_timeout(pull_timeout, "pull_timeout")
+        self.start_timeout = _validate_positive_timeout(start_timeout, "start_timeout")
+        self.copy_timeout = _validate_positive_timeout(copy_timeout, "copy_timeout")
         self.pull_registry = pull_registry
         self._container_id: str | None = None
         self._container_name = f"swe-{_safe_docker_name(instance_id)}"
@@ -321,20 +349,26 @@ class DockerManager:
         """Pull image, start container, copy /testbed to work_dir, return work_dir."""
         self.work_dir = resolve_replaceable_directory_path(self.work_dir, label="work_dir")
         canonical_image = _validated_image_name(self.image_name)
+        pull_timeout = _validate_positive_timeout(self.pull_timeout, "pull_timeout")
+        start_timeout = _validate_positive_timeout(self.start_timeout, "start_timeout")
+        copy_timeout = _validate_positive_timeout(self.copy_timeout, "copy_timeout")
         logger.info(
-            "DOCKER_START instance=%s image=%s pull_registry=%s container=%s work_dir=%s pull_timeout=%ss container_timeout=%s",
+            "DOCKER_START instance=%s image=%s pull_registry=%s container=%s work_dir=%s "
+            "pull_timeout=%ss start_timeout=%ss copy_timeout=%ss container_timeout=%s",
             self.instance_id,
             canonical_image,
             self.pull_registry,
             self.container_name,
             self.work_dir,
-            self.pull_timeout,
+            pull_timeout,
+            start_timeout,
+            copy_timeout,
             self.container_timeout,
         )
         pull_docker_image(
             canonical_image,
             pull_registry=self.pull_registry,
-            pull_timeout=self.pull_timeout,
+            pull_timeout=pull_timeout,
         )
         logger.info("DOCKER_IMAGE_READY instance=%s image=%s", self.instance_id, canonical_image)
 
@@ -362,6 +396,7 @@ class DockerManager:
                     "sleep",
                     self.container_timeout,
                 ],
+                timeout=start_timeout,
                 check=True,
             )
 
@@ -378,6 +413,7 @@ class DockerManager:
 
             run_command(
                 ["docker", "cp", f"{self._container_id}:/testbed/.", str(self.work_dir)],
+                timeout=copy_timeout,
                 check=True,
             )
             logger.info(
