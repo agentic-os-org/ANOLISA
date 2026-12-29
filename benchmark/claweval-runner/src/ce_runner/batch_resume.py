@@ -590,6 +590,11 @@ def load_resume_state(
                 item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
             _check_selected_task(entry["task_id"], recorded_task_ids)
+            if "tool_order_sha256" in item:
+                order = item["tool_order_sha256"]
+                if not isinstance(order, str) or not order:
+                    raise ValueError(f"{checkpoint_path}: invalid tool_order_sha256")
+                entry["tool_order_sha256"] = order
             if "user_agent_model" in item:
                 model = item["user_agent_model"]
                 if not isinstance(model, str) or not model.strip():
@@ -711,6 +716,16 @@ def load_resume_state(
                     "task.yaml or start a new trace directory."
                 )
         if task_meta is not None and not entry["trial"].get("error"):
+            # A retained grade without a recorded order must not inherit
+            # today's parameter order when another trial is checkpointed.
+            current_order = task_meta[tid].get("tool_order_sha256")
+            if current_order is not None or "tool_order_sha256" in entry:
+                saved_order = entry.setdefault("tool_order_sha256", None)
+                if saved_order is not None and saved_order != current_order:
+                    raise ValueError(
+                        f"Tool parameter order mismatch for {tid}. Restore the "
+                        "original field order or start a new trace directory."
+                    )
             inputs = task_meta[tid].get("task_sandbox_files_sha256", [])
             # A legacy grade cannot acquire today's input digests on resume.
             if saved_inputs is None and inputs:
@@ -930,6 +945,10 @@ def write_batch_checkpoint(
             "task_id": item["task_id"],
             "trial": copy.deepcopy(item["trial"]),
             "judge_model": item.get("judge_model", judge_model),
+            "tool_order_sha256": item.get(
+                "tool_order_sha256",
+                task_meta.get(item["task_id"], {}).get("tool_order_sha256"),
+            ),
             # Retained legacy grades have no known simulator. Never infer it
             # from this run, even if another trial of the same task used it.
             **(
@@ -973,6 +992,8 @@ def write_batch_checkpoint(
         checkpoint_payload["judge_model"] = judge_model
     for row in snapshot:
         _check_selected_task(row["task_id"], task_meta)
+        if row["trial"].get("error") or row["tool_order_sha256"] is None:
+            del row["tool_order_sha256"]
         if "judge_model" in checkpoint_payload or row["trial"].get("error") or row["judge_model"] is None:
             del row["judge_model"]
     if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):

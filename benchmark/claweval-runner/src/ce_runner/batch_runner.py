@@ -156,6 +156,21 @@ def _task_digest(task: dict) -> str:
     return hashlib.sha256(definition).hexdigest()
 
 
+def _tool_order_digest(task: dict) -> str | None:
+    """FastMCP exposes properties in declaration order to positional callers."""
+    orders = []
+    tools = task.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            schema = tool.get("input_schema") if isinstance(tool, dict) else None
+            fields = schema.get("properties") if isinstance(schema, dict) else None
+            if isinstance(fields, dict) and len(fields) > 1:
+                orders.append(list(fields))
+    if not orders:
+        return None
+    return hashlib.sha256(yaml.safe_dump(orders, encoding="utf-8")).hexdigest()
+
+
 def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     """Match run_agent's task-relative files in the order declared in YAML."""
     prompt = task.get("prompt")
@@ -342,6 +357,9 @@ def _collect_task_inputs(
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
+            order = _tool_order_digest(task)
+            if order is not None:
+                metadata[task_id]["tool_order_sha256"] = order
             inputs = _sandbox_file_digests(task, task_yaml)
             if inputs:
                 metadata[task_id]["task_sandbox_files_sha256"] = inputs
@@ -667,6 +685,7 @@ def _run_batch(
             not isinstance(task, dict)
             or task.get("task_id") != expected
             or _task_digest(task) != task_meta[expected]["task_yaml_sha256"]
+            or _tool_order_digest(task) != task_meta[expected].get("tool_order_sha256")
         ):
             raise ValueError(
                 f"Task definition changed for {expected} after selection. "

@@ -601,6 +601,13 @@ the grader requires restoring the original file or starting a new batch.
 This also applies to successful trials retained by `--retry-failed`. Tasks
 with no retained trials can use a new grader.
 
+The order of fields in a tool's `input_schema.properties` determines how
+MCPorter binds positional arguments. Changing that order after selection
+stops queued work from using a different signature. To reuse a grade that
+records the order, restore the original order or start a new batch.
+Older grades without this information remain readable. Check their tool
+definitions manually. Resuming does not assign a new order to those grades.
+
 For tasks that inherit a grader through `load_peer_grader`, the grading
 command and batch workers look for the peer in the selected tasks directory.
 For example, when copying T044 to a custom `--tasks-dir`, copy its T043zh
