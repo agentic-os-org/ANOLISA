@@ -98,12 +98,11 @@ def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, 
     with preds_path.open(encoding="utf-8-sig") as stream:
         if preds_path.suffix == ".jsonl":
             # A retry log can be much larger than its usable predictions.
-            data = _jsonl_records(stream, nesting_error)
-        else:
-            data = _decode_input_json(stream.read(), nesting_error, object_pairs_hook=_unique_fields)
-        if not data:
-            return {}
-        return _normalize_predictions(_prediction_rows(data))
+            records = _jsonl_records(stream, nesting_error)
+            rows = (_record_row(pred, f"JSONL line {number}") for number, pred in records)
+            return _normalize_predictions((row for row in rows if row is not None), jsonl=True)
+        chunks = iter(lambda: stream.read(64 * 1024), "")
+        return _normalize_predictions(_json_prediction_rows(chunks, nesting_error))
 
 
 def _unique_fields(pairs: list[tuple[str, Any]], source: str = "predictions") -> dict[str, Any]:
@@ -134,40 +133,37 @@ def _jsonl_records(stream: Iterator[str], nesting_error: str) -> Iterator[tuple[
         yield number, record
 
 
-def _prediction_rows(data: object) -> Iterator[tuple[str, object, str]]:
-    if isinstance(data, dict):
-        for iid, pred in data.items():
-            if not iid.strip():
-                logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
-                continue
-            yield iid, pred, ""
-        return
-    records: Iterator[tuple[int, object]]
-    if isinstance(data, list):
-        records, unit = enumerate(data, 1), "array item"
-    elif isinstance(data, Iterator):
-        records, unit = data, "JSONL line"
-    else:
-        raise ValueError(
-            "Predictions must be a JSON object keyed by instance_id or a "
-            f"list of prediction records, got {type(data).__name__}"
-        )
-
-    for number, pred in records:
-        if not isinstance(pred, dict):
-            logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
-            continue
-        iid = pred.get("instance_id")
-        if not isinstance(iid, str) or not iid.strip():
-            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
-            continue
-        yield iid, pred, f"{unit} {number}"
+def _json_prediction_rows(chunks: Iterator[str], nesting_error: str) -> Iterator[tuple[str, object, str]]:
+    entries = _json_entries(chunks, nesting_error, _unique_fields)
+    for number, (key, pred) in enumerate(entries, 1):
+        if key is None:
+            row = _record_row(pred, f"array item {number}")
+            if row is not None:
+                yield row
+        elif not key.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+        else:
+            yield key, pred, ""
 
 
-def _normalize_predictions(rows: Iterator[tuple[str, object, str]]) -> dict[str, dict]:
-    normalized: dict[str, dict] = {}
+def _record_row(pred: object, location: str) -> tuple[str, object, str] | None:
+    if not isinstance(pred, dict):
+        logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
+        return None
+    iid = pred.get("instance_id")
+    if not isinstance(iid, str) or not iid.strip():
+        logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
+        return None
+    return iid, pred, location
+
+
+def _normalize_predictions(
+    rows: Iterator[tuple[str, object, str]], *, jsonl: bool = False
+) -> dict[str, dict[str, Any]]:
+    normalized: dict[str, dict[str, Any]] = {}
     first_location: dict[str, str] = {}
     identity_error: str | None = None
+    patch_error: str | None = None
     for iid, pred, location in rows:
         if not isinstance(pred, dict):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
@@ -175,7 +171,12 @@ def _normalize_predictions(rows: Iterator[tuple[str, object, str]]) -> dict[str,
         patch = pred.get("model_patch")
         if patch is not None and not isinstance(patch, str):
             where = f" at {location}" if location else ""
-            raise ValueError(f"Expected a string or null model_patch for {iid!r}{where}")
+            message = f"Expected a string or null model_patch for {iid!r}{where}"
+            if jsonl:
+                raise ValueError(message)
+            # Whole-document JSON must still reject syntax errors in the tail.
+            patch_error = patch_error or message
+            continue
         if not patch or not patch.strip():
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
@@ -193,12 +194,14 @@ def _normalize_predictions(rows: Iterator[tuple[str, object, str]]) -> dict[str,
             if location:
                 first_location[iid] = location
 
+    if patch_error is not None:
+        raise ValueError(patch_error)
     if identity_error is not None:
         raise ValueError(identity_error)
     return normalized
 
 
-def _verify_grading_inputs(predictions: dict[str, dict]) -> None:
+def _verify_grading_inputs(predictions: dict[str, dict[str, Any]]) -> None:
     """Check text used for grading files and the shared model summary."""
     first_id = next(iter(predictions))
     first_model = predictions[first_id].get("model_name_or_path")
@@ -335,14 +338,37 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         )
 
 
-def _dataset_array(
-    chunks: Iterator[str], nesting_error: str, fields: Callable[[list[tuple[str, Any]]], dict[str, Any]]
-) -> Iterator[dict[str, Any]]:
-    """Read one complete object at a time, leaving JSON syntax checks to the decoder."""
+def _json_entries(
+    chunks: Iterator[str],
+    nesting_error: str,
+    fields: Callable[[list[tuple[str, Any]]], dict[str, Any]],
+    *,
+    dataset: bool = False,
+) -> Iterator[tuple[str | None, Any]]:
+    """Decode one member at a time. Only prediction files may use a keyed map."""
     buffer = ""
     pos = 0
     decoder = json.JSONDecoder(object_pairs_hook=fields)
     token = re.compile(r"[^ \t\r\n]")
+
+    offset = lines = column = 0
+
+    def advance(count: int) -> None:
+        # Keep document coordinates for CLI errors without retaining earlier text.
+        nonlocal offset, lines, column
+        offset += count
+        lines += buffer.count("\n", 0, count)
+        last = buffer.rfind("\n", 0, count)
+        column = column + count if last < 0 else count - last - 1
+
+    def syntax(message: str, index: int) -> json.JSONDecodeError:
+        error = json.JSONDecodeError(message, buffer, index)
+        if error.lineno == 1:
+            error.colno += column
+        error.lineno += lines
+        error.pos += offset
+        error.args = (f"{message}: line {error.lineno} column {error.colno} (char {error.pos})",)
+        return error
 
     def peek() -> str:
         nonlocal buffer, pos
@@ -351,51 +377,100 @@ def _dataset_array(
             if match:
                 pos = match.start()
                 return buffer[pos]
+            advance(len(buffer))
             buffer = next(chunks, "")
             pos = 0
             if not buffer:
                 return ""
 
-    if peek() != "[":
-        # Keep decoder diagnostics for malformed inputs and excessive nesting.
-        _decode_input_json(buffer[pos:], nesting_error, object_pairs_hook=fields)
-        raise ValueError("Expected a JSON array of dataset rows")
-    pos += 1
-    if peek() != "]":
+    def value() -> Any:
+        nonlocal buffer, pos
+        if not peek():
+            raise syntax("Expected a value", pos)
         while True:
-            if peek() != "{":
-                raise json.JSONDecodeError("Expected a dataset object", buffer, pos)
-            # An object has an unambiguous end. Retry a partial object only
-            # after doubling the available input, not once per short read.
-            while True:
-                try:
-                    row, pos = decoder.raw_decode(buffer, pos)
-                    break
-                except RecursionError as exc:
-                    raise PredictionInputError(nesting_error) from exc
-                except json.JSONDecodeError:
-                    remaining = buffer[pos:]
-                    parts = [remaining]
-                    size = 0
-                    while size < len(remaining):
-                        chunk = next(chunks, "")
-                        if not chunk:
-                            if not size:
-                                raise
-                            break
-                        parts.append(chunk)
-                        size += len(chunk)
-                    buffer = "".join(parts)
-                    pos = 0
-            yield row
-            if peek() == "]":
+            try:
+                item, end = decoder.raw_decode(buffer, pos)
+            except RecursionError as exc:
+                raise PredictionInputError(nesting_error) from exc
+            except json.JSONDecodeError as exc:
+                if not grow():
+                    raise syntax(exc.msg, exc.pos) from exc
+                continue
+            # A number can still acquire a fraction or exponent across reads.
+            if buffer[pos] in "-0123456789" and (end == len(buffer) or buffer[end] in ".eE") and grow():
+                continue
+            pos = end
+            return item
+
+    def grow() -> bool:
+        # Double the available input before retrying even with short reads.
+        nonlocal buffer, pos
+        remaining = buffer[pos:]
+        parts = [remaining]
+        size = 0
+        while size < len(remaining):
+            chunk = next(chunks, "")
+            if not chunk:
+                break
+            parts.append(chunk)
+            size += len(chunk)
+        if not size:
+            return False
+        advance(pos)
+        buffer = "".join(parts)
+        pos = 0
+        return True
+
+    opening = peek()
+    if opening != "[" and (dataset or opening != "{"):
+        if dataset:
+            _decode_input_json(buffer[pos:], nesting_error, object_pairs_hook=fields)
+            raise ValueError("Expected a JSON array of dataset rows")
+        scalar = value()
+        if peek():
+            raise syntax("Extra data", pos)
+        if not scalar:
+            return
+        raise ValueError(
+            "Predictions must be a JSON object keyed by instance_id or a "
+            f"list of prediction records, got {type(scalar).__name__}"
+        )
+
+    closing = "]" if opening == "[" else "}"
+    seen: set[str] = set()
+    duplicate: str | None = None
+    pos += 1
+    if peek() != closing:
+        while True:
+            key = None
+            if opening == "{":
+                if peek() != '"':
+                    raise syntax("Expected a prediction key", pos)
+                key = value()
+                if peek() != ":":
+                    raise syntax("Expected ':' after prediction key", pos)
+                pos += 1
+                # Include skipped entries and compare decoded keys, just like object_pairs_hook.
+                if key in seen and duplicate is None:
+                    duplicate = key
+                seen.add(key)
+            entry = value()
+            if dataset and not isinstance(entry, dict):
+                # A valid scalar is a shape error, but a prefix such as "nullx" is invalid JSON.
+                if peek() not in (",", "]"):
+                    raise syntax("Expected a row delimiter", pos)
+                raise ValueError("Expected a dataset object")
+            yield key, entry
+            if peek() == closing:
                 break
             if peek() != ",":
-                raise json.JSONDecodeError("Expected a comma between dataset rows", buffer, pos)
+                raise syntax("Expected a comma between entries", pos)
             pos += 1
     pos += 1
+    if duplicate is not None:
+        raise ValueError(f"Duplicate JSON key {duplicate!r} in predictions")
     if peek():
-        raise json.JSONDecodeError("Extra data after dataset", buffer, pos)
+        raise syntax("Extra data", pos)
 
 
 def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None = None) -> Iterator[object]:
@@ -432,7 +507,8 @@ def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None 
 
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
-                rows = _dataset_array(chunks(), nesting_error, dataset_fields)
+                entries = _json_entries(chunks(), nesting_error, dataset_fields, dataset=True)
+                rows = (row for _, row in entries)
             else:
                 # Match SWE-bench's read_text().splitlines() without holding the whole file.
                 # A blank record or a literal Unicode line separator can break its parser.
@@ -590,7 +666,7 @@ def _unique_evaluation_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
+def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict[str, Any]]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
 

@@ -194,3 +194,65 @@ def test_cli_rejects_swapped_ids_before_replacing_evaluation_input(tmp_path: Pat
     assert not (normalized.parent / "prediction-inputs").exists()
     assert source.read_bytes() == original
     assert normalized.read_bytes() == b"previous evaluation"
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_prediction_document_short_reads(tmp_path: Path, keyed: bool) -> None:
+    from io import StringIO
+
+    class ShortReads(StringIO):
+        def read(self, size: int = -1) -> str:
+            assert 0 < size <= 65536
+            return super().read(min(3, size))
+
+    entry = {**FIRST, "model_patch": 'a"\\,]}' * 1000 + "雪", "extra": [True, {"cost": 1.2e-15}]}
+    payload = {"skip": None, "A": entry} if keyed else [None, entry]
+    path = tmp_path / "preds.json"
+    path.touch()
+    with patch.object(Path, "open", return_value=ShortReads(json.dumps(payload))):
+        assert _load_normalized_predictions(path) == {"A": entry}
+
+
+@pytest.mark.parametrize("raw", ['{"a":null,"\\u0061":0}', '[{"x":{"a":1,"a":2}}]'])
+def test_duplicate_keys_in_skipped_predictions(tmp_path: Path, raw: str) -> None:
+    path = tmp_path / "preds.json"
+    path.write_text(raw)
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        _load_normalized_predictions(path)
+
+
+@pytest.mark.parametrize("tail", [",]", "]x", " 0]", ",1e]", ",", ",true false]"])
+def test_prediction_document_checks_tail(tmp_path: Path, tail: str) -> None:
+    path = tmp_path / "preds.json"
+    path.write_text("[" + json.dumps(FIRST) + "," + json.dumps({**SECOND, "model_patch": 1}) + tail)
+    with pytest.raises(json.JSONDecodeError):
+        _load_normalized_predictions(path)
+
+
+@pytest.mark.parametrize("number", ["-12.34e-56", "12E+3", "0.1"])
+def test_prediction_number_crosses_read_boundary(tmp_path: Path, number: str) -> None:
+    path = tmp_path / "preds.json"
+    for split in range(1, len(number)):
+        path.write_text("[" + " " * (65535 - split) + number + "," + json.dumps(FIRST) + "]")
+        assert _load_normalized_predictions(path) == {"A": FIRST}
+
+
+@pytest.mark.parametrize("prefix", [" " * 131072, "\n" * 65536 + " ", " " * 65525])
+def test_prediction_error_position_survives_refills(tmp_path: Path, prefix: str) -> None:
+    path = tmp_path / "preds.json"
+    raw = "[" + prefix + json.dumps(FIRST) + ',{"id":"' + "x" * 70000 + '",}]'
+    path.write_text(raw, encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError) as reference:
+        json.loads(raw)
+    with pytest.raises(json.JSONDecodeError) as caught:
+        _load_normalized_predictions(path)
+    assert caught.value.pos == reference.value.pos
+    assert caught.value.lineno == reference.value.lineno
+    assert caught.value.colno == reference.value.colno
+
+
+def test_duplicate_key_does_not_hide_truncated_value(tmp_path: Path) -> None:
+    path = tmp_path / "preds.json"
+    path.write_text('{"A":null,"A":')
+    with pytest.raises(json.JSONDecodeError):
+        _load_normalized_predictions(path)

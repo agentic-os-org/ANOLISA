@@ -105,14 +105,15 @@ class JsonDecoderLimitTests(unittest.TestCase):
             self.backend.assert_called_once()
 
     def test_decoder_failure_on_any_python_version(self) -> None:
-        loads = json.loads
+        # Exercise both json.loads and incremental decoding at their common boundary.
+        original = json.JSONDecoder.raw_decode
 
-        def decode(text: str, **kwargs: Any) -> Any:
-            if text == '{"extra":0}':
+        def decode(decoder: json.JSONDecoder, s: str, idx: int = 0) -> tuple[Any, int]:
+            if s == '{"extra":0}':
                 raise RecursionError("decoder limit")
-            return loads(text, **kwargs)
+            return original(decoder, s, idx)
 
-        with patch.object(json, "loads", side_effect=decode):
+        with patch.object(json.JSONDecoder, "raw_decode", decode):
             self._check_inputs('{"extra":0}', RecursionError)
 
     def test_malformed_json(self) -> None:
@@ -131,7 +132,7 @@ class JsonDecoderLimitTests(unittest.TestCase):
             args = ["evaluate", "-p", str(self.predictions), "-o", str(self.root)]
             with (
                 patch("swe_runner.cli_commands.setup_logging"),
-                patch.object(json, "loads", side_effect=RecursionError),
+                patch.object(json.JSONDecoder, "raw_decode", side_effect=RecursionError),
             ):
                 result = CliRunner().invoke(app, args)
         self.assertEqual(result.exit_code, 1)

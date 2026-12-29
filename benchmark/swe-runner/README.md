@@ -923,8 +923,10 @@ blank or non-string IDs. In a JSON mapping,
 each usable record must have an instance ID equal to its key. In a JSON array or JSONL file,
 an empty patch does not replace a non-empty one. Repeated JSON keys, conflicting
 IDs or two non-empty patches for one task stop evaluation before the runner
-writes a snapshot or replaces `predictions.normalized.json`. For long retry logs,
-use JSONL so the runner can discard empty retries as it reads each line.
+writes a snapshot or replaces `predictions.normalized.json`. The runner reads JSON
+arrays and keyed objects one entry at a time, and JSONL one line at a time.
+It keeps usable predictions and tracks object keys (including skipped entries)
+to detect duplicates. One large entry can still require substantial memory.
 If two patches conflict, the error identifies both records by their one-based
 array positions or original JSONL line numbers, including blank lines in the count.
 
