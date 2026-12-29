@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -267,6 +268,19 @@ def _pair_is_clean(clean, host, target):
     return clean[host]["a"] and clean[host][target]
 
 
+def _is_nonneg_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and not math.isnan(value)
+        and value >= 0
+    )
+
+
+def _is_pos_number(value) -> bool:
+    return _is_nonneg_number(value) and value > 0
+
+
 def paired(runs, hosts_map, clean, target, clean_only):
     """Per-instance target/baseline ratios, pooled across hosts.
 
@@ -297,11 +311,13 @@ def paired(runs, hosts_map, clean, target, clean_only):
             a, b = ainst.get(iid), binst.get(iid)
             if not a or not b:
                 continue
-            if not a.get("prompt_tokens"):
+            a_pt, b_pt = a.get("prompt_tokens"), b.get("prompt_tokens")
+            if not _is_pos_number(a_pt) or not _is_nonneg_number(b_pt):
                 continue
-            pt.append(b["prompt_tokens"] / a["prompt_tokens"])
-            if a.get("requests"):
-                rq.append(b["requests"] / a["requests"])
+            pt.append(b_pt / a_pt)
+            a_req, b_req = a.get("requests"), b.get("requests")
+            if _is_pos_number(a_req) and _is_nonneg_number(b_req):
+                rq.append(b_req / a_req)
             # Only pairs admitted to this pool carry statistical weight.
             if iid in owners:
                 raise SystemExit(
