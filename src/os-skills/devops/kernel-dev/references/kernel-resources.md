@@ -12,3 +12,7 @@
 | Alinux4 软件仓库 (x86_64) | https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/Packages/ | 阿里云 Alinux4 包仓库 |
 | Alinux4 软件仓库 (aarch64) | https://mirrors.aliyun.com/alinux/4/updates/aarch64/os/Packages/ | 阿里云 Alinux4 包仓库 |
 | Alinux4 官方文档 | https://www.alibabacloud.com/help/zh/alinux | 阿里云操作系统文档 |
+
+## 示例 Makefile 日志
+
+`examples/*/Makefile` 的 `status` 和 `log` 目标通过 `examples/dmesg_filter.sh` 按模块名过滤 `dmesg` 输出，分别保留最近 10/20 条匹配日志。`dmesg` 读取失败时，目标会向 stderr 报告 `Error: Failed to read kernel logs (dmesg exited <code>)` 并以非零状态退出，不再把失败误报为空日志提示（`No recent logs found` / `No logs found`）。
