@@ -200,7 +200,9 @@ class PackagingLayout(unittest.TestCase):
                 self.destination / "usr/share/custom/agent-memory/mcp-servers/agent-memory.json"
             ).read_text()
         )
-        self.assertEqual(descriptor["command"], "/opt/memory/bin/agent-memory")
+        self.assertEqual(
+            descriptor["command"], str(Path("/opt/memory/bin") / "agent-memory")
+        )
         self.assertEqual(
             json.loads((self.source / "config/mcp-server.json").read_text())["command"],
             "/usr/bin/agent-memory",
@@ -423,6 +425,56 @@ class PackagingLayout(unittest.TestCase):
         stage(source, self.destination)
         self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
         self.assertEqual(collision.parent.stat().st_mode & 0o777, 0o755)
+
+    def test_render_install_replaces_descriptor_atomically(self) -> None:
+        render = runpy.run_path(str(self.source / "packaging/render-install.py"))["render"]
+        source = self.work / "mcp.json"
+        source.write_text('{"command": "old", "description": "caf\\u00e9"}\n', encoding="utf-8")
+        destination = self.work / "mcp-out.json"
+        destination.write_text("previous content", encoding="utf-8")
+        render("mcp", source, destination, Path("/opt/memory/bin"))
+        descriptor = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(
+            descriptor["command"], str(Path("/opt/memory/bin") / "agent-memory")
+        )
+        self.assertEqual(descriptor["description"], "caf\u00e9")
+        previous = destination.read_text(encoding="utf-8")
+        with patch.object(os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                render("mcp", source, destination, Path("/new/bin"))
+        self.assertEqual(destination.read_text(encoding="utf-8"), previous)
+        self.assertEqual(
+            [path for path in self.work.iterdir() if path.name.startswith(".mcp-out.")],
+            [],
+        )
+        if os.name == "posix":
+            destination.chmod(0o640)
+            render("mcp", source, destination, Path("/opt/memory/bin"))
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o640)
+            fresh = self.work / "fresh-descriptor.json"
+            render("mcp", source, fresh, Path("/opt/memory/bin"))
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o644)
+        localized = self.work / "locale-out.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(self.source / "packaging/render-install.py"),
+                "mcp",
+                str(source),
+                str(localized),
+                "/opt/memory/bin",
+            ],
+            capture_output=True,
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(localized.read_text(encoding="utf-8"))["description"], "caf\u00e9"
+        )
+        self.assertEqual(
+            [path for path in self.work.iterdir() if path.name.startswith(".locale-out.")],
+            [],
+        )
 
     def test_adapter_cli_checks_arguments_and_utf8(self) -> None:
         script = self.source / "packaging/stage-adapter.py"

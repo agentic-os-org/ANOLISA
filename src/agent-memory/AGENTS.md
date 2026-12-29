@@ -52,6 +52,9 @@ final binary directory; the RPM uses `%{_bindir}` and source installs use `BINDI
 service token and the MCP JSON command from the final `BINDIR`. Keep `DESTDIR`
 out of their runtime commands. The static MCP descriptor retains `/usr/bin`
 for the native RPM; source installation renders a copy without modifying it.
+Render descriptors as UTF-8 through a temporary file and atomic replace so a
+failed render cannot truncate an installed file; pre-existing regular files
+keep their mode, while new descriptors default to `0644`.
 
 Raw archives keep the `share/anolisa/agent-memory/anolisa-memory@.service` member
 name but carry the template bytes. The raw contract must declare
