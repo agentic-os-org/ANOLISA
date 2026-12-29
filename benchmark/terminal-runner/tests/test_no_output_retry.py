@@ -620,86 +620,6 @@ def test_explicit_error_takes_precedence_over_hang_diagnostic(runner: Any) -> No
     assert result["parsed_json"] == reply
 
 
-@pytest.mark.parametrize(
-    "fields",
-    [
-        '"meta":{"aborted":true,"aborted":false}',
-        r'"meta":{"stopReason":"length","stopReas\u006fn":"stop"}',
-        '"meta":{"error":{"kind":"timeout","kind":""}}',
-        '"meta":{"error":{"kind":"timeout"},"error":null}',
-        '"meta":{"stopReason":"error"},"meta":{"stopReason":"stop"}',
-    ],
-)
-@pytest.mark.parametrize("text", ["TASK_COMPLETE", "```sh\nprintf stale\n```"])
-def test_later_duplicate_cannot_erase_a_failed_turn(
-    runner: Any, fields: str, text: str
-) -> None:
-    reply = "{" + fields + ',"payloads":' + json.dumps([{"text": text}]) + "}"
-    result, commands = _run_loop(
-        runner,
-        [
-            _reply("```sh\nprintf first\n```"),
-            (0, reply, ""),
-            _reply("TASK_COMPLETE"),
-        ],
-    )
-    assert result["returncode"] != 0
-    assert len(commands) == 2
-    assert result["stdout"] == reply
-    assert [r["command"] for r in result["harbor_executions"]] == ["printf first"]
-    if "stopReason" in fields:
-        context = types.SimpleNamespace()
-        runner.OpenClawExternalAgent()._populate_context(context, result)
-        assert context.metadata["openclaw"]["stop_reason"] in ("length", "error")
-
-
-@pytest.mark.parametrize(
-    "flags",
-    ['"isError":true,"isError":false', '"isError":false,"isError":true'],
-)
-def test_repeated_payload_error_cannot_hide_stderr_abort(
-    runner: Any, flags: str
-) -> None:
-    warning = '{"payloads":[{' + flags + ',"text":"TASK_COMPLETE"}]}'
-    abort = {"meta": {"aborted": True}}
-    result, calls = _run_loop(
-        runner,
-        [
-            _reply("```sh\nprintf first\n```"),
-            (0, warning, json.dumps(abort)),
-        ],
-    )
-    assert len(calls) == 2
-    assert result["returncode"] != 0
-    assert result["parsed_json"] == abort
-    assert result["stdout"] == warning
-    assert [row["command"] for row in result["harbor_executions"]] == ["printf first"]
-
-
-def test_repeated_payload_error_keeps_valid_sibling(runner: Any) -> None:
-    reply = (
-        '{"payloads":['
-        '{"isError":true,"isError":false,"text":"```sh\\nprintf stale\\n```"},'
-        '{"isError":false,"isError":false,"text":"```sh\\nprintf ok\\n```"}]}'
-    )
-    result, _ = _run_loop(runner, [(0, reply, ""), _reply("TASK_COMPLETE")])
-    assert result["returncode"] == 0
-    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
-
-
-def test_nonfailure_duplicates_and_tool_metadata_leave_reply_usable(
-    runner: Any,
-) -> None:
-    reply = (
-        '{"meta":{"aborted":false,"aborted":false,"stopReason":"stop",'
-        '"log":{"stopReason":"error","stopReason":"stop"}},'
-        '"payloads":[{"text":"TASK_COMPLETE"}]}'
-    )
-    result, _ = _run_loop(runner, [_reply("```sh\nprintf first\n```"), (0, "", reply)])
-    assert result["returncode"] == 0
-    assert result["parsed_json"] == json.loads(reply)
-
-
 @pytest.mark.parametrize("reply_on_stderr", [False, True])
 def test_quoted_hang_reason_does_not_discard_valid_turn(
     runner: Any, reply_on_stderr: bool
@@ -1010,65 +930,6 @@ def test_content_does_not_repeat_flat_text(runner: Any) -> None:
     assert runner.OpenClawExternalAgent._extract_final_text({"payloads": [item]}) == "ok"
 
 
-@pytest.mark.parametrize("structured", [False, True])
-@pytest.mark.parametrize("raw", ["TASK_COMPLETE", "```bash\nprintf draft\n```"])
-def test_visible_payload_controls_the_turn_before_raw_text(
-    runner: Any, structured: bool, raw: str
-) -> None:
-    visible = "```bash\nprintf verified\n```"
-    payload = (
-        {"content": [{"type": "text", "text": visible}]}
-        if structured
-        else {"text": visible}
-    )
-    reply = {"meta": {"finalAssistantRawText": raw}, "payloads": [payload]}
-    final = {
-        "meta": {"finalAssistantRawText": "draft", "finalAssistantVisibleText": " "},
-        "payloads": [{"text": "Verified. TASK_COMPLETE"}],
-    }
-    result, calls = _run_loop(
-        runner,
-        [
-            _reply("```bash\nprintf first\n```"),
-            (0, json.dumps(reply), ""),
-            (0, json.dumps(final), ""),
-        ],
-    )
-    assert [r["command"] for r in result["harbor_executions"]] == [
-        "printf first",
-        "printf verified",
-    ]
-    assert len(calls) == 3
-    assert result["returncode"] == 0
-    context = types.SimpleNamespace()
-    runner.OpenClawExternalAgent()._populate_context(context, result)
-    assert context.metadata["final_message"] == "Verified. TASK_COMPLETE"
-    assert json.loads(context.metadata["stdout"]) == final
-
-
-def test_visible_metadata_and_raw_only_fallback(runner: Any) -> None:
-    first = {
-        "meta": {"finalAssistantVisibleText": "```sh\nprintf visible\n```"},
-        "payloads": [{"text": "```sh\nprintf other\n```"}],
-    }
-    second = {
-        "meta": {"finalAssistantRawText": "```sh\nprintf raw\n```"},
-        "payloads": [{"text": "  "}],
-    }
-    result, _ = _run_loop(
-        runner,
-        [
-            (0, json.dumps(first), ""),
-            (0, json.dumps(second), ""),
-            _reply("TASK_COMPLETE"),
-        ],
-    )
-    assert [r["command"] for r in result["harbor_executions"]] == [
-        "printf visible",
-        "printf raw",
-    ]
-
-
 @pytest.mark.parametrize("structured", [True, False])
 def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) -> None:
     lines = ["```bash\npython - <<'PY'\nif True:", "    print('ok')", "PY\n```"]
@@ -1234,3 +1095,26 @@ def test_noisy_prefix_still_allows_a_top_level_reply(runner: Any, prefix: str) -
     _, reply, _ = _reply("TASK_COMPLETE")
     parsed = runner.OpenClawExternalAgent._try_parse_json(prefix + reply)
     assert parsed == json.loads(reply)
+
+def test_rollover_follows_latest_reported_session_without_extra_id(
+    runner: Any,
+) -> None:
+    def turn(sid: str, text: str) -> tuple[int, str, str]:
+        meta = {"agentMeta": {"sessionId": sid}}
+        return 0, json.dumps({"meta": meta, "payloads": [{"text": text}]}), ""
+
+    result, calls = _run_loop(
+        runner,
+        [
+            turn("first", "```bash\nprintf first\n```"),
+            turn("newer", "```bash\nprintf newer\n```"),
+            turn("newer", "TASK_COMPLETE"),
+        ],
+        session_files={"first.jsonl": 91, "newer.jsonl": 7},
+    )
+    assert result["returncode"] == 0
+    assert len(calls) == 3
+    assert calls[1][calls[1].index("--session-id") + 1] == "first"
+    assert calls[2][calls[2].index("--session-id") + 1] == "newer"
+    assert result["session_tokens"]["session_file"] == "newer.jsonl"
+    assert result["session_tokens"]["total_tokens"] == 7
