@@ -1342,6 +1342,11 @@ def _transform_inline_prose(
     return ''.join(parts)
 
 
+def _escape_closing_hashes(heading: str) -> str:
+    """Keep space-separated final hashes visible in an ATX heading."""
+    return re.sub(r" (#+)$", r" \\\1", heading)
+
+
 def _normalize_heading(title: str) -> str:
     """Clean heading prose without rewriting inline code or link targets."""
     return _transform_inline_prose(
@@ -1431,9 +1436,11 @@ def post_process_markdown(content):
         if re.match(r'^#{1,6} ', line):
             level = re.match(r'^#{1,6}', line).group()
             title_content = _normalize_heading(line[len(level):])
-            prose_buf.append(f"{level} {title_content}")
-        else:
-            prose_buf.append(line)
+            line = f"{level} {title_content}"
+        # The container-relative view also finds headings in quotes and lists.
+        if re.match(r"^ {0,3}#{1,6}[ \t]+\S", view):
+            line = _escape_closing_hashes(line)
+        prose_buf.append(line)
 
     if prose_buf:
         segments.append((False, '\n'.join(prose_buf)))
@@ -1501,9 +1508,7 @@ def _format_cache_heading(title: object) -> str:
         raise ValueError("Markdown title is empty")
 
     heading = "# " + _escape_heading_literal(line)
-    # Only a space-separated final run of hashes can close an ATX heading.
-    # Escaping its first hash also handles an all-hash title and leaves C# alone.
-    return re.sub(r" (#+)$", r" \\\1", heading)
+    return _escape_closing_hashes(heading)
 
 
 def save_markdown_file(data, output_path):
