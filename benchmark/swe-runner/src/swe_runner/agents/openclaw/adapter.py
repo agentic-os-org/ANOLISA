@@ -763,20 +763,24 @@ class OpenClawAdapter(AgentAdapter):
             outcome.duration_seconds,
         )
 
+        # A zero CLI exit can still carry an aborted or failed agent turn.
+        failed = outcome.returncode != 0 or outcome.error is not None
         metadata, error_log = _collect_diagnostics(
             raw_output=outcome.raw_output,
             evidence_output=outcome.raw_output,
             returncode_label=str(outcome.returncode),
-            write_error_log=outcome.returncode != 0,
+            write_error_log=failed,
         )
         error = outcome.error
-        if outcome.returncode != 0 and error_log is not None:
-            error = f"OpenClaw local exited with return code {outcome.returncode}; see {error_log}"
+        if error_log is not None:
+            if outcome.returncode != 0:
+                error = f"OpenClaw local exited with return code {outcome.returncode}"
+            error = f"{error}; see {error_log}"
 
         return AgentResult(
             raw_output=outcome.raw_output,
             patch=None,
-            success=outcome.returncode == 0,
+            success=not failed,
             duration_seconds=outcome.duration_seconds,
             error=error,
             metadata=metadata,

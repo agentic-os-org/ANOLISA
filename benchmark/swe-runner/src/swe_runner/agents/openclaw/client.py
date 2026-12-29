@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import subprocess
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,6 +78,35 @@ class OpenClawRunOutcome:
     duration_seconds: float
     returncode: int
     error: str | None = None
+
+
+def _status_values(obj: object, field: str) -> Iterator[object]:
+    if isinstance(obj, tuple):
+        for name, value in obj:
+            if name == field:
+                yield value
+
+
+def _reported_turn_error(stdout: str) -> str | None:
+    """Recognize explicit failures in a single local --json response."""
+    try:
+        # Keep duplicate fields so a later value cannot mask an abort.
+        # Only objects become tuples. Arrays and quoted replies stay opaque.
+        reply = json.loads(stdout.removeprefix("\ufeff"), object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        # Legacy CLI output can be plain text. Keep its exit-code semantics.
+        return None
+
+    for meta in _status_values(reply, "meta"):
+        if any(value is True for value in _status_values(meta, "aborted")):
+            return "OpenClaw local reported meta.aborted=true"
+        for reason in _status_values(meta, "stopReason"):
+            if reason in ("error", "aborted"):
+                return f"OpenClaw local reported meta.stopReason={reason}"
+        for error in _status_values(meta, "error"):
+            if any(isinstance(kind, str) and kind.strip() for kind in _status_values(error, "kind")):
+                return "OpenClaw local reported a turn error (meta.error.kind)"
+    return None
 
 
 class OpenClawClient:
@@ -165,7 +196,7 @@ class OpenClawClient:
                 else f"OpenClaw local exited with return code {result.returncode}"
             )
         else:
-            error = None
+            error = _reported_turn_error(result.stdout)
         return OpenClawRunOutcome(
             raw_output=combined_output,
             duration_seconds=duration,
