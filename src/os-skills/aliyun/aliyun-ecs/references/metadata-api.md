@@ -22,16 +22,15 @@ ECS Metadata 是阿里云 ECS 实例内置的一个 HTTP 服务，用于提供�
 ### 实例基本信息
 
 ```bash
-curl http://100.100.100.200/latest/meta-data/instance-id          # 实例 ID
-curl http://100.100.100.200/latest/meta-data/instance-type        # 实例规格
-curl http://100.100.100.200/latest/meta-data/region-id            # 地域 ID
-curl http://100.100.100.200/latest/meta-data/zone-id              # 可用区 ID
-curl http://100.100.100.200/latest/meta-data/hostname             # 主机名
-curl http://100.100.100.200/latest/meta-data/serial-number        # 序列号
-curl http://100.100.100.200/latest/meta-data/image-id             # 镜像 ID
-curl http://100.100.100.200/latest/meta-data/os-type              # 操作系统类型
-curl http://100.100.100.200/latest/meta-data/os-name              # 操作系统名称
-curl http://100.100.100.200/latest/meta-data/launch-time          # 启动时间
+curl http://100.100.100.200/latest/meta-data/instance-id            # 实例 ID
+curl http://100.100.100.200/latest/meta-data/instance/instance-name # 实例名称
+curl http://100.100.100.200/latest/meta-data/instance/instance-type # 实例规格
+curl http://100.100.100.200/latest/meta-data/region-id              # 地域 ID
+curl http://100.100.100.200/latest/meta-data/zone-id                # 可用区 ID
+curl http://100.100.100.200/latest/meta-data/hostname               # 主机名
+curl http://100.100.100.200/latest/meta-data/serial-number          # 序列号
+curl http://100.100.100.200/latest/meta-data/owner-account-id       # 所属阿里云账号 ID
+curl http://100.100.100.200/latest/meta-data/image-id               # 镜像 ID
 ```
 
 ### 网络信息
@@ -49,15 +48,19 @@ curl http://100.100.100.200/latest/meta-data/network/interfaces/macs/<MAC>/vpc-i
 ### 安全相关
 
 ```bash
-curl http://100.100.100.200/latest/meta-data/security-groups      # 安全组列表
-curl http://100.100.100.200/latest/meta-data/ram-role-name        # RAM 角色名
+curl http://100.100.100.200/latest/meta-data/ram/security-credentials/            # 已绑定的 RAM 角色名列表
+curl http://100.100.100.200/latest/meta-data/ram/security-credentials/<ROLE_NAME> # 指定 RAM 角色的 STS 临时凭证
+curl http://100.100.100.200/latest/meta-data/public-keys/                         # SSH 公钥列表（仅启动时绑定密钥对可用）
 ```
+
+> 注：阿里云 ECS Metadata 不提供安全组列表或操作系统版本字段；查询安全组请使用 `aliyun ecs DescribeInstanceAttribute --InstanceId <实例ID>` 或 `aliyun ecs DescribeSecurityGroups`，查看系统版本请直接读取 `/etc/os-release`。
 
 ### 其他
 
 ```bash
+curl http://100.100.100.200/latest/meta-data/dns-conf/nameservers # DNS 服务器
 curl http://100.100.100.200/latest/meta-data/ntp-conf/ntp-servers # NTP 服务器
-curl http://100.100.100.200/latest/meta-data/source-address       # 请求源地址
+curl http://100.100.100.200/latest/meta-data/source-address       # 软件源镜像地址（yum/apt 源）
 ```
 
 ---
@@ -129,7 +132,7 @@ echo "Running on instance: $INSTANCE_ID"
 ### 2. 根据实例规格动态配置
 
 ```bash
-INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance-type)
+INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance/instance-type)
 case $INSTANCE_TYPE in
   *large*) WORKERS=4 ;;
   *xlarge*) WORKERS=8 ;;
@@ -139,9 +142,15 @@ esac
 ### 3. 获取 RAM 角色临时凭证
 
 ```bash
-ROLE_NAME=$(curl -s http://100.100.100.200/latest/meta-data/ram-role-name)
-curl -s http://100.100.100.200/latest/meta-data/ram/security-credentials/$ROLE_NAME
+ROLE_NAME=$(curl -fsS --noproxy 100.100.100.200 --connect-timeout 2 --max-time 5 \
+  http://100.100.100.200/latest/meta-data/ram/security-credentials/) &&
+ROLE_NAME=$(printf '%s\n' "$ROLE_NAME" | tr -d '\r' | head -n 1) &&
+[ -n "$ROLE_NAME" ] &&
+curl -fsS --noproxy 100.100.100.200 --connect-timeout 2 --max-time 5 \
+  "http://100.100.100.200/latest/meta-data/ram/security-credentials/$ROLE_NAME"
 ```
+
+> 若实例仅允许 IMDSv2 加固模式，可先使用 `./scripts/get-metadata.sh --v2 ram/security-credentials/` 获取角色名，再查询 `ram/security-credentials/<ROLE_NAME>`。
 
 ---
 
