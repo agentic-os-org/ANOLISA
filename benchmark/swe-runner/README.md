@@ -1037,6 +1037,10 @@ to zero if none is usable. An explicit zero still takes precedence.
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
+If a user message has blank content, the reader checks other fields
+on that message before moving to the next turn. For example, when
+`message.content` contains only spaces, an `Issue ID` in `message.text`
+still identifies the case. The first nonblank prompt takes precedence.
 
 The diff counter recognizes Git global options such as `-C`, `-c` and
 `--no-pager`. For example, `git -C src diff` counts as a diff inspection,
