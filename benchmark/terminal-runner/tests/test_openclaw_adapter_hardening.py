@@ -292,7 +292,8 @@ def test_host_config_null_fields_bom_and_private_permissions(
     assert "broken" not in trial_cfg["models"]["providers"]
 
     trial_models = json.loads(trial_models_path.read_text(encoding="utf-8"))
-    assert list(trial_models["providers"]) == ["ok"]
+    assert list(trial_models["providers"]) == ["ok", "custom"]
+    assert trial_models["providers"]["custom"] == trial_cfg["models"]["providers"]["custom"]
 
     if os.name == "posix":
         assert stat.S_IMODE(trial_cfg_path.stat().st_mode) == 0o600

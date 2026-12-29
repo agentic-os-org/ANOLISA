@@ -603,6 +603,26 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _ensure_provider_models(
+    raw_existing_models: Any, model_id: str
+) -> list[dict[str, Any]]:
+    """Keep valid model declarations and append *model_id* when absent."""
+    existing_models: list[dict[str, Any]] = []
+    if isinstance(raw_existing_models, list):
+        for entry in raw_existing_models:
+            key = _dict_or_empty(entry).get("id")
+            if isinstance(key, str) and key.strip():
+                existing_models.append(entry)
+    existing_ids = {entry["id"] for entry in existing_models}
+    if model_id not in existing_ids:
+        existing_models.append({
+            "id": model_id,
+            "name": model_id,
+            "api": "openai-completions",
+        })
+    return existing_models
+
+
 def _no_output_timeout(stdout: str, stderr: str) -> bool:
     """Only the guard's final diagnostic line signals a no-output retry."""
     if stdout:
@@ -1125,26 +1145,35 @@ class OpenClawExternalAgent(BaseAgent):
                 # without importing the discarded endpoint or provider headers.
                 declared = _dict_or_empty(raw_providers).get(provider_name)
                 raw_existing_models = _dict_or_empty(declared).get("models")
-            existing_models = []
-            if isinstance(raw_existing_models, list):
-                for entry in raw_existing_models:
-                    key = _dict_or_empty(entry).get("id")
-                    if isinstance(key, str) and key.strip():
-                        existing_models.append(entry)
-            existing_ids = {entry["id"] for entry in existing_models}
-            if model_id not in existing_ids:
-                existing_models.append({
-                    "id": model_id,
-                    "name": model_id,
-                    "api": "openai-completions",
-                })
-            prov["models"] = existing_models
+            prov["models"] = _ensure_provider_models(raw_existing_models, model_id)
 
             providers[provider_name] = prov
             self.logger.info(
                 "%s: injected provider '%s' (baseUrl=%s, model=%s)",
                 _LOG_PREFIX, provider_name, provider_base_url, model_id,
             )
+        elif provider_api_key and provider_name:
+            host_provider = _dict_or_empty(raw_providers).get(provider_name)
+            host_base_url = _dict_or_empty(host_provider).get("baseUrl")
+            providers = _dict_or_empty(raw_models.get("providers"))
+            if (
+                isinstance(host_provider, dict)
+                and isinstance(host_base_url, str)
+                and host_base_url.strip()
+            ):
+                raw_models["providers"] = providers
+                prov = copy.deepcopy(host_provider)
+                prov["apiKey"] = provider_api_key
+                prov["models"] = _ensure_provider_models(prov.get("models"), model_id)
+                providers[provider_name] = prov
+                self.logger.info(
+                    "%s: updated provider '%s' apiKey (baseUrl=%s, model=%s)",
+                    _LOG_PREFIX, provider_name, host_base_url, model_id,
+                )
+            elif provider_name in providers:
+                # Drop any stale baseUrl-less host entry so bundled providers
+                # read <PROVIDER>_API_KEY from trial_env without a stale key.
+                providers.pop(provider_name, None)
 
         hybrid_config: dict[str, Any] = {
             "models": raw_models,
@@ -1178,6 +1207,16 @@ class OpenClawExternalAgent(BaseAgent):
                     }
                 elif "providers" in models_data:
                     models_data["providers"] = {}
+                if provider_name and (provider_base_url or provider_api_key):
+                    trial_providers = _dict_or_empty(raw_models.get("providers"))
+                    if provider_name in trial_providers:
+                        synced_providers = _dict_or_empty(models_data.get("providers"))
+                        models_data["providers"] = synced_providers
+                        synced_providers[provider_name] = copy.deepcopy(
+                            trial_providers[provider_name]
+                        )
+                    elif isinstance(models_data.get("providers"), dict):
+                        models_data["providers"].pop(provider_name, None)
                 _write_private_json(profile_models_path, models_data)
 
         timeout = str(
@@ -1911,6 +1950,13 @@ class OpenClawExternalAgent(BaseAgent):
 
         try:
             run_env = {**os.environ, **(extra_env or {})}
+            if extra_env and (
+                extra_env.get("OPENCLAW_STATE_DIR")
+                or extra_env.get("OPENCLAW_CONFIG_PATH")
+            ):
+                for inherited_key in ("OPENCLAW_HOME", "OPENCLAW_CONFIG"):
+                    if inherited_key not in extra_env:
+                        run_env.pop(inherited_key, None)
             popen_kwargs: dict[str, Any] = {
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,

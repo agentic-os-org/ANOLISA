@@ -154,6 +154,16 @@ name or an object with `primary` and `fallbacks` in the host's
 `agents.defaults.model`. For an object, the trial overrides `primary` and keeps
 the configured fallbacks.
 
+Provider overrides read `<PROVIDER>_BASE_URL` and `<PROVIDER>_API_KEY` from
+`--agent-env` (or the host environment). When `<PROVIDER>_API_KEY` is provided
+without `<PROVIDER>_BASE_URL`, the runner updates or restores that provider's
+host `openclaw.json` entry if it defines a `baseUrl` (ensuring the requested
+model is listed), while bundled providers absent from host `openclaw.json` rely
+on `<PROVIDER>_API_KEY` in the trial environment without synthesizing a
+`baseUrl`-less entry. When host `models.json` is copied into the trial profile,
+overridden providers are synced from the trial `openclaw.json` entry or evicted
+if absent so stale cached credentials or endpoints cannot override the trial.
+
 The external agent uses the latest nonblank `meta.agentMeta.sessionId`
 returned by OpenClaw for the next `--session-id` and for per-round usage.
 If a later reply switches IDs, only the new transcript supplies token counts.
@@ -331,7 +341,7 @@ ends of the batch. The records in `harbor_executions` retain their usual limits.
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
 
-The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides so retries use the same trial files.
+The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides and scrubbing inherited `OPENCLAW_HOME` and `OPENCLAW_CONFIG` (unless explicitly provided in the call environment) so retries use the same trial files.
 
 ### Auto-skill
 

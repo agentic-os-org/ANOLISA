@@ -151,6 +151,15 @@ External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机�
 `agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
 `fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
 
+Provider 覆盖会从 `--agent-env`（或宿主机环境）读取 `<PROVIDER>_BASE_URL`
+与 `<PROVIDER>_API_KEY`。仅提供 `<PROVIDER>_API_KEY` 而未设置
+`<PROVIDER>_BASE_URL` 时，如果宿主机 `openclaw.json` 已为该 provider 定义了非空
+`baseUrl`，运行器会保留或恢复该条目、写入试验密钥并补齐目标模型声明；若宿主机
+`openclaw.json` 未定义该内置 provider，则不会合成缺少 `baseUrl` 的配置，直接由
+试验环境变量传入密钥。复制宿主机 `models.json` 时，运行器会将被覆盖的 provider
+与试验 `openclaw.json` 保持同步，或移除不再对应的陈旧缓存条目，防止宿主机旧配置
+覆盖本次试验设置。
+
 External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 设置
 下一次调用的 `--session-id`，并按该会话统计每轮 token 用量。如果后续回复更换
 了 ID，只统计新会话的用量。回复缺少 ID 时沿用上次的选择。Harbor 中的
@@ -269,7 +278,7 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
 
-运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，确保重试使用同一份试验文件。
+运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，并在调用环境未显式指定时清除继承的 `OPENCLAW_HOME` 和 `OPENCLAW_CONFIG`，确保重试使用同一份试验文件。
 
 ### 自动 skill 提示
 
