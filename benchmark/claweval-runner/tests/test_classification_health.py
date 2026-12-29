@@ -741,7 +741,47 @@ def test_analysis_handles_optional_yaml_metadata_before_cache_lookup(
 @pytest.mark.parametrize(
     "stale",
     [
+        {"task_name": "Mail"},
+        {"task_judge_rubric": "Read email"},
+        {"task_scoring_components": [{"weight": True}]},
+        {"task_primary_dimensions": ["safety"]},
+    ],
+)
+def test_cached_task_metadata_matches_the_rubric(tmp_path, monkeypatch, stale):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").write_text(
+        "task_id: T001\ntask_name: Calendar\nprimary_dimensions: [completion]\n"
+        "scoring_components: [{weight: 1}]\njudge_rubric: " + "x" * 510,
+        encoding="utf-8",
+    )
+    (tmp_path / "T001_a.jsonl").write_text(
+        '{"type":"grading_result","passed":false,"task_score":0.1}', encoding="utf-8"
+    )
+    output = tmp_path / "reports"
+    args = (tmp_path, tmp_path, output, "", "", "offline")
+    diagnosis = {"category": "tool_error", "key_reason_zh": "timeout"}
+    monkeypatch.setattr(analyze, "llm_classify_failure", lambda *a: diagnosis)
+    analyze.generate_reports(*args)
+    path = output / "T001_a.json"
+    original = json.loads(path.read_bytes())
+    assert original["task_judge_rubric"] == "x" * 500
+    path.write_text(json.dumps({**original, **stale}), encoding="utf-8")
+    monkeypatch.setattr(analyze, "llm_classify_failure", lambda *a: pytest.fail("extra call"))
+    analyze.generate_reports(*args)
+    assert json.dumps(json.loads(path.read_bytes()), sort_keys=True) == json.dumps(original, sort_keys=True)
+    monkeypatch.setattr(analyze, "write_report_atomically", lambda *a: pytest.fail("extra write"))
+    analyze.generate_reports(*args)
+
+
+@pytest.mark.parametrize(
+    "stale",
+    [
         {"task_id": "T002"},
+        {"task_name": "another task"},
         {"failure_reason": [{"task_score": 1, "low_dimension_scores": {"safety": 0}}]},
         {"failure_reason": [{"task_score": False}]},
         {"failure_reason": None},

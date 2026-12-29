@@ -1570,8 +1570,10 @@ traces with a primary list refreshes older cached explanations once. Scores
 and verdicts stay unchanged.
 
 When generating reports from traces, `analyze.py` checks the saved task and
-trial IDs, total score, dimension scores and grade-derived failure reasons
-even on a cache hit. It rebuilds inconsistent fields without requesting
+trial IDs, task name, total score, dimension scores and grade-derived failure
+reasons even on a cache hit. For failed trials it also checks the scoring
+components, primary dimensions and the first 500 characters of the rubric.
+It rebuilds inconsistent fields without requesting
 another classification when the trace evidence and judge settings still
 match and the classification is valid.
 
