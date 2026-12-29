@@ -21,7 +21,12 @@ import tempfile
 from collections import abc, deque
 from io import StringIO
 from pathlib import Path
+from runpy import run_path
 from typing import Iterable, Iterator, List, Optional
+
+# Python and Rust tests also load this file directly, without scripts/ on sys.path.
+_context = run_path(str(Path(__file__).resolve().with_name("atif_context.py")))
+strip_system_context = _context["strip_system_context"]
 
 # ─── Directories to scan ──────────────────────────────────────────────────────
 
@@ -307,10 +312,16 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             text = extract_text(content, include_tool_results=False)
             image_types = _user_image_types(content)
             if text.strip() or image_types:
+                message = text[:5000]
+                if image_types and not strip_system_context(message):
+                    # Round detection ignores injected tags. Keep the image marker
+                    # before the context so even an unclosed tag cannot hide it.
+                    context = f"\n{message}" if message.strip() else ""
+                    message = f"[Image attachment]{context}"[:5000]
                 step = {
                     "timestamp": timestamp,
                     "source": "user",
-                    "message": text[:5000] if text.strip() else "[Image attachment]",
+                    "message": message,
                 }
                 if image_types:
                     step["extra"] = {"image_count": len(image_types), "image_types": image_types}

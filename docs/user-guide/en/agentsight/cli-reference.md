@@ -825,6 +825,11 @@ an output-only update retains earlier input and cache counts. Two requests
 that reuse a message ID contribute separately. If an older export combined
 their usage, rerun the export against the original JSONL before analyzing cost.
 
+If a user sends an image without a caption, the export includes
+`[Image attachment]` even when the IDE adds context. This keeps the image
+in its own round in the ATIF viewer. To restore missing round boundaries
+in an older export, rerun the export from the original JSONL.
+
 Exports use UTF-8 and the existing converter's filtering and truncation rules; they are
 not a lossless backup of raw logs. They contain conversation content, so keep them in a
 local directory intended for that data. Write failures are counted in stderr's summary,
