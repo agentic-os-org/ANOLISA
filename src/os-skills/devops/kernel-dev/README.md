@@ -165,8 +165,8 @@ kernel-dev/
 > 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）；仅在已单独安装 ccache 时使用以下配置。
 
 ```bash
-export CC="ccache gcc"
-export CXX="ccache g++"
+# Kbuild 顶层 Makefile 会覆盖环境变量 CC，需在 make 命令行传入
+make CC="ccache gcc" -j"$(nproc)"
 
 # 编译速度提升 5-10 倍
 ```
