@@ -97,17 +97,31 @@ echo "dotfiles 备份完成：$BACKUP_FILE"
 
 ### 方法三：SSH 密钥备份
 
+用要备份的账号运行，先确认 `~/.ssh` 指向要保存的目录。备份在临时目录中完成后才移到最终路径。同名备份已存在时保留原件，等时间戳变化后再试。
+
 ```bash
-DEST="/backups/ssh"
-mkdir -p "$DEST"
+(
+    set -euo pipefail
+    umask 077
+    : "${HOME:?请先核对家目录}"
+    [[ -d "$HOME/.ssh" ]] || { echo "未找到 SSH 目录" >&2; exit 1; }
+    DEST="/backups/ssh"
+    mkdir -p "$DEST" || exit 1
+    name="ssh_$(date +%Y%m%d_%H%M%S)" || exit 1
+    stage=$(mktemp -d "$DEST/.ssh.XXXXXX") || exit 1
+    trap 'rm -rf -- "$stage"' EXIT
 
-BACKUP_DIR="${DEST}/ssh_$(date +%Y%m%d_%H%M%S)"
+    # 外层临时目录保持私有，内部保留各文件和子目录的权限
+    cp -Rp -- "$HOME/.ssh/." "$stage/$name" || exit 1
+    chmod 700 "$stage/$name" || exit 1
 
-# 复制整个 .ssh 目录，-p 保留各文件和子目录的权限
-cp -rp ~/.ssh "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-
-echo "SSH 密钥已备份到 $BACKUP_DIR"
+    # 目标是父目录。mv -n 跳过同名目录也可能返回成功
+    if ! mv -n -- "$stage/$name" "$DEST/" || [[ -d "$stage/$name" ]]; then
+        echo "无法保存备份，请检查目标路径或同名目录：$DEST/$name" >&2
+        exit 1
+    fi
+    echo "SSH 密钥已备份到 $DEST/$name"
+)
 ```
 
 ### 方法四：GPG 密钥导出
