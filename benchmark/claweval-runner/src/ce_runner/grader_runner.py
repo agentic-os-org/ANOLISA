@@ -265,6 +265,78 @@ def _has_verifier_report(stdout: Any, fields: set[str]) -> bool:
     return False
 
 
+def _select_video_samples(task: TaskDefinition, snapshot: dict) -> dict:
+    """Limit literal PNG reads to the sequence written by this FFmpeg run."""
+    for command in task.env_snapshot_commands:
+        # The pinned sampler starts numbering at one. Other tasks use
+        # globs, other producers or unrelated files in the same directory.
+        match = re.fullmatch(
+            r"mkdir -p (/workspace/[\w./-]+) && ffmpeg -i (\S+) -vf [\"']?select=\S+ "
+            r"-vsync vfr (\1/[\w.-]*)%03d\.png -y",
+            command,
+        )
+        if not match:
+            continue
+        source, prefix = match[2], match[3]
+        paths = [
+            path
+            for path in getattr(task, "env_snapshot_files", ())
+            if re.fullmatch(re.escape(prefix) + r"\d{3}\.png", path)
+        ]
+        if not paths:
+            continue
+
+        # FFmpeg -y overwrites only files it emits. A shorter clip can
+        # leave the end of a previous sequence intact.
+        result = snapshot[f"cmd:{command}"]
+        code = result.get("exit_code")
+        stderr = result.get("stderr") or ""
+        if type(code) is not int or not isinstance(stderr, str):
+            raise ValueError("Invalid FFmpeg result in env_snapshot.json")
+        if code:
+            # An invalid submission has no frames. A failed sampler gives
+            # no usable verdict, even if it printed a final frame count.
+            # Match only terminal input diagnostics, including older
+            # FFmpeg versions that prefix the error with the input path.
+            invalid = "Invalid data found when processing input"
+            terminal = stderr.rstrip().rpartition("\n")[2]
+            if code in (126, 127) or terminal not in {
+                invalid,
+                f"{source}: {invalid}",
+                f"{source}: No such file or directory",
+                f"Error opening input files: {invalid}",
+                "Error opening input files: No such file or directory",
+            }:
+                raise RuntimeError(
+                    "FFmpeg sampling failed. Check the sandbox command output "
+                    "in env_snapshot.json and retry the trial."
+                )
+            count = 0
+        else:
+            # Only the final statistics use Lsize. An interim progress
+            # report can have a smaller count even on a successful run.
+            counts = re.findall(
+                r"^frame= *(\d+) +fps=.*\bLsize=",
+                stderr.replace("\r", "\n"),
+                re.MULTILINE,
+            )
+            if len(counts) != 1 or int(counts[0]) > len(paths):
+                raise ValueError("Invalid FFmpeg frame count in env_snapshot.json")
+            count = int(counts[0])
+
+        selected = snapshot.copy()
+        for path in paths:
+            selected.pop(f"file:{path}", None)
+        for index in range(1, count + 1):
+            path = f"{prefix}{index:03d}.png"
+            key = f"file:{path}"
+            if path not in paths or not has_reference_image(snapshot.get(key)):
+                raise ValueError(f"Missing FFmpeg frame {key} in env_snapshot.json")
+            selected[key] = snapshot[key]
+        snapshot = selected
+    return snapshot
+
+
 def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
     """Give the visual grader only the frames written by take_recording.py."""
     directory = "/workspace/grading_frames/"
@@ -999,6 +1071,7 @@ def grade_trace(
                 "See env_snapshot.json for details."
             )
 
+        env_snapshot_data = _select_video_samples(task, env_snapshot_data)
         env_snapshot_data = _select_recorded_frames(task, env_snapshot_data)
 
     # Load grader
