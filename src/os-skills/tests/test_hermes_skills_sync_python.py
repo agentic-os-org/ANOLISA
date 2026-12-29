@@ -114,14 +114,15 @@ copy_config_templates
 
 
 class HermesSkillsFallbackTest(unittest.TestCase):
-    def _copy(self, root: Path) -> str:
+    def _copy(self, root: Path, *, before_sync: str = "") -> str:
         install_dir = root / "checkout"
-        (install_dir / "tools").mkdir()
+        (install_dir / "tools").mkdir(exist_ok=True)
         (install_dir / "tools" / "skills_sync.py").write_text(
             "raise SystemExit(1)\n", encoding="utf-8"
         )
         source = SCRIPT.read_text(encoding="utf-8")
         script = source[: source.index("\nmain() {")]
+        script += f"\n{before_sync}\n"
         script += '\nPYTHON_PATH="$(command -v python3)"\ncopy_config_templates\n'
         result = subprocess.run(
             ["/bin/bash", "-s", "--", "--no-venv"],
@@ -175,6 +176,59 @@ class HermesSkillsFallbackTest(unittest.TestCase):
                 self.assertEqual((skills / "example/SKILL.md").read_bytes(), b"default")
                 if marker:
                     self.assertEqual(manifest.read_bytes(), b"{}")
+
+    def test_failed_copy_can_retry_without_removing_personal_files(self):
+        for marker in (False, True):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "checkout/skills"
+                small = source / "alpha/SKILL.md"
+                large = source / "zeta/SKILL.md"
+                for path in (small, large):
+                    path.parent.mkdir(parents=True)
+                small.write_bytes(b"first")
+                large.write_bytes(b"x" * 32768)
+
+                skills = root / "data dir/skills"
+                skills.mkdir(parents=True)
+                manifest = skills / ".bundled_manifest"
+                if marker:
+                    manifest.write_bytes(b"{}")
+
+                # A staged read-only category still needs cleanup if a later file fails.
+                small.parent.chmod(0o555)
+                try:
+                    log = self._copy(root, before_sync="ulimit -c 0\nulimit -f 8")
+                finally:
+                    small.parent.chmod(0o755)
+                self.assertIn("Could not copy bundled skills", log)
+                self.assertNotIn("Skills copied", log)
+                self.assertEqual(list(skills.iterdir()), [manifest] if marker else [])
+
+                self.assertIn("Skills copied", self._copy(root))
+                for path in (small, large):
+                    installed = skills / path.relative_to(source)
+                    self.assertEqual(installed.read_bytes(), path.read_bytes())
+                if marker:
+                    self.assertEqual(manifest.read_bytes(), b"{}")
+
+    def test_personal_entry_added_during_copy_prevents_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "checkout/skills/example"
+            source.mkdir(parents=True)
+            (source / "SKILL.md").write_bytes(b"default")
+            before_sync = r"""
+cp() {
+    command cp "$@" || return 1
+    printf 'mine' > "$HERMES_HOME/skills/notes"
+}
+"""
+            log = self._copy(root, before_sync=before_sync)
+            skills = root / "data dir/skills"
+            self.assertEqual(list(skills.iterdir()), [skills / "notes"])
+            self.assertEqual((skills / "notes").read_bytes(), b"mine")
+            self.assertNotIn("Skills copied", log)
 
     def test_failed_copy_does_not_report_success(self):
         with tempfile.TemporaryDirectory() as directory:

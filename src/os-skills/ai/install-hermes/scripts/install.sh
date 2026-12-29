@@ -1910,6 +1910,29 @@ _replace_env_file() {
     fi
 }
 
+_copy_bundled_skills() (
+    local destination="$1" stage entries
+    # A partial copy looks like personal content and prevents a clean retry.
+    stage="$(mktemp -d "$destination/.hermes-copy.XXXXXXXX")" || return 1
+    # cp can preserve read-only directory modes. Only change directories in
+    # our staging tree, without following any bundled symlinks.
+    trap '
+        find "$stage" -type d -exec chmod u+rwx {} +
+        rm -rf -- "$stage"
+    ' EXIT
+    cp -r "$INSTALL_DIR/skills/"* "$stage/" || return 1
+
+    # Do not merge with personal entries added during the copy.
+    entries="$(find "$destination/." ! -name . -prune ! -name .bundled_manifest \
+        ! -name "${stage##*/}" -print)" || return 1
+    [ -z "$entries" ] || return 1
+
+    # mv -n can skip a name and still succeed. Confirm nothing was skipped.
+    mv -n "$stage/"* "$destination/" || return 1
+    rmdir "$stage" || return 1
+    trap - EXIT
+)
+
 copy_config_templates() {
     log_info "Setting up configuration files..."
 
@@ -2051,7 +2074,7 @@ SOUL_EOF
         if ! entries="$(find "$skills_dir/." ! -name . -prune ! -name .bundled_manifest -print)"; then
             log_warn "Could not inspect $skills_dir. Skipping the bundled skill copy."
         elif [ -z "$entries" ]; then
-            if cp -r "$INSTALL_DIR/skills/"* "$skills_dir/"; then
+            if _copy_bundled_skills "$skills_dir"; then
                 log_success "Skills copied to $skills_dir/"
             else
                 log_warn "Could not copy bundled skills to $skills_dir. Check for a partial copy."
