@@ -520,16 +520,18 @@ def _use_newlines_in_code_blocks(body):
             line_break.replace_with("\n")
 
 
+_INLINE_CODE_TAGS = ("code", "kbd", "samp")
+
+
 def _normalize_inline_code(body: Any) -> None:
     """Join command fragments but keep separately marked keys distinct."""
-    inline = ("code", "kbd", "samp")
-    if body.find(inline) is None:
+    if body.find(_INLINE_CODE_TAGS) is None:
         return
     # Editors often wrap one key or fragment in a span. Markdown drops the
     # span, so unwrap it first or touching delimiters merge into one span.
     for span in reversed(body.find_all("span")):
         children = [child for child in span.children if str(child).strip()]
-        if len(children) == 1 and getattr(children[0], "name", None) in inline:
+        if len(children) == 1 and getattr(children[0], "name", None) in _INLINE_CODE_TAGS:
             span.unwrap()
     parents = [body]
     while parents:
@@ -539,7 +541,7 @@ def _normalize_inline_code(body: Any) -> None:
             if type(child).__name__ == "Comment":
                 continue
             name = getattr(child, "name", None)
-            if name in inline:
+            if name in _INLINE_CODE_TAGS:
                 if name == "code" and previous is not None and previous.name == "code":
                     previous.extend(list(child.children))
                     child.decompose()
@@ -956,7 +958,11 @@ def _convert_guide(html: str) -> str:
 
         def process_text(self, el: Any, parent_tags: Any = None) -> str:
             # Quoted arguments can contain significant repeated spaces.
-            if parent_tags and "code" in parent_tags and "pre" not in parent_tags:
+            if (
+                parent_tags
+                and "pre" not in parent_tags
+                and any(tag in parent_tags for tag in _INLINE_CODE_TAGS)
+            ):
                 parent_tags = parent_tags | {"pre"}
             return super().process_text(el, parent_tags)
 
@@ -974,7 +980,7 @@ def _convert_guide(html: str) -> str:
             )
 
         def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
-            if "_inline" in parent_tags or el.find("code") is None:
+            if "_inline" in parent_tags or el.find(_INLINE_CODE_TAGS) is None:
                 return super().convert_hN(n, el, text, parent_tags)
             # markdownify collapses whitespace again across the whole heading.
             # Keep ATX headings on one line and let _normalize_heading clean prose.
