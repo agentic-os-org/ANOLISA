@@ -208,6 +208,56 @@ fn legacy_git_entries_are_ignored_by_restore_and_reclaim() {
 }
 
 #[test]
+fn git_file_mount_keeps_versioning_and_exclude() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "snap-tester".into();
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.session.base_dir = tmp.path().join("__sessions__").to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    cfg.memory.git.enabled = false;
+    let svc = MemoryService::new(cfg.clone()).unwrap();
+    let mount_root = svc.mount.root.clone();
+    svc.write("doc.md", "v1", false).unwrap();
+    let snap = svc.mem_snapshot(None).unwrap();
+    drop(svc);
+
+    let linked = tmp.path().join("linked-gitdir");
+    let repo = git2::Repository::init(&linked).unwrap();
+    let gitdir = repo.path().to_path_buf();
+    drop(repo);
+    let dotgit = mount_root.join(".git");
+    if dotgit.exists() {
+        if dotgit.is_dir() {
+            std::fs::remove_dir_all(&dotgit).unwrap();
+        } else {
+            std::fs::remove_file(&dotgit).unwrap();
+        }
+    }
+    std::fs::write(&dotgit, format!("gitdir: {}\n", gitdir.display())).unwrap();
+
+    cfg.memory.git.enabled = true;
+    cfg.memory.git.auto_commit = true;
+    let svc = MemoryService::new(cfg).unwrap();
+    svc.mem_snapshot_restore(&snap.id).unwrap();
+    assert!(
+        dotgit.is_file(),
+        ".git file must be preserved across restore"
+    );
+    let exclude = std::fs::read_to_string(gitdir.join("info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|line| line.trim() == ".anolisa/"),
+        "resolved gitdir's info/exclude must keep .anolisa/ ignored: {exclude:?}"
+    );
+    let repo = git2::Repository::open(&mount_root).unwrap();
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    assert!(
+        tree.get_name(".anolisa").is_none(),
+        "git-file mount must keep versioning enabled and must not track .anolisa/"
+    );
+}
+
+#[test]
 fn restore_without_gitignore_keeps_anolisa_untracked() {
     let tmp = tempdir().unwrap();
     let mut cfg = AppConfig::default();
@@ -240,6 +290,32 @@ fn restore_without_gitignore_keeps_anolisa_untracked() {
     assert!(
         exclude.lines().any(|line| line.trim() == ".anolisa/"),
         ".git/info/exclude must keep .anolisa/ ignored across restores: {exclude:?}"
+    );
+}
+
+#[test]
+fn legacy_git_parent_traversal_is_skipped_without_escape() {
+    let (tmp, svc) = setup();
+    let dir = svc.mount.meta_dir.join("snapshots");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_archive_with_entries(
+        &dir,
+        "snap_ESC",
+        &[
+            (tar::EntryType::Regular, "notes.md"),
+            (tar::EntryType::Directory, ".git"),
+            (tar::EntryType::Regular, ".git/../../escaped.md"),
+        ],
+    );
+    std::fs::write(dir.join("snap_ESC.json"), b"{\"id\": \"snap_ESC").unwrap();
+    svc.mem_snapshot_restore("snap_ESC").unwrap();
+    assert!(
+        !tmp.path().join("escaped.md").exists(),
+        "root .git-prefixed traversal entry must not write outside the mount"
+    );
+    assert!(
+        !svc.mount.root.join("escaped.md").exists(),
+        "root .git-prefixed traversal entry must be skipped entirely"
     );
 }
 

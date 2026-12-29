@@ -6,7 +6,8 @@ const TOOL: &str = "mem_snapshot_restore";
 
 /// Restore a previously-created snapshot, replacing every user-visible file
 /// at the mount root with the archive contents. The `.anolisa/` meta dir
-/// (audit, index, snapshots themselves) is preserved across the restore.
+/// (audit, index, snapshots themselves) and the mount root's live `.git`
+/// repository metadata are preserved across the restore.
 pub fn snapshot_restore(svc: &MemoryService, id: &str) -> Result<()> {
     match crate::snapshot::restore(&svc.mount, id) {
         Ok(()) => {

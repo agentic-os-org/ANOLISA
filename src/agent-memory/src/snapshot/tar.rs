@@ -3,13 +3,14 @@
 //! Layout: `<mount>/.anolisa/snapshots/<id>.tar.gz`, with a parallel
 //! `<id>.json` sidecar holding metadata (name, created_at, ...).
 //!
-//! - Create: walks the mount root EXCLUDING `.anolisa/`, writes a gzipped
-//!   tarball, then atomically renames into place.
+//! - Create: walks the mount root EXCLUDING `.anolisa/` and the root `.git/`,
+//!   writes a gzipped tarball, then atomically renames into place.
 //! - List: scans for sidecars backed by regular archive files and returns
 //!   them oldest → newest, without a full integrity check.
 //! - Restore: extracts into a sibling staging dir, then atomically swaps
-//!   the user-visible content (everything except `.anolisa/`) so a crash
-//!   mid-restore can never leave a half-extracted tree.
+//!   the user-visible content (everything except `.anolisa/` and the live
+//!   root `.git/`) so a crash mid-restore can never leave a half-extracted
+//!   tree.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -277,7 +278,7 @@ pub fn create_tarball(mount: &MountPoint, id: &str, name: &str) -> Result<Snapsh
     let archive_path = dir.join(format!("{id}.tar.gz"));
     let tmp_path = dir.join(format!("{id}.tar.gz.partial"));
 
-    // 1. Stream mount tree → tmp tarball, skipping .anolisa/.
+    // 1. Stream mount tree → tmp tarball, skipping .anolisa/ and root .git/.
     let archived = (|| -> Result<()> {
         let f = File::create(&tmp_path)?;
         let gz = GzEncoder::new(f, Compression::default());

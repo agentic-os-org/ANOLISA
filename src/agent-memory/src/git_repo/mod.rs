@@ -54,14 +54,20 @@ const AUTHOR_EMAIL: &str = "anolisa@local";
 pub fn init(root: &Path) -> Result<()> {
     if root.join(".git").exists() {
         // Existing repo — refresh both ignore locations so .anolisa/ stays
-        // hidden even if a snapshot restore replaces .gitignore.
+        // hidden even if a snapshot restore replaces .gitignore. A mount
+        // whose .git is a file (linked worktree / submodule) is a supported
+        // repo shape; resolving the gitdir must never disable versioning.
         ensure_gitignore(root)?;
-        ensure_git_exclude(root)?;
+        if let Err(e) = ensure_git_exclude(root) {
+            tracing::warn!("could not update git info/exclude: {e}");
+        }
         return Ok(());
     }
     Repository::init(root).map_err(|e| MemoryError::Other(format!("git init: {e}")))?;
     ensure_gitignore(root)?;
-    ensure_git_exclude(root)?;
+    if let Err(e) = ensure_git_exclude(root) {
+        tracing::warn!("could not update git info/exclude: {e}");
+    }
     // Create an initial commit so subsequent commits have a parent.
     commit_all(root, "initial commit")?;
     Ok(())
@@ -93,7 +99,22 @@ fn ensure_gitignore(root: &Path) -> Result<()> {
 /// A restore may replace or remove the tracked `.gitignore`, but the meta
 /// directory must never enter auto-commit history.
 fn ensure_git_exclude(root: &Path) -> Result<()> {
-    let p = root.join(".git").join("info").join("exclude");
+    let repo = Repository::open(root).map_err(|e| MemoryError::Other(format!("git open: {e}")))?;
+    let git_dir = repo.path();
+    let common_dir_file = git_dir.join("commondir");
+    let common_dir = if common_dir_file.is_file() {
+        let raw = std::fs::read_to_string(&common_dir_file)?;
+        let raw = raw.trim();
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            git_dir.join(path)
+        }
+    } else {
+        git_dir.to_path_buf()
+    };
+    let p = common_dir.join("info").join("exclude");
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
