@@ -171,7 +171,7 @@ def run_instances_command(
             "--instances-file",
             _resolve_cli_path(instances_file, option="--instances-file") if instances_file is not None else None,
         ),
-        ("--base-config", settings.agent.base_config),
+        _run_config_input(settings.agent),
         ("--subset", _local_dataset(settings.dataset.subset)),
     )
     # Check before resume interprets an input as a previous run's output.
@@ -309,6 +309,19 @@ def build_evaluation_config(
         )
     except ValidationError as exc:
         raise CommandUsageError(_format_settings_validation_error(exc)) from exc
+
+
+def _run_config_input(agent: AgentConfig) -> tuple[str, Path | None]:
+    if agent.base_config is not None or agent.name != "openclaw":
+        return "--base-config", agent.base_config
+
+    # The profile manager can select a config even without --base-config.
+    from swe_runner.agents.openclaw.config import resolve_openclaw_config_path
+
+    try:
+        return "OpenClaw base config", resolve_openclaw_config_path()
+    except (OSError, RuntimeError) as exc:
+        raise CommandUsageError(f"Cannot resolve OpenClaw base config: {exc}") from exc
 
 
 def _local_dataset(subset: str) -> Path | None:
