@@ -145,8 +145,10 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 `config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
 所需的全部角色，包括 `user_agent_model`。
 
-如果某个配置在同一映射中重复使用同一个键，脚本会报错退出并给出行号，所有配置文件
-保持不变。覆盖通过 `<<` 继承的键仍然允许。
+如果模型配置在同一映射中重复使用同一个键，`scripts/configure_model.py` 会报错退出，
+不修改任何配置文件。`scripts/check_api_key.py`、`scripts/check_judge_multimodal.py`
+和 `scripts/setup_env.py --check` 在读取模型配置时也会拒绝重复键。错误提示会给出行号
+和列号，但不打印键名或值。锚点、别名以及覆盖通过 `<<` 继承的键仍受支持。
 
 更新模型配置时，脚本会保留 YAML 中已有浮点数的原始精度。例如，替换密钥后，
 `temperature: 0.1234567890123456789` 的各位数字保持不变。运行时读取配置的
