@@ -296,7 +296,7 @@ def _run_script(args: list[str], *, cwd: Path | None = None, home_val: str | Non
     )
 
 
-@pytest.mark.parametrize("home_val", ["", "   ", None])
+@pytest.mark.parametrize("home_val", ["", "   ", "bad\x85home"])
 @pytest.mark.parametrize("cli_args", [[], ["--fix"], ["--config", "~/openclaw.json"]])
 def test_cli_rejects_unavailable_or_blank_home_without_touching_cwd(
     tmp_path: Path, home_val: str | None, cli_args: list[str]
@@ -340,3 +340,142 @@ def test_explicit_config_without_home_dot_tilde_anchoring_and_nul_guard(
     with patch.object(script_mod, "OPENCLAW_CONFIG", "bad\x00cfg.json"), pytest.raises(SystemExit) as exc:
         script_mod.main([])
     assert exc.value.code == 2
+
+
+@pytest.fixture
+def linked_profile(script_mod, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Only the directory links leading to the profile cross a cleanup candidate."""
+    for name in (
+        "check_processes",
+        "check_docker_containers",
+        "_fix_processes",
+        "_fix_docker_containers",
+    ):
+        monkeypatch.setattr(script_mod, name, lambda: [])
+
+    workspace = tmp_path / "workspace-claweval-live"
+    workspace.mkdir()
+    (workspace / "notes.txt").write_bytes(b"keep")
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "default.json").write_bytes(b"{}\n")
+    config = tmp_path / "openclaw.json"
+    try:
+        (workspace / "active").symlink_to("../profiles", target_is_directory=True)
+        (tmp_path / "current").symlink_to(
+            "workspace-claweval-live/active", target_is_directory=True
+        )
+        config.symlink_to("current/default.json")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    assert config.read_bytes() == b"{}\n"
+    return config
+
+
+def test_linked_profile_clean_cli(script_mod, linked_profile: Path, capsys) -> None:
+    for flags in ([], ["--fix"]):
+        with (
+            patch.object(script_mod, "fix_env") as cleanup,
+            pytest.raises(SystemExit) as result,
+        ):
+            script_mod.main(["--config", str(linked_profile), *flags])
+
+        assert result.value.code == 0
+        cleanup.assert_not_called()
+        output = capsys.readouterr().out
+        assert "Environment is clean" in output
+        assert "workspace-claweval-live" not in output
+
+
+def test_linked_profile_check_lists_only_stale_entries(
+    script_mod, linked_profile: Path, capsys
+) -> None:
+    stale = linked_profile.parent / "workspace-claweval-old"
+    stale.mkdir()
+    with pytest.raises(SystemExit) as result:
+        script_mod.main(["-c", str(linked_profile)])
+
+    assert result.value.code == 1
+    output = capsys.readouterr().out
+    assert "Found 1 issue(s)" in output
+    assert f"workspace dir exists: {stale}" in output
+    assert "workspace-claweval-live" not in output
+    assert "--fix" in output
+    for pattern in ("workspace-claweval-*", "agents/claweval-*", "mcporter/claw-eval-*"):
+        assert pattern not in output
+    assert stale.is_dir()
+    assert linked_profile.read_bytes() == b"{}\n"
+
+
+def test_linked_profile_fix_from_environment(
+    script_mod, linked_profile: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(linked_profile.parent)
+    monkeypatch.setenv("OPENCLAW_CONFIG", linked_profile.name)
+    stale = Path("agents/claweval-old")
+    stale.mkdir(parents=True)
+    with pytest.raises(SystemExit) as result:
+        script_mod.main(["--fix"])
+
+    assert result.value.code == 0
+    assert "Environment is now clean" in capsys.readouterr().out
+    assert not stale.exists()
+    assert Path("workspace-claweval-live/notes.txt").read_bytes() == b"keep"
+    assert linked_profile.read_bytes() == b"{}\n"
+    assert script_mod.check_filesystem() == []
+
+
+def test_linked_profile_fix_updates_target_and_backups(
+    script_mod, linked_profile: Path
+) -> None:
+    target = linked_profile.resolve()
+    linked_profile.write_bytes(b'{"tools":{"profile":"minimal"}}')
+    with pytest.raises(SystemExit) as result:
+        script_mod.main(["--config", str(linked_profile), "--fix"])
+
+    assert result.value.code == 0
+    assert linked_profile.is_symlink()
+    assert linked_profile.resolve(strict=True) == target
+    assert b'"coding"' in linked_profile.read_bytes()
+    for suffix in (".bak", ".last-good"):
+        assert Path(str(target) + suffix).read_bytes() == linked_profile.read_bytes()
+    assert script_mod.check_filesystem(linked_profile) == []
+
+
+def test_linked_profile_failed_rewrite_preserves_route(
+    script_mod, linked_profile: Path, capsys
+) -> None:
+    original = b'{"version":1,"version":2,"tools":{"profile":"minimal"}}'
+    linked_profile.write_bytes(original)
+    stale = linked_profile.parent / "mcporter" / "claw-eval-old.json"
+    stale.parent.mkdir()
+    stale.write_bytes(b"{}")
+    with pytest.raises(SystemExit) as result:
+        script_mod.main(["-c", str(linked_profile), "--fix"])
+
+    assert result.value.code == 2
+    output = capsys.readouterr().out
+    assert "repeated key" in output and "Cleanup incomplete" in output
+    assert "config symlink is broken" not in output
+    assert not stale.exists()
+    assert linked_profile.read_bytes() == original
+
+
+def test_linked_profile_inspection_error_keeps_files(
+    script_mod, linked_profile: Path, capsys
+) -> None:
+    stale = linked_profile.parent / "workspace-claweval-old"
+    stale.mkdir()
+    for flags, status in (([], 1), (["--fix"], 2)):
+        with (
+            patch.object(Path, "readlink", side_effect=PermissionError("link denied")),
+            pytest.raises(SystemExit) as result,
+        ):
+            script_mod.main(["-c", str(linked_profile), *flags])
+
+        assert result.value.code == status
+        output = capsys.readouterr().out
+        assert "cannot inspect config paths" in output
+        assert "link denied" in output
+        assert stale.is_dir()
+        assert linked_profile.read_bytes() == b"{}\n"
