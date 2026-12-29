@@ -239,6 +239,8 @@ sudo bash scripts/mdadm-config.sh
 
 脚本需要 root 权限。若 `mdadm --detail --scan` 失败或未找到阵列，脚本会停止，不写配置，也不重建 initramfs。有新增阵列行时，脚本先将已有的 `/etc/mdadm.conf` 备份为 `/etc/mdadm.conf.bak`，再合并写入，保留已有的 MAILADDR、PROGRAM、ARRAY 和注释；写入失败或收到 `HUP`/`INT`/`TERM` 中断信号时会先终止活动子进程、清理临时文件，并保留失败或中断退出码（`129`/`130`/`143`）。
 
+收到中断信号后，脚本先向活动子进程发送 `TERM`。如果子进程在宽限期后仍未退出，脚本会发送 `KILL`，等待回收子进程后再清理临时文件。`MDADM_TERM_GRACE_SECONDS` 可设为 1 到 60 的十进制整数（秒），未设置或格式无效时使用 5 秒。
+
 脚本每次都用 `awk` 检查合并结果，包括扫描没有新增行时的重试。若多条 `ARRAY` 记录指定了同一个设备名，脚本会报告该名称并停止，保留配置和备份，也不会重建 initramfs。请对照扫描结果核对现有阵列的 UUID 和设备名，确认冲突原因后再重试。完全相同的扫描行仍只写一次。
 
 如果 `dracut -f` 失败或被中断，先排查原因再重试。检查通过且扫描结果没有新增行时，脚本仍会重建 initramfs，并保留原备份。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`。

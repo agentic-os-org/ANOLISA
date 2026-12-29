@@ -31,7 +31,9 @@ usage() {
     'Back up the existing config to <config>.bak and replace it atomically' \
     'only when adding entries, cleaning up temp files on exit or HUP/INT/TERM' \
     '(preserving failure or signal statuses 129/130/143). An unchanged scan' \
-    'still retries dracut. Use --dry-run to print commands without changes.'
+    'still retries dracut. Use --dry-run to print commands without changes.' \
+    'On interruption, send TERM then KILL if the active child persists.' \
+    'MDADM_TERM_GRACE_SECONDS sets the grace period (1-60, default 5).'
 }
 
 run_privileged() {
@@ -48,18 +50,36 @@ cmd_prefix() {
   fi
 }
 
-stop_active_child() {
-  if [ -n "$ACTIVE_PID" ]; then
-    # Send TERM (not INT, which POSIX ignores for backgrounded commands)
-    # and reap the child before deleting temp files it may still write.
-    if [ "${#SUDO_CMD[@]}" -gt 0 ]; then
-      run_privileged kill -TERM "$ACTIVE_PID" 2>/dev/null || kill -TERM "$ACTIVE_PID" 2>/dev/null || true
-    else
-      kill -TERM "$ACTIVE_PID" 2>/dev/null || true
-    fi
-    wait "$ACTIVE_PID" 2>/dev/null || true
-    ACTIVE_PID=""
+signal_active_child() {
+  if [ "${#SUDO_CMD[@]}" -gt 0 ]; then
+    run_privileged kill "-$1" "$ACTIVE_PID" 2>/dev/null && return 0
   fi
+  kill "-$1" "$ACTIVE_PID" 2>/dev/null || true
+}
+
+active_child_pending() {
+  # Plain jobs -p also includes completed jobs not yet reaped by wait.
+  [[ "$(jobs -pr)" == "$ACTIVE_PID" || "$(jobs -ps)" == "$ACTIVE_PID" ]]
+}
+
+stop_active_child() {
+  [ -n "$ACTIVE_PID" ] || return 0
+  local grace="${MDADM_TERM_GRACE_SECONDS:-5}" tick
+  # Validate before arithmetic, including when cleaning up after a failure.
+  [[ "$grace" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || grace=5
+
+  # The script runs one background job at a time. Check Bash's job table
+  # so we can also track a privileged child without polling through sudo.
+  signal_active_child TERM
+  for ((tick = 0; tick < grace * 10; tick++)); do
+    active_child_pending || break
+    sleep 0.1 || break
+  done
+  if active_child_pending; then
+    signal_active_child KILL
+  fi
+  wait "$ACTIVE_PID" 2>/dev/null || true
+  ACTIVE_PID=""
 }
 
 wait_active_child() {
