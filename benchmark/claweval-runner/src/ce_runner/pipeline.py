@@ -186,7 +186,9 @@ def _read_grading_scores(
     UTF-8, so it is decoded explicitly; the process default would otherwise
     raise under a legacy ANSI code page and silently report an all-zero
     grading result.  A leading UTF-8 BOM is dropped so a BOM-prefixed trace
-    keeps the same trace identity and grade as a plain one.
+    keeps the same trace identity and grade as a plain one.  Unreadable lines
+    (invalid UTF-8, malformed JSON, or non-object JSON) are skipped so later
+    ``trace_end`` and ``grading_result`` records remain reachable.
     Returns ``(scores, grading_result_seen)``.
     """
     scores = {
@@ -223,10 +225,10 @@ def _read_grading_scores(
                 # A leading UTF-8 BOM would otherwise hide the JSON object.
                 if raw_line.startswith(b"\xef\xbb\xbf"):
                     raw_line = raw_line[3:]
-                text = raw_line.decode("utf-8")
                 try:
+                    text = raw_line.decode("utf-8")
                     event = json.loads(text, object_pairs_hook=read_fields)
-                except (ValueError, RecursionError):
+                except (UnicodeDecodeError, ValueError, RecursionError):
                     continue
                 if not isinstance(event, dict):
                     continue

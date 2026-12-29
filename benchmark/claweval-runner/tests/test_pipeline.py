@@ -406,3 +406,342 @@ def test_conversion_failure_keeps_the_original_session(
     assert not (tmp_path / "workspace-claweval-t001").exists()
     config = json.loads((tmp_path / "openclaw.json").read_text(encoding="utf-8"))
     assert config["agents"]["list"] == []
+
+
+class TestReadGradingScoresUnreadableLines:
+    """Verify _read_grading_scores skips invalid UTF-8 and non-dict JSON lines."""
+
+    def test_skips_invalid_utf8_and_non_dict_lines_before_scores(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner.pipeline import _read_grading_scores
+
+        trace = tmp_path / "mixed_bad_lines.jsonl"
+        trace.write_bytes(
+            b"".join(
+                [
+                    b'{"type":"trace_start","trace_id":"trial-utf8"}\n',
+                    b"\xff\xfe\n",
+                    b"\xef\xbb\xbf\xff\xfe\n",
+                    b"null\n",
+                    b"[1, 2]\n",
+                    b"{truncated\n",
+                    (
+                        b'{"type":"trace_end","trace_id":"trial-utf8",'
+                        b'"input_tokens":120,"output_tokens":45}\n'
+                    ),
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-utf8",'
+                        b'"grading_attempt_id":"attempt-1",'
+                        b'"scores":{"completion":0.75,"robustness":1.0,'
+                        b'"communication":0.5,"safety":1.0},'
+                        b'"task_score":0.85,"passed":true}\n'
+                    ),
+                ]
+            )
+        )
+
+        scores, seen = _read_grading_scores(
+            str(trace),
+            expected_trace_id="trial-utf8",
+            expected_attempt_id="attempt-1",
+        )
+        assert seen is True
+        assert scores == {
+            "completion": 0.75,
+            "robustness": 1.0,
+            "communication": 0.5,
+            "safety": 1.0,
+            "task_score": 0.85,
+            "passed": True,
+            "input_tokens": 120,
+            "output_tokens": 45,
+        }
+
+    def test_skips_leading_invalid_utf8_and_reads_bom_prefixed_scores(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner.pipeline import _read_grading_scores
+
+        trace = tmp_path / "leading_bad_utf8_bom.jsonl"
+        trace.write_bytes(
+            b"".join(
+                [
+                    b"\xff\xfe\n",
+                    b"null\n",
+                    b"[1, 2]\n",
+                    b'\xef\xbb\xbf{"type":"trace_end","input_tokens":33,"output_tokens":9}\n',
+                    (
+                        b'\xef\xbb\xbf{"type":"grading_result",'
+                        b'"scores":{"completion":1.0,"robustness":0.5,'
+                        b'"communication":1.0,"safety":0.75},'
+                        b'"task_score":0.8,"passed":true}\n'
+                    ),
+                ]
+            )
+        )
+
+        scores, seen = _read_grading_scores(str(trace))
+        assert seen is True
+        assert scores == {
+            "completion": 1.0,
+            "robustness": 0.5,
+            "communication": 1.0,
+            "safety": 0.75,
+            "task_score": 0.8,
+            "passed": True,
+            "input_tokens": 33,
+            "output_tokens": 9,
+        }
+
+    def test_phase_grade_preserves_passing_score_after_invalid_utf8_line(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner.pipeline import phase_grade
+
+        trace = tmp_path / "trace.jsonl"
+        task_yaml = tmp_path / "task.yaml"
+        task_yaml.write_text("task_id: T001\nservices: []\ntools: []\n", encoding="utf-8")
+
+        initial_bytes = b"".join(
+            [
+                b'{"type":"trace_start","trace_id":"trial-e2e"}\n',
+                b"\xff\xfe\n",
+                b"null\n",
+                b"[1, 2]\n",
+                (
+                    b'{"type":"trace_end","trace_id":"trial-e2e",'
+                    b'"input_tokens":88,"output_tokens":19}\n'
+                ),
+            ]
+        )
+        trace.write_bytes(initial_bytes)
+
+        def fake_grader(cmd: list[str], **kwargs) -> MagicMock:
+            attempt_id = cmd[cmd.index("--grading-attempt-id") + 1]
+            grade_line = (
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "trace_id": "trial-e2e",
+                        "grading_attempt_id": attempt_id,
+                        "scores": {
+                            "completion": 1.0,
+                            "robustness": 0.8,
+                            "communication": 0.9,
+                            "safety": 1.0,
+                        },
+                        "task_score": 0.9,
+                        "passed": True,
+                    }
+                ).encode("utf-8")
+                + b"\n"
+            )
+            staged = tmp_path / "trace.staged"
+            staged.write_bytes(initial_bytes + grade_line)
+            staged.replace(trace)
+            result = MagicMock()
+            result.returncode = 0
+            return result
+
+        with patch("ce_runner.pipeline.subprocess.run", side_effect=fake_grader):
+            result = phase_grade(
+                str(trace),
+                str(task_yaml),
+                {"model": "test-judge", "base_url": "", "api_key": ""},
+            )
+
+        assert "error" not in result
+        assert result == {
+            "completion": 1.0,
+            "robustness": 0.8,
+            "communication": 0.9,
+            "safety": 1.0,
+            "task_score": 0.9,
+            "passed": True,
+            "input_tokens": 88,
+            "output_tokens": 19,
+        }
+
+    def test_invalid_utf8_between_grades_applies_replacement_and_trailing_tokens(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner.pipeline import _read_grading_scores
+
+        trace = tmp_path / "replacement_after_bad_utf8.jsonl"
+        trace.write_bytes(
+            b"".join(
+                [
+                    b'{"type":"trace_start","trace_id":"trial-replace"}\n',
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-replace",'
+                        b'"grading_attempt_id":"attempt-2",'
+                        b'"scores":{"completion":1.0,"robustness":1.0,'
+                        b'"communication":1.0,"safety":1.0},'
+                        b'"task_score":1.0,"passed":true}\n'
+                    ),
+                    b"\xff\xfe\n",
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-replace",'
+                        b'"grading_attempt_id":"attempt-2",'
+                        b'"scores":{"completion":0.25,"robustness":0.5,'
+                        b'"communication":0.0,"safety":1.0},'
+                        b'"task_score":0.25,"passed":false}\n'
+                    ),
+                    (
+                        b'{"type":"trace_end","trace_id":"trial-replace",'
+                        b'"input_tokens":64,"output_tokens":16}\n'
+                    ),
+                ]
+            )
+        )
+
+        scores, seen = _read_grading_scores(
+            str(trace),
+            expected_trace_id="trial-replace",
+            expected_attempt_id="attempt-2",
+        )
+        assert seen is True
+        assert scores == {
+            "completion": 0.25,
+            "robustness": 0.5,
+            "communication": 0.0,
+            "safety": 1.0,
+            "task_score": 0.25,
+            "passed": False,
+            "input_tokens": 64,
+            "output_tokens": 16,
+        }
+
+    def test_invalid_utf8_cannot_shield_foreign_trace_or_attempt_or_missing_header(
+        self, tmp_path: Path
+    ) -> None:
+        from ce_runner.pipeline import _read_grading_scores
+
+        foreign_trace = tmp_path / "foreign_after_bad_utf8.jsonl"
+        foreign_trace.write_bytes(
+            b"".join(
+                [
+                    b'{"type":"trace_start","trace_id":"trial-a"}\n',
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-a",'
+                        b'"grading_attempt_id":"attempt-a",'
+                        b'"task_score":1.0,"passed":true}\n'
+                    ),
+                    b"\xff\xfe\n",
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-b",'
+                        b'"grading_attempt_id":"attempt-a",'
+                        b'"task_score":0.0,"passed":false}\n'
+                    ),
+                ]
+            )
+        )
+        scores, seen = _read_grading_scores(
+            str(foreign_trace),
+            expected_trace_id="trial-a",
+            expected_attempt_id="attempt-a",
+        )
+        assert seen is False
+        assert scores["passed"] is False
+        assert scores["task_score"] == 0.0
+
+        foreign_attempt = tmp_path / "foreign_attempt_after_bad_utf8.jsonl"
+        foreign_attempt.write_bytes(
+            b"".join(
+                [
+                    b'{"type":"trace_start","trace_id":"trial-a"}\n',
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-a",'
+                        b'"grading_attempt_id":"attempt-a",'
+                        b'"task_score":1.0,"passed":true}\n'
+                    ),
+                    b"\xff\xfe\n",
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-a",'
+                        b'"grading_attempt_id":"attempt-other",'
+                        b'"task_score":0.0,"passed":false}\n'
+                    ),
+                ]
+            )
+        )
+        scores, seen = _read_grading_scores(
+            str(foreign_attempt),
+            expected_trace_id="trial-a",
+            expected_attempt_id="attempt-a",
+        )
+        assert seen is False
+        assert scores["passed"] is False
+        assert scores["task_score"] == 0.0
+
+        missing_header = tmp_path / "missing_header_after_bad_utf8.jsonl"
+        missing_header.write_bytes(
+            b"".join(
+                [
+                    b"\xff\xfe\n",
+                    b'{"type":"trace_end","trace_id":"trial-a","input_tokens":10}\n',
+                    (
+                        b'{"type":"grading_result","trace_id":"trial-a",'
+                        b'"grading_attempt_id":"attempt-a",'
+                        b'"task_score":1.0,"passed":true}\n'
+                    ),
+                ]
+            )
+        )
+        scores, seen = _read_grading_scores(
+            str(missing_header),
+            expected_trace_id="trial-a",
+            expected_attempt_id="attempt-a",
+        )
+        assert seen is False
+        assert scores["passed"] is False
+        assert "input_tokens" not in scores
+
+    def test_ast_extracted_read_grading_scores_skips_invalid_utf8_lines(
+        self, tmp_path: Path
+    ) -> None:
+        import ast
+
+        source_path = REPO_ROOT / "src" / "ce_runner" / "pipeline.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        body = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_read_grading_scores"
+        ]
+        assert len(body) == 1
+        scope: dict[str, object] = {"json": json, "log": lambda *args, **kwargs: None}
+        exec(
+            compile(ast.Module(body=body, type_ignores=[]), str(source_path), "exec"),
+            scope,
+        )
+
+        trace = tmp_path / "ast_bad_utf8.jsonl"
+        trace.write_bytes(
+            b"".join(
+                [
+                    b"\xff\xfe\n",
+                    b"null\n",
+                    b"[1, 2]\n",
+                    b'{"type":"trace_end","input_tokens":15,"output_tokens":5}\n',
+                    (
+                        b'{"type":"grading_result",'
+                        b'"scores":{"completion":1.0,"robustness":0.5,'
+                        b'"communication":0.75,"safety":1.0},'
+                        b'"task_score":0.75,"passed":true}\n'
+                    ),
+                ]
+            )
+        )
+        scores, seen = scope["_read_grading_scores"](str(trace))
+        assert seen is True
+        assert scores == {
+            "completion": 1.0,
+            "robustness": 0.5,
+            "communication": 0.75,
+            "safety": 1.0,
+            "task_score": 0.75,
+            "passed": True,
+            "input_tokens": 15,
+            "output_tokens": 5,
+        }

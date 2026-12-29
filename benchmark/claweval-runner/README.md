@@ -869,6 +869,13 @@ object or its `scores` object invalidates that grade. Two `passed` fields
 cannot override one another. A separate, valid grading event for the same
 attempt can still supply a replacement grade.
 
+While scanning trace JSONL for `trace_end` token counts and `grading_result`
+scores, `_read_grading_scores()` skips unreadable lines (invalid UTF-8 bytes,
+malformed JSON, or non-object JSON values such as `null` or arrays) instead of
+aborting the scan, so later terminal usage and valid grading records remain
+reachable (and trailing replacement or identity-mismatch records are still
+enforced).
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if
