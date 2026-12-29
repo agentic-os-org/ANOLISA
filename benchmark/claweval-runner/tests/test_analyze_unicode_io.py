@@ -102,6 +102,27 @@ def test_archived_batch_reports_retain_unicode_title(
     assert report["tasks"][0]["task_name"] == TITLE
 
 
+@pytest.mark.parametrize(
+    ("batch", "output"), [("batch", "报告"), ("归档 😀", "results")]
+)
+def test_archived_batch_paths_survive_ascii_locale(
+    tmp_path: Path, batch: str, output: str
+) -> None:
+    trace_dir = tmp_path / batch
+    write_batch(trace_dir, TITLE, escaped=False)
+    destination = tmp_path / output
+
+    result = run_analyze(trace_dir, destination)
+
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    produced = destination / batch
+    report = json.loads((produced / "report.json").read_text(encoding="utf-8"))
+    assert report["trace_name"] == batch
+    listing = result.stdout.decode("utf-8")
+    for name in ("summary.txt", "summary.csv", "report.json", "reports"):
+        assert str(produced / name) in listing
+
+
 def test_missing_trial_measurements_do_not_erase_reported_usage(tmp_path: Path) -> None:
     src, out = tmp_path / "batch", tmp_path / "out"
     src.mkdir()

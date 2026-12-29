@@ -1633,6 +1633,12 @@ directory targets and ancestors (plus report output paths) before scanning
 traces, checking `--task-id`, or creating output directories, and reports
 configuration or filesystem I/O errors without a traceback.
 
+On POSIX systems with an ASCII filesystem encoding, both commands look up
+`defaults.trace_dir` and `defaults.tasks_dir` using UTF-8 filename bytes.
+When stdout uses ASCII, both commands print report locations in UTF-8.
+For a batch named `归档`, `analyze.py` also records `归档` in the `trace_name`
+field of `report.json`.
+
 Both report commands use the task's `primary_dimensions` to explain failures.
 For example, M016 records a zero communication score under `ignored_dimensions`
 and excludes it from the low scores sent as possible causes. Without a primary

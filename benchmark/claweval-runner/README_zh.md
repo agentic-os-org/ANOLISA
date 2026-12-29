@@ -1284,6 +1284,11 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 在 YAML `defaults.*` 与直接参数覆盖中，只有空字符串或纯 ASCII 空格才会触发回退；含控制字符（包括仅由制表符或换行符组成的值）会直接报错。
 `generate_trial_reports.py` 会以状态码 2 拒绝空白或含控制字符的 `--trace-dir`/`--tasks-dir`/`--output-dir`，并在扫描轨迹、校验 `--task-id` 或创建输出目录前检查目录目标、父路径与报告输出路径，遇到配置或文件系统 I/O 出错时直接输出清晰错误而非抛出未捕获异常。
 
+在 Python 使用 ASCII 文件系统编码的 POSIX 系统上，两条命令都按 UTF-8 文件名字节
+查找 `defaults.trace_dir` 和 `defaults.tasks_dir` 指定的目录。当标准输出使用 ASCII 时，
+两条命令都以 UTF-8 显示报告路径。例如，批次名为 `归档` 时，`analyze.py` 也会在
+`report.json` 的 `trace_name` 字段写入 `归档`。
+
 两条报告命令都根据任务的 `primary_dimensions` 解释失败原因。例如，M016 的沟通得分
 为零时，报告会把它记在 `ignored_dimensions` 中，向分类器列举可能的低分原因时会排除它。
 未指定主维度时，两条命令都考虑所有非效率维度。重新分析指定了主维度的失败轨迹时，

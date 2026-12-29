@@ -24,6 +24,24 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+_ASCII_FS = os.name == "posix" and sys.getfilesystemencoding() == "ascii"
+
+
+def report_fs_path(path: str) -> str:
+    """Match UTF-8 configuration text to paths received from the filesystem."""
+    if _ASCII_FS:
+        # An expanded home or config parent can already contain escaped bytes.
+        return os.fsdecode(path.encode("utf-8", "surrogateescape"))
+    return path
+
+
+def report_path_text(path: str | Path) -> str:
+    """Recover UTF-8 bytes for display only. Keep the original path for I/O."""
+    if _ASCII_FS:
+        return os.fsencode(path).decode("utf-8", "backslashreplace")
+    return str(path)
+
+
 def has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
 
