@@ -9,6 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .terms import RECOVERY
+
 
 class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
@@ -127,6 +129,31 @@ class Row:
         )
 
 
+def _recovery_labels(value):
+    if not isinstance(value, str):
+        return frozenset()
+    return frozenset(part.strip() for part in value.split(" + ") if part.strip() in RECOVERY)
+
+
+def merge_recovery(existing, row):
+    """合并重复测量的恢复标签；未知值让位，冲突的已知值拒绝发布。"""
+    current = _recovery_labels(existing.recovery)
+    incoming = _recovery_labels(row.recovery)
+    if current == incoming:
+        if current:
+            existing.recovery = " + ".join(sorted(current))
+        return
+    if not current:
+        existing.recovery = " + ".join(sorted(incoming)) if incoming else "unknown"
+        return
+    if not incoming:
+        existing.recovery = " + ".join(sorted(current))
+        return
+    raise ReportError(
+        f"{row.layer.upper()} 同一测量的恢复条件不一致：{existing.recovery} 与 {row.recovery}"
+    )
+
+
 def combine(rows):
     """同输入重复计时不增加样本数；不同输出仍显示并记录不一致。"""
     grouped = {}
@@ -143,6 +170,7 @@ def combine(rows):
                     f"{row.layer.upper()} 同一测量的重要信息检查计数不一致："
                     f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
                 )
+            merge_recovery(existing, row)
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))
