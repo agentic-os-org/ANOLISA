@@ -54,3 +54,10 @@ def test_deep_metadata_reports_path_and_keeps_cause(tmp_path: Path) -> None:
 
     assert str(metadata) in str(error.value)
     assert isinstance(error.value.__cause__, RecursionError)
+
+
+def test_parse_json_column_returns_empty_for_deep_or_huge_json() -> None:
+    from swe_runner.trace_extraction.helpers import parse_json_column
+
+    assert parse_json_column("[" * DEEP_DEPTH + "]" * DEEP_DEPTH) == []
+    assert parse_json_column("[" + "9" * 5000 + "]") == []

@@ -124,15 +124,21 @@ def _read_unique_json(path: Path, *, kind: str, encoding: str = "utf-8") -> obje
     return json.loads(path.read_text(encoding=encoding), object_pairs_hook=unique_fields)
 
 
+def _decode_json_list(raw: str) -> list[Any] | None:
+    """Decode one JSON array, returning None for non-array or malformed text."""
+    value = json.loads(raw)
+    return value if isinstance(value, list) else None
+
+
 def parse_json_column(raw: str | None) -> list[Any]:
-    """Safely parse a JSON column; return [] on failure."""
+    """Safely parse a JSON column; return [] on malformed or huge input."""
     if not raw:
         return []
     try:
-        val = json.loads(raw)
-        return val if isinstance(val, list) else []
-    except (json.JSONDecodeError, TypeError):
+        decoded = _decode_json_list(raw)
+    except (ValueError, RecursionError, TypeError):
         return []
+    return decoded if decoded is not None else []
 
 
 def extract_user_text(messages: list[dict[str, Any]]) -> str | None:
