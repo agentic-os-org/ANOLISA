@@ -332,8 +332,8 @@ If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.
 
-A second session header invalidates the dialogue even when both headers
-use the same ID. The prompt reader returns no reply and the simulated
+A session header after a message or a second header, even with the same ID,
+invalidates the dialogue. The prompt reader returns no reply and the simulated
 user receives no history from the combined file.
 
 In a live C task, a transcript with no assistant reply to the latest user
@@ -708,10 +708,10 @@ its result identify a different task's MCP server, conversion stops before
 replacing the trace. Check the session and task pair before retrying.
 Older sessions without matching MCP metadata cannot be checked this way.
 
-Convert one session at a time. A second `"type": "session"` header stops
-conversion at that line and leaves the previous trace intact, even if both
-headers use the same ID. Split combined archives into separate files
-before retrying. Headerless sessions are still supported.
+Convert one session at a time. An optional `"type": "session"` header must
+come before the first message and appear only once. A late or repeated
+header stops conversion at that line and leaves the previous trace intact.
+Split combined archives into separate files before retrying.
 
 A service audit can still include calls from a discarded session branch.
 ClawEval matches a required action to the write response and the request
@@ -1455,8 +1455,8 @@ tools counts once. A mismatch adds `trace_end_turns` to the CSV status and
 shows the recorded count beside the observed count in the console. The
 `trace_end_mismatch` summary counts each affected trial once, even when
 token totals also disagree.
-A second session header also yields `insufficient_evidence`, even if the IDs
-match. The CSV keeps the active branch counts for inspection.
+A late or repeated session header also yields `insufficient_evidence`.
+The CSV keeps the active branch counts for inspection.
 If a session or trace object exceeds Python's JSON nesting or integer digit
 limit, the audit reports the file and line and marks the trial
 `insufficient_evidence`. Counts from readable records remain in the CSV.

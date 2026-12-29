@@ -114,6 +114,26 @@ class InvalidBranch(InvalidHistory):
     """A linked transcript cannot establish its active history."""
 
 
+class SessionBoundary:
+    """Check the original event order before branch selection can hide a join."""
+
+    def __init__(self) -> None:
+        self.headers = 0
+        self.seen_message = False
+
+    def observe(self, event: dict) -> str | None:
+        kind = event.get("type", "message")
+        if kind == "session":
+            self.headers += 1
+            if self.headers == 2:
+                return "second session header"
+            if self.headers == 1 and self.seen_message:
+                return "message before session header"
+        elif kind == "message" and isinstance(event.get("message"), dict):
+            self.seen_message = True
+        return None
+
+
 def active_entries(
     records: Iterable[dict], project: Callable[[dict], T]
 ) -> Iterator[T]:
@@ -169,7 +189,7 @@ def decode_event(line: str, line_number: int) -> Any:
 
 
 def _dialogue_records(path: str) -> Iterator[dict]:
-    seen_header = False
+    boundary = SessionBoundary()
     with open(path, encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, start=1):
             try:
@@ -178,10 +198,8 @@ def _dialogue_records(path: str) -> Iterator[dict]:
                 continue
             if not isinstance(event, dict):
                 continue
-            if event.get("type") == "session":
-                if seen_header:
-                    raise InvalidHistory(f"Second session header at line {number}")
-                seen_header = True
+            if problem := boundary.observe(event):
+                raise InvalidHistory(f"{problem.capitalize()} at line {number}")
             yield event
 
 
