@@ -22,6 +22,18 @@ sys.path.insert(0, str(SCRIPTS))
 from report_configuration import resolve_report_configuration
 
 
+def test_report_config_allows_chained_merge_overrides(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "base: &base\n  trace_dir: old\n"
+        "mid: &mid\n  <<: *base\n  trace_dir: new\n"
+        "defaults:\n  <<: *mid\n",
+        encoding="utf-8",
+    )
+    resolved = resolve_report_configuration(config_path=str(config), repository_dir=tmp_path)
+    assert resolved["trace_dir"].endswith("new")
+
+
 def test_report_config_rejects_duplicate_keys_in_merge_source(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
