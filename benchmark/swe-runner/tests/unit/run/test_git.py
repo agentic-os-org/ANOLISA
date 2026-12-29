@@ -132,6 +132,108 @@ def test_stage_all_preserves_unrelated_git_errors(tmp_path: Path) -> None:
     assert "index.lock" in failure.value.output
 
 
+def test_stage_all_preserves_add_error_when_recovery_probe_cannot_start(tmp_path: Path) -> None:
+    add_failure = CommandResult(
+        args=("git", "add", "-A"),
+        returncode=128,
+        stdout="",
+        stderr="fatal: unable to create index.lock\n",
+    )
+    with (
+        patch(
+            "swe_runner.run.workspace.git.run_command",
+            side_effect=[add_failure, OSError("unable to launch git")],
+        ),
+        pytest.raises(GitCommandError) as failure,
+    ):
+        stage_all(tmp_path)
+
+    assert failure.value.command[-2:] == ("add", "-A")
+    assert failure.value.returncode == 128
+    assert "index.lock" in failure.value.output
+
+
+def test_stage_all_preserves_add_error_when_nested_head_is_unreadable(tmp_path: Path) -> None:
+    nested_repo = tmp_path / "scratch"
+    (nested_repo / ".git").mkdir(parents=True)
+    add_error = GitCommandError(
+        ("git", "add", "-A"),
+        returncode=128,
+        output="fatal: adding files failed",
+    )
+    listing = CommandResult(args=("git", "ls-files"), returncode=0, stdout="scratch/\0", stderr="")
+    head_failure = CommandResult(
+        args=("git", "rev-parse"),
+        returncode=128,
+        stdout="",
+        stderr="fatal: not a git repository",
+    )
+    with (
+        patch("swe_runner.run.workspace.git.run_git", side_effect=[add_error, listing, head_failure]) as mock_run_git,
+        pytest.raises(GitCommandError) as failure,
+    ):
+        stage_all(tmp_path)
+
+    assert mock_run_git.call_args.args == (["rev-parse", "--verify", "--quiet", "HEAD"],)
+    assert mock_run_git.call_args.kwargs["work_dir"] == nested_repo.resolve()
+    assert failure.value is add_error
+
+
+def test_stage_all_skips_retry_when_recovery_times_out_after_finding_an_exclusion(tmp_path: Path) -> None:
+    (tmp_path / "first" / ".git").mkdir(parents=True)
+    (tmp_path / "second" / ".git").mkdir(parents=True)
+    add_failure = CommandResult(
+        args=("git", "add", "-A"),
+        returncode=128,
+        stdout="",
+        stderr="error: 'first/' does not have a commit checked out",
+    )
+    listing = CommandResult(args=("git", "ls-files"), returncode=0, stdout="first/\0second/\0", stderr="")
+    head_args = ("rev-parse", "--verify", "--quiet", "HEAD")
+    unborn_head = CommandResult(args=("git", *head_args), returncode=1, stdout="", stderr="")
+    timeout = subprocess.TimeoutExpired(cmd=("git", *head_args), timeout=5)
+    with (
+        patch(
+            "swe_runner.run.workspace.git.run_command",
+            side_effect=[add_failure, listing, unborn_head, timeout],
+        ) as mock_run,
+        pytest.raises(GitCommandError) as failure,
+    ):
+        stage_all(tmp_path)
+
+    assert mock_run.call_count == 4
+    assert mock_run.call_args.args[0] == ("git", "-C", str((tmp_path / "second").resolve()), *head_args)
+    assert failure.value.command[-2:] == ("add", "-A")
+    assert failure.value.returncode == 128
+    assert "'first/' does not have a commit checked out" in failure.value.output
+
+
+def test_stage_all_reports_failed_retry_after_successful_recovery_probe(tmp_path: Path) -> None:
+    exclusion = ":(exclude,literal)scratch"
+    retry_args = ["add", "-A", "--", ":/", exclusion]
+    initial_error = GitCommandError(
+        ("git", "add", "-A"),
+        returncode=128,
+        output="error: 'scratch/' does not have a commit checked out",
+    )
+    retry_error = GitCommandError(
+        ("git", *retry_args),
+        returncode=128,
+        output="fatal: unable to create index.lock",
+    )
+    with (
+        patch("swe_runner.run.workspace.git._unborn_repo_exclusions", return_value=[exclusion]),
+        patch("swe_runner.run.workspace.git.run_git", side_effect=[initial_error, retry_error]) as mock_run_git,
+        pytest.raises(GitCommandError) as failure,
+    ):
+        stage_all(tmp_path)
+
+    assert mock_run_git.call_args.args == (retry_args,)
+    assert mock_run_git.call_args.kwargs["work_dir"] == tmp_path.resolve()
+    assert mock_run_git.call_args.kwargs["check"] is True
+    assert failure.value is retry_error
+
+
 def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
     calls: list[tuple[str, ...]] = []
 
