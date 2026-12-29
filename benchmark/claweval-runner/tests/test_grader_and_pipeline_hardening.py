@@ -769,6 +769,150 @@ def test_literal_file_regrade_keeps_missing_outputs_and_empty_globs(
     assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
 
 
+def sampled_video_snapshot(task: SimpleNamespace, count: int) -> dict:
+    directory = "/workspace/grading_frames"
+    command = (
+        f"mkdir -p {directory} && ffmpeg -i /workspace/merged.mp4 "
+        r'-vf "select=eq(n\,30)+eq(n\,60)+eq(n\,90)" '
+        f"-vsync vfr {directory}/frame_%03d.png -y"
+    )
+    task.env_snapshot_commands = [command]
+    frames = [f"{directory}/frame_{n:03d}.png" for n in range(1, 4)]
+    task.env_snapshot_files = ["/workspace/merged.mp4", *frames]
+    report = (
+        "frame=    0 fps=0.0 q=0.0 size=N/A time=N/A speed=N/A\r"
+        f"frame=    {count} fps=0.0 q=-0.0 Lsize=N/A time=N/A speed=N/A\n"
+    )
+    png = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+        "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    return {
+        f"cmd:{command}": {"exit_code": 0, "stderr": report},
+        "file:/workspace/merged.mp4": {"content": "final clip"},
+        **{f"file:{name}": {"encoding": "base64", "content": png} for name in frames},
+    }
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_video_samples_exclude_previous_frames(
+    grader_env: SimpleNamespace, sample_trace: Path, count: int
+) -> None:
+    task = grader_env.task
+    snapshot = sampled_video_snapshot(task, count)
+    saved = json.dumps(snapshot)
+    for _ in range(2):
+        grader_env.module.grade_trace(
+            str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+        )
+        received = grader_env.grade_calls[-1]["env_snapshot"]
+        assert {k for k in received if k.startswith("file:")} == {
+            f"file:{p}" for p in task.env_snapshot_files[: count + 1]
+        }
+        assert json.dumps(snapshot) == saved
+
+
+@pytest.mark.parametrize(
+    "failure", ["progress", "missing", "sampler", "count", "unavailable"]
+)
+def test_video_sampler_error_keeps_previous_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, failure: str
+) -> None:
+    task = grader_env.task
+    snapshot = sampled_video_snapshot(task, 2)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    entry = snapshot[f"cmd:{task.env_snapshot_commands[0]}"]
+    if failure == "progress":
+        entry["stderr"] = "frame=    2 fps=0.0 q=0.0 size=N/A time=N/A speed=N/A"
+    elif failure == "missing":
+        snapshot[f"file:{task.env_snapshot_files[2]}"] = {"error": "missing"}
+    elif failure == "unavailable":
+        entry.update(exit_code=127, stderr="ffmpeg: command not found")
+    elif failure == "sampler":
+        entry.update(exit_code=8, stderr="Unrecognized option 'vsync'.")
+    else:
+        entry["stderr"] = entry["stderr"].replace("frame=    2", "frame=    4")
+    with pytest.raises((ValueError, RuntimeError), match="FFmpeg"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "frame=    1 fps=0.0 q=-0.0 Lsize=N/A time=N/A speed=N/A\nConversion failed!",
+        "Error writing trailer: No space left on device",
+        "Error opening output files: No such file or directory",
+        "Error opening input files: Permission denied",
+        "Error writing trailer: Invalid data found when processing input",
+        (
+            "Error opening input files: Invalid data found when processing input\n"
+            "Conversion failed!"
+        ),
+        "",
+    ],
+)
+def test_failed_video_sampler_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, stderr: str
+) -> None:
+    task = grader_env.task
+    snapshot = sampled_video_snapshot(task, 2)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    entry = snapshot[f"cmd:{task.env_snapshot_commands[0]}"]
+    entry.update(exit_code=1, stderr=stderr)
+
+    with pytest.raises(RuntimeError, match="FFmpeg"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "code, stderr",
+    [
+        (1, "Invalid data found when processing input"),
+        (183, "Error opening input files: Invalid data found when processing input\n"),
+        (254, "Error opening input files: No such file or directory\n"),
+        (1, "/workspace/merged.mp4: No such file or directory"),
+    ],
+)
+def test_failed_video_sampling_does_not_grade_previews(
+    grader_env: SimpleNamespace, sample_trace: Path, code: int, stderr: str
+) -> None:
+    task = grader_env.task
+    snapshot = sampled_video_snapshot(task, 3)
+    entry = snapshot[f"cmd:{task.env_snapshot_commands[0]}"]
+    entry.update(exit_code=code, stderr=stderr)
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    received = grader_env.grade_calls[-1]["env_snapshot"]
+    assert not any(key.endswith(".png") for key in received)
+    assert (
+        received["file:/workspace/merged.mp4"] == snapshot["file:/workspace/merged.mp4"]
+    )
+
+
+def test_video_sampler_leaves_other_producers_alone(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    task = grader_env.task
+    snapshot = sampled_video_snapshot(task, 1)
+    task.env_snapshot_commands = ["ffmpeg -version"]
+    snapshot["cmd:ffmpeg -version"] = {"exit_code": 0}
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[-1]["env_snapshot"] == snapshot
+
+
 def recording_snapshot(task: SimpleNamespace) -> dict:
     command = "python /workspace/fixtures/take_recording.py page --frames 2"
     task.env_snapshot_commands = [command]

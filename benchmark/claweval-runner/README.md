@@ -479,6 +479,15 @@ A page that fails to load still reaches the grader without frames.
 If a successful recording lacks a readable report or a reported frame,
 restore the complete snapshot or retry the trial. The previous grade is kept.
 
+For subtitle checks such as M093, FFmpeg can write fewer PNGs than the
+task lists. Grading uses the final FFmpeg count and ignores leftover
+frames from earlier previews. A confirmed missing or invalid input
+supplies no sample frames. Other FFmpeg failures, including output
+write errors, stop grading and keep the previous score. The same
+applies if a successful run lacks a final count or a reported PNG.
+Check the command output in `env_snapshot.json` and retry the trial,
+or regrade from a complete snapshot. The saved files are unchanged.
+
 For visual comparisons such as M084–M086, the reference image comes from
 `local_grader_files` on the host. If the comparison lacks that image, the
 runner stops before sending the candidate to the judge and preserves any
