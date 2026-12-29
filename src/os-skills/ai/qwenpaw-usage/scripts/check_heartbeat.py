@@ -308,4 +308,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Keep the configured encoding. A path that cannot be printed must not
+    # turn a healthy heartbeat into a failed check or hide the diagnosis.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
