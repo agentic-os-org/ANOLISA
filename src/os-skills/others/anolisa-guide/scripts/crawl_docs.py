@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from html import escape as escape_html
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 markdownify = None
 requests = None
@@ -557,7 +557,15 @@ def _normalize_inline_code(body: Any) -> None:
 
 
 def _resolve_guide_url(base: str, target: str) -> str:
-    """Keep an empty query distinct from an absent one on older urljoin versions."""
+    """Resolve links without losing empty path segments or explicit queries."""
+    parts = urlsplit(target)
+    if parts.path and not parts.scheme and not target.startswith("/"):
+        directory = urlsplit(base).path.rpartition("/")[0] + "/"
+        if "//" in directory or "//" in parts.path:
+            # urljoin filters empty segments when merging relative paths.
+            # Use a rooted path so it still resolves dots. The leading dot
+            # keeps a directory starting with // from becoming a host.
+            target = "/." + directory + target
     resolved = urljoin(base, target)
     # A fragment inherits the base query. An explicit '?' clears it, even
     # when urljoin has copied a previous filter or dropped the delimiter.
