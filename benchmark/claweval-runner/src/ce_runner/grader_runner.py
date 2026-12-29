@@ -894,13 +894,10 @@ def _response_object(body: Any, *, raw_lookup: bool = False) -> dict | None:
     if start == end:
         return None
     payload = "\n".join(lines[start:end])
-    if raw_lookup:
-        # MCPorter renders raw results with Node's inspect(). Only unwrap a
-        # single literal text block, including Node's split concatenated
-        # literals, never expressions or partial output.
-        raw_payload = _unwrap_raw_mcporter(payload)
-        if raw_payload is None:
-            return None
+    # The dispatch ID identifies MCPorter, not the selected output format.
+    # After trimming diagnostics the payload may already be ordinary JSON.
+    raw_payload = _unwrap_raw_mcporter(payload) if raw_lookup else None
+    if raw_payload is not None:
         payload = raw_payload
     elif start == 0 and end == len(lines):
         return None
