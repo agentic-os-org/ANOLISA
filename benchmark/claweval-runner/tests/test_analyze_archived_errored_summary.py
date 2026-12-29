@@ -25,11 +25,13 @@ ANALYZE = RUNNER / "scripts" / "analyze.py"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "archived_errored_batch_summary.json"
 
 
-def _run_analyze(tmp_path: Path, summary: dict) -> tuple[subprocess.CompletedProcess[str], Path]:
+def _run_analyze(
+    tmp_path: Path, summary: dict, *, task: dict | None = None
+) -> tuple[subprocess.CompletedProcess[str], Path]:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "batch_results.json").write_text(
-        json.dumps([{"task_id": "A"}]), encoding="utf-8"
+        json.dumps([task or {"task_id": "A"}]), encoding="utf-8"
     )
     (run_dir / "batch_summary.json").write_text(
         json.dumps(summary), encoding="utf-8"
@@ -85,6 +87,18 @@ def test_archived_errored_summary_bounds(
         assert not (output_dir / "run" / "batch_summary.json").exists()
     else:
         assert (output_dir / "run" / "batch_summary.json").exists()
+
+
+@pytest.mark.parametrize("counter", [{"errored": 0}, {"errored": 1, "pass_at_2": 1}])
+def test_archived_timeout_cannot_contribute_a_pass(tmp_path: Path, counter: dict) -> None:
+    previous = tmp_path / "out" / "run" / "batch_summary.json"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"previous")
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum", **counter}
+    result, _ = _run_analyze(tmp_path, summary, task={"task_id": "A", "error": "timeout"})
+    assert result.returncode == 1
+    assert "batch_summary.json" in result.stderr
+    assert previous.read_bytes() == b"previous"
 
 
 def test_impossible_archived_summary_does_not_replace_existing_export(

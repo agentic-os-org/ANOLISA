@@ -365,8 +365,8 @@ def load_reports(report_dir: str) -> dict:
 def _check_task_grades(data: list) -> None:
     """A correct batch mean can conceal grades attached to the wrong tasks."""
     for task in data:
-        trials = task.get("trials")
-        if not trials:
+        trials = task.get("trials") or []
+        if not trials and not task.get("error"):
             continue
         # The summary already fixes the row count. A repeated pass can
         # still hide a missing trial when both scores are identical.
@@ -412,14 +412,15 @@ def _check_task_grades(data: list) -> None:
 
 def _check_runner_means(
     summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int,
-    *, implied_min: int | None = None, implied_max: int | None = None,
+    *, implied_min: int | None = None, implied_max: int | None = None, archived_error_attempts: int = 0,
 ) -> None:
     """Check the recorded rate against known trials even in a partial archive."""
     # A runner's score depends on numeric trial scores, not pass flags.
     # Older and native archives can use different score denominators.
     marked = "trial_score_sum" in summary or "task_mean_sum" in summary
     if marked and "avg_score" in summary:
-        _check_batch_average(summary, groups, attempts)
+        # All-error tasks contribute attempts to the pass rate but no score.
+        _check_batch_average(summary, groups, attempts - archived_error_attempts)
     if "mean_pass_at_1" not in summary:
         return
     if implied_min is not None:
@@ -520,6 +521,9 @@ def _task_pass_bounds(task: dict, n: int, *, check_estimates: bool) -> tuple[int
     high = n - sum(bool(t.get("error")) or t.get("passed") is False for t in trials)
     if not check_estimates:
         return low, high
+    if not trials and task.get("error"):
+        # The runner sets a task error only when every attempt errored.
+        high = 0
 
     def compare(field: str, value: float, count: int) -> int:
         # Match aggregate_trials, including pass_at_k(n, count, 1).
@@ -624,7 +628,6 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     groups = [task["trials"] for task in data if task.get("trials")]
     errors = sum(any(t.get("error") for t in group) for group in groups)
     missing = len(data) - len(groups)
-    check("errored", errors, errors + missing)
     reported_errored = summary.get("errored")
 
     verified_time = None
@@ -639,12 +642,20 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         if check_estimates:
             _check_task_grades(data)
         observed, archived = [], []
+        archived_errors = 0
         for task in data:
             bounds_for_task = _task_pass_bounds(task, k, check_estimates=check_estimates)
-            if task.get("trials"):
+            # Only tasks whose error status is unknown can absorb additional
+            # errors. For a single attempt even a cleared task error is decisive.
+            if not task.get("trials") and check_estimates and task.get("error"):
+                archived_errors += 1
+                observed.append(bounds_for_task)
+            elif task.get("trials") or (check_estimates and k == 1 and "error" in task):
                 observed.append(bounds_for_task)
             else:
                 archived.append(bounds_for_task)
+        errors += archived_errors
+        check("errored", errors, errors + len(archived))
         extra_errored = reported_errored - errors if reported_errored is not None else 0
         bounds = observed + _missing_trial_bounds(archived, k, extra_errored)
         minimum = [low for low, _ in bounds]
@@ -685,6 +696,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             _check_runner_means(
                 summary, groups, sum(minimum), sum(maximum),
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
+                archived_error_attempts=archived_errors * k,
             )
         elif marked:
             # An empty runner batch has no denominator. Leave native archives alone.
@@ -695,6 +707,8 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         # Unmarked native archives without a pass rate can store unrounded totals.
         if marked or (data and "mean_pass_at_1" in summary):
             verified_time = _check_runner_wall_time(summary, groups, complete=not missing)
+    else:
+        check("errored", errors, errors + missing)
     return payload, verified_time
 
 
