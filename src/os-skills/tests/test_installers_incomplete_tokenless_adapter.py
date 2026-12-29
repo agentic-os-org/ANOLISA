@@ -96,63 +96,82 @@ class IncompleteTokenlessAdapterTests(unittest.TestCase):
 
     def test_incomplete_override_falls_back_to_complete_home_adapter(self) -> None:
         for installer in SCRIPTS:
-            with self.subTest(installer=installer), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                override = self._adapter(root / "override", installer, complete=False)
-                home = root / "home"
-                home_adapter = self._adapter(
-                    home / ".local/share/anolisa/adapters/tokenless", installer
-                )
-                result = self._run(installer, root, home, override=override)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(Path(result.stdout.strip()).resolve(), home_adapter.resolve())
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(installer=installer):
+                    root = Path(tmp).resolve()
+                    override = self._adapter(
+                        root / "override", installer, complete=False
+                    )
+                    home = root / "home"
+                    home_adapter = self._adapter(
+                        home / ".local/share/anolisa/adapters/tokenless", installer
+                    )
+                    result = self._run(installer, root, home, override=override)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        Path(result.stdout.strip()).resolve(), home_adapter.resolve()
+                    )
 
     def test_complete_override_is_preferred(self) -> None:
         for installer in SCRIPTS:
-            with self.subTest(installer=installer), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                override = self._adapter(root / "override", installer)
-                home = root / "home"
-                self._adapter(home / ".local/share/anolisa/adapters/tokenless", installer)
-                result = self._run(installer, root, home, override=override)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(Path(result.stdout.strip()).resolve(), override.resolve())
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(installer=installer):
+                    root = Path(tmp).resolve()
+                    override = self._adapter(root / "override", installer)
+                    home = root / "home"
+                    self._adapter(
+                        home / ".local/share/anolisa/adapters/tokenless", installer
+                    )
+                    result = self._run(installer, root, home, override=override)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        Path(result.stdout.strip()).resolve(), override.resolve()
+                    )
 
     def test_incomplete_install_directory_falls_back_to_source_adapter(self) -> None:
         for installer in SCRIPTS:
-            with self.subTest(installer=installer), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                override = self._adapter(
-                    root / "override", installer, install_is_dir=True
-                )
-                home = root / "home"
-                home.mkdir()
-                source_adapter = self._adapter(
-                    root / "src/tokenless/adapters/tokenless", installer
-                )
-                result = self._run(installer, root, home, override=override)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(Path(result.stdout.strip()).resolve(), source_adapter.resolve())
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(installer=installer):
+                    root = Path(tmp).resolve()
+                    override = self._adapter(
+                        root / "override", installer, install_is_dir=True
+                    )
+                    home = root / "home"
+                    home.mkdir()
+                    source_adapter_dir = root / "src/tokenless/adapters/tokenless"
+                    source_adapter = self._adapter(source_adapter_dir, installer)
+                    result = self._run(installer, root, home, override=override)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        Path(result.stdout.strip()).resolve(),
+                        source_adapter.resolve(),
+                    )
 
     def test_only_incomplete_adapter_is_returned_for_diagnostic(self) -> None:
         for installer in SCRIPTS:
-            with self.subTest(installer=installer), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                override = self._adapter(root / "override", installer, complete=False)
-                home = root / "home"
-                home.mkdir()
-                result = self._run(installer, root, home, override=override)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(Path(result.stdout.strip()).resolve(), override.resolve())
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(installer=installer):
+                    root = Path(tmp).resolve()
+                    override = self._adapter(
+                        root / "override", installer, complete=False
+                    )
+                    home = root / "home"
+                    home.mkdir()
+                    result = self._run(installer, root, home, override=override)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        Path(result.stdout.strip()).resolve(), override.resolve()
+                    )
 
     def test_missing_adapter_returns_nonzero(self) -> None:
         for installer in SCRIPTS:
-            with self.subTest(installer=installer), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                home = root / "home"
-                home.mkdir()
-                result = self._run(installer, root, home)
-                self.assertEqual(result.returncode, 1, result.stderr)
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(installer=installer):
+                    root = Path(tmp).resolve()
+                    home = root / "home"
+                    home.mkdir()
+                    result = self._run(installer, root, home)
+                    self.assertEqual(result.returncode, 1, result.stderr)
 
 
 if __name__ == "__main__":
