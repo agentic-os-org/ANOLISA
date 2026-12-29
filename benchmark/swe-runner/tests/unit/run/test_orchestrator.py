@@ -23,7 +23,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -540,6 +540,29 @@ def test_run_batch_skips_attempted(tmp_path: Path) -> None:
     assert "instance-2" in preds
 
 
+def test_run_batch_skips_lifecycle_when_all_instances_are_resumed(tmp_path: Path) -> None:
+    agent = FakeAdapter(output=SAMPLE_DIFF)
+    orchestrator = Orchestrator(agent)
+    instances = [make_instance("instance-resumed")]
+
+    with (
+        patch("swe_runner.agents.cosh.adapter.DockerManager") as mock_docker_manager,
+        patch("swe_runner.run.workspace.patches.extract_patch", return_value=SAMPLE_DIFF),
+        patch.object(agent, "prepare_batch", wraps=agent.prepare_batch) as mock_prepare,
+        patch.object(agent, "post_batch", wraps=agent.post_batch) as mock_post,
+    ):
+        make_mock_docker(mock_docker_manager)
+        results = orchestrator.run_batch(instances, tmp_path)
+        assert [result.success for result in results] == [True]
+        mock_prepare.assert_called_once()
+        mock_post.assert_called_once_with()
+
+        assert orchestrator.run_batch(instances, tmp_path) == []
+
+    assert mock_prepare.call_count == mock_post.call_count == 1
+    mock_docker_manager.assert_called_once()
+
+
 def test_run_batch_redo_flag(tmp_path: Path) -> None:
     """With redo=True, all instances are rerun even if result files exist."""
     results_dir = tmp_path / "results"
@@ -571,6 +594,41 @@ def test_run_batch_redo_flag(tmp_path: Path) -> None:
     assert len(results) == 3
     assert all(r.success for r in results)
     assert mock_docker_manager.call_count == 3
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_run_batch_cleans_up_when_preparation_fails(tmp_path: Path, error_type: type[BaseException]) -> None:
+    agent = FakeAdapter()
+    orchestrator = Orchestrator(agent)
+
+    with (
+        patch.object(agent, "prepare_batch", side_effect=error_type("batch preparation failed")),
+        patch.object(agent, "post_batch") as mock_post,
+        patch.object(orchestrator, "run_single") as mock_run_single,
+        pytest.raises(error_type, match="batch preparation failed"),
+    ):
+        orchestrator.run_batch([make_instance("inst-0")], tmp_path)
+
+    mock_run_single.assert_not_called()
+    mock_post.assert_called_once_with()
+
+
+def test_run_batch_cleans_up_when_progress_start_fails(tmp_path: Path) -> None:
+    agent = FakeAdapter()
+    lifecycle = Mock()
+    lifecycle.start_progress.side_effect = OSError("progress startup failed")
+    orchestrator = Orchestrator(agent, progress_factory=lifecycle.start_progress)
+
+    with (
+        patch.object(agent, "prepare_batch", lifecycle.prepare_batch),
+        patch.object(agent, "post_batch", lifecycle.post_batch),
+        patch.object(orchestrator, "run_single") as mock_run_single,
+        pytest.raises(OSError, match="progress startup failed"),
+    ):
+        orchestrator.run_batch([make_instance("inst-0")], tmp_path)
+
+    assert [name for name, _, _ in lifecycle.mock_calls] == ["prepare_batch", "start_progress", "post_batch"]
+    mock_run_single.assert_not_called()
 
 
 def test_run_batch_openclaw_cleans_local_sandbox_on_failure(tmp_path: Path) -> None:

@@ -111,8 +111,8 @@ class Orchestrator:
         if not instances:
             return []
 
-        self._agent.prepare_batch(instances, self._settings)
         try:
+            self._agent.prepare_batch(instances, self._settings)
             return self._run_prepared_batch(instances, resolved_output_dir)
         finally:
             self._agent.post_batch()
