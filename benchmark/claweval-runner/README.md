@@ -415,6 +415,10 @@ A checkpoint entry's `web_real_warned` must be a boolean when present.
 Older entries without it can still recover search warnings from matching
 trials in `batch_results.json`.
 
+Retained `input_tokens` and `output_tokens` values, when present, must be
+nonnegative integral counts or null; malformed counts stop resume before
+workers start or any checkpoint/results file is rewritten.
+
 During `--retry-failed`, errored trials selected for retry are discarded after
 validation and do not need to be deep-copied. This lets a recoverable batch
 continue when discarded metadata is unusually deeply nested. Retained trials

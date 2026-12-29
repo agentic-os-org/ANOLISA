@@ -321,6 +321,8 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 
 检查点条目中的 `web_real_warned` 若存在，必须为布尔值。旧条目缺少该字段时，仍可从 `batch_results.json` 中匹配的试验恢复搜索警告。
 
+保留的 `input_tokens` 和 `output_tokens` 若存在，必须是非负整数或 null；格式错误的计数会在启动 worker 或改写任何检查点/结果文件之前中止续跑。
+
 省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，会先拒绝 Unicode `Cc` 控制字符，
 且参数值必须包含至少一个非空白字符。使用 `--dry-run` 预览时也会检查。

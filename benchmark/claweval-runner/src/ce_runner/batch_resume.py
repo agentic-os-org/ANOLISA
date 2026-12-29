@@ -279,6 +279,28 @@ def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
     )
 
 
+def validate_retained_token_counts(
+    task_id: str, trial: Mapping[str, Any], source: str
+) -> None:
+    """Reject invalid retained token counts before resume starts any work.
+
+    Reporting accepts null or nonnegative integral counts (including integral
+    floats, matching ``trial_totals``); anything else would only fail after a
+    resumed batch has already written new checkpoints and results.
+    """
+    for field in ("input_tokens", "output_tokens"):
+        value = trial.get(field)
+        if value is None:
+            continue
+        if isinstance(value, float) and value.is_integer():
+            continue
+        if type(value) is not int or value < 0:
+            raise ValueError(
+                f"{source}: invalid {field} for task {task_id!r}: "
+                f"expected a nonnegative integer or null, got {value!r}"
+            )
+
+
 def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: str) -> None:
     """Reject a recorded trial whose outcome fields carry the wrong type.
 
@@ -316,6 +338,7 @@ def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: s
                 f"{source}: expected finite numeric 'task_score' for task {task_id!r}, "
                 f"got {score!r}"
             )
+    validate_retained_token_counts(task_id, trial, source)
 
 
 def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> dict[str, Any]:

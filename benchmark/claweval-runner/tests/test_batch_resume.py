@@ -1188,6 +1188,11 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
         ("safety", float("inf")),
         ("passed", ...),
         ("task_score", ...),
+        ("input_tokens", -1),
+        ("output_tokens", False),
+        ("input_tokens", "12"),
+        ("output_tokens", 1.5),
+        ("input_tokens", True),
     ],
 )
 def test_invalid_retained_trial_stops_before_pending_work(
@@ -1229,6 +1234,78 @@ def test_invalid_retained_trial_stops_before_pending_work(
     assert list(trace.glob("*.json")) == [checkpoint]
     output = capsys.readouterr().out
     assert "T001" in output and field in output
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("input_tokens", -1),
+        ("output_tokens", False),
+        ("input_tokens", "12"),
+        ("output_tokens", 1.5),
+        ("input_tokens", True),
+    ],
+)
+def test_load_resume_state_rejects_invalid_retained_token_counts(
+    tmp_path: Path, legacy: bool, field: str, value: object
+) -> None:
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    entry = _trial_entry("T001", 1)
+    entry["trial"][field] = value
+    if legacy:
+        checkpoint = trace / "batch_results.json"
+        original = json.dumps([{"task_id": "T001", "trials": [entry["trial"]]}])
+    else:
+        checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+        original = json.dumps(
+            {"schema_version": 1, "trials_per_task": 1, "entries": [entry]}
+        )
+    checkpoint.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=field):
+        batch_resume.load_resume_state(trace, ["T001"], 1)
+    assert checkpoint.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_load_resume_state_accepts_missing_null_and_integral_token_counts(
+    tmp_path: Path, legacy: bool
+) -> None:
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    entries = [_trial_entry(f"T{index:03d}", 1) for index in range(1, 5)]
+    entries[0]["trial"].pop("input_tokens", None)
+    entries[0]["trial"].pop("output_tokens", None)
+    entries[1]["trial"]["input_tokens"] = None
+    entries[1]["trial"]["output_tokens"] = None
+    entries[2]["trial"]["input_tokens"] = 0
+    entries[2]["trial"]["output_tokens"] = 7
+    entries[3]["trial"]["input_tokens"] = 3.0
+    entries[3]["trial"]["output_tokens"] = 4.0
+    task_ids = [entry["task_id"] for entry in entries]
+    if legacy:
+        (trace / "batch_results.json").write_text(
+            json.dumps(
+                [
+                    {"task_id": entry["task_id"], "trials": [entry["trial"]]}
+                    for entry in entries
+                ]
+            ),
+            encoding="utf-8",
+        )
+    else:
+        (trace / batch_resume.CHECKPOINT_FILENAME).write_text(
+            json.dumps(
+                {"schema_version": 1, "trials_per_task": 1, "entries": entries}
+            ),
+            encoding="utf-8",
+        )
+
+    retained, pending = batch_resume.load_resume_state(trace, task_ids, 1)
+    assert [entry["task_id"] for entry in retained] == task_ids
+    assert pending == {task_id: [] for task_id in task_ids}
 
 
 def test_run_batch_already_complete_resume_skips_gateway_and_containers(

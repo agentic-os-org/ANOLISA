@@ -54,6 +54,7 @@ from .batch_resume import (
     atomic_write_json,
     load_resume_state,
     pass_at_k,
+    validate_retained_token_counts,
     validate_resume_args,
     write_batch_checkpoint,
 )
@@ -437,6 +438,7 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
     for entry in entries:
         trial = entry["trial"]
         source = f"task {entry['task_id']!r}, trial {trial['trial']}"
+        validate_retained_token_counts(entry["task_id"], trial, source)
         # load_resume_state checks the types of these fields when present.
         for key in ("passed", "task_score"):
             if key not in trial:
