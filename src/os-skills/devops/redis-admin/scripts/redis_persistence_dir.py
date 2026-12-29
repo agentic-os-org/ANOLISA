@@ -359,6 +359,18 @@ def _validate_directory(value: bytes) -> Tuple[int, bytes, str]:
     return EXIT_OK, value, ""
 
 
+def _uses_resp3(args: Sequence[str]) -> bool:
+    """Read protocol switches, skipping option values such as --name -3."""
+    options = iter(args)
+    resp3 = False
+    for arg in options:
+        if arg in VALUE_OPTIONS:
+            next(options, None)
+        elif arg in ("-2", "-3"):
+            resp3 = arg == "-3"
+    return resp3
+
+
 def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
     command = ["redis-cli"] + list(args) + ["--raw", "CONFIG", "GET", "dir"]
     try:
@@ -374,7 +386,13 @@ def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
         return EXIT_CLI, b"", "redis-cli timed out after %d seconds" % TIMEOUT_SECONDS
     except OSError as error:
         return EXIT_CLI, b"", "could not run redis-cli: %s" % error
-    return _decode_cli_reply(proc.stdout, proc.stderr, proc.returncode, for_df)
+    stdout = proc.stdout
+    # redis-cli --raw separates a RESP3 map key from its value with one
+    # space. Normalize only that separator, preserving every path byte
+    # and the reply terminator for the same checks as a RESP2 array.
+    if stdout[:4].lower() == b"dir " and _uses_resp3(args):
+        stdout = b"dir\n" + stdout[4:]
+    return _decode_cli_reply(stdout, proc.stderr, proc.returncode, for_df)
 
 
 def main(argv: Sequence[str]) -> int:
