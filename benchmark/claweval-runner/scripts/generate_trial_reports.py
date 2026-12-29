@@ -512,7 +512,7 @@ def main():
             settings["tasks_dir"],
             {resolve_task_id(os.path.basename(p)) for p in trace_files},
         )
-    except OSError as error:
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
         print(
             f"Error: failed to read task metadata from {settings['tasks_dir']}: {error}",
             file=sys.stderr,
