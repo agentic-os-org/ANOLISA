@@ -1653,6 +1653,13 @@ either bound. With one failure and one unknown in a two-trial batch,
 only `0` and `0.5` are possible, even if the summary omits the other
 pass counters.
 
+When `batch_summary.json` reports `errored` tasks, each errored task must
+have at least one non-passing attempt even when its trial rows were archived.
+The analyzer therefore caps the remaining possible passes and all-pass task
+counts for tasks without trial rows. For one errored task with two trials,
+`mean_pass_at_1` cannot exceed `0.5` and `pass_hat_2` cannot be `1`, even if
+`pass_at_2` can still be `1` through the task's other attempt.
+
 With `trials_per_task` and a runner summation marker (`trial_score_sum`
 or `task_mean_sum`), the script checks `avg_score` even if pass flags or
 `mean_pass_at_1` are missing. It averages the task means when every task
