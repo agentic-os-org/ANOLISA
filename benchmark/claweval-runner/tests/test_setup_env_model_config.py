@@ -93,7 +93,7 @@ def test_setup_model_config_forwards_model_base_url_and_updates_yaml(
 
     assert len(captured_cmds) == 1
     assert captured_cmds[0][2:] == [
-        "--api-key", "sk-custom-key",
+        "--non-interactive",
         "--base-url", "https://api.example.com/v1",
         "--model-id", "gpt-4o",
         "--judge-model-id", "gpt-4.1",
@@ -145,7 +145,7 @@ def test_setup_model_config_omits_blank_optional_env_flags(
 
     setup_env.setup_model_config()
     assert len(captured_cmds) == 1
-    assert captured_cmds[0][2:] == ["--api-key", "sk-only-key"]
+    assert captured_cmds[0][2:] == ["--non-interactive"]
 
 
 def test_configure_model_cli_honors_env_fallbacks_and_cli_precedence(
@@ -214,3 +214,66 @@ def test_configure_model_interactive_uses_env_defaults_on_empty_prompts(
     assert saved["judge"]["model_id"] == "interactive-judge"
     assert saved["user_agent_model"]["base_url"] == "https://interactive.example.com/v1"
     assert saved["user_agent_model"]["model_id"] == "interactive-model"
+
+
+def test_setup_model_config_failure_does_not_print_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_env = _load_script("setup_env_model_cfg_failure", SETUP_ENV_SCRIPT)
+    (tmp_path / "config.yaml").write_text(
+        "model:\n  api_key: a\n  api_key: b\n", encoding="utf-8"
+    )
+    real_run = setup_env.run
+
+    def run_in_tmp(cmd: list[str], **kwargs):
+        return real_run([*cmd, "--config-dir", str(tmp_path)], **kwargs)
+
+    monkeypatch.setattr(setup_env, "_venv_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(setup_env, "run", run_in_tmp)
+    monkeypatch.setattr(setup_env, "VERBOSE", True)
+    monkeypatch.setenv("MODEL_API_KEY", "sk-must-stay-private")
+    with pytest.raises(SystemExit):
+        setup_env.setup_model_config()
+    output = "".join(capsys.readouterr())
+    assert "COMMAND FAILED" in output
+    assert "duplicate key" in output
+    assert "sk-must-stay-private" not in output
+
+
+def test_configure_model_non_interactive_reads_key_from_env(tmp_path: Path) -> None:
+    for name, args, expected in (
+        ("env", (), "sk-env"),
+        ("flag", ("--api-key", "sk-flag"), "sk-flag"),
+    ):
+        res = _run_configure_model(
+            "--non-interactive", "--config-dir", str(tmp_path / name), *args,
+            env_overrides={"MODEL_API_KEY": "  sk-env  "},
+        )
+        assert res.returncode == 0, res.stderr
+        saved = yaml.safe_load((tmp_path / name / "config.yaml").read_text(encoding="utf-8"))
+        for role in ("model", "judge", "user_agent_model"):
+            assert saved[role]["api_key"] == expected
+        assert "sk-" not in res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("args", [("--api-key", ""), ("--non-interactive", "--api-key", " "), ("--model-id", "m")])
+def test_configure_model_does_not_replace_a_missing_flag_with_the_env_key(
+    tmp_path: Path, args: tuple[str, ...]
+) -> None:
+    res = _run_configure_model(
+        "--config-dir", str(tmp_path), *args, env_overrides={"MODEL_API_KEY": "sk-env"},
+    )
+    assert res.returncode == 1
+    assert "--api-key is required" in res.stderr
+    assert not (tmp_path / "config.yaml").exists()
+
+
+@pytest.mark.parametrize("key", [None, "  "])
+def test_configure_model_non_interactive_requires_a_key(tmp_path: Path, key: str | None) -> None:
+    res = _run_configure_model(
+        "--non-interactive", "--config-dir", str(tmp_path),
+        env_overrides={"MODEL_API_KEY": key}, stdin_text="sk-typed\n",
+    )
+    assert res.returncode == 1
+    assert "MODEL_API_KEY is required" in res.stderr
+    assert not (tmp_path / "config.yaml").exists()

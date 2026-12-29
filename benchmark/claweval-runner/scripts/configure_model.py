@@ -25,6 +25,9 @@ Usage:
 
     # CLI mode
     python3 scripts/configure_model.py --api-key sk-xxx
+
+    # Keep the key out of the command line
+    MODEL_API_KEY=sk-xxx python3 scripts/configure_model.py --non-interactive
 """
 
 import argparse
@@ -491,9 +494,14 @@ def run_cli(args):
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    api_key = _clean_credential("--api-key", args.api_key)
+    if args.api_key is None and args.non_interactive:
+        api_key = _clean_credential("MODEL_API_KEY", os.environ.get("MODEL_API_KEY"))
+        missing = "MODEL_API_KEY is required with --non-interactive"
+    else:
+        api_key = _clean_credential("--api-key", args.api_key)
+        missing = "--api-key is required in CLI mode"
     if not api_key:
-        print("Error: --api-key is required in CLI mode", file=sys.stderr)
+        print(f"Error: {missing}", file=sys.stderr)
         sys.exit(1)
 
     base_url = (
@@ -579,7 +587,9 @@ Examples:
     )
     parser.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR),
                         help=f"Path to claw-eval directory (default: {DEFAULT_CONFIG_DIR})")
-    parser.add_argument("--api-key", help="API key (required)")
+    parser.add_argument("--api-key", help="API key (required unless --non-interactive is used)")
+    parser.add_argument("--non-interactive", action="store_true",
+                        help="Do not prompt; read the key from MODEL_API_KEY if --api-key is not given")
     parser.add_argument("--base-url", help=f"Base URL (default: {_DEFAULT_BASE_URL})")
     parser.add_argument("--model-id", help=f"Model ID (default: {_DEFAULT_MODEL_ID})")
     parser.add_argument("--judge-model-id", help=f"Judge model ID (default: {_DEFAULT_JUDGE_MODEL_ID})")
@@ -592,7 +602,7 @@ Examples:
         for val in (args.api_key, args.base_url, args.model_id, args.judge_model_id)
     )
 
-    if has_cli_args:
+    if has_cli_args or args.non_interactive:
         run_cli(args)
     else:
         run_interactive(args.config_dir, api_key=args.api_key)
