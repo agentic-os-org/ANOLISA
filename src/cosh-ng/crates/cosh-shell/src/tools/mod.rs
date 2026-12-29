@@ -117,9 +117,20 @@ fn is_sensitive_proc_path(lower: &str) -> bool {
     false
 }
 
+/// Whether a path names a credential directory itself. A recursive reader
+/// such as `rg` given that operand reaches every secret below it.
+fn is_credential_dir(lower: &str) -> bool {
+    let dir = lower.trim_end_matches('/');
+    let name = dir.rsplit('/').next().unwrap_or(dir);
+    matches!(name, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker")
+        || dir == ".config/gh"
+        || dir.ends_with("/.config/gh")
+}
+
 fn matches_sensitive_spelling(lower: &str) -> bool {
     let basename = lower.rsplit('/').next().unwrap_or(lower);
     is_sensitive_proc_path(lower)
+        || is_credential_dir(lower)
         || lower.starts_with("/etc/sudoers.d/")
         || basename == ".env"
         || basename.starts_with(".env.")

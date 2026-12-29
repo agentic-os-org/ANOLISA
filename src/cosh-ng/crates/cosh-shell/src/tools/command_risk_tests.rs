@@ -377,6 +377,35 @@ library_tests! {
     }
 
     #[test]
+    fn credential_directory_operands_are_sensitive() {
+        for command in [
+            "rg PRIVATE ~/.ssh",
+            "rg PRIVATE /home/u/.ssh/",
+            "rg PRIVATE .gnupg",
+            "rg key ~/.aws",
+            "rg token ~/.kube/",
+            "rg auth ~/.docker",
+            "rg oauth ~/.config/gh",
+            "rg oauth .config/gh",
+            "ls ~/.ssh",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(assessment.reasons.contains(&"sensitive-path"), "{command}");
+        }
+        for command in [
+            "rg name ~/.config",
+            "rg name docs/ssh",
+            "rg name my.aws",
+            "rg name /tmp/my.config/gh",
+        ] {
+            let assessment = auto(command);
+            assert!(!assessment.reasons.contains(&"sensitive-path"), "{command}");
+        }
+    }
+
+    #[test]
     fn literal_sensitive_paths_survive_normalization() {
         // Normalizing these collapses them to a path the sensitive rules
         // do not match, so the literal spelling must still be checked.
