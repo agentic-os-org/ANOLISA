@@ -584,9 +584,16 @@ def _link_base(soup, page_url):
 
 def _mark_task_items(body: Any) -> None:
     """Convert a leading checkbox when its list item has an inline label."""
+    def non_comment_children(tag: Any) -> Iterator[Any]:
+        # A stripped BeautifulSoup comment becomes ordinary, visible text.
+        return (child for child in tag.children if type(child).__name__ != "Comment")
+
     def first_child(tag: Any) -> Any:
         return next(
-            (child for child in tag.children if not isinstance(child, str) or child.strip()),
+            (
+                child for child in non_comment_children(tag)
+                if not isinstance(child, str) or child.strip()
+            ),
             None,
         )
 
@@ -611,7 +618,7 @@ def _mark_task_items(body: Any) -> None:
         # must not produce a marker on its own line before a later paragraph.
         prefix = []
         label = None
-        siblings = iter(control.parent.children)
+        siblings = non_comment_children(control.parent)
         for sibling in siblings:
             if sibling is control:
                 break

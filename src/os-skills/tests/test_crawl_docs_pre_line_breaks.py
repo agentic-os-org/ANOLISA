@@ -252,6 +252,19 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("- [x] Install", text)
         self.assertIn("- [ ] Restart", text)
 
+    def test_task_comments_do_not_become_labels_or_hide_state(self) -> None:
+        text = self._saved(
+            '<ul><li><!--step--><input type="checkbox" checked> Install</li>'
+            '<li><label><input type="checkbox"><!--draft--> Restart</label></li>'
+            '<li><p><input type="checkbox" checked><!--note--></p><p>Later</p></li></ul>'
+        )
+        self.assertIn("- [x] Install", text.splitlines())
+        self.assertIn("- [ ] Restart", text.splitlines())
+        self.assertIn("Later", text)
+        self.assertEqual(text.count("[x]"), 1)
+        for comment in ("step", "draft", "note"):
+            self.assertNotIn(comment, text)
+
     def test_multiline_task_labels_stay_with_their_markers(self) -> None:
         text = self._saved(
             '<ul><li><p><input type="checkbox" checked>\n  Install</p></li>'
