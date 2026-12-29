@@ -368,6 +368,18 @@ class RunOutputStore:
         parts = instance_id.split("/")
         return self.results_dir.joinpath(*parts[:-1], f"{parts[-1]}.json")
 
+    def check_existing_result_paths(self, instances: Sequence[SWEInstance]) -> None:
+        """Detect conflicts with an earlier selection before starting any workers."""
+        if not self.results_dir.exists():
+            return
+        try:
+            for instance in instances:
+                self._resolve_result_file_path(instance.instance_id)
+        except RunResumeError:
+            raise
+        except (ValueError, OSError) as exc:
+            raise RunResumeError(f"Cannot check saved results in {self.results_dir}: {exc}") from exc
+
     def _resolve_result_file_path(self, instance_id: str) -> Path:
         result_file = self._expected_result_file(instance_id)
         candidates = [self.results_dir]
@@ -381,6 +393,14 @@ class RunOutputStore:
                 raise ValueError(
                     f"Refusing to write instance result for {instance_id!r} through symlink path: {target}"
                 )
+            try:
+                mode = target.stat().st_mode
+            except FileNotFoundError:
+                continue
+            if target == result_file and not stat.S_ISREG(mode):
+                raise RunResumeError(f"Result for {instance_id!r} needs a regular file at {target}. Use a new --output.")
+            if target != result_file and not stat.S_ISDIR(mode):
+                raise RunResumeError(f"Result for {instance_id!r} needs a directory at {target}. Use a new --output.")
         try:
             expected_root = self.output_dir.resolve() / _RESULTS_DIR
             resolved_result = result_file.resolve()

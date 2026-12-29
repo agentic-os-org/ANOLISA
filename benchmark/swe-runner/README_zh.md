@@ -311,6 +311,9 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 文件上的符号链接与目录联接。标准 SWE-bench ID（如 `django__django-11099`、
 `foo.bar-1_2`）以及相对斜杠命名空间 ID（如 `team/project/case-1`）继续受支持；
 续跑扫描嵌套目录时，也会忽略保存的 `instance_id` 无法精确对应到该相对路径的文件。
+同一输出目录先后保存 `team/case` 与 `team/case.json/part` 时，无论顺序如何，
+一个实例的结果文件都会占用另一个实例需要的目录。runner 会在准备 agent 前
+报告冲突，使用 `--redo` 时也会检查。请为冲突的实例另选 `--output`。
 
 ### Docker registry
 

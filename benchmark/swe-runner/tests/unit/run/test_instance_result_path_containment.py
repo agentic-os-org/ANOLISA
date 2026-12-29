@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -36,7 +36,8 @@ from swe_runner.common.models import (
     SWEInstance,
 )
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.execution.orchestrator import Orchestrator
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError
 from swe_runner.run.prompting.prompt_resources import resolve_custom_prompt_path, validate_instance_id
 
 
@@ -133,6 +134,53 @@ def test_write_instance_result_file_rejects_absolute_path_escape(tmp_path: Path)
 
     assert not outside.with_suffix(".json").exists()
     assert not (output_dir / "results").exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("redo", [False, True])
+def test_existing_result_layout_blocks_batch_before_preparation(tmp_path: Path, reverse: bool, redo: bool) -> None:
+    saved, selected = "team/case", "team/case.json/part"
+    if reverse:
+        saved, selected = selected, saved
+    store = RunOutputStore(tmp_path)
+    store.save_instance_result(_result(saved, with_prediction=True))
+    agent = Mock()
+    agent.name = "cosh"
+    runner = Orchestrator(agent, redo=redo)
+    with patch.object(runner, "_run_prepared_batch") as dispatch, pytest.raises(RunResumeError, match="case.json"):
+        runner.run_batch([_instance(selected)], tmp_path)
+    agent.prepare_batch.assert_not_called()
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("saved, selected", [("a", "a.json/b"), ("a.json/b", "a")])
+@pytest.mark.parametrize("with_prediction", [False, True])
+def test_existing_result_layout_preserves_predictions(
+    tmp_path: Path, saved: str, selected: str, with_prediction: bool
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.save_instance_result(_result(saved, with_prediction=True))
+    if not with_prediction:
+        prior = _result(selected, with_prediction=True).prediction
+        assert prior is not None
+        store.write_prediction(prior)
+    before = store.predictions_path.read_bytes()
+    summary = store.result_path(saved).read_bytes()
+    with pytest.raises(RunResumeError, match="a.json"):
+        store.save_instance_result(_result(selected, with_prediction=with_prediction))
+    assert store.predictions_path.read_bytes() == before
+    assert store.result_path(saved).read_bytes() == summary
+
+
+def test_existing_result_layout_allows_redo_and_shared_parents(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.save_instance_result(_result("team/case", with_prediction=True))
+    agent = Mock()
+    agent.name = "cosh"
+    runner = Orchestrator(agent, redo=True)
+    with patch.object(runner, "_run_prepared_batch", return_value=[]) as dispatch:
+        runner.run_batch([_instance("team/case"), _instance("team/other")], tmp_path)
+    dispatch.assert_called_once()
 
 
 @pytest.mark.parametrize("with_prediction", [True, False])
