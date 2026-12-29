@@ -209,6 +209,18 @@ class TestInstanceResult:
 class TestRegistryPortValidation:
     """Reject leading-zero and overlong ports consistently with docker_refs."""
 
+    @pytest.mark.parametrize("host", ["Registry", "127.0.0.1", "[::1]"])
+    def test_padding_is_preserved_only_in_evaluation(self, host: str) -> None:
+        from swe_runner.common.models import EvaluationConfig, validate_docker_pull_registry
+
+        value = f"{host}:0065535/team"
+        assert EvaluationConfig(namespace=value).namespace == value
+        with pytest.raises(ValueError):
+            validate_docker_pull_registry(value)
+        for port in ("000", "0065536", "0５", "0" * 5000 + "65536"):
+            with pytest.raises(ValidationError):
+                EvaluationConfig(namespace=f"{host}:{port}/team")
+
     @pytest.mark.parametrize(
         "registry",
         [

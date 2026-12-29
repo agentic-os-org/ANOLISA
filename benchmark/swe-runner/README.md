@@ -857,6 +857,10 @@ valid Docker image namespace with an optional registry `host[:port]` and
 lowercase repository path segments) before creating evaluation logs or
 prediction snapshots.
 
+Evaluation preserves the spelling of a decimal namespace port in the range
+1–65535, including leading zeros (for example, `registry:05000/team`).
+Docker pull mirror ports still require canonical spelling without leading zeros.
+
 To build evaluation images locally:
 
 ```bash
