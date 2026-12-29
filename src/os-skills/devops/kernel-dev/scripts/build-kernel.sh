@@ -225,6 +225,130 @@ validate_srpm_version() {
     fi
 }
 
+# Read a process's PGID without relying on an overridable shell function.
+_read_pgid() {
+    local pid="$1" stat_line pgid=""
+    if [ -r "/proc/$pid/stat" ] && IFS= read -r stat_line < "/proc/$pid/stat"; then
+        read -r _ _ pgid _ <<< "${stat_line##*) }" || true
+    elif command -v ps >/dev/null 2>&1; then
+        pgid=$(command ps -o pgid= -p "$pid" 2>/dev/null || true)
+        pgid="${pgid//[[:space:]]/}"
+    fi
+    [[ "$pgid" =~ ^[1-9][0-9]*$ ]] && printf '%s\n' "$pgid"
+    return 0
+}
+
+# Signal and reap an isolated job (and its dedicated process group under `set -m`),
+# escalating from SIGTERM to SIGKILL after a brief grace period.
+_reap_job_group() {
+    local pid="${1:-}" use_pgid="${2:-0}" self_pgid="${3:-}" target="" live="" sig delay i
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+    if [ "$use_pgid" -eq 1 ] && [ "$pid" != "$self_pgid" ]; then
+        live=$(_read_pgid "$pid")
+        { [ -z "$live" ] || [ "$live" = "$pid" ]; } && target="$pid"
+    fi
+    for sig in TERM KILL; do
+        if [ -n "$target" ]; then
+            kill -"$sig" -- "-$target" 2>/dev/null || kill -"$sig" "$pid" 2>/dev/null || true
+            [ "$sig" = KILL ] && kill -KILL "$pid" 2>/dev/null || true
+        else
+            kill -"$sig" "$pid" 2>/dev/null || true
+        fi
+        delay=0.05; [ "$sig" = KILL ] && delay=0.02
+        for ((i = 0; i < 20; i++)); do
+            if { [ -z "$target" ] || ! kill -0 -- "-$target" 2>/dev/null; } &&
+                ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid" 2>/dev/null || true
+                return 0
+            fi
+            sleep "$delay" || true
+        done
+    done
+    wait "$pid" 2>/dev/null || true
+}
+
+_begin_signal_scope() {
+    _sig_cleanup="${1:-}"
+    case "$-" in *m*) _sig_had_monitor=1 ;; esac
+    _sig_self_pgid=$(_read_pgid "${BASHPID:-$$}")
+    _sig_saved_traps=$(trap -p HUP INT TERM)
+    trap '_on_scoped_signal 129' HUP
+    trap '_on_scoped_signal 130' INT
+    trap '_on_scoped_signal 143' TERM
+}
+
+_on_scoped_signal() {
+    local sig_rc="$1"
+    trap '' HUP INT TERM
+    if [ "$_sig_defer" -eq 1 ]; then _sig_pending="$sig_rc"; return 0; fi
+    set +e
+    _reap_job_group "$_sig_child_pid" "$_sig_use_pgid" "$_sig_self_pgid"
+    _sig_child_pid=""
+    [ -n "$_sig_cleanup" ] && { "$_sig_cleanup" || true; }
+    exit "$sig_rc"
+}
+
+_flush_pending_signal() {
+    _sig_defer=0
+    [ -n "$_sig_pending" ] && _on_scoped_signal "$_sig_pending"
+    return 0
+}
+
+_end_signal_scope() {
+    [ "$_sig_had_monitor" -eq 0 ] && { set +m 2>/dev/null || true; }
+    trap - HUP INT TERM
+    [ -n "$_sig_saved_traps" ] && eval "$_sig_saved_traps"
+    return 0
+}
+
+# Launch a command in its own process group under the active signal scope.
+_run_scoped_job() {
+    local announce=0 logged=0 job_dir="" job_rc=0
+    while [ "${1:-}" != "--" ]; do
+        case "$1" in
+            --announce) announce=1; shift ;;
+            --logged) logged=1; shift ;;
+            --chdir) job_dir="$2"; shift 2 ;;
+            *) break ;;
+        esac
+    done
+    [ "${1:-}" = "--" ] && shift
+    _sig_defer=1 _sig_use_pgid=0
+    set -m 2>/dev/null && _sig_use_pgid=1
+    (
+        [ -z "$job_dir" ] || CDPATH='' cd -- "$job_dir" || exit 1
+        if [ "$logged" -eq 1 ]; then
+            set -o pipefail
+            "$@" 2>&1 | tee -a "$LOG_FILE"
+        else
+            "$@"
+        fi
+    ) &
+    _sig_child_pid=$!
+    [ "$_sig_had_monitor" -eq 0 ] && { set +m 2>/dev/null || true; }
+    _flush_pending_signal
+    if [ "$announce" -eq 1 ]; then
+        info "Build started in background (PID: $_sig_child_pid)"
+        info "Monitor progress: tail -f $LOG_FILE"
+    fi
+    wait "$_sig_child_pid" || job_rc=$?
+    _sig_child_pid=""
+    return "$job_rc"
+}
+
+# Run a build pipeline logged to LOG_FILE in its own POSIX process group so
+# HUP/INT/TERM reap the compiler worker tree and tee while restoring caller traps.
+run_logged_build() {
+    local -a job_args=(--logged)
+    local _sig_had_monitor=0 _sig_self_pgid="" _sig_saved_traps="" _sig_cleanup=""
+    local _sig_child_pid="" _sig_use_pgid=0 _sig_defer=0 _sig_pending="" build_rc=0
+    if [ "${1:-}" = "--announce" ]; then job_args+=(--announce); shift; fi
+    _begin_signal_scope
+    _run_scoped_job "${job_args[@]}" -- "$@" || build_rc=$?
+    _end_signal_scope
+    return "$build_rc"
+}
+
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     validate_log_file
@@ -284,31 +408,20 @@ build_srpm() {
     # Prepare build
     info "Preparing build environment..."
     cd "$OUTPUT_DIR/SPECS"
-    rpmbuild -bp kernel.spec --define "_topdir $OUTPUT_DIR" 2>&1 | tee -a "$LOG_FILE"
+    run_logged_build rpmbuild -bp kernel.spec --define "_topdir $OUTPUT_DIR" || return $?
     
     # Build kernel
     info "Starting kernel compilation (this may take 1-3 hours)..."
     info "Build log: $LOG_FILE"
     
-    (
-        set -o pipefail
-        rpmbuild -bc kernel.spec \
-            --define "_topdir $OUTPUT_DIR" \
-            --define "_smp_build_ncpus $PARALLEL_JOBS" \
-            --define "_smp_mflags -j$PARALLEL_JOBS" \
-            --define "with_debug 0" \
-            --define "with_doc 0" \
-            --define "with_headers 1" \
-            --define "with_perf 1" \
-            2>&1 | tee -a "$LOG_FILE"
-    ) &
-    
-    local build_pid=$!
-    info "Build started in background (PID: $build_pid)"
-    info "Monitor progress: tail -f $LOG_FILE"
-    
-    # Wait for completion
-    wait $build_pid
+    run_logged_build --announce rpmbuild -bc kernel.spec \
+        --define "_topdir $OUTPUT_DIR" \
+        --define "_smp_build_ncpus $PARALLEL_JOBS" \
+        --define "_smp_mflags -j$PARALLEL_JOBS" \
+        --define "with_debug 0" \
+        --define "with_doc 0" \
+        --define "with_headers 1" \
+        --define "with_perf 1" || return $?
     
     success "SRPM build completed"
     info "RPMs location: $OUTPUT_DIR/RPMS/$ARCH/"
@@ -356,56 +469,47 @@ usable_upstream_source() {
         [ -f "$1/Makefile" ] && [ -r "$1/Makefile" ]
 }
 
-# Only publish completed downloads and extractions. A killed job may leave
-# its private staging directory behind, but a retry never reads from it.
-prepare_upstream_source() (
-    local kernel_ver="$1" download_url="$2"
-    local name="linux-$kernel_ver"
-    local archive
-    archive=$(upstream_archive_name "$kernel_ver")
-    cd "$WORK_DIR" || exit 1
-    local tarball="$PWD/$archive" src_dir="$PWD/$name"
-    local stage backup=""
-
-    if [ -s "$tarball" ] && usable_upstream_source "$src_dir"; then
-        success "Source directory exists: $src_dir"
-        return 0
-    fi
-
-    stage=$(mktemp -d "$PWD/.$name.XXXXXXXX") || exit 1
-    cleanup_source_stage() {
-        if [ -n "$backup" ] && [ -d "$backup" ]; then
-            # Never erase the only remaining copy or replace a concurrent build.
-            if [ -e "$src_dir" ] || ! mv -T -- "$backup" "$src_dir"; then
-                printf 'Could not restore kernel source. Previous tree kept at %s\n' "$backup" >&2
-                return 1
-            fi
+_cleanup_source_stage() {
+    if [ -n "${backup:-}" ] && [ -d "$backup" ]; then
+        # Never erase the only remaining copy or replace a concurrent build.
+        if [ -e "$src_dir" ] || ! mv -T -- "$backup" "$src_dir"; then
+            printf 'Could not restore kernel source. Previous tree kept at %s\n' "$backup" >&2
+            return 1
         fi
-        rm -rf -- "$stage"
-    }
-    trap cleanup_source_stage EXIT
-    cd "$stage" || exit 1
+        backup=""
+    fi
+    if [ -n "${stage:-}" ]; then rm -rf -- "$stage"; stage=""; fi
+}
+
+_stage_upstream_source() {
+    _sig_defer=1
+    stage=$(mktemp -d "$work_dir/.$name.XXXXXXXX") || { _flush_pending_signal; return 1; }
+    _flush_pending_signal
 
     if [ ! -s "$tarball" ]; then
         info "Downloading kernel source..."
-        if ! wget -q "$download_url" || [ ! -s "$archive" ]; then
+        if ! _run_scoped_job --chdir "$stage" -- wget -q "$download_url" ||
+            [ ! -s "$stage/$archive" ]; then
             error "Failed to download kernel $kernel_ver"
-            exit 1
+            return 1
         fi
-        mv -T -- "$archive" "$tarball" || exit 1
-        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
+        _sig_defer=1
+        mv -T -- "$stage/$archive" "$tarball" || { _flush_pending_signal; return 1; }
+        _flush_pending_signal
+        tarball_size=$(ls -lh "$tarball" | awk '{print $5}') || tarball_size="?"
+        success "Downloaded: $tarball ($tarball_size)"
     else
         success "Source tarball exists: $tarball"
     fi
 
     if ! usable_upstream_source "$src_dir"; then
         # Keep any local .config in place until the replacement is usable.
-        # A bare 'cd unpack' can select another project's tree via CDPATH.
-        mkdir unpack && cd ./unpack || exit 1
+        mkdir -- "$stage/unpack" || return 1
         info "Extracting source..."
-        if ! tar -xf "$tarball" || ! usable_upstream_source "$name"; then
+        if ! _run_scoped_job --chdir "$stage/unpack" -- tar -xf "$tarball" ||
+            ! usable_upstream_source "$stage/unpack/$name"; then
             error "Failed to extract kernel archive: $tarball"
-            exit 1
+            return 1
         fi
         if usable_upstream_source "$src_dir"; then
             success "Source directory exists: $src_dir"
@@ -413,14 +517,46 @@ prepare_upstream_source() (
         fi
         if [ -d "$src_dir" ]; then
             warn "Replacing incomplete source directory: $src_dir"
-            backup="$stage/previous"
-            mv -T -- "$src_dir" "$backup" || exit 1
+            _sig_defer=1; backup="$stage/previous"
+            if ! mv -T -- "$src_dir" "$backup"; then
+                backup=""; _flush_pending_signal; return 1
+            fi
+            _flush_pending_signal
         fi
-        mv -T -- "$name" "$src_dir" || exit 1
+        _sig_defer=1
+        mv -T -- "$stage/unpack/$name" "$src_dir" || { _flush_pending_signal; return 1; }
         backup=""
+        _flush_pending_signal
         success "Extracted to: $src_dir"
     fi
-)
+}
+
+# Only publish completed downloads and extractions. Interruptions reap active
+# download/extraction workers, restore any moved previous tree, and remove the
+# private staging directory.
+prepare_upstream_source() {
+    local kernel_ver="$1" download_url="$2" name="linux-$1"
+    local archive work_dir tarball src_dir tarball_size stage="" backup="" rc=0
+    local _sig_had_monitor=0 _sig_self_pgid="" _sig_saved_traps="" _sig_cleanup=""
+    local _sig_child_pid="" _sig_use_pgid=0 _sig_defer=0 _sig_pending=""
+
+    archive=$(upstream_archive_name "$kernel_ver")
+    work_dir=$(CDPATH='' cd -- "$WORK_DIR" && pwd) || return 1
+    tarball="$work_dir/$archive" src_dir="$work_dir/$name"
+    if [ -s "$tarball" ] && usable_upstream_source "$src_dir"; then
+        success "Source directory exists: $src_dir"
+        return 0
+    fi
+
+    _begin_signal_scope _cleanup_source_stage
+    _stage_upstream_source || rc=$?
+    _sig_defer=1
+    if ! _cleanup_source_stage && [ "$rc" -eq 0 ]; then rc=1; fi
+    _sig_cleanup=""
+    _flush_pending_signal
+    _end_signal_scope
+    return "$rc"
+}
 
 # Distro configs from /boot/config-* often reference vendor PEM files (such as
 # debian/canonical-certs.pem or certs/rhel.pem) absent from upstream tarballs.
@@ -496,7 +632,7 @@ build_upstream() {
     
     # Create work directory
     mkdir -p "$WORK_DIR"
-    prepare_upstream_source "$kernel_ver" "$download_url" || return 1
+    prepare_upstream_source "$kernel_ver" "$download_url" || return $?
     
     cd "$src_dir"
     
@@ -513,15 +649,15 @@ build_upstream() {
     info "Configuring kernel ($CONFIG_TYPE)..."
     case "$CONFIG_TYPE" in
         defconfig)
-            make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig 2>&1 | tee -a "$LOG_FILE"
+            run_logged_build make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig || return $?
             ;;
         tinyconfig)
-            make ${make_cc_args[@]+"${make_cc_args[@]}"} tinyconfig 2>&1 | tee -a "$LOG_FILE"
+            run_logged_build make ${make_cc_args[@]+"${make_cc_args[@]}"} tinyconfig || return $?
             ;;
         menuconfig)
             # Keep stdin/stdout attached directly to the TTY so ncurses (mconf)
             # renders interactively without piping control codes into LOG_FILE.
-            make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig
+            make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig || return $?
             ;;
         current)
             local current_config="$BOOT_CONFIG_DIR/config-$KERNEL_VER"
@@ -535,10 +671,10 @@ build_upstream() {
                 mkdir -p -- "$(dirname -- "$config")"
                 cp -- "$current_config" "$config"
                 clear_missing_cert_keys "$config"
-                make ${make_cc_args[@]+"${make_cc_args[@]}"} olddefconfig 2>&1 | tee -a "$LOG_FILE"
+                run_logged_build make ${make_cc_args[@]+"${make_cc_args[@]}"} olddefconfig || return $?
             else
                 warn "Current config not found, falling back to defconfig"
-                make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig 2>&1 | tee -a "$LOG_FILE"
+                run_logged_build make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig || return $?
             fi
             ;;
         *)
@@ -553,22 +689,13 @@ build_upstream() {
     info "Starting kernel compilation (estimated: 30-60 minutes)..."
     info "Build log: $LOG_FILE"
     
-    (
-        set -o pipefail
-        make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE"
-    ) &
-    local build_pid=$!
-    info "Build started in background (PID: $build_pid)"
-    info "Monitor progress: tail -f $LOG_FILE"
-    
-    # Wait for completion
-    wait $build_pid
+    run_logged_build --announce make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" "$IMAGE_TARGET" || return $?
     
     if upstream_modules_disabled; then
         info "Skipping module build (CONFIG_MODULES is disabled)"
     else
         info "Building kernel modules..."
-        make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" modules 2>&1 | tee -a "$LOG_FILE"
+        run_logged_build make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" modules || return $?
         info "See modules.order in the build directory for the module list"
     fi
     
