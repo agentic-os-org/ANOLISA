@@ -123,6 +123,31 @@ def _owned_by(directory: Path, instance_id: str) -> bool:
         return False
 
 
+def redo_profile_dirs(root: Path, instances: list[str]) -> dict[str, Path]:
+    """Locate only installations needed to recover missing redo paths."""
+    try:
+        installed = {normalize("NFC", path.name): path for path in root.iterdir()}
+    except FileNotFoundError:
+        installed = {}
+    names = set(installed)
+    result: dict[str, Path] = {}
+    for owner in instances:
+        # Use the manager's finite lookup order, including numbered retries.
+        # A lower slot may have become free since the original installation.
+        for candidate in _profile_candidates(root, owner, owned=names):
+            path = installed[candidate.name]
+            if not path.is_symlink() and not path.is_junction() and _owned_by(path, owner):
+                result[owner] = path
+                break
+        else:
+            # Legacy layouts used the plain slug without an owner marker.
+            slug = safe_session_component(owner)
+            legacy = installed.get(slug, root / slug)
+            if not (legacy / _OWNER_FILE).exists(follow_symlinks=False):
+                result[owner] = legacy
+    return result
+
+
 def conflicts_with_profile_inputs(root: Path, destination: Path) -> bool:
     """Check a resolved output before creating either the file or its parents."""
     # A new visible subdirectory would be treated as another profile on the next scan.
