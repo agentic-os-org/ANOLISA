@@ -1236,12 +1236,21 @@ Both normal and `--dry-run` invocations reject invalid collection options before
 creating output directories, writing logs, or analyzing existing traces.
 
 `analyze-traces` also validates `--output`, `--trace-root`,
-`--openclaw-profiles-dir`, `--run-metadata`, and recorded
-`openclaw_profile_dirs` entries before setting up logs, collecting sessions,
-or exporting CSVs (including in `--dry-run`): paths must be non-empty and free
-of control characters, directory targets and their existing ancestors cannot be
-non-directories, leading `~` paths require an available home directory, and
-relative `./~/...` paths and literal spaces are preserved.
+`--openclaw-profiles-dir`, and `--run-metadata` before setting up logs,
+collecting sessions, or exporting CSVs (including in `--dry-run`): paths must
+be non-empty and free of control characters, directory targets and their
+existing ancestors cannot be non-directories, leading `~` paths require an
+available home directory, and relative `./~/...` paths and literal spaces are
+preserved.
+
+In `instance_ids`, `session_ids`, and `openclaw_profile_dirs`, the collector
+ignores non-string, blank, or control-containing text entries. It trims valid
+instance and session IDs. Remaining profile paths are validated as directories
+and keep literal spaces. Ambiguous mappings after trimming are rejected rather
+than silently overwritten. Without an explicit profiles root, a case with a
+valid session but no recorded path after filtering can still be collected
+from the run-local `openclaw-profiles` directory, even when other cases
+retain their recorded profile paths.
 
 ### Analyze Options
 

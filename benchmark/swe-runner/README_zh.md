@@ -1019,9 +1019,15 @@ swe-runner analyze-traces \
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
 
 `analyze-traces` 也会在初始化日志、采集会话或导出 CSV 之前（包括 `--dry-run`）校验
-`--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata` 以及元数据中的
-`openclaw_profile_dirs`：路径必须非空且不含控制字符，目录目标及其已有祖先路径不能是
-非目录，以 `~` 开头的路径要求可用的主目录，且 `./~/...` 相对路径与路径中的字面空格会原样保留。
+`--output`、`--trace-root`、`--openclaw-profiles-dir` 和 `--run-metadata`：路径必须非空且
+不含控制字符，目录目标及其已有祖先路径不能是非目录，以 `~` 开头的路径要求可用的主目录，
+且 `./~/...` 相对路径与路径中的字面空格会原样保留。
+
+对于 `instance_ids`、`session_ids` 和 `openclaw_profile_dirs`，采集会忽略非字符串、
+仅含空白或含控制字符的文本条目。有效实例 ID 和会话 ID 的首尾空白会被去除。其余
+profile 路径仍按目录校验，并保留字面空格。去除首尾空白后如果映射产生歧义，采集会报错，
+而不是静默覆盖。未显式指定 profiles 根目录时，有有效会话但在筛选后无记录路径的用例，
+可从本次运行的 `openclaw-profiles` 目录采集，即使其他用例仍保留已记录的路径。
 
 ### Analyze 参数速查
 

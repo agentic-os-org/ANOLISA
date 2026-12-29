@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,7 +81,11 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     profiles_root = _resolve_profiles_root(context)
     # Explicit --openclaw-profiles-dir overrides recorded per-profile paths;
     # otherwise non-empty profile_dirs suppresses root discovery in the collector.
-    profile_dirs = None if explicit_profiles_root is not None else _resolve_profile_dirs(metadata, profiles_root)
+    profile_dirs = (
+        None
+        if explicit_profiles_root is not None
+        else _resolve_profile_dirs(metadata, profiles_root, session_instances)
+    )
 
     return OpenClawJsonlTraceSourcePlan(
         start_ns=context.start_ns,
@@ -98,6 +103,19 @@ def _explicit_profiles_root(context: TraceSourceResolveContext) -> Path | None:
     if isinstance(raw_profiles_root, (str, Path)):
         return resolve_trace_io_path(raw_profiles_root, label="--openclaw-profiles-dir", expect_dir=True)
     return None
+
+
+def _valid_metadata_string(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        return None
+    return value
+
+
+def _metadata_identifier(value: object) -> str | None:
+    text = _valid_metadata_string(value)
+    return text.strip() if text is not None else None
 
 
 def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
@@ -118,7 +136,7 @@ def _resolve_instance_ids(metadata: dict[str, object] | None) -> set[str] | None
     raw = metadata.get("instance_ids")
     if not isinstance(raw, list):
         return None
-    ids = {item for item in raw if isinstance(item, str) and item}
+    ids = {identifier for item in raw if (identifier := _metadata_identifier(item)) is not None}
     return ids or None
 
 
@@ -129,35 +147,48 @@ def _resolve_session_instances(metadata: dict[str, object] | None) -> dict[str, 
     if not isinstance(raw, dict):
         return None
     instances: dict[str, str] = {}
-    for instance, session in raw.items():
-        if not isinstance(instance, str) or not instance or not isinstance(session, str) or not session:
+    seen_instances: set[str] = set()
+    for raw_instance, raw_session in raw.items():
+        instance = _metadata_identifier(raw_instance)
+        session = _metadata_identifier(raw_session)
+        if instance is None or session is None:
             continue
         if session in instances:
             raise ExtractionError(f"OpenClaw session {session!r} belongs to multiple instances in run metadata")
+        if instance in seen_instances:
+            raise ExtractionError(f"Duplicate OpenClaw instance {instance!r} in normalized session_ids")
         instances[session] = instance
+        seen_instances.add(instance)
     return instances or None
 
 
-def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Path | None) -> list[Path] | None:
+def _resolve_profile_dirs(
+    metadata: dict[str, object] | None,
+    profiles_root: Path | None,
+    session_instances: dict[str, str] | None,
+) -> list[Path] | None:
     if metadata is None:
         return None
     raw = metadata.get("openclaw_profile_dirs")
     if not isinstance(raw, dict):
         return None
     paths: dict[str, Path] = {}
-    for key, value in raw.items():
-        if not isinstance(key, str) or not isinstance(value, str):
+    for raw_key, raw_value in raw.items():
+        key = _metadata_identifier(raw_key)
+        value = _valid_metadata_string(raw_value)
+        if key is None or value is None:
             continue
+        if key in paths:
+            raise ExtractionError(f"Duplicate OpenClaw profile mapping for {key!r} in normalized openclaw_profile_dirs")
         paths[key] = resolve_trace_io_path(value, label=f"openclaw_profile_dirs[{key!r}]", expect_dir=True)
     if not paths:
         return None
     # Explicit directories suppress root discovery in the recorder. After a
     # redo, a sibling case can still have a directory while the new attempt
     # supplies only its session ID. Look in that case's run-local profile.
-    sessions = metadata.get("session_ids")
-    if profiles_root is not None and isinstance(sessions, dict):
-        for case, session in sessions.items():
-            if case not in paths and isinstance(case, str) and isinstance(session, str) and session:
+    if profiles_root is not None and session_instances:
+        for case in session_instances.values():
+            if case not in paths:
                 paths[case] = profiles_root / safe_session_component(case)
     return list(dict.fromkeys(paths.values()))
 
