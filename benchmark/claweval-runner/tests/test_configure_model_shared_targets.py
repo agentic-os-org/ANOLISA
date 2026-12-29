@@ -206,6 +206,107 @@ def test_later_failure_restores_shared_file(
         assert stat.S_IMODE(real.stat().st_mode) == 0o640
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux file size limits")
+def test_cli_write_limit_does_not_leave_a_partial_update(tmp_path: Path) -> None:
+    first = tmp_path / "config.yaml"
+    other = tmp_path / "config_general.yaml"
+    # YAML drops the first file's long comment, so its update fits the limit.
+    # Restoring the original after a later failure would exceed it again.
+    before = b"# " + b"x" * 4096 + b"\r\nmodel: {}\r\n"
+    unchanged = b"note: " + b"y" * 4096 + b"\n"
+    first.write_bytes(before)
+    other.write_bytes(unchanged)
+    code = """
+import resource, runpy, sys
+resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            code,
+            str(SCRIPT),
+            "--config-dir",
+            str(tmp_path),
+            "--non-interactive",
+        ],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(tmp_path),
+            "MODEL_API_KEY": "fixture-only",
+        },
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 1
+    assert b"Errno 27" in result.stderr
+    assert b"Updated:" not in result.stdout and b"Traceback" not in result.stderr
+    assert first.read_bytes() == before
+    assert other.read_bytes() == unchanged
+    assert set(tmp_path.iterdir()) == {first, other}
+
+
+def test_late_storage_failure_needs_no_new_rollback_file(
+    module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, real = _shared_layout(tmp_path, "both-to-third-file")
+    other = tmp_path / "other.yaml"
+    other.write_bytes(ORIGINAL)
+    save = module.save_yaml
+
+    def no_space(*args: object, **kwargs: object) -> None:
+        raise OSError("disk still full")
+
+    def fail_late(path: Path, data: dict) -> None:
+        if path == other:
+            assert real.read_bytes() != ORIGINAL
+            monkeypatch.setattr(module.tempfile, "mkstemp", no_space)
+            raise OSError("second save failed")
+        save(path, data)
+
+    monkeypatch.setattr(module, "save_yaml", fail_late)
+    with pytest.raises(OSError, match="second save failed"):
+        module.update_config_files([*paths, other], MODEL, JUDGE, USER_AGENT)
+    assert real.read_bytes() == other.read_bytes() == ORIGINAL
+    assert all(path.is_symlink() for path in paths)
+    assert set(tmp_path.iterdir()) == {real, other, *paths}
+
+
+def test_blocked_rollback_keeps_the_recovery_copy(
+    module: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first, other = tmp_path / "config.yaml", tmp_path / "config_general.yaml"
+    first.write_bytes(ORIGINAL)
+    other.write_bytes(ORIGINAL)
+    replace = os.replace
+    first.chmod(0o644)
+    first_written = False
+
+    def block_later_writes(src: str, dst: Path) -> None:
+        nonlocal first_written
+        if dst == other:
+            raise OSError("second save failed")
+        if first_written:
+            raise PermissionError("restore denied")
+        replace(src, dst)
+        first_written = True
+
+    monkeypatch.setattr(os, "replace", block_later_writes)
+    with pytest.raises(OSError, match="second save failed"):
+        module.update_config_files([first, other], MODEL, JUDGE)
+    (recovery,) = tmp_path.glob("*.restore")
+    assert recovery.read_bytes() == other.read_bytes() == ORIGINAL
+    if os.name == "posix":
+        assert stat.S_IMODE(recovery.stat().st_mode) == 0o600
+    assert str(recovery) in capsys.readouterr().err
+
+
 def test_new_file_named_twice_is_removed_on_failure(
     module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
