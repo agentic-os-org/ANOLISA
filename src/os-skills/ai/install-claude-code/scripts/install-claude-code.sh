@@ -406,6 +406,8 @@ ensure_path() {
 # =============================================================================
 _unquote_os_release_value() {
   local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
   if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
     raw="${raw:1:${#raw}-2}"
     local out="" i=0 len=${#raw} ch next

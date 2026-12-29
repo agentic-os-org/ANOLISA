@@ -158,6 +158,23 @@ class ClaudeCodeOsReleaseParsingTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("compatible RHEL-family OS: anolis 23", proc.stdout)
 
+    def test_whitespace_around_os_release_values_is_trimmed(self) -> None:
+        cases = (
+            ('ID= "alinux"\nVERSION_ID= "4.0"\n', "Alinux 4 detected."),
+            ("ID= alinux\nVERSION_ID= 4.0\n", "Alinux 4 detected."),
+            ('ID="alinux" \nVERSION_ID="4.0" \n', "Alinux 4 detected."),
+            (
+                "ID= 'anolis'\nVERSION_ID= '23.1'\n",
+                "compatible RHEL-family OS: anolis 23",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(os_release=text):
+                proc, _ = self._run_check_alinux(text)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(expected, proc.stdout)
+                self.assertNotIn("Unrecognized OS", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
