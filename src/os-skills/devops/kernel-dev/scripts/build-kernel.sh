@@ -51,8 +51,8 @@ BOOT_CONFIG_DIR="${BOOT_CONFIG_DIR:-/boot}"
 # Quoted overrides such as LOG_FILE="~/build.log" reach the script with a
 # literal tilde; expand it instead of anchoring a "~" directory under $PWD.
 if [[ -n "${HOME:-}" ]]; then
-    for _path_var in OUTPUT_DIR WORK_DIR LOG_FILE OS_RELEASE_FILE BOOT_CONFIG_DIR; do
-        _path_value="${!_path_var}"
+    for _path_var in OUTPUT_DIR WORK_DIR LOG_FILE OS_RELEASE_FILE BOOT_CONFIG_DIR KBUILD_OUTPUT KCONFIG_CONFIG; do
+        _path_value="${!_path_var:-}"
         case "$_path_value" in
             "~") printf -v "$_path_var" '%s' "$HOME" ;;
             "~/"*) printf -v "$_path_var" '%s/%s' "$HOME" "${_path_value:2}" ;;
@@ -725,7 +725,7 @@ Examples:
 
 Output:
   Relative OUTPUT_DIR, WORK_DIR, LOG_FILE and BOOT_CONFIG_DIR paths start at the invocation directory;
-  a leading ~/ expands to $HOME.
+  a leading ~/ in those overrides or KBUILD_OUTPUT/KCONFIG_CONFIG expands to $HOME.
   SRPM builds:    $OUTPUT_DIR/RPMS/x86_64/
   Upstream builds: $WORK_DIR/linux-*/arch/*/boot/ by default.
   KBUILD_OUTPUT selects the build directory relative to the kernel source or by absolute path.
