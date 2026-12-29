@@ -823,6 +823,20 @@ def _harness_dataset_path(source: str) -> Path:
 _PROCESS_EVALUATION_LOCK = threading.Lock()
 
 
+@contextmanager
+def evaluation_process(run_id: str) -> Iterator[None]:
+    """Exclude other evaluations while relative paths and logging depend on the process cwd."""
+    if not _PROCESS_EVALUATION_LOCK.acquire(blocking=False):
+        raise PredictionInputError(
+            f"Cannot start evaluation {run_id!r}: another evaluation is already active in this process. "
+            "Wait for it to finish or run evaluations in separate processes."
+        )
+    try:
+        yield
+    finally:
+        _PROCESS_EVALUATION_LOCK.release()
+
+
 def run_evaluation(
     preds_path: Path | str,
     output_dir: Path | str,
@@ -835,12 +849,7 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
-    if not _PROCESS_EVALUATION_LOCK.acquire(blocking=False):
-        raise PredictionInputError(
-            "Another evaluation is already active in this process. "
-            "Wait for it to finish or run evaluations in separate processes."
-        )
-    try:
+    with evaluation_process(run_id):
         _run_evaluation(
             preds_path,
             output_dir,
@@ -852,8 +861,6 @@ def run_evaluation(
             cache_level=cache_level,
             namespace=namespace,
         )
-    finally:
-        _PROCESS_EVALUATION_LOCK.release()
 
 
 def _run_evaluation(
