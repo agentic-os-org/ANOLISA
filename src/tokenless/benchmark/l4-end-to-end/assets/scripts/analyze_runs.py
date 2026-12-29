@@ -239,6 +239,7 @@ def paired(runs, hosts_map, clean, target, clean_only):
     cancel. `clean_only` restricts to host x arm cells whose evidence held.
     """
     pt, rq = [], []
+    owners = {}
     for host in hosts_map:
         if clean_only and not _pair_is_clean(clean, host, target):
             continue
@@ -274,6 +275,13 @@ def paired(runs, hosts_map, clean, target, clean_only):
             pt.append(b["prompt_tokens"] / a["prompt_tokens"])
             if a.get("requests"):
                 rq.append(b["requests"] / a["requests"])
+            # Only pairs admitted to this pool carry statistical weight.
+            if iid in owners:
+                raise SystemExit(
+                    f"overlapping task {iid!r} in repeat {REPEAT} arms a/{target}: "
+                    f"{owners[iid]} and {hosts_map[host]}"
+                )
+            owners[iid] = hosts_map[host]
     return {
         "n": len(pt),
         "prompt_token_ratio_median": round(st.median(pt), 4) if pt else None,

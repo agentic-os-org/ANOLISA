@@ -149,3 +149,56 @@ def test_report_requires_unambiguous_fleet_slots(
         cells = json.loads(report.read_bytes())["per_repeat_arm"]["repeat1-arma"]
         assert cells["hosts_attempted"] == 2 and cells["selected"] == 2
         assert cells["unscored_ids"] == ["case-west"]
+
+
+@pytest.mark.parametrize("script", ("analyze_runs", "analyze_reproducibility"))
+def test_one_comparison_per_task_across_shards(tmp_path, report_inputs, script):
+    runs, _ = report_inputs
+    first = runs / "host1/out/repeat-1"
+    report = tmp_path / "report.json"
+    command = [
+        sys.executable, str(ASSETS / "scripts" / f"{script}.py"),
+        "--runs", str(runs), "--out", str(report),
+    ]
+    if script == "analyze_runs":
+        shutil.copytree(first / "arm-a", first / "arm-b")
+        (first / "sweep-summary.txt").write_text(
+            "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+            "[sweep] all arms produced evidence-backed results\n",
+            encoding="utf-8",
+        )
+    else:
+        command.extend(("--repeats", "1,2"))
+        second = shutil.copytree(first, first.parent / "repeat-2")
+        (second / "sweep-summary.txt").write_text(
+            "[sweep] sweep repeat=2 arms=a instances=1\n"
+            "[sweep] all arms produced evidence-backed results\n",
+            encoding="utf-8",
+        )
+
+    def compare():
+        return subprocess.run(command, capture_output=True, text=True, timeout=15, check=False)
+
+    single = compare()
+    assert single.returncode == 0, single.stderr
+    original = report.read_bytes()
+    other = shutil.copytree(runs / "host1", runs / "host2-west")
+    conflict = compare()
+    assert conflict.returncode != 0
+    assert all(name in conflict.stderr for name in ("case", "host1", "host2-west"))
+    assert "Traceback" not in conflict.stderr
+    assert report.read_bytes() == original
+
+    # One disputed observation leaves the second shard without a complete comparison.
+    cell = "repeat-1/arm-b" if script == "analyze_runs" else "repeat-2/arm-a"
+    (other / "out" / cell / "report.json").write_text(
+        '{"instances":{"case":{"prompt_tokens":12,"requests":1,"aggregate_agrees":false}}}',
+        encoding="utf-8",
+    )
+    recovered = compare()
+    assert recovered.returncode == 0, recovered.stderr
+    doc = json.loads(report.read_bytes())
+    if script == "analyze_runs":
+        assert doc["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
+    else:
+        assert doc["by_arm"]["a"]["instances_compared"] == 1
