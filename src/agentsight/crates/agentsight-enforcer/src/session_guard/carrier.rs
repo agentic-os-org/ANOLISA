@@ -1,8 +1,8 @@
 //! Serve single-use carrier offers from the holder without blocking policy traffic.
 
-use super::{NativeSessionKernel, kernel_error};
+use super::{NativeSessionKernel, aw, kernel_error};
 use crate::cgroup_object_channel::{CgroupObjectChannel, ObjectChannelError};
-use crate::session_control::failure;
+use crate::session_control::{SessionParent, failure};
 use agentsight_enforcement_protocol::{
     RemoteError, SESSION_CARRIER_ABI, SESSION_CARRIER_ROWS, SESSION_CARRIER_STRIDE,
 };
@@ -31,6 +31,7 @@ struct Client {
     deadline: Instant,
     registration_id: Uuid,
     map_id: u32,
+    confirmation: Option<aw::Query>,
 }
 
 pub(super) struct Listener {
@@ -39,6 +40,7 @@ pub(super) struct Listener {
     inode: u64,
     uid: u32,
     clients: Vec<Client>,
+    discovery: Option<(CgroupObjectChannel, aw::Query)>,
 }
 
 impl Drop for Listener {
@@ -76,6 +78,7 @@ impl Listener {
             path,
             uid,
             clients: Vec::new(),
+            discovery: None,
         };
         // Non-root clients need write permission to connect on a read-only mount.
         fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o622))
@@ -84,8 +87,13 @@ impl Listener {
         Ok(listener)
     }
 
-    pub(super) fn poll(&mut self, kernel: &mut NativeSessionKernel, live: &dyn Fn(Uuid) -> bool) {
-        self.clients.retain(|client| {
+    pub(super) fn poll(
+        &mut self,
+        kernel: &mut NativeSessionKernel,
+        live: &dyn Fn(Uuid) -> bool,
+        parent: &mut SessionParent<'_>,
+    ) {
+        self.clients.retain_mut(|client| {
             if Instant::now() >= client.deadline {
                 return false;
             }
@@ -100,27 +108,49 @@ impl Listener {
         if self.clients.len() >= 8 {
             return;
         }
-        match self.socket.accept() {
-            Ok((socket, _)) => match self.offer(socket, kernel, live) {
-                Ok(client) => self.clients.push(client),
-                Err(error) => {
-                    log::warn!("carrier offer rejected: {}: {}", error.code, error.message)
-                }
-            },
-            Err(error) if error.kind() == ErrorKind::WouldBlock => (),
-            Err(error) => log::warn!("accept carrier connection: {error}"),
+        match self.offer(kernel, live, parent) {
+            Ok(Some(client)) => self.clients.push(client),
+            Ok(None) => (),
+            Err(error) => log::warn!("carrier offer rejected: {}: {}", error.code, error.message),
         }
     }
 
     fn offer(
-        &self,
-        socket: Socket,
-        kernel: &NativeSessionKernel,
+        &mut self,
+        kernel: &mut NativeSessionKernel,
         live: &dyn Fn(Uuid) -> bool,
-    ) -> Result<Client, RemoteError> {
-        socket.set_nonblocking(true).map_err(kernel_error)?;
-        let channel =
-            CgroupObjectChannel::from_connected(socket.into(), self.uid).map_err(kernel_error)?;
+        parent: &mut SessionParent<'_>,
+    ) -> Result<Option<Client>, RemoteError> {
+        let channel = if let Some((channel, query)) = self.discovery.take() {
+            let Some(reply) = query.poll()? else {
+                self.discovery = Some((channel, query));
+                return Ok(None);
+            };
+            kernel.bind_aw(&channel, parent, reply)?;
+            channel
+        } else {
+            let socket = match self.socket.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(kernel_error(error)),
+            };
+            socket.set_nonblocking(true).map_err(kernel_error)?;
+            let channel = CgroupObjectChannel::from_connected(socket.into(), self.uid)
+                .map_err(kernel_error)?;
+            if let Some(service) = &kernel.aw {
+                if !self.clients.is_empty()
+                    || kernel.instances.values().any(|instance| instance.delegated)
+                {
+                    return Err(failure(
+                        "registration_conflict",
+                        "AW carrier already offered",
+                    ));
+                }
+                self.discovery = Some((channel, service.query()?));
+                return Ok(None);
+            }
+            channel
+        };
         // AW waits for the offer. Only the verified connector selects a registration.
         let (id, instance) = kernel.peer_registration(&channel, live)?;
         if self
@@ -149,21 +179,33 @@ impl Listener {
             ));
         }
         kernel.delegate(id, &channel)?;
-        Ok(Client {
+        Ok(Some(Client {
             channel,
             deadline: Instant::now() + Duration::from_secs(2),
             registration_id: id,
             map_id: info.id,
-        })
+            confirmation: None,
+        }))
     }
 }
 
 impl Client {
     fn poll_ack(
-        &self,
+        &mut self,
         kernel: &mut NativeSessionKernel,
         live: &dyn Fn(Uuid) -> bool,
     ) -> Result<bool, RemoteError> {
+        if let Some(query) = &self.confirmation {
+            let Some(reply) = query.poll()? else {
+                return Ok(true);
+            };
+            if kernel.peer_registration(&self.channel, live)?.0 != self.registration_id {
+                return Err(failure("unauthorized", "carrier peer changed"));
+            }
+            kernel.verify_aw(&self.channel, self.registration_id, reply)?;
+            kernel.confirm_delegation(self.registration_id, self.map_id)?;
+            return Ok(false);
+        }
         let (data, fds) = match self.channel.receive_packet() {
             Ok(packet) => packet,
             Err(ObjectChannelError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
@@ -182,6 +224,10 @@ impl Client {
             || kernel.peer_registration(&self.channel, live)?.0 != self.registration_id
         {
             return Err(failure("invalid_request", "invalid carrier ACK"));
+        }
+        if let Some(service) = &kernel.aw {
+            self.confirmation = Some(service.query()?);
+            return Ok(true);
         }
         // Both SDKs close immediately after the ACK. Readiness travels over the control plane.
         kernel.confirm_delegation(self.registration_id, self.map_id)?;

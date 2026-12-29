@@ -6,6 +6,10 @@ use uuid::Uuid;
 
 mod audit;
 
+/// Resolve a verified v1 memory root lazily, without altering ordinary cgroup registration.
+pub type SessionParent<'a> =
+    dyn FnMut(u64) -> Result<(CgroupTarget, std::fs::File), RemoteError> + 'a;
+
 /// Resolve the explicit session opt-in before opening a backend or reading a carrier FD.
 ///
 /// # Errors
@@ -41,7 +45,12 @@ pub fn deployment_enabled() -> Result<bool, RemoteError> {
 /// 内核后端必须先使旧授权失效，且在新规则完全提交后才能确认成功。
 pub trait SessionKernel: Send {
     /// Advance pending FD handoffs only while the parent registration is live.
-    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool) {}
+    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool, _parent: &mut SessionParent<'_>) {}
+
+    /// Take the single new registration created during the last carrier poll.
+    fn take_registration(&mut self) -> Option<SessionInstanceStatus> {
+        None
+    }
 
     /// 从已登记容器提供正确文件视图，不接受普通请求指定宿主路径。
     fn provide_target(
@@ -462,7 +471,7 @@ impl<K: SessionKernel> SessionController<K> {
 /// 持有者内的会话执行代理，不把 FD 交付接口暴露给普通 UDS 客户端。
 pub trait SessionExecution: Send {
     /// Give the holder a bounded opportunity to service the private carrier socket.
-    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool) {}
+    fn poll_carrier(&mut self, _live: &dyn Fn(Uuid) -> bool, _parent: &mut SessionParent<'_>) {}
 
     /// worker 失联期间仍有界接收真实拒绝。
     fn tick(&mut self) {}
@@ -478,8 +487,13 @@ pub trait SessionExecution: Send {
     fn depends_on(&self, registration_id: Uuid) -> bool;
 }
 impl<K: SessionKernel> SessionExecution for SessionController<K> {
-    fn poll_carrier(&mut self, live: &dyn Fn(Uuid) -> bool) {
-        self.kernel.poll_carrier(live);
+    fn poll_carrier(&mut self, live: &dyn Fn(Uuid) -> bool, parent: &mut SessionParent<'_>) {
+        self.kernel.poll_carrier(live, parent);
+        if let Some(status) = self.kernel.take_registration() {
+            self.instances
+                .entry(status.registration_id)
+                .or_insert(status);
+        }
     }
 
     fn tick(&mut self) {

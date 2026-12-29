@@ -14,6 +14,13 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, untagged)]
 enum Deployment {
+    Automatic {
+        runtime_uid: u32,
+        carrier_socket: std::path::PathBuf,
+        aw_socket: std::path::PathBuf,
+        aw_target: String,
+        managed_directories: Vec<String>,
+    },
     Direct {
         instances: Vec<SessionInstanceProof>,
         runtime_uid: u32,
@@ -80,6 +87,32 @@ impl NativeSessionKernel {
         }
         let deployment: Deployment = serde_json::from_slice(&bytes).map_err(kernel_error)?;
         let (instances, bootstrap_uid) = match deployment {
+            Deployment::Automatic {
+                runtime_uid,
+                carrier_socket,
+                aw_socket,
+                aw_target,
+                managed_directories,
+            } => {
+                if fd.is_some() {
+                    return Err(failure(
+                        "invalid_request",
+                        "automatic carrier cannot use a bootstrap FD",
+                    ));
+                }
+                let service = super::aw::Service::open(
+                    &aw_socket,
+                    runtime_uid,
+                    aw_target,
+                    managed_directories,
+                )?;
+                let mut kernel = Self::load_guard(Vec::new(), true)?;
+                kernel.verify_peer_hook()?;
+                kernel.aw = Some(service);
+                kernel.listener =
+                    Some(super::carrier::Listener::bind(carrier_socket, runtime_uid)?);
+                return Ok(Some(kernel));
+            }
             Deployment::Direct {
                 instances,
                 runtime_uid,

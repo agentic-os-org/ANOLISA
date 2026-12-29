@@ -36,8 +36,6 @@ impl SessionInstanceProof {
             || self.start_boottime_ns == 0
             || self.pid_namespace_inode == 0
             || self.pid_namespace_level >= 32
-            || self.managed_directories.is_empty()
-            || self.managed_directories.len() > 64
         {
             return Err(failure(
                 "invalid_request",
@@ -50,7 +48,17 @@ impl SessionInstanceProof {
                 "PID namespace inode out of range",
             ));
         }
-        for (index, path) in self.managed_directories.iter().enumerate() {
+        Self::validate_directories(&self.managed_directories)
+    }
+
+    pub(super) fn validate_directories(paths: &[String]) -> Result<(), RemoteError> {
+        if paths.is_empty() || paths.len() > 64 {
+            return Err(failure(
+                "invalid_request",
+                "expected 1 to 64 managed directories",
+            ));
+        }
+        for (index, path) in paths.iter().enumerate() {
             if path == "/"
                 || !path.starts_with('/')
                 || path.len() > 4096
@@ -65,7 +73,7 @@ impl SessionInstanceProof {
                     "normalized managed directory required",
                 ));
             }
-            if self.managed_directories[..index].iter().any(|other| {
+            if paths[..index].iter().any(|other| {
                 std::path::Path::new(path).starts_with(other)
                     || std::path::Path::new(other).starts_with(path)
             }) {

@@ -11,6 +11,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 mod audit;
+mod aw;
 mod bootstrap;
 mod carrier;
 mod identity;
@@ -52,6 +53,8 @@ pub struct NativeSessionKernel {
     audit: SessionAuditCollector,
     bootstrap: Option<crate::cgroup_object_channel::CgroupObjectChannel>,
     listener: Option<carrier::Listener>,
+    aw: Option<aw::Service>,
+    new_registration: Option<SessionInstanceStatus>,
 }
 impl NativeSessionKernel {
     /// 只加载候选模块；全部必要文件/任务 hooks 成功后返回。
@@ -227,6 +230,8 @@ impl NativeSessionKernel {
             audit,
             bootstrap: None,
             listener: None,
+            aw: None,
+            new_registration: None,
         })
     }
     /// 受信启动器补充实例证明，不能替换已配置对象或改变同一根的受管范围。
@@ -370,9 +375,17 @@ impl NativeSessionKernel {
     }
 }
 impl SessionKernel for NativeSessionKernel {
-    fn poll_carrier(&mut self, live: &dyn Fn(Uuid) -> bool) {
+    fn take_registration(&mut self) -> Option<SessionInstanceStatus> {
+        self.new_registration.take()
+    }
+
+    fn poll_carrier(
+        &mut self,
+        live: &dyn Fn(Uuid) -> bool,
+        parent: &mut crate::session_control::SessionParent<'_>,
+    ) {
         if let Some(mut listener) = self.listener.take() {
-            listener.poll(self, live);
+            listener.poll(self, live, parent);
             self.listener = Some(listener);
         }
     }
