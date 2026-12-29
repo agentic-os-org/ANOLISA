@@ -126,6 +126,7 @@ _COMPLETION_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
+_JSON_STATUS_KEY_RE = re.compile(r'"(TASK_COMPLETE)"(?=[ \t\r\n]*:)', re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
     r"""\bTASK_COMPLETE\b["']?\*{0,3}[ \t\r\n]*[:=]\*{0,3}[ \t\r\n]*\*{0,3}["']?"""
     # A period before whitespace or the end of the reply can end a sentence.
@@ -445,6 +446,13 @@ def _inline_status_value(match: re.Match[str]) -> str:
     return value if _FALSE_TASK_COMPLETE_RE.fullmatch("TASK_COMPLETE: " + value) else " "
 
 
+def _mask_negative_json_key(match: re.Match[str]) -> str:
+    """Hide only the key so blank lines still delimit Markdown paragraphs."""
+    if _FALSE_TASK_COMPLETE_RE.match(match.string, match.start(1)):
+        return '""'
+    return match[0]
+
+
 def _has_affirmative_task_complete(text: str) -> bool:
     """Return True only when *text* contains an affirmative, non-code TASK_COMPLETE signal."""
     if not text:
@@ -452,9 +460,11 @@ def _has_affirmative_task_complete(text: str) -> bool:
     for segment in _split_markdown_segments(text):
         if segment.is_fenced:
             continue
+        # JSON whitespace around a colon may span multiple blank lines.
+        content = _JSON_STATUS_KEY_RE.sub(_mask_negative_json_key, segment.content)
         # Code spans may wrap within prose. Blank lines and quoted examples
         # end the paragraph so unmatched backticks cannot hide a later signal.
-        for paragraph in _PARAGRAPH_BREAK_RE.split(segment.content):
+        for paragraph in _PARAGRAPH_BREAK_RE.split(content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             prose = _STRIKETHROUGH_RE.sub(" ", prose)
