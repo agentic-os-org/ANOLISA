@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""POSIX signal cleanup regression tests for mysql_dump.sh."""
+"""Signal cleanup and footer verification tests for mysql_dump.sh."""
 
 from __future__ import annotations
 
@@ -205,6 +205,46 @@ class MysqlDumpSignalCleanupTests(unittest.TestCase):
                 if _pid_alive(child_pid):
                     os.kill(child_pid, signal.SIGKILL)
             self.assertEqual(list(out_dir.iterdir()), [])
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX and Bash")
+class MysqlDumpFooterTests(unittest.TestCase):
+    def test_publish_requires_verified_completion_footer(self) -> None:
+        footer = "-- Dump completed on 2026-01-01"
+        completed_dump = f"{footer}\n"
+        cases = (
+            ("valid footer", completed_dump, 0, 0),
+            ("footer without trailing newline", footer, 0, 0),
+            ("footer read fails", completed_dump, 1, 1),
+            ("SQL after footer", completed_dump + "INSERT INTO items VALUES (42);\n", 0, 1),
+        )
+        for case, dump_text, tail_status, expected_rc in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                bin_dir, out_dir = root / "bin", root / "dumps"
+                bin_dir.mkdir()
+                out_dir.mkdir()
+                _write_stub(bin_dir, "mysqldump", 'printf "%s" "$DUMP_TEXT"\n')
+                _write_stub(bin_dir, "tail", f'/usr/bin/tail "$@" && exit {tail_status}\n')
+
+                result = subprocess.run(
+                    [BASH, str(SCRIPT), "gtid", "sales"], cwd=out_dir,
+                    env={"PATH": f"{bin_dir}:/usr/bin:/bin", "DUMP_TEXT": dump_text},
+                    capture_output=True, text=True, timeout=10,
+                )
+
+                if expected_rc == 0:
+                    result.check_returncode()
+                    published = out_dir / result.stdout.strip()
+                    self.assertEqual(list(out_dir.iterdir()), [published])
+                    self.assertEqual(published.read_bytes(), dump_text.encode("utf-8"))
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        result.check_returncode()
+                    self.assertEqual(failure.exception.returncode, expected_rc)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stderr, "mysql_dump: missing completion footer\n")
+                    self.assertEqual(list(out_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

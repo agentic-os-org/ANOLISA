@@ -462,7 +462,9 @@ The helper runs `mysqldump --single-transaction --routines --triggers --events`.
 It adds `--set-gtid-purged=ON` for `gtid` or
 `--source-data=2 --set-gtid-purged=OFF` for `filepos`. It enables comments
 and the dump date for the checklist's footer check. Only a successful
-export with that footer is published; on `HUP`/`INT`/`TERM` it sends `TERM`
+export whose footer can be read is published; a failed footer read or
+missing footer is reported as missing completion footer and publishes
+nothing. On `HUP`/`INT`/`TERM` it sends `TERM`
 to the `mysqldump` process group (falling back to the leader PID before
 `setsid` creates the group), waits for it to exit, and after a
 positive-integer `TERM_GRACE_SECONDS` grace period (default 5; empty or

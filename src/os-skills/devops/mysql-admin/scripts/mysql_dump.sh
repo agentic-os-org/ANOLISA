@@ -135,7 +135,8 @@ build_dump_args() {
 }
 
 verify_footer() {
-    if ! grep -q '^-- Dump completed on ' <(tail -n 1 -- "$tmp"); then
+    # Let grep drain the pipe so pipefail can report errors from tail.
+    if ! tail -n 1 -- "$tmp" | grep '^-- Dump completed on ' >/dev/null; then
         echo 'mysql_dump: missing completion footer' >&2
         exit 1
     fi
