@@ -46,7 +46,8 @@ diagnostics.
 - [ ] Dump file name carries the date and scope; it lands on a filesystem
       with retention (not `/tmp`). Run `scripts/mysql_dump.sh` in that
       directory and record its output path only on exit 0. On
-      `HUP`/`INT`/`TERM` the helper stops `mysqldump`, removes its staged
+      `HUP`/`INT`/`TERM` the helper stops `mysqldump` (escalating to `KILL`
+      after `TERM_GRACE_SECONDS`, default 5), removes its staged
       `.mysqldump.*` file, and exits `129`/`130`/`143`; any hidden
       `.mysqldump.*` file left after an uncatchable kill or crash is
       incomplete. `--defaults-extra-file=` stays optional on bash 4.3 and

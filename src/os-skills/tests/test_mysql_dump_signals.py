@@ -62,6 +62,20 @@ def _wait_for(path: Path, proc: subprocess.Popen[str], timeout: float = 10.0) ->
     return path.exists()
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
+
+
 @unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX and Bash")
 class MysqlDumpSignalCleanupTests(unittest.TestCase):
     """Verify HUP/INT/TERM stop mysqldump, clean staged files, and keep signal status."""
@@ -71,12 +85,13 @@ class MysqlDumpSignalCleanupTests(unittest.TestCase):
     ) -> tuple[subprocess.Popen[str], dict[str, Path]]:
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        paths = {k: root / k for k in ("events.log", "ready", "term_seen", "continue")}
+        paths = {k: root / k for k in ("events.log", "ready", "term_seen", "continue", "child.pid")}
         _write_stub(bin_dir, "mysqldump", dump_body)
         env = {
             "HOME": str(root), "PATH": f"{bin_dir}:/usr/bin:/bin",
             "LOG_FILE": str(paths["events.log"]), "READY_FILE": str(paths["ready"]),
             "TERM_SEEN_FILE": str(paths["term_seen"]), "CONTINUE_FILE": str(paths["continue"]),
+            "CHILD_PID_FILE": str(paths["child.pid"]), "TERM_GRACE_SECONDS": "1",
         }
         proc = subprocess.Popen(
             [BASH, str(SCRIPT), *args], cwd=out_dir, env=env,
@@ -152,6 +167,43 @@ class MysqlDumpSignalCleanupTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 143, stdout + stderr)
             self.assertEqual(stdout, "")
             self.assertEqual(events, ["mysqldump_start", "mysqldump_exiting"])
+            self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_sigterm_kills_descendants_after_leader_exits(self) -> None:
+        descendant_dump = (
+            'printf "mysqldump_start\\n" >> "$LOG_FILE"\n'
+            'printf "INSERT INTO items VALUES (42);\\n"\n'
+            '( trap "" TERM; exec sleep 30 ) &\n'
+            'echo $! > "$CHILD_PID_FILE"\n'
+            'trap "exit 143" TERM\n'
+            ': > "$READY_FILE"\n'
+            'wait\n'
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, out_dir = Path(tmpdir), Path(tmpdir) / "dumps"
+            out_dir.mkdir()
+            proc, paths = self._start_dump(root, out_dir, "gtid", "sales", dump_body=descendant_dump)
+            try:
+                self.assertTrue(_wait_for(paths["ready"], proc), "mysqldump stub did not start")
+                os.kill(proc.pid, signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            events = paths["events.log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(proc.returncode, 143, stdout + stderr)
+            self.assertEqual(stdout, "")
+            self.assertEqual(events, ["mysqldump_start"])
+            child_pid = int(paths["child.pid"].read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 3.0
+            try:
+                while _pid_alive(child_pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(_pid_alive(child_pid), f"descendant {child_pid} survived")
+            finally:
+                if _pid_alive(child_pid):
+                    os.kill(child_pid, signal.SIGKILL)
             self.assertEqual(list(out_dir.iterdir()), [])
 
 
