@@ -875,7 +875,7 @@ fn extract_rules(parsed: &JsonFullConfig) -> (Vec<CmdlineRule>, Vec<HttpsRule>, 
 /// boundaries take the same one-mark rule, so a marked config parses as the
 /// config it is. Only the first mark is the format's: a second one is data
 /// and still fails the parse.
-pub(crate) fn strip_leading_bom(content: &str) -> &str {
+pub fn strip_leading_bom(content: &str) -> &str {
     content.strip_prefix('\u{feff}').unwrap_or(content)
 }
 
@@ -930,6 +930,9 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
         Ok(user) => user,
         Err(_) => return Ok(()),
     };
+    if !user.is_object() {
+        return Ok(());
+    }
 
     let on_disk_version = extract_schema_version(normalized);
 
@@ -977,10 +980,54 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Human-readable JSON value kind for schema-rejection diagnostics.
+fn json_value_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate that an existing config file parses as a JSON object when it is
+/// syntactically valid JSON.
+///
+/// Malformed JSON syntax returns `Ok(())` so callers follow the documented
+/// degraded-mode fallback without modifying the file. Valid non-object JSON
+/// (`[]`, `["x"]`, `42`, `"hello"`, `null`, `true`) violates the configuration
+/// schema and returns a `Configuration error` explaining the rejection.
+pub fn validate_config_document_shape(path: &Path) -> anyhow::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Configuration error: failed to read {path:?}"))?;
+    let normalized = strip_leading_bom(&content);
+    let value: serde_json::Value = match serde_json::from_str(normalized) {
+        Ok(value) => value,
+        Err(_) => return Ok(()),
+    };
+    if !value.is_object() {
+        anyhow::bail!(
+            "Configuration error: {} rejected by schema (expected a JSON object, found {})",
+            path.display(),
+            json_value_kind(&value)
+        );
+    }
+    Ok(())
+}
+
 /// Extract `schema_version` from a JSON config string.
 ///
 /// Returns `None` when the field is absent or the JSON is unparseable,
 /// which covers the old 0.6-era configs that have no version field.
+pub fn extract_schema_version_str(json: &str) -> Option<u32> {
+    extract_schema_version(strip_leading_bom(json))
+}
+
 fn extract_schema_version(json: &str) -> Option<u32> {
     #[derive(serde::Deserialize)]
     struct VersionProbe {
@@ -3256,6 +3303,34 @@ mod tests {
             })
             .collect();
         assert!(backups.is_empty());
+    }
+
+    #[test]
+    fn ensure_default_agents_config_leaves_non_object_json_untouched() {
+        for sample in ["[]", r#"["x"]"#, "42", r#""hello""#, "null", "true"] {
+            let dir = unique_temp_dir();
+            let path = dir.join("agentsight.json");
+            std::fs::write(&path, sample).unwrap();
+            ensure_default_agents_config(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), sample);
+            let backups: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("agentsight.json.bak.")
+                })
+                .collect();
+            assert!(
+                backups.is_empty(),
+                "non-object JSON {sample} must not trigger backup+overwrite"
+            );
+            let err = validate_config_document_shape(&path).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("Configuration error"), "{sample}: {msg}");
+            assert!(msg.contains("rejected by schema"), "{sample}: {msg}");
+        }
     }
 
     #[test]
