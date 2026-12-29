@@ -406,8 +406,12 @@ def _check_batch_artifacts(
         bounds[all_key] = (min_all, max_all)
         bounds[any_key] = (min_any, max_any)
         if not native:
-            # ce-runner counts tasks with any errored attempt, even on a partial success.
-            errors = sum(any(t.get("error") for t in row["trials"]) for row in by_id.values())
+            # A task error covers every attempt, even if the trial rows omit it.
+            errors = sum(
+                1
+                for row in by_id.values()
+                if row.get("error") or any(t.get("error") for t in row["trials"])
+            )
             bounds["errored"] = (errors, errors + task_count - len(by_id))
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
