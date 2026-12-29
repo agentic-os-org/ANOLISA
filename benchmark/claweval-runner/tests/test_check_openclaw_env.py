@@ -37,6 +37,76 @@ def script_mod():
     return mod
 
 
+def test_fix_keeps_workspace_named_config_and_backups(script_mod, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = Path("workspace-claweval-profile.json")
+    config.write_text('{"agents":{"list":[{"id":"claweval-old"}]}}', encoding="utf-8")
+    backups = [Path(str(config) + suffix) for suffix in (".bak", ".last-good")]
+    for backup in backups:
+        backup.write_text("{}\n", encoding="utf-8")
+    stale = tmp_path / "workspace-claweval-stale"
+    stale.mkdir()
+    assert script_mod.check_filesystem(config) == [f"workspace dir exists: {stale.name}"]
+
+    with (
+        patch.object(script_mod, "_fix_processes", return_value=[]),
+        patch.object(script_mod, "_fix_docker_containers", return_value=[]),
+        patch.object(script_mod, "check_processes", return_value=[]),
+        patch.object(script_mod, "check_docker_containers", return_value=[]),
+        pytest.raises(SystemExit) as result,
+    ):
+        script_mod.main(["--config", str(config), "--fix"])
+
+    assert result.value.code == 0
+    assert not stale.exists()
+    assert b"claweval-old" not in config.read_bytes()
+    assert all(path.read_bytes() == config.read_bytes() for path in backups)
+    assert script_mod.check_filesystem(config) == []
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["agents/claweval-live/nested/config.json", "mcporter/claw-eval-live.json"],
+)
+def test_fix_keeps_config_link_and_target(script_mod, tmp_path, relative):
+    config = tmp_path / "openclaw.json"
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"{}\n")
+    link = tmp_path / "workspace-claweval-link"
+    try:
+        link.symlink_to(relative)
+        config.symlink_to(link.name)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    stale = tmp_path / "agents" / "claweval-stale"
+    stale.mkdir(parents=True)
+    old = tmp_path / "mcporter" / "claw-eval-stale.json"
+    old.parent.mkdir(exist_ok=True)
+    old.write_bytes(b"{}\n")
+
+    removed = script_mod._fix_filesystem(config)
+    assert config.read_bytes() == b"{}\n"
+    assert target.exists() and link.is_symlink()
+    assert not stale.exists() and not old.exists()
+    assert len(removed) == 2
+    assert script_mod.check_filesystem(config) == []
+
+
+def test_filesystem_cleanup_only_removes_unrelated_files(script_mod, tmp_path):
+    config = tmp_path / "workspace-claweval-current.json"
+    files = [config, Path(str(config) + ".bak"), Path(str(config) + ".last-good")]
+    for i, path in enumerate(files):
+        path.write_bytes(str(i).encode())
+    stale = tmp_path / "workspace-claweval-current.json.old"
+    stale.write_bytes(b"stale")
+
+    assert script_mod._fix_filesystem(config) == [f"removed {stale}"]
+    assert [p.read_bytes() for p in files] == [b"0", b"1", b"2"]
+    assert not stale.exists()
+    assert script_mod.check_filesystem(config) == []
+
+
 def test_missing_config_is_not_an_issue(script_mod, tmp_path):
     """A machine that never ran openclaw is clean, not artifact-polluted."""
     missing = tmp_path / "openclaw.json"
