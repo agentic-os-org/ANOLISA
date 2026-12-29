@@ -222,7 +222,8 @@ STAGE="$WORK/stage"
 stage_payload "$STAGE"
 install -d -m 0755 "$OUTPUT_DIR"
 ARTIFACT="cosh-ng-${VERSION}-${TARGET_OS}-${TARGET_ARCH}.tar.gz"
-TEMP_ARTIFACT="$OUTPUT_DIR/.${ARTIFACT}.tmp.$$"
+TEMP_ARTIFACT="$(mktemp "$OUTPUT_DIR/.${ARTIFACT}.tmp.XXXXXX")"
+chmod "$(printf '%04o' $(( 0666 & ~0$(umask) )))" "$TEMP_ARTIFACT"
 LC_ALL=C tar \
     --sort=name \
     --mtime="@$EPOCH" \
