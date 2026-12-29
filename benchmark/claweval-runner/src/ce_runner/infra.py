@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import glob
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -553,32 +554,84 @@ def _args_match_task_yaml(args: str, target_path: str) -> bool:
     return False
 
 
-def _is_mock_service_args(args: str) -> bool:
-    """Return True when *args* belongs to a spawned HTTP mock service."""
-    tokens = _tokenize_args(args)
-    if _is_non_target_tool(tokens):
-        return False
+def _is_mock_target(token: str) -> bool:
+    """Return True when an invocation target names a mock_services script/module."""
+    path_parts = [p for p in token.replace("\\", "/").split("/") if p]
+    if "mock_services" in path_parts:
+        return True
+    last_part = path_parts[-1] if path_parts else token
+    return "mock_services" in [p for p in last_part.replace(":", ".").split(".") if p]
 
+
+def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
+    """Return True when *tokens* execute an HTTP mock service as the invocation target."""
+    unwrapped = _unwrap_env_tokens(tokens)
+    if not unwrapped:
+        return False
     if any("mcp_mock_services" in tok for tok in tokens):
         return False
+    exe_token = unwrapped[0]
+    exe = _exe_basename(exe_token).removesuffix(".exe")
+    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
+        return False
+    if exe in {"sh", "bash", "dash", "zsh", "ksh"}:
+        if "-c" in unwrapped[1:]:
+            return False
+        idx = 1
+        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
+            idx += 1
+        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+    if exe.startswith(("python", "pypy")):
+        idx = 1
+        while idx < len(unwrapped):
+            tok = unwrapped[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok == "-c":
+                return False
+            if tok == "-m":
+                if idx + 1 >= len(unwrapped):
+                    return False
+                module = unwrapped[idx + 1]
+                if module.split(".")[0].lower() in _NON_MOCK_SERVICE_PY_MODULES:
+                    return False
+                return _is_mock_target(module)
+            if tok in {"-W", "-X"}:
+                idx += 2
+                continue
+            if tok.startswith("-") and tok != "-":
+                if not tok.startswith("--") and "c" in tok[1:]:
+                    return False
+                idx += 1
+                continue
+            break
+        if idx >= len(unwrapped):
+            return False
+        script = unwrapped[idx]
+        if _exe_basename(script) == "_service_exec.py":
+            if depth >= 3:
+                return False
+            return _is_mock_service_tokens(unwrapped[idx + 1:], depth + 1)
+        return _is_mock_target(script)
+    if exe in {"uvicorn", "gunicorn"}:
+        idx = 1
+        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
+            idx += 1
+        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+    return _is_mock_target(exe_token)
 
-    for tok in tokens:
-        if tok.startswith("-"):
-            continue
-        path_parts = [p for p in tok.replace("\\", "/").split("/") if p]
-        if "mock_services" in path_parts:
-            return True
-        last_part = path_parts[-1] if path_parts else tok
-        mod_parts = [p for p in last_part.replace(":", ".").split(".") if p]
-        if "mock_services" in mod_parts:
-            return True
-    return False
+
+def _is_mock_service_args(args: str) -> bool:
+    """Return True when *args* belongs to a spawned HTTP mock service."""
+    return _is_mock_service_tokens(_tokenize_args(args))
 
 
 def _parse_ps_output(stdout: str) -> list[_ProcessEntry]:
     """Parse ``ps -ww -eo pid,ppid[,pgid],args`` output into entries."""
-    lines = stdout.splitlines()
-    if not lines:
+    # Split only on LF so Unicode line separators inside argv cannot forge rows.
+    lines = stdout.strip().split("\n")
+    if not lines[0].strip():
         return []
 
     header_cols = lines[0].upper().split()
@@ -587,27 +640,27 @@ def _parse_ps_output(stdout: str) -> list[_ProcessEntry]:
     entries: list[_ProcessEntry] = []
     for line in lines[1:]:
         if has_pgid:
-            parts = line.split(maxsplit=3)
+            parts = line.strip().split(None, 3)
             if len(parts) < 4:
                 continue
-            try:
-                pid = int(parts[0])
-                ppid = int(parts[1])
-                pgid: int | None = int(parts[2])
-            except ValueError:
+            if not all(re.fullmatch(r"[0-9]{1,10}", field) for field in parts[:3]):
                 continue
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid: int | None = int(parts[2])
             args = parts[3]
         else:
-            parts = line.split(maxsplit=2)
+            parts = line.strip().split(None, 2)
             if len(parts) < 3:
                 continue
-            try:
-                pid = int(parts[0])
-                ppid = int(parts[1])
-            except ValueError:
+            if not all(re.fullmatch(r"[0-9]{1,10}", field) for field in parts[:2]):
                 continue
+            pid = int(parts[0])
+            ppid = int(parts[1])
             pgid = None
             args = parts[2]
+        if pid <= 0:
+            continue
         entries.append(_ProcessEntry(pid=pid, ppid=ppid, pgid=pgid, args=args))
     return entries
 
@@ -617,14 +670,19 @@ def _snapshot_processes(log_prefix: str) -> list[_ProcessEntry] | None:
     try:
         result = subprocess.run(
             ["ps", "-ww", "-eo", "pid,ppid,pgid,args"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
     except Exception as e:
         log(f"[{log_prefix}] ps failed: {e}")
         return None
     if isinstance(result.returncode, int) and result.returncode != 0:
         log(f"[{log_prefix}] ps exited with code {result.returncode}")
         return None
-    return _parse_ps_output(result.stdout)
+    return _parse_ps_output(result.stdout or "")
 
 
 def _protected_pids(entries: list[_ProcessEntry], my_pid: int) -> set[int]:
