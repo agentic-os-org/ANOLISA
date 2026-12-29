@@ -1115,6 +1115,11 @@ normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
 
+If two instance IDs claim a retained legacy profile, or the metadata
+selects two installed profiles for the same instance, `token-report` stops
+before replacing the report. Check `openclaw_profile_dirs` in
+`run_metadata.json` and keep one verified directory per instance.
+
 If the runner cannot list the agents or check a possible SQLite store in
 an active profile, it stops before creating or replacing the report.
 Check directory permissions and symbolic links, then retry. An agent
