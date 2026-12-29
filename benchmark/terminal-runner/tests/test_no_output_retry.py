@@ -930,6 +930,65 @@ def test_content_does_not_repeat_flat_text(runner: Any) -> None:
     assert runner.OpenClawExternalAgent._extract_final_text({"payloads": [item]}) == "ok"
 
 
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("raw", ["TASK_COMPLETE", "```bash\nprintf draft\n```"])
+def test_visible_payload_controls_the_turn_before_raw_text(
+    runner: Any, structured: bool, raw: str
+) -> None:
+    visible = "```bash\nprintf verified\n```"
+    payload = (
+        {"content": [{"type": "text", "text": visible}]}
+        if structured
+        else {"text": visible}
+    )
+    reply = {"meta": {"finalAssistantRawText": raw}, "payloads": [payload]}
+    final = {
+        "meta": {"finalAssistantRawText": "draft", "finalAssistantVisibleText": " "},
+        "payloads": [{"text": "Verified. TASK_COMPLETE"}],
+    }
+    result, calls = _run_loop(
+        runner,
+        [
+            _reply("```bash\nprintf first\n```"),
+            (0, json.dumps(reply), ""),
+            (0, json.dumps(final), ""),
+        ],
+    )
+    assert [r["command"] for r in result["harbor_executions"]] == [
+        "printf first",
+        "printf verified",
+    ]
+    assert len(calls) == 3
+    assert result["returncode"] == 0
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["final_message"] == "Verified. TASK_COMPLETE"
+    assert json.loads(context.metadata["stdout"]) == final
+
+
+def test_visible_metadata_and_raw_only_fallback(runner: Any) -> None:
+    first = {
+        "meta": {"finalAssistantVisibleText": "```sh\nprintf visible\n```"},
+        "payloads": [{"text": "```sh\nprintf other\n```"}],
+    }
+    second = {
+        "meta": {"finalAssistantRawText": "```sh\nprintf raw\n```"},
+        "payloads": [{"text": "  "}],
+    }
+    result, _ = _run_loop(
+        runner,
+        [
+            (0, json.dumps(first), ""),
+            (0, json.dumps(second), ""),
+            _reply("TASK_COMPLETE"),
+        ],
+    )
+    assert [r["command"] for r in result["harbor_executions"]] == [
+        "printf visible",
+        "printf raw",
+    ]
+
+
 @pytest.mark.parametrize("structured", [True, False])
 def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) -> None:
     lines = ["```bash\npython - <<'PY'\nif True:", "    print('ok')", "PY\n```"]

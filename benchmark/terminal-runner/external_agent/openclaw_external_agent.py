@@ -2460,10 +2460,9 @@ class OpenClawExternalAgent(BaseAgent):
             return None
 
         meta = _dict_or_empty(data.get("meta"))
-        for key in ("finalAssistantVisibleText", "finalAssistantRawText"):
-            value = meta.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+        visible = meta.get("finalAssistantVisibleText")
+        if isinstance(visible, str) and visible.strip():
+            return visible.strip()
 
         payloads = data.get("payloads")
         if isinstance(payloads, list):
@@ -2496,9 +2495,14 @@ class OpenClawExternalAgent(BaseAgent):
                             value = block.get("text")
                             if isinstance(value, str):
                                 append_block(value)
-            if texts:
-                return "\n".join(texts).strip() or None
-        return None
+            text = "\n".join(texts).strip()
+            if text:
+                return text
+
+        # Raw drafts can still mention a command or completion marker that
+        # the agent left out of the visible reply.
+        raw = meta.get("finalAssistantRawText")
+        return (raw.strip() or None) if isinstance(raw, str) else None
 
     @staticmethod
     def _strip_ansi(text: str) -> str:

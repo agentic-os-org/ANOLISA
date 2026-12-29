@@ -226,6 +226,10 @@ harbor run \
 
 只有空白文本或空内容列表的消息不算有效回复。例如，标准输出中的空白文本不会掩盖标准错误中的中止信号。即使正文为空，只要消息、`meta.toolCalls` 或 `meta.tool_calls` 中的工具调用提供了非空白的 `name` 或 `function.name`，仍算有效回复。只有调用 ID 或参数的记录不算回复。
 
+解析 shell 代码块和完成标记时，运行器先读取 `meta.finalAssistantVisibleText`，
+再读取消息中的可见文本或文本块。只有两者均为空或缺失时才使用
+`meta.finalAssistantRawText`，避免原始草稿覆盖可见回复和 Harbor 记录的最终消息。
+
 当 OpenClaw 输出多个 JSON 对象时，运行器先检查标准输出，再检查标准错误，采用遇到的第一个明确失败信号或可用回复。如果某个响应只包含标记为 `isError: true` 的消息，即使元数据重复了诊断内容，也不会掩盖后续的中止信号或可用回复。如果本轮只收到带文本的 `isError: true` 消息，无输出超时机制仍将其视为已收到回复，不会重发同一个提示。
 
 即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error`、`aborted` 或 `length`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。`length` 表示模型已达到输出上限，即使 JSON 结构完整，回答也可能被截断。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
