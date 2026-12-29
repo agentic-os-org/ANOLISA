@@ -563,12 +563,22 @@ def test_resume_rejects_inconsistent_completed_runs(tmp_path, count):
 
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("other_task", [False, True])
-def test_resume_cannot_credit_the_same_trace_twice(tmp_path: Path, legacy: bool, other_task: bool) -> None:
+@pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+def test_resume_cannot_credit_the_same_trace_twice(
+    tmp_path: Path, legacy: bool, other_task: bool, alias: str
+) -> None:
     previous = tmp_path / "old"
     trace = tmp_path / "T001_a.jsonl"
-    trace.touch()
+    trace.write_text('{"type":"trace_start"}\n', encoding="utf-8")
+    other = trace if alias == "same" else tmp_path / "T001_b.jsonl"
+    if alias == "hardlink":
+        other.hardlink_to(trace)
+    elif alias == "symlink":
+        other.symlink_to(trace.name)
     first = _trial_entry("T001", 1, trace_file=str(previous / trace.name))
-    second = _trial_entry("T002" if other_task else "T001", 1 if other_task else 2, trace_file=str(trace))
+    second = _trial_entry(
+        "T002" if other_task else "T001", 1 if other_task else 2, trace_file=str(other)
+    )
     if legacy:
         batch_resume.atomic_write_json(tmp_path / "session_map.json", {"trace_dir": str(previous)})
         rows = [{"task_id": "T001", "trials": [first["trial"]]}]
@@ -600,6 +610,22 @@ def test_repeated_trace_cannot_fill_a_second_slot(tmp_path: Path, trace: str) ->
     )
     with pytest.raises(ValueError, match="trace_file.*T001"):
         batch_resume.load_resume_state(tmp_path, ["T001"], 2)
+
+
+def test_resume_keeps_distinct_files_with_identical_contents(tmp_path: Path) -> None:
+    trials = []
+    for number in (1, 2):
+        trace = tmp_path / f"T001_{number}.jsonl"
+        trace.write_text('{"type":"trace_start"}\n', encoding="utf-8")
+        trials.append(_trial_entry("T001", number, trace_file=str(trace))["trial"])
+    batch_resume.atomic_write_json(
+        tmp_path / "batch_results.json", [{"task_id": "T001", "trials": trials}]
+    )
+
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], 2)
+
+    assert [entry["trial"] for entry in retained] == trials
+    assert pending == {"T001": []}
 
 
 def test_resume_checks_only_retained_trace_paths(tmp_path: Path) -> None:

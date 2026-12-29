@@ -729,6 +729,10 @@ The original session path stays unchanged. Older checkpoints and legacy
 results need `session_map.json` to identify the previous directory.
 
 Each retained grade needs a distinct trace when a `trace_file` is recorded.
+For regular files next to the checkpoint, two names for the same file
+(such as a hard link or symbolic link) also count as one trace when the
+filesystem supplies a file ID. Separate files with identical content are
+still distinct. External or unavailable traces are compared by path.
 If two trials point to the same trace after moving the batch, restore the
 original trial records before resuming. The check uses the latest entry
 for each trial and skips errors discarded by `--retry-failed`.
