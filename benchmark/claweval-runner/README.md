@@ -1721,6 +1721,11 @@ scanning the current working directory, and reject non-directory `--tasks-dir`
 targets or ancestors; `scripts/task_index_map.py` also rejects blank `--prefix`
 values with status 2 instead of emitting an unfiltered index.
 
+Run the inventory in the ce-runner environment to decode task YAML scalars
+with PyYAML, including quoted escapes and folded or literal text. JSON
+metadata stays string-valued, and inline collections keep their source
+spelling. Without PyYAML, only the legacy flat metadata syntax is supported.
+
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt

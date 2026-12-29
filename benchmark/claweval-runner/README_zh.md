@@ -1347,6 +1347,10 @@ JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tas
 （保留非空路径中的字面空格并将 `./~/...` 锚定到当前目录），遇到空白、含 NUL 字节或 Unicode `Cc` 控制字符的路径时以状态码 2 退出，不再静默扫描当前工作目录，同时拒绝非目录目标及非目录父路径；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
 避免静默输出未过滤的全局索引。
 
+请在 ce-runner 环境中运行清单脚本，以使用 PyYAML 解析任务 YAML 的标量，
+包括引号内的转义和折叠或字面文本。JSON 元数据仍使用字符串，行内集合保留
+原有写法。没有 PyYAML 时，只支持旧版的扁平元数据语法。
+
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
