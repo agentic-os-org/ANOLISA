@@ -216,7 +216,10 @@ awk 'NR>1 {print $1}' /backups/user/packages_manual_20240315.txt \
 
     # 完整校验归档，只显示前 30 项
     [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
-    tar -tzf "$BACKUP" | sed -n '1,30p' || exit 1
+    tar -tzf "$BACKUP" | LC_ALL=C awk 'NR <= 30 { print } END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目" >&2
+        exit 1
+    }
 
     mkdir -p -- "$RESTORE_TO" || exit 1
     stage=$(mktemp -d "$RESTORE_TO/home.XXXXXX") || exit 1
@@ -231,9 +234,10 @@ awk 'NR>1 {print $1}' /backups/user/packages_manual_20240315.txt \
 
 ```bash
 (
+    set -o pipefail
     BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
-    [ -s "$BACKUP" ] && tar -tzf "$BACKUP" > /dev/null || {
-        echo "归档校验失败，未改动现有文件" >&2
+    [ -s "$BACKUP" ] && tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目，未改动现有文件" >&2
         exit 1
     }
     tar -xzf "$BACKUP" -C / || {
@@ -252,13 +256,17 @@ awk 'NR>1 {print $1}' /backups/user/packages_manual_20240315.txt \
 
 ```bash
 (
+    set -o pipefail
     BACKUP="/backups/dotfiles/dotfiles_20240315_143022.tar.gz"
     stage=""
     trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
 
     # 预览内容，确认路径形式
     [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
-    tar -tzf "$BACKUP" || exit 1
+    tar -tzf "$BACKUP" | LC_ALL=C awk '{ print } END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目" >&2
+        exit 1
+    }
     stage=$(mktemp -d) || exit 1
     tar -xzf "$BACKUP" -C "$stage" || exit 1
 

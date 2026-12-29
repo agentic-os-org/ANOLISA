@@ -121,6 +121,37 @@ exec "$real" "$@\"""")
                     self.assertEqual(old.read_text(), "echo old\n")
                     self.assertEqual(self.leftovers(), [])
 
+    def test_no_members_stops_before_extraction(self):
+        saved = self.root / "saved.tar.gz"
+        with tarfile.open(saved, "w:gz"):
+            pass
+        self.assertGreater(saved.stat().st_size, 0)
+        for example in EXAMPLES:
+            with self.subTest(example=example):
+                _, old = self.existing(example)
+                result = self.restore(example)
+                self.assert_failed(result)
+                self.assertFalse((self.root / "count").exists())
+                self.assertNotIn("old", result.stdout)
+                self.assertEqual(old.read_text(), "echo old\n")
+                self.assertEqual(self.leftovers(), [])
+
+    def test_single_empty_member_can_be_restored(self):
+        for kind in (tarfile.DIRTYPE, tarfile.REGTYPE):
+            with self.subTest(kind=kind):
+                member = tarfile.TarInfo("empty")
+                member.type = kind
+                member.mode = 0o700
+                with tarfile.open(self.root / "saved.tar.gz", "w:gz") as archive:
+                    archive.addfile(member)
+                result = self.restore(WORKSPACE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stage = Path(result.stdout.splitlines()[-1].split("：", 1)[1])
+                if kind == tarfile.DIRTYPE:
+                    self.assertTrue((stage / "empty").is_dir())
+                else:
+                    self.assertEqual((stage / "empty").read_bytes(), b"")
+
     def test_failed_extraction_is_reported(self):
         for example, (_, staged) in EXAMPLES.items():
             with self.subTest(example=example):
