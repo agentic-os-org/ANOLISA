@@ -620,6 +620,52 @@ def test_explicit_error_takes_precedence_over_hang_diagnostic(runner: Any) -> No
     assert result["parsed_json"] == reply
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"meta":{"aborted":true,"aborted":false}',
+        r'"meta":{"stopReason":"length","stopReas\u006fn":"stop"}',
+        '"meta":{"error":{"kind":"timeout","kind":""}}',
+        '"meta":{"error":{"kind":"timeout"},"error":null}',
+        '"meta":{"stopReason":"error"},"meta":{"stopReason":"stop"}',
+    ],
+)
+@pytest.mark.parametrize("text", ["TASK_COMPLETE", "```sh\nprintf stale\n```"])
+def test_later_duplicate_cannot_erase_a_failed_turn(
+    runner: Any, fields: str, text: str
+) -> None:
+    reply = "{" + fields + ',"payloads":' + json.dumps([{"text": text}]) + "}"
+    result, commands = _run_loop(
+        runner,
+        [
+            _reply("```sh\nprintf first\n```"),
+            (0, reply, ""),
+            _reply("TASK_COMPLETE"),
+        ],
+    )
+    assert result["returncode"] != 0
+    assert len(commands) == 2
+    assert result["stdout"] == reply
+    assert [r["command"] for r in result["harbor_executions"]] == ["printf first"]
+    if "stopReason" in fields:
+        context = types.SimpleNamespace()
+        runner.OpenClawExternalAgent()._populate_context(context, result)
+        assert context.metadata["openclaw"]["stop_reason"] in ("length", "error")
+
+
+def test_nonfailure_duplicates_and_tool_metadata_leave_reply_usable(
+    runner: Any,
+) -> None:
+    reply = (
+        '{"meta":{"aborted":false,"aborted":false,"stopReason":"stop",'
+        '"log":{"stopReason":"error","stopReason":"stop"}},'
+        '"payloads":[{"text":"TASK_COMPLETE"}]}'
+    )
+    result, _ = _run_loop(runner, [_reply("```sh\nprintf first\n```"), (0, "", reply)])
+    assert result["returncode"] == 0
+    assert result["parsed_json"] == json.loads(reply)
+
+
 @pytest.mark.parametrize("reply_on_stderr", [False, True])
 def test_quoted_hang_reason_does_not_discard_valid_turn(
     runner: Any, reply_on_stderr: bool
