@@ -268,12 +268,16 @@ def _verify_report_destination(report: Path, predictions: Path) -> None:
         raise PredictionInputError(error) from exc
 
 
-def _read_saved_json(path: Path, error: str) -> Any:
+def _read_saved_json(path: Path, error: str, *, harness_input: bool = False) -> Any:
     """Apply the same duplicate-field and decoder checks to saved runs and verdicts."""
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        # SWE-bench reopens resume files with read_text() and passes the
+        # resulting string to json.loads(), which rejects a leading BOM.
+        text = path.read_text(encoding="utf-8" if harness_input else "utf-8-sig")
     except (OSError, ValueError) as exc:
         raise PredictionInputError(error) from exc
+    if harness_input and text.startswith("\ufeff"):
+        raise PredictionInputError(f"{error} SWE-bench requires UTF-8 without a BOM.")
     try:
         return json.loads(text, object_pairs_hook=_unique_evaluation_fields)
     except (ValueError, RecursionError) as exc:
@@ -326,7 +330,7 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         raise PredictionInputError(error) from exc
     if not stat.S_ISREG(info.st_mode):
         raise PredictionInputError(error)
-    saved = _read_saved_json(path, error)
+    saved = _read_saved_json(path, error, harness_input=True)
     if not isinstance(saved, dict):
         raise PredictionInputError(error)
     # A task repository overrides the dataset in the harness. This wrapper
@@ -695,7 +699,7 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
                 raise PredictionInputError(report_error)
         except (OSError, ValueError) as exc:
             raise PredictionInputError(report_error) from exc
-        report = _read_saved_json(report_path, report_error)
+        report = _read_saved_json(report_path, report_error, harness_input=True)
         verdict = report.get(instance) if isinstance(report, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
             raise PredictionInputError(report_error)
