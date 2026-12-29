@@ -550,8 +550,8 @@ def _normalize_inline_code(body: Any) -> None:
                 if previous is not None:
                     child.insert_before(" ")
                 previous = child
-            else:
-                # Text, including a single space, ends an adjacent run.
+            elif name != "wbr":
+                # An optional word break emits nothing. Text and <br> end the run.
                 previous = None
                 if name and name != "pre":
                     parents.append(child)
