@@ -198,7 +198,29 @@ ensure_path() {
       }
 
       _end_command() {
-        [[ "$_pending_match" == 1 && "$_cmd_has_word" == 0 ]]
+        [[ "$_paren_depth" == 0 && "$_func_brace_depth" == 0 && "$_pending_match" == 1 && "$_cmd_has_word" == 0 ]]
+      }
+
+      _in_case_state() {
+        (( _case_depth > 0 )) || return 1
+        local top=$((_case_depth - 1))
+        [[ "${_case_parens[top]}" == "$_paren_depth" && "${_case_states[top]}" == "$1" ]]
+      }
+
+      _push_case() {
+        _case_states[_case_depth]="word"
+        _case_parens[_case_depth]="$_paren_depth"
+        _case_pat_started[_case_depth]=0
+        _case_depth=$((_case_depth + 1))
+      }
+
+      _reset_scope() {
+        if (( _paren_depth == 0 )); then
+          _func_state=0
+          _reset_command
+        else
+          _sub_at_cmd_start=1
+        fi
       }
 
       # Consume one PATH assignment word so quoted text cannot be mistaken
@@ -270,63 +292,185 @@ ensure_path() {
       }
 
       # A command starts at the beginning of a line, after a separator, or
-      # after a shell keyword such as then or do. A PATH assignment only
-      # persists when no command word follows it in the same simple command.
+      # after a shell keyword such as then, do, or '{'. A PATH assignment only
+      # persists at top level (outside subshells, command substitutions, and
+      # function bodies) when no command word follows it in the same command.
       _handle_path_word() {
-        local word="$1"
-        [[ -n "$word" ]] || return 1
+        local word="$1" top
+        [[ -n "$word" ]] || return 0
+        if (( _case_depth > 0 )); then
+          top=$((_case_depth - 1))
+          if [[ "${_case_parens[top]}" == "$_paren_depth" ]]; then
+            case "${_case_states[top]}" in
+              word) _case_states[top]="in"; return 0 ;;
+              in)
+                if [[ "$word" == "in" ]]; then
+                  _case_states[top]="pattern"
+                  _case_pat_started[top]=0
+                fi
+                return 0
+                ;;
+              pattern)
+                if [[ "$word" == "esac" && "${_case_pat_started[top]}" == 0 ]]; then
+                  _case_depth=$((_case_depth - 1))
+                  _reset_scope
+                else
+                  _case_pat_started[top]=1
+                fi
+                return 0
+                ;;
+            esac
+          fi
+        fi
+        if (( _paren_depth > 0 )); then
+          if [[ "$_sub_at_cmd_start" == 1 ]]; then
+            case "$word" in
+              then|do|else|elif|if|while|until|'!'|fi|done|'{'|'}'|'esac')
+                if [[ "$word" == "esac" ]] && _in_case_state "body"; then
+                  _case_depth=$((_case_depth - 1))
+                fi
+                _sub_at_cmd_start=1
+                ;;
+              case)
+                _push_case; _sub_at_cmd_start=0 ;;
+              *)
+                if [[ ! "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*[+]?= ]]; then
+                  _sub_at_cmd_start=0
+                fi
+                ;;
+            esac
+          fi
+          return 0
+        fi
+        if [[ "$_func_state" == 1 ]]; then
+          _func_state=3
+          return 0
+        fi
+        if [[ "$_func_state" == 3 || "$_func_state" == 5 ]]; then
+          if [[ "$word" == '{' ]]; then
+            _func_brace_depth=$((_func_brace_depth + 1))
+            _func_state=0
+            _reset_command
+            return 0
+          fi
+          _func_state=0
+          _reset_command
+        fi
         if [[ "$_at_command_start" == 1 ]]; then
           if [[ "$_declaration" == 1 ]]; then
-            if [[ "$word" != -* ]]; then
+            if [[ "$word" != -* && "$_func_brace_depth" == 0 ]]; then
               _record_path_word "$word"
             fi
-            return 1
+            return 0
           fi
           case "$word" in
             then|do|else|elif|if|while|until|'!'|fi|done|'esac')
-              _reset_command; return 1 ;;
+              if [[ "$word" == "esac" ]] && _in_case_state "body"; then
+                _case_depth=$((_case_depth - 1))
+              fi
+              _func_state=0; _reset_command; return 0
+              ;;
+            case)
+              _push_case
+              _func_state=0; _at_command_start=0; _cmd_has_word=1; _pending_match=0
+              return 0
+              ;;
+            '{')
+              if (( _func_brace_depth > 0 )); then
+                _func_brace_depth=$((_func_brace_depth + 1))
+              fi
+              _func_state=0; _reset_command; return 0
+              ;;
+            '}')
+              if (( _func_brace_depth > 0 )); then
+                _func_brace_depth=$((_func_brace_depth - 1))
+              fi
+              _func_state=0; _reset_command; return 0
+              ;;
+            function)
+              _func_state=1; _at_command_start=0; _declaration=0
+              _cmd_has_word=1; _pending_match=0
+              return 0
+              ;;
             export|declare|readonly)
-              _declaration=1; return 1 ;;
+              _declaration=1; return 0 ;;
           esac
           if [[ "$word" == PATH=* || "$word" == PATH+=* ]]; then
-            _record_path_word "$word"
-            return 1
+            if (( _func_brace_depth == 0 )); then _record_path_word "$word"; fi
+            return 0
           fi
           if [[ "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*[+]?= ]]; then
-            return 1
+            return 0
           fi
           _at_command_start=0
           _declaration=0
           _cmd_has_word=1
           _pending_match=0
-          return 1
+          if [[ "$word" =~ ^[A-Za-z0-9_.:/@-]+$ ]]; then
+            _func_state=2
+          else
+            _func_state=0
+          fi
+          return 0
         fi
-        if [[ "$_declaration" == 1 && "$word" != -* ]]; then
+        _func_state=0
+        if [[ "$_declaration" == 1 && "$word" != -* && "$_func_brace_depth" == 0 ]]; then
           _record_path_word "$word"
         fi
+        return 0
+      }
+
+      _end_segment() {
+        _handle_path_word "$word"
+        word=""
+        if (( _paren_depth == 0 )); then
+          _end_command && return 0
+        fi
+        _reset_scope
         return 1
       }
 
       _has_path_entry() {
-        local row more ch i n
-        quote=""
-        word=""
+        local row more ch next i n quote="" word=""
+        local _paren_depth=0 _func_brace_depth=0 _func_state=0 _sub_at_cmd_start=1
+        local _case_depth=0 _arith_depth=0 _heredoc_idx=0 _heredoc_count=0
+        local _hd_line _hd_strip _hd_delim _hd_quote _hd_has_delim _hd_j _hd_ch _hd_next
+        local -a _case_states=() _case_parens=() _case_pat_started=()
+        local -a _arith_bases=() _heredoc_delims=() _heredoc_strips=()
         _reset_command
         while IFS= read -r row || [[ -n "$row" ]]; do
+          if [[ -z "$quote" ]] && (( _heredoc_idx < _heredoc_count )); then
+            _hd_line="$row"
+            if [[ "${_heredoc_strips[_heredoc_idx]}" == 1 ]]; then
+              while [[ "$_hd_line" == $'\t'* ]]; do
+                _hd_line="${_hd_line#$'\t'}"
+              done
+            fi
+            if [[ "$_hd_line" == "${_heredoc_delims[_heredoc_idx]}" ]]; then
+              _heredoc_idx=$((_heredoc_idx + 1))
+              if (( _heredoc_idx == _heredoc_count )); then
+                _heredoc_delims=()
+                _heredoc_strips=()
+                _heredoc_idx=0
+                _heredoc_count=0
+              fi
+            fi
+            continue
+          fi
           while [[ "$row" == *\\ ]] && IFS= read -r more; do
             row="${row%\\}$more"
           done
           n=${#row}
-          for ((i = 0; i <= n; i++)); do
-            if (( i < n )); then ch="${row:i:1}"; else ch=""; fi
+          for ((i = 0; i < n; i++)); do
+            ch="${row:i:1}"
             if [[ "$quote" == "'" ]]; then
               word+="$ch"
-              [[ "$ch" == "'" ]] && quote=""
+              if [[ "$ch" == "'" ]]; then quote=""; fi
               continue
             fi
             if [[ "$quote" == '"' ]]; then
               word+="$ch"
-              if [[ "$ch" == '\' && i -lt n ]]; then
+              if [[ "$ch" == '\' ]] && (( i + 1 < n )); then
                 i=$((i + 1))
                 word+="${row:i:1}"
               elif [[ "$ch" == '"' ]]; then
@@ -334,16 +478,186 @@ ensure_path() {
               fi
               continue
             fi
+            if [[ "$_func_state" == 4 ]]; then
+              case "$ch" in
+                ' '|$'\t') continue ;;
+                ')')
+                  _func_state=5
+                  _reset_command
+                  continue
+                  ;;
+                *)
+                  _func_state=0
+                  _paren_depth=$((_paren_depth + 1))
+                  _sub_at_cmd_start=1
+                  ;;
+              esac
+            fi
             case "$ch" in
-              ""|';'|'&'|'|'|'(')
-                _handle_path_word "$word"
-                word=""
-                _end_command && return 0
-                _reset_command
+              ';')
+                _end_segment && return 0
+                next=""
+                if (( i + 1 < n )); then next="${row:i+1:1}"; fi
+                if [[ "$next" == ';' || "$next" == '&' ]]; then
+                  i=$((i + 1))
+                  if [[ "$next" == ';' ]] && (( i + 1 < n )) && [[ "${row:i+1:1}" == '&' ]]; then
+                    i=$((i + 1))
+                  fi
+                  if _in_case_state "body"; then
+                    _case_states[_case_depth - 1]="pattern"
+                    _case_pat_started[_case_depth - 1]=0
+                  fi
+                fi
+                ;;
+              '&'|'|')
+                if [[ "$ch" == '|' ]] && _in_case_state "pattern"; then
+                  if [[ -n "$word" ]]; then _case_pat_started[_case_depth - 1]=1; fi
+                  word=""
+                else
+                  _end_segment && return 0
+                fi
+                ;;
+              '<')
+                if (( _arith_depth == 0 && i + 1 < n )) && [[ "${row:i+1:1}" == '<' ]] && ! _in_case_state "pattern"; then
+                  if [[ -n "$word" && ! "$word" =~ ^[0-9]+$ ]]; then
+                    _handle_path_word "$word"
+                  fi
+                  word=""
+                  if (( _paren_depth == 0 )) && [[ "$_func_state" == 2 ]]; then
+                    _func_state=0
+                  fi
+                  if (( i + 2 < n )) && [[ "${row:i+2:1}" == '<' ]]; then
+                    i=$((i + 2))
+                  else
+                    _hd_strip=0
+                    i=$((i + 1))
+                    if (( i + 1 < n )) && [[ "${row:i+1:1}" == '-' ]]; then
+                      _hd_strip=1
+                      i=$((i + 1))
+                    fi
+                    while (( i + 1 < n )) && [[ "${row:i+1:1}" == ' ' || "${row:i+1:1}" == $'\t' ]]; do
+                      i=$((i + 1))
+                    done
+                    _hd_delim=""
+                    _hd_quote=""
+                    _hd_has_delim=0
+                    _hd_j=$((i + 1))
+                    while (( _hd_j < n )); do
+                      _hd_ch="${row:_hd_j:1}"
+                      if [[ "$_hd_quote" == "'" ]]; then
+                        if [[ "$_hd_ch" == "'" ]]; then
+                          _hd_quote=""
+                        else
+                          _hd_delim+="$_hd_ch"
+                        fi
+                        _hd_j=$((_hd_j + 1))
+                        continue
+                      fi
+                      if [[ "$_hd_quote" == '"' ]]; then
+                        if [[ "$_hd_ch" == '"' ]]; then
+                          _hd_quote=""
+                        elif [[ "$_hd_ch" == '\' ]] && (( _hd_j + 1 < n )); then
+                          _hd_next="${row:_hd_j+1:1}"
+                          case "$_hd_next" in
+                            '"'|'\'|'$'|'`')
+                              _hd_delim+="$_hd_next"
+                              _hd_j=$((_hd_j + 1))
+                              ;;
+                            *)
+                              _hd_delim+='\'
+                              ;;
+                          esac
+                        else
+                          _hd_delim+="$_hd_ch"
+                        fi
+                        _hd_j=$((_hd_j + 1))
+                        continue
+                      fi
+                      case "$_hd_ch" in
+                        ' '|$'\t'|';'|'&'|'|'|'('|')'|'<'|'>')
+                          break
+                          ;;
+                        '#')
+                          if (( _hd_has_delim == 0 )); then
+                            break
+                          fi
+                          _hd_delim+="$_hd_ch"
+                          ;;
+                        "'"|'"')
+                          _hd_quote="$_hd_ch"
+                          _hd_has_delim=1
+                          ;;
+                        '\')
+                          _hd_has_delim=1
+                          if (( _hd_j + 1 < n )); then
+                            _hd_j=$((_hd_j + 1))
+                            _hd_delim+="${row:_hd_j:1}"
+                          fi
+                          ;;
+                        *)
+                          _hd_has_delim=1
+                          _hd_delim+="$_hd_ch"
+                          ;;
+                      esac
+                      _hd_j=$((_hd_j + 1))
+                    done
+                    i=$((_hd_j - 1))
+                    if (( _hd_has_delim == 1 )) && [[ -z "$_hd_quote" ]]; then
+                      _heredoc_delims[_heredoc_count]="$_hd_delim"
+                      _heredoc_strips[_heredoc_count]="$_hd_strip"
+                      _heredoc_count=$((_heredoc_count + 1))
+                    fi
+                  fi
+                else
+                  word+="$ch"
+                fi
+                ;;
+              '(')
+                if _in_case_state "pattern"; then
+                  if [[ -n "$word" || "${_case_pat_started[_case_depth - 1]}" != 0 ]]; then
+                    word=""
+                    _paren_depth=$((_paren_depth + 1))
+                    _sub_at_cmd_start=1
+                  fi
+                  _case_pat_started[_case_depth - 1]=1
+                else
+                  _handle_path_word "$word"
+                  word=""
+                  if (( i + 1 < n )) && [[ "${row:i+1:1}" == '(' ]]; then
+                    if (( _paren_depth == 0 )); then _func_state=0; fi
+                    _arith_bases[_arith_depth]="$_paren_depth"
+                    _arith_depth=$((_arith_depth + 1))
+                    _paren_depth=$((_paren_depth + 2))
+                    _sub_at_cmd_start=1
+                    i=$((i + 1))
+                  elif (( _paren_depth == 0 )) && [[ "$_func_state" == 2 || "$_func_state" == 3 ]]; then
+                    _func_state=4
+                  else
+                    if (( _paren_depth == 0 )); then _func_state=0; fi
+                    _paren_depth=$((_paren_depth + 1))
+                    _sub_at_cmd_start=1
+                  fi
+                fi
+                ;;
+              ')')
+                if _in_case_state "pattern" && [[ "$word" != "esac" || "${_case_pat_started[_case_depth - 1]}" != 0 ]]; then
+                  _case_states[_case_depth - 1]="body"
+                  word=""
+                  _reset_scope
+                else
+                  _handle_path_word "$word"
+                  word=""
+                  if (( _paren_depth > 0 )); then
+                    _paren_depth=$((_paren_depth - 1))
+                    if (( _arith_depth > 0 )) && [[ "${_arith_bases[_arith_depth - 1]}" == "$_paren_depth" ]]; then
+                      _arith_depth=$((_arith_depth - 1))
+                    fi
+                  fi
+                fi
                 ;;
               '\')
                 word+="$ch"
-                if (( i < n )); then
+                if (( i + 1 < n )); then
                   i=$((i + 1))
                   word+="${row:i:1}"
                 fi
@@ -371,10 +685,22 @@ ensure_path() {
             word+=$'\n'
             continue
           fi
+          if [[ "$_func_state" == 4 ]]; then
+            _func_state=0
+            _paren_depth=$((_paren_depth + 1))
+            _sub_at_cmd_start=1
+          fi
           _handle_path_word "$word"
           word=""
-          _end_command && return 0
-          _reset_command
+          if (( _paren_depth == 0 )); then
+            _end_command && return 0
+            if [[ "$_func_state" != 3 && "$_func_state" != 5 ]]; then
+              _func_state=0
+            fi
+            _reset_command
+          else
+            _sub_at_cmd_start=1
+          fi
         done
         _end_command
       }
