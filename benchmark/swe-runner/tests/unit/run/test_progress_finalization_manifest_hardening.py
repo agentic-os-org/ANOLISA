@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -29,6 +30,7 @@ from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEI
 from swe_runner.run.execution.batch_progress import RichBatchProgress
 from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.io import input_manifest
+from swe_runner.run.io import manifest_records
 
 
 def _make_instance(instance_id: str = "inst-1") -> SWEInstance:
@@ -199,3 +201,138 @@ def test_write_input_manifest_rejects_nan_and_symlinks(tmp_path: Path, monkeypat
     good_run = tmp_path / "good_run"
     written = input_manifest.write_input_manifest(good_run, agent_name="cosh", prepared=clean_prepared)
     assert json.loads(written.read_text(encoding="utf-8"))["metadata"]["score"] == 1.0
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "broken"])
+def test_file_records_report_links_as_absent(tmp_path: Path, kind: str) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    payload = outside / "config.json"
+    payload.write_text('{"token": "fixture"}', encoding="utf-8")
+    link = tmp_path / "config-link"
+    if kind == "file":
+        link.symlink_to(payload)
+    elif kind == "directory":
+        link.symlink_to(outside, target_is_directory=True)
+    else:
+        link.symlink_to(tmp_path / "missing-config")
+
+    record = manifest_records.file_record(link)
+
+    assert record["path"] == str(link)
+    assert record["exists"] is False
+    assert set(record) == {"path", "exists"}
+    assert "sha256" not in record
+    assert "bytes" not in record
+    if kind == "file":
+        assert payload.read_text(encoding="utf-8") == '{"token": "fixture"}'
+    elif kind == "directory":
+        assert outside.is_dir()
+    else:
+        assert not (tmp_path / "missing-config").exists()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_redacted_config_records_only_regular_local_files(tmp_path: Path, encoding: str) -> None:
+    local = tmp_path / "local.json"
+    local.write_text('{"token": "fixture", "model": "safe"}', encoding=encoding)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"token": "external"}', encoding="utf-8")
+    linked = tmp_path / "linked.json"
+    linked.symlink_to(outside)
+
+    local_record = manifest_records.redacted_json_file(local)
+    linked_record = manifest_records.redacted_json_file(linked)
+
+    assert local_record == {"token": "<redacted>", "model": "safe"}
+    assert linked_record is None
+    assert local.is_file()
+    assert linked.is_symlink()
+    assert outside.read_text(encoding="utf-8") == '{"token": "external"}'
+    for key in ("token", "model"):
+        assert key in local_record
+    assert "external" not in json.dumps(local_record)
+
+
+def test_regular_file_records_keep_digest_and_byte_count(tmp_path: Path) -> None:
+    cases = [("short", b"abc"), ("unicode", "模型".encode("utf-8")), ("empty", b"")]
+    for name, content in cases:
+        path = tmp_path / name
+        path.write_bytes(content)
+        record = manifest_records.file_record(path)
+        if len(content) > 1:
+            assert record["exists"] is True
+            assert record["bytes"] == len(content)
+            assert record["sha256"] == hashlib.sha256(content).hexdigest()
+        else:
+            assert record["exists"] is True
+            assert record["bytes"] == len(content)
+        assert record["path"] == str(path)
+        assert set(record) >= {"path", "exists", "bytes"}
+        if content:
+            assert record["sha256"]
+        else:
+            assert record["sha256"] == hashlib.sha256(b"").hexdigest()
+
+
+def test_missing_config_and_missing_link_have_distinct_safe_shapes(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.json"
+    link = tmp_path / "missing-link.json"
+    link.symlink_to(missing)
+
+    for candidate in (missing, link):
+        file_result = manifest_records.file_record(candidate)
+        json_result = manifest_records.redacted_json_file(candidate)
+        if candidate == missing:
+            assert file_result == {"path": str(candidate), "exists": False}
+        else:
+            assert file_result["exists"] is False
+        assert json_result is None
+        assert file_result["path"] == str(candidate)
+        if candidate.is_symlink():
+            assert candidate.is_symlink()
+        else:
+            assert not candidate.exists()
+
+
+def test_tree_records_continue_to_omit_links_after_file_boundary_checks(tmp_path: Path) -> None:
+    root = tmp_path / "profile"
+    root.mkdir()
+    local = root / "local.json"
+    local.write_text('{"model": "safe"}', encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "external.json").write_text('{"token": "external"}', encoding="utf-8")
+    (root / "external.json").symlink_to(outside / "external.json")
+    (root / "external-dir").symlink_to(outside, target_is_directory=True)
+
+    record = manifest_records.directory_tree_record(root)
+
+    assert record["file_count"] == 1
+    assert record["files"][0]["path"] == "local.json"
+    assert record["files"][0]["bytes"] == len('{"model": "safe"}')
+    assert record["files"][0]["sha256"] == hashlib.sha256(
+        b'{"model": "safe"}'
+    ).hexdigest()
+    assert all(item["path"] == "local.json" for item in record["files"])
+    assert not any("external" in item["path"] for item in record["files"])
+    assert record["exists"] is True
+    assert record["sha256"]
+    for entry in record["files"]:
+        assert entry["bytes"] > 0
+        assert entry["path"].count("/") == 0
+
+
+def test_regular_file_identity_check_rejects_a_changed_entry(tmp_path: Path) -> None:
+    path = tmp_path / "config"
+    path.write_text("before", encoding="utf-8")
+    with patch.object(manifest_records, "_same_regular_file", return_value=False):
+        with pytest.raises(OSError, match="not a regular file"):
+            manifest_records._file_digest_and_size(path)
+    assert path.read_text(encoding="utf-8") == "before"
+    assert manifest_records.file_record(path)["exists"] is True
+    assert manifest_records.redacted_json_file(path) is None
+    assert path.stat().st_size == len("before")
+    for candidate in (path, path.parent):
+        assert candidate.exists()
+    assert path.read_bytes() == b"before"

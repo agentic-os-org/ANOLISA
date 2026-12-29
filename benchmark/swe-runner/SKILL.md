@@ -60,3 +60,22 @@ previous handlers intact. Use `log_filename(suffix)` for preflight paths.
 
 See the [log destination contract](references/logging-destinations.md) for
 the full matrix of accepted and rejected destinations.
+
+# SWE-bench Runner Manifest File Boundaries
+
+Input-manifest file records describe regular directory entries only. A direct
+symbolic link, a broken link, a directory, or an entry that cannot be `lstat`
+is represented as `exists: false` and has no content digest. The recorder does
+not follow a link to another file or directory, so profile provenance cannot
+silently include content outside the requested path.
+
+The streaming digest checks the opened descriptor and compares its device and
+inode with the original directory entry. If the entry is replaced while it is
+being read, the operation fails instead of publishing a digest for a different
+object. Regular files continue to use bounded reads and retain the `path`,
+`exists`, `sha256`, and `bytes` fields.
+
+JSON redaction applies the same boundary. A linked configuration produces a
+null redacted section while a regular local configuration is parsed and
+redacted as usual. The raw file record and the redacted value therefore agree
+about which object was eligible for provenance.
