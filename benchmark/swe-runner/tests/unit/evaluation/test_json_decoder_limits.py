@@ -144,7 +144,7 @@ class JsonDecoderLimitTests(unittest.TestCase):
         self._prepare(".jsonl")
         with patch.object(json, "dumps", wraps=json.dumps) as encode:
             self._evaluate()
-        encode.assert_called_once_with({"i1": json.loads(_PREDICTION)}, indent=2)
+        encode.assert_called_once_with({"i1": json.loads(_PREDICTION)}, indent=2, allow_nan=False)
         self.backend.assert_called_once()
         self.assertEqual(self.backend.call_args.kwargs["instance_ids"], ["i1"])
         self.assertEqual(json.loads(self.latest.read_bytes()), {"i1": json.loads(_PREDICTION)})
@@ -203,7 +203,7 @@ class JsonDecoderLimitTests(unittest.TestCase):
                     self.assertRaises(RecursionError) as raised,
                 ):
                     self._evaluate()
-                read.assert_called_once_with(path, encoding="utf-8")
+                read.assert_called_once_with(path, encoding="utf-8-sig")
                 self.assertIs(raised.exception, error)
                 self._assert_no_side_effects()
 

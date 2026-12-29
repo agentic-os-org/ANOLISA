@@ -564,7 +564,11 @@ def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
 def _encode_normalized_predictions(predictions: dict[str, dict[str, Any]], preds_path: Path) -> bytes:
     """Indented output can exceed the encoder's recursion limit even if decoding succeeded."""
     try:
-        text = json.dumps(predictions, indent=2)
+        text = json.dumps(predictions, indent=2, allow_nan=False)
+    except ValueError as exc:
+        raise PredictionInputError(
+            f"Prediction numbers must be finite in {preds_path}: {exc}"
+        ) from exc
     except RecursionError as exc:
         raise PredictionInputError(
             f"Could not encode normalized predictions from {preds_path}: JSON nesting is too deep."

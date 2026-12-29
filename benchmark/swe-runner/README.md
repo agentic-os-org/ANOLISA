@@ -853,6 +853,9 @@ Blank and null `model_patch` values are skipped.
 If no usable patch remains, `evaluate` reports an input error before calling
 the SWE-bench harness.
 
+Numbers in retained predictions, including nested metadata, must be finite.
+Evaluation rejects overflow before replacing the normalized predictions.
+
 `evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
 `--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
 `--split`, single-component `--run-id` values (no path separators, `..`,
