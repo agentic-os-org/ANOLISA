@@ -17,6 +17,7 @@
 import ast
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -2646,9 +2647,12 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
         encoding="utf-8",
     )
     captured_cmd: list[str] = []
+    captured_env: dict[str, str] = {}
+    monkeypatch.setenv("JUDGE_API_KEY", "inherited-key")
 
     def fake_run(cmd: list[str], **kwargs: Any) -> Any:
         captured_cmd.extend(cmd)
+        captured_env.update(kwargs["env"])
         grade = json.loads(trace.read_text(encoding="utf-8"))
         grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
         trace.write_text(json.dumps(grade) + "\n", encoding="utf-8")
@@ -2659,7 +2663,11 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
     assert result["passed"] is True
     assert captured_cmd[captured_cmd.index("--judge-model") + 1] == expected_model
     assert captured_cmd[captured_cmd.index("--judge-base-url") + 1] == expected_url
-    assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key
+    assert "--judge-api-key" not in captured_cmd
+    assert not expected_key or expected_key not in captured_cmd
+    # Without a configured key the grader keeps its environment fallback.
+    assert captured_env["JUDGE_API_KEY"] == (expected_key or "inherited-key")
+    assert os.environ["JUDGE_API_KEY"] == "inherited-key"
 
 
 @pytest.mark.parametrize("required", [True, False])
