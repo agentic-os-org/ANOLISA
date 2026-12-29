@@ -288,6 +288,25 @@ def test_integration_counts_errored_tasks(tmp_path, monkeypatch, count, last):
 
 
 @pytest.mark.parametrize(
+    ("mode", "counts", "expected"),
+    [
+        ("ce-runner", {"errored": 1}, 0),
+        ("ce-runner", {"errored": 0}, 1),
+        ("ce-runner", {}, 0),
+        ("native", {"errored": 0}, 0),
+    ],
+)
+def test_integration_counts_task_error_when_trials_omit_it(
+    tmp_path, monkeypatch, mode, counts, expected
+):
+    def produce(command):
+        rows = [{"task_id": "T001", "error": "timeout", "trials": [{"passed": False}]}]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 0, **counts})
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce) == expected
+
+
+@pytest.mark.parametrize(
     ("mode", "task_error", "retry", "pass_at", "expected"),
     [
         ("ce-runner", "timeout", {"error": None, "passed": True}, 0, 1),
