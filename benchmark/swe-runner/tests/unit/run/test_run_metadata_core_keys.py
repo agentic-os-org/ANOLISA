@@ -377,6 +377,46 @@ def test_merge_run_metadata_without_existing_sanitizes_mappings_and_copies_colle
     assert raw_session_ids["inst-1"] == "sess-1"
 
 
+def test_merge_run_metadata_retains_current_agent_history() -> None:
+    current = merge_run_metadata({"agent_name": "agent-b"}, {"agent_name": "agent-c"})
+
+    merged = merge_run_metadata({"agent_name": "agent-a"}, current)
+
+    assert merged["agent_names"] == ["agent-a", "agent-b", "agent-c"]
+
+
+def test_merge_run_metadata_keeps_agent_history_without_current_agent_name() -> None:
+    merged = merge_run_metadata(
+        {"agent_name": "agent-b", "agent_names": ["agent-a", "agent-b"]},
+        {"agent_names": ["agent-c", "agent-a", None, "", "agent-d"]},
+    )
+
+    assert merged["agent_names"] == ["agent-a", "agent-b", "agent-c", "agent-d"]
+    assert merged["agent_name"] is None
+
+
+def test_merge_run_metadata_preserves_agent_order_when_an_earlier_agent_returns() -> None:
+    first_run = {"agent_name": "agent-a"}
+    second_run = {"agent_name": "agent-b"}
+    third_run = {"agent_name": "agent-a"}
+
+    sequential = merge_run_metadata(merge_run_metadata(first_run, second_run), third_run)
+    grouped = merge_run_metadata(first_run, merge_run_metadata(second_run, third_run))
+
+    assert grouped["agent_names"] == sequential["agent_names"] == ["agent-a", "agent-b"]
+    assert grouped["agent_name"] == sequential["agent_name"] == "agent-a"
+
+
+def test_merge_run_metadata_includes_latest_agent_names_with_partial_histories() -> None:
+    merged = merge_run_metadata(
+        {"agent_name": "agent-b", "agent_names": ["agent-a"]},
+        {"agent_name": "agent-d", "agent_names": ["agent-c"]},
+    )
+
+    assert merged["agent_names"] == ["agent-a", "agent-b", "agent-c", "agent-d"]
+    assert merged["agent_name"] == "agent-d"
+
+
 def test_metadata_mapping_sanitization_preserves_literal_spaces() -> None:
     profile_path = "/tmp/my profiles/case 1"
     snapshot = RunMetadataSnapshot(
