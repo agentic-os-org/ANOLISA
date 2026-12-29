@@ -690,6 +690,11 @@ skillfs classify /path/to/skills --dry-run
 `file_path`。读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
 报告按请求估算使用量，即使读取最终失败也会计数。v0.6.1 随附的脚本只检查 shell 命令。
 
+JSON 报告中的 `by_session` 先按代理 ID、再按会话文件名升序排列，均区分大小写。
+工作目录汇总优先使用 `openclaw.json` 为该代理配置的目录。
+未配置时，汇总显示按文件名顺序找到的第一个有效 `cwd`。
+各会话仍保留自身记录的 `cwd`。
+
 使用当前源码中的脚本导出 JSON 时，请用 `--output` 指定独立的报告文件。
 脚本会覆盖已有报告，但会拒绝覆盖 `openclaw.json`、会话日志及其链接，
 即使日志在扫描期间发生轮转，其硬链接也受保护。若提示输出文件与输入冲突，

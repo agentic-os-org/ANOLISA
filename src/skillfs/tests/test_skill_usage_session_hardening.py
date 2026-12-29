@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -191,6 +192,51 @@ class SessionLogHardeningTests(unittest.TestCase):
         }
         config.write_text(json.dumps(mixed), encoding="utf-8")
         self.assertEqual(MOD.load_config_workspaces(config), {"agent-ok": "/ws/ok"})
+
+    def test_reversed_discovery_keeps_workspace_and_session_order(self) -> None:
+        other = self.logs_dir / "agents" / "Agent-2" / "sessions"
+        other.mkdir(parents=True)
+        configured = {"id": "Agent-2", "workspace": "/ws/configured"}
+        (self.logs_dir / "openclaw.json").write_text(
+            json.dumps({"agents": {"list": [configured]}}), encoding="utf-8"
+        )
+        call = _read_event({"path": "skills/web/SKILL.md"})
+        for sessions, name, header in (
+            (self.sessions_dir, "0.jsonl", {}),
+            (self.sessions_dir, "B.jsonl", {"cwd": "/ws/b"}),
+            (self.sessions_dir, "a.jsonl", {"cwd": "/ws/a"}),
+            (other, "x.jsonl", {"cwd": "/ws/x"}),
+        ):
+            (sessions / name).write_text(
+                f"{json.dumps(header)}\n{call}\n", encoding="utf-8"
+            )
+
+        # Mixed case distinguishes literal names from platform-specific Path order.
+        def descending(paths: Iterable[Path]) -> Iterator[Path]:
+            return iter(sorted(paths, key=lambda path: path.name, reverse=True))
+
+        iterdir, glob = Path.iterdir, Path.glob
+        with (
+            mock.patch.object(Path, "iterdir", lambda p: descending(iterdir(p))),
+            mock.patch.object(Path, "glob", lambda p, pat: descending(glob(p, pat))),
+        ):
+            report = MOD.analyze_all_sessions(self.logs_dir)
+
+        self.assertEqual(
+            report["workspaces"], {"Agent-2": "/ws/configured", "agent-1": "/ws/b"}
+        )
+        self.assertEqual(
+            [(s["agent"], s["session"], s["workspace"]) for s in report["by_session"]],
+            [
+                ("Agent-2", "x.jsonl", "/ws/x"),
+                ("agent-1", "0.jsonl", "unknown"),
+                ("agent-1", "B.jsonl", "/ws/b"),
+                ("agent-1", "a.jsonl", "/ws/a"),
+            ],
+        )
+        self.assertEqual(
+            report["by_agent"], {"Agent-2": {"web": 1}, "agent-1": {"web": 3}}
+        )
 
     def test_print_report_ties_are_deterministic(self) -> None:
         for name in ("b.jsonl", "a.jsonl"):
