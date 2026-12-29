@@ -23,6 +23,7 @@ import pytest
 from typer.testing import CliRunner
 
 from swe_runner.cli import app
+from swe_runner.common.logging_config import log_filename
 from swe_runner.evaluation import PredictionInputError, run_evaluation, service
 
 
@@ -70,6 +71,44 @@ def test_same_run_rejected_until_harness_returns(tmp_path: Path) -> None:
     with patch("swebench.run_evaluation") as retry:
         run_evaluation(source, output, run_id="manual")
         retry.assert_called_once()
+
+
+def test_rejected_cli_does_not_open_a_log_under_the_active_harness(tmp_path: Path) -> None:
+    source = _input(tmp_path, "original")
+    output = tmp_path / "first"
+    log = output / "second" / "evaluate" / log_filename("evaluate")
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"previous")
+
+    def overlap(**kwargs: object) -> None:
+        assert Path.cwd() == output
+        args = ["evaluate", "-p", str(source), "-o", "second", "--run-id", "other"]
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "already active" in result.output
+        assert log.read_bytes() == b"previous"
+        # Relative paths are unsafe to inspect until the first call restores cwd.
+        result = CliRunner().invoke(app, ["evaluate", "-p", "missing.json"])
+        assert result.exit_code == 1 and "already active" in result.output
+
+    with patch("swebench.run_evaluation", overlap):
+        run_evaluation(source, output)
+
+
+def test_cli_reserves_the_process_before_setting_up_logging(tmp_path: Path) -> None:
+    source = _input(tmp_path, "original")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path)]
+
+    def overlap(*args: object, **kwargs: object) -> None:
+        with pytest.raises(PredictionInputError, match="nested.*already active"):
+            run_evaluation(source, tmp_path / "nested", run_id="nested")
+
+    with patch("swe_runner.cli_commands.setup_logging", overlap), patch("swebench.run_evaluation") as backend:
+        failed = CliRunner().invoke(app, ["evaluate", "-p", str(tmp_path / "absent")])
+        assert failed.exit_code == 1 and "not found" in failed.output
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.exception
+        backend.assert_called_once()
+        assert not (tmp_path / "nested").exists()
 
 
 def test_reservation_precedes_resume_checks_for_all_models(tmp_path: Path) -> None:

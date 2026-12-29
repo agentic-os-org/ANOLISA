@@ -38,7 +38,8 @@ from swe_runner.agents.registry import (
 from swe_runner.common.dataset_splits import local_dataset_files
 from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
-from swe_runner.evaluation import run_evaluation as run_patch_evaluation
+from swe_runner.evaluation.service import _run_evaluation as run_patch_evaluation
+from swe_runner.evaluation.service import evaluation_process
 from swe_runner.run.dataset import check_run_dataset_alias
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
@@ -388,6 +389,14 @@ def evaluate_patches_command(
         cache_level=cache_level,
         namespace=namespace,
     )
+    # The harness temporarily changes cwd. Reserve the process before opening even the log.
+    with evaluation_process(config.run_id):
+        _evaluate_in_reserved_process(config, predictions, output, verbose)
+
+
+def _evaluate_in_reserved_process(
+    config: EvaluationConfig, predictions: str | Path, output: str | Path, verbose: bool
+) -> None:
     expanded_predictions = _resolve_cli_path(predictions, option="--predictions")
     _validate_file_target(predictions, expanded_predictions, option="--predictions")
     expanded_output = _resolve_cli_path(output, option="--output")
