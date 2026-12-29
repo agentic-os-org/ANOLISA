@@ -1225,11 +1225,26 @@ def write_agent_store(profile: Path, turns: list[tuple[int, int, int]]) -> None:
 
 
 @pytest.mark.parametrize(
-    "disputed", [set(), {"second"}, {"first", "second"}], ids=["clean", "partial", "all-excluded"]
+    ("disputed", "listed", "retained"),
+    [
+        pytest.param(set(), set(), {"first", "second"}, id="clean"),
+        pytest.param({"second"}, {"second"}, {"first"}, id="partial"),
+        pytest.param(
+            {"first", "second"}, {"first", "second"}, set(), id="all-excluded"
+        ),
+        pytest.param({"second"}, None, {"first"}, id="missing-list"),
+        pytest.param({"second"}, set(), {"first"}, id="empty-list"),
+        pytest.param({"second"}, {"first"}, set(), id="independent-exclusions"),
+    ],
 )
 @pytest.mark.parametrize("shared_host", [False, True], ids=["two-hosts", "one-host"])
 def test_absolute_arm_usage_excludes_disagreeing_transcripts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed: set[str], shared_host: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disputed: set[str],
+    listed: set[str] | None,
+    retained: set[str],
+    shared_host: bool,
 ) -> None:
     monkeypatch.syspath_prepend(str(SWE_RUNNER_SRC))
     from swe_runner.trace_extraction.openclaw_sqlite import build_usage_report
@@ -1259,11 +1274,17 @@ def test_absolute_arm_usage_excludes_disagreeing_transcripts(
             json.dumps({"instance_id": case, "duration_seconds": 12}), encoding="utf-8"
         )
 
+    dispute_key = "instances_with_disagreeing_aggregate"
     for arm in runs.glob("*/out/repeat-1/arm-a"):
         raw = build_usage_report(arm="a", profiles_root=arm / "run/openclaw-profiles")
         cases = set(raw["instances"])
         assert raw["totals"]["prompt_tokens"] == sum(sum(measurements[case][:2]) for case in cases)
-        assert raw["totals"]["instances_with_disagreeing_aggregate"] == sorted(cases & disputed)
+        assert raw["totals"][dispute_key] == sorted(cases & disputed)
+        # A collected snapshot can omit the summary list or disagree with the rows.
+        if listed is None:
+            del raw["totals"][dispute_key]
+        else:
+            raw["totals"][dispute_key] = sorted(cases & listed)
         (arm / "report.json").write_text(json.dumps(raw), encoding="utf-8")
         (arm.parent / "sweep-summary.txt").write_text(
             f"[sweep] sweep repeat=1 arms=a instances={len(cases)}\n"
@@ -1282,7 +1303,7 @@ def test_absolute_arm_usage_excludes_disagreeing_transcripts(
         text=True,
     )
     measured = json.loads(destination.read_text(encoding="utf-8"))["totals_by_arm"]["a"]
-    valid = [values for case, values in measurements.items() if case not in disputed]
+    valid = [measurements[case] for case in retained]
     fresh = sum(values[0] for values in valid)
     cached = sum(values[1] for values in valid)
     assert measured["prompt_tokens"] == fresh + cached
@@ -1290,7 +1311,7 @@ def test_absolute_arm_usage_excludes_disagreeing_transcripts(
     assert measured["input_tokens"] == fresh
     assert measured["cache_read_tokens"] == cached
     assert measured["output_tokens"] == sum(values[2] for values in valid)
-    assert measured.get("excluded_billing_instances", 0) == len(disputed)
+    assert measured["excluded_billing_instances"] == len(measurements) - len(retained)
     assert measured["cache_read_share"] == (round(cached / (fresh + cached), 4) if valid else None)
     assert measured["median_duration_seconds"] == 12
 
@@ -2147,10 +2168,75 @@ def test_malformed_disputes_cannot_select_billing_rows(totals: object) -> None:
         analysis.disputed_instances({"totals": totals})
 
 
+@pytest.mark.parametrize("instances", [None, [], "x"])
+def test_malformed_instances_cannot_select_billing_rows(instances: object) -> None:
+    analysis = load_analysis()
+    with pytest.raises(ValueError, match="instances"):
+        analysis.disputed_instances({"instances": instances})
+
+
+def test_recomputing_disputed_totals_requires_instance_rows(tmp_path: Path) -> None:
+    analysis = load_analysis()
+    analysis.ARMS[:] = ["a"]
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    arm.mkdir(parents=True)
+    report = arm / "report.json"
+    totals = {"instances": 1, "prompt_tokens": 120}
+    report.write_text(json.dumps({"totals": totals}))
+    measured = analysis.totals(str(tmp_path), {"host1": "host1"})["a"]
+    assert measured["prompt_tokens"] == 120
+    assert measured["excluded_billing_instances"] == 0
+
+    totals["instances_with_disagreeing_aggregate"] = ["bad"]
+    report.write_text(json.dumps({"totals": totals}))
+    with pytest.raises(ValueError, match="instances"):
+        analysis.totals(str(tmp_path), {"host1": "host1"})
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+def test_excluded_count_ignores_absent_ids(tmp_path: Path, flagged: bool) -> None:
+    analysis = load_analysis()
+    analysis.ARMS[:] = ["a"]
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    arm.mkdir(parents=True)
+    rows = {
+        "good": {
+            "requests": 2,
+            "prompt_tokens": 120,
+            "input_tokens": 30,
+            "cache_read_tokens": 90,
+            "output_tokens": 16,
+        }
+    }
+    if flagged:
+        rows["bad"] = {"aggregate_agrees": False}
+    totals = {
+        "instances_with_disagreeing_aggregate": ["bad", "absent"],
+        "prompt_tokens": 900,
+    }
+    (arm / "report.json").write_text(json.dumps({"instances": rows, "totals": totals}))
+    measured = analysis.totals(str(tmp_path), {"host1": "host1"})["a"]
+    assert measured["instances"] == 1
+    assert measured["prompt_tokens"] == 120
+    assert measured["excluded_billing_instances"] == len(rows) - 1
+
+
+def test_only_explicit_false_marks_a_row_disputed() -> None:
+    analysis = load_analysis()
+    rows = {
+        "missing": {},
+        "unmeasured": None,
+        "no-aggregate": {"aggregate_agrees": None},
+        "zero": {"aggregate_agrees": 0},
+        "disputed": {"aggregate_agrees": False},
+    }
+    assert analysis.disputed_instances({"instances": rows}) == {"disputed"}
+
+
 @pytest.mark.parametrize("disputed_arm", ["a", "b"])
-@pytest.mark.parametrize("listed", ["bad", "other"])
-def test_dispute_list_filters_only_named_pairs_and_repeats(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed_arm: str, listed: str
+@pytest.mark.parametrize("source", ["bad", "other", "row"])
+def test_dispute_signals_filter_only_named_pairs_and_repeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed_arm: str, source: str
 ) -> None:
     monkeypatch.syspath_prepend(str(SCRIPTS))
     analysis = load_analysis()
@@ -2163,7 +2249,11 @@ def test_dispute_list_filters_only_named_pairs_and_repeats(
         doc = json.loads(report.read_text())
         doc["instances"]["bad"] = {"prompt_tokens": tokens, "requests": tokens // 10}
         if arm == disputed_arm:
-            doc["totals"] = {"instances_with_disagreeing_aggregate": [listed]}
+            if source == "row":
+                doc["totals"] = {}
+                doc["instances"]["bad"]["aggregate_agrees"] = False
+            else:
+                doc["totals"] = {"instances_with_disagreeing_aggregate": [source]}
         report.write_text(json.dumps(doc))
         (base / "run/results/bad.json").write_text(
             '{"instance_id":"bad","success":true,"patch_produced":true}'
@@ -2174,7 +2264,7 @@ def test_dispute_list_filters_only_named_pairs_and_repeats(
     clean = {"host1": {"a": 1, "b": 1}}
     pair = analysis.paired(runs, hosts, clean, "b", True)
     cell = repro.read_cell(runs, "host1", 1, disputed_arm)
-    if listed == "bad":
+    if source in ("bad", "row"):
         assert pair["n"] == 1
         assert pair["prompt_token_ratio_median"] == 0.5
         assert pair["requests_ratio_median"] == 1

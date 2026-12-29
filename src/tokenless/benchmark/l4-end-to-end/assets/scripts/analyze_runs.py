@@ -229,7 +229,11 @@ def boot_ci(vals, reps=BOOTSTRAP_REPS):
 
 
 def disputed_instances(report: dict) -> set[str]:
-    """Honor explicit exclusions even when a row has no agreement flag."""
+    """Collect instances flagged by the summary or their own billing row.
+
+    A mismatch makes that instance's turn totals unreliable. Keep the
+    independent measurements for other instances in the same host cell.
+    """
     aggregate = report.get("totals", {})
     if not isinstance(aggregate, dict):
         raise ValueError("Expected a totals object in the L4 token report")
@@ -238,7 +242,17 @@ def disputed_instances(report: dict) -> set[str]:
         isinstance(iid, str) and iid for iid in disputed
     ):
         raise ValueError("Invalid totals.instances_with_disagreeing_aggregate")
-    return set(disputed)
+    rows = report.get("instances", {})
+    if not isinstance(rows, dict):
+        raise ValueError(
+            f"Expected an instances object in the L4 token report, got {type(rows).__name__}"
+        )
+    # A row without aggregate_agrees is uncorroborated. Only explicit False rejects it.
+    return set(disputed) | {
+        iid
+        for iid, row in rows.items()
+        if isinstance(row, dict) and row.get("aggregate_agrees") is False
+    }
 
 
 def _pair_is_clean(clean, host, target):
@@ -272,16 +286,7 @@ def paired(runs, hosts_map, clean, target, clean_only):
             if not (ok_instance(ares[iid]) and ok_instance(bres[iid])):
                 continue
             a, b = ainst.get(iid), binst.get(iid)
-            # A disagreeing aggregate proves OpenClaw dropped or duplicated turn
-            # rows in that instance's store. Exclude only that pair: promoting the
-            # suspect per-turn total is wrong, while rejecting the other eleven
-            # instances in the host×arm cell throws away valid measurements.
-            if (
-                not a
-                or not b
-                or a.get("aggregate_agrees") is False
-                or b.get("aggregate_agrees") is False
-            ):
+            if not a or not b:
                 continue
             if not a.get("prompt_tokens"):
                 continue
@@ -335,6 +340,10 @@ def totals(runs, hosts_map, clean=None):
                 # Pool the remaining instances when a cell contains exclusions.
                 rejected = disputed_instances(rep)
                 if rejected:
+                    if "instances" not in rep:
+                        raise ValueError("Expected instances to recompute disputed L4 totals")
+                    # Recompute even for a stale list, but count only rows actually omitted.
+                    rejected.intersection_update(rep["instances"])
                     excluded += len(rejected)
                     retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
                     cell_totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
