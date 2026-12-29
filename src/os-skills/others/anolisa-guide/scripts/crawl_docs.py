@@ -931,7 +931,9 @@ def _convert_guide(html: str) -> str:
     markup = rf"(?!br(?:&gt;|>))(?:[!?]|/?{word}(?=[ \t\r\n/]|&gt;|>))"
     has_placeholders = re.search(rf"&lt;{markup}", html)
     if (
-        "<pre" not in html and "<code" not in html
+        "\\" not in html
+        and "<pre" not in html
+        and "<code" not in html
         and "<kbd" not in html and "<samp" not in html and not heading_images
         and not has_labels and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
@@ -1017,9 +1019,10 @@ def _convert_guide(html: str) -> str:
                 )
 
             def literal_prose(part: str) -> str:
-                # Preserve each literal backslash before the escaping backslash.
+                # Protect authored backslashes before adding Markdown escapes.
+                part = part.replace("\\", "\\\\")
                 prose = escape(escape_placeholders(part), parent_tags)
-                return re.sub(r"(\\*)`", lambda m: m.group(1) * 2 + r"\`", prose)
+                return prose.replace("`", r"\`")
 
             # Preserve code-form arguments such as `<ID>` without treating
             # unrelated backticks in the same text node as code delimiters.
