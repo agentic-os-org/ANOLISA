@@ -22,6 +22,7 @@ import os
 import random
 import re
 import statistics as st
+import sys
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -318,6 +319,15 @@ def paired_pools(runs, hosts_map, clean, targets):
     return {"guard_clean_pool": guarded, "salvage_all_hosts_pool": salvage}
 
 
+def _count(value):
+    """A usage field is a non-negative int, or unknown (same rule as reportgen count())."""
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else None
+    )
+
+
 def totals(runs, hosts_map, clean=None):
     """Absolute per-arm aggregates across every host cell that produced a
     report.json (regardless of guard_clean_map). Bases differ per arm, so only
@@ -327,7 +337,8 @@ def totals(runs, hosts_map, clean=None):
     out = {}
     metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
     for a in ARMS:
-        g = dict.fromkeys(("instances", *metrics), 0)
+        instances = 0
+        g = dict.fromkeys(metrics, 0)
         durations = []
         excluded = 0
         measured_cells = 0
@@ -344,11 +355,38 @@ def totals(runs, hosts_map, clean=None):
                 rejected = disputed_instances(rep)
                 if rejected:
                     excluded += len(rejected)
-                    retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
-                    cell_totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
-                    cell_totals["instances"] = len(retained)
-                for metric in g:
-                    g[metric] += cell_totals.get(metric, 0)
+                    retained = [
+                        usage for iid, usage in rep["instances"].items() if iid not in rejected
+                    ]
+                    cell_totals = {}
+                    for metric in metrics:
+                        values = [_count(row.get(metric)) for row in retained]
+                        cell_totals[metric] = (
+                            sum(values) if all(v is not None for v in values) else None
+                        )
+                    instances += len(retained)
+                else:
+                    raw_instances = _count(cell_totals.get("instances"))
+                    instances += (
+                        raw_instances
+                        if raw_instances is not None
+                        else len(rep.get("instances", {}))
+                    )
+                # Sticky unknown per metric across measured hosts: if any
+                # contributing host lacks a valid non-negative int for a metric,
+                # keep the pooled arm total as None rather than summing a
+                # partial pool into a fake zero.
+                for metric in metrics:
+                    value = _count(cell_totals.get(metric))
+                    if value is None:
+                        if g[metric] is not None:
+                            sys.stderr.write(
+                                f"[analyze_runs] note: arm={a} host={host} has incomplete "
+                                f"usage metric '{metric}'; propagating null total\n"
+                            )
+                        g[metric] = None
+                    elif g[metric] is not None:
+                        g[metric] += value
             else:
                 unmeasured_hosts.append(host)
             durations += [
@@ -356,13 +394,24 @@ def totals(runs, hosts_map, clean=None):
                 for o in res.values()
                 if o.get("duration_seconds") is not None
             ]
+        # prompt_tokens = input_tokens + cache_read_tokens, so fresh_input_share
+        # and cache_read_share are complementary halves of one cache composition.
+        # Withhold both shares whenever either component or prompt_tokens is
+        # unknown (or zero) so fresh_input_share cannot publish a fabricated 1.0
+        # zero-cache reading while cache_read_share is null.
         pt = g["prompt_tokens"]
+        it = g["input_tokens"]
+        cr = g["cache_read_tokens"]
+        cache_composition_known = (
+            bool(measured_cells) and bool(pt) and it is not None and cr is not None
+        )
         out[a] = dict(
-            {k: (v if measured_cells else None) for k, v in g.items()},
+            instances=instances if measured_cells else None,
+            **{k: (v if measured_cells else None) for k, v in g.items()},
             excluded_billing_instances=excluded,
             host_cells_without_report=unmeasured_hosts,
-            fresh_input_share=round(g["input_tokens"] / pt, 4) if measured_cells and pt else None,
-            cache_read_share=round(g["cache_read_tokens"] / pt, 4) if measured_cells and pt else None,
+            fresh_input_share=round(it / pt, 4) if cache_composition_known else None,
+            cache_read_share=round(cr / pt, 4) if cache_composition_known else None,
             median_duration_seconds=round(st.median(durations), 1)
             if durations
             else None,

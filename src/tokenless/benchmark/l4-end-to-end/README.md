@@ -519,7 +519,11 @@ every host cell that produced a `report.json` (regardless of
 `excluded_billing_instances` counts instances omitted for contradictory
 evidence, and `host_cells_without_report` lists guard-refused host cells whose
 `report.json` is absent (with token and request totals reported as `null` when
-no host cell for that arm produced a `report.json`). Wall-clock durations
+no host cell for that arm produced a `report.json`). If any contributing host
+cell lacks a valid non-negative integer for a usage metric, that pooled metric
+propagates as `null` rather than zero, and both `fresh_input_share` and
+`cache_read_share` are withheld as `null` whenever `prompt_tokens`,
+`input_tokens`, or `cache_read_tokens` is unknown. Wall-clock durations
 still cover all timed results. The raw per-arm `report.json` keeps disputed
 measurements for inspection.
 Each report attempt uses a unique candidate file, so an older report cannot
