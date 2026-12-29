@@ -141,7 +141,10 @@ orphan-agent reaping matches parsed `openclaw agent`
 invocations (including `env` and `node` / `--eval ... --` launchers) carrying a
 non-blank marker as well as MCP bridge processes, while sparing `openclaw
 gateway` and unrelated host tools, editors, or test runners; gateway stop
-timeouts or command errors log a warning so chunk teardown still completes.
+timeouts or command errors log a warning so chunk teardown still completes, and
+gateway restart timeouts or subprocess/OS errors log an `[ERROR]` and return
+`False` without polling `/health` so chunk startup diagnostics run and
+post-batch cleanup still publishes `batch_summary.json`.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
