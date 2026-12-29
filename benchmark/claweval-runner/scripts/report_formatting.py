@@ -218,10 +218,19 @@ def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def validate_pass_flags(data: list[dict[str, Any]]) -> None:
     """Reject ambiguous verdicts before either CLI publishes a batch report."""
+    def check_text(value: Any, field: str) -> None:
+        # JSON escapes can decode to lone surrogates even in an ASCII file.
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(f"{field} cannot be encoded as UTF-8") from None
+
     def check_error(record: dict[str, Any], field: str) -> None:
         error = record.get("error")
         if error is not None and not isinstance(error, str):
             raise ValueError(f"{field}.error must be a string or null")
+        check_text(error, f"{field}.error")
 
     # Empty objects and strings also iterate zero times. Do not publish
     # an empty report unless the archive actually contains an array.
@@ -240,6 +249,8 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
         task_id = task.get("task_id")
         if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError(f"task[{index}].task_id must be a non-empty string")
+        for key in ("task_id", "task_name", "difficulty"):
+            check_text(task.get(key), f"task[{index}].{key}")
         if task_id in seen:
             raise ValueError(f"duplicate task_id: {task_id}")
         seen.add(task_id)
@@ -256,6 +267,7 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
             trace = trial.get("trace")
             if trace is not None and not isinstance(trace, str):
                 raise ValueError(f"task[{index}].trials[{trial_index}].trace must be a string or null")
+            check_text(trace, f"task[{index}].trials[{trial_index}].trace")
             passed = trial.get("passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(
