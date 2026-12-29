@@ -399,12 +399,26 @@ Copilot Shell writes the output language rule to
 
 ### Custom Language Packs
 
-Create files in `~/.copilot-shell/locales/`:
+Copilot Shell 2.8.0 loads custom translations from `~/.copilot-shell/locales/`.
+cosh-ng 0.31.0 uses its built-in interface languages and does not load these files.
+
+For example, create the directory if needed and save this module as
+`~/.copilot-shell/locales/es.js`. Use only trusted files because Copilot Shell
+imports them as JavaScript.
 
 ```javascript
-// ~/.copilot-shell/locales/es.js
 export default {
-  Hello: 'Hola',
-  Settings: 'Configuracion',
+  'Get started': 'Empezar',
+  'Continue to Bash': 'Continuar en Bash',
 };
 ```
+
+Start Copilot Shell from a terminal with the filename stem as the language
+code. This selects the pack for one invocation.
+
+```bash
+QWEN_CODE_LANG=es co
+```
+
+On the initial setup screen, look for **Empezar** and **Continuar en Bash**.
+The `/language ui` command only selects built-in languages.
