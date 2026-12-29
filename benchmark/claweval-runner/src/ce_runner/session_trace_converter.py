@@ -495,6 +495,33 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
+def _tool_result_status(
+    body: str, blocks: list[dict[str, str]], is_error: bool, call_name: str
+) -> int:
+    """Prefer a complete JSON response over its individual text fragments."""
+    if len(blocks) == 1:
+        return derive_response_status(body, is_error, call_name=call_name)
+    # An inner object in a split response may contain ordinary file data.
+    if body.lstrip().startswith(("{", "[")):
+        try:
+            joined = json.loads(body)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return derive_response_status(joined, is_error, call_name=call_name)
+
+    # A diagnostic block can accompany the actual operation result. Keep
+    # a specific validation status even if another block indicates failure.
+    status = 500 if is_error else 200
+    for block in blocks:
+        code = derive_response_status(block["text"], False, call_name=call_name)
+        if code == 422:
+            return code
+        if code == 500:
+            status = code
+    return status
+
+
 def _link_process_polls(
     calls_by_message: dict[int, list[tuple[str, dict]]], *, undated_dialogue: bool
 ) -> None:
@@ -1521,18 +1548,11 @@ def convert_session_to_trace(
                 details = msg.get("details")
                 if call_name in ("exec", "process") and isinstance(details, dict):
                     tc_info["process_details"] = details
-                # A single block is the joined body. For multiple blocks a
-                # validation error can be in one block or span several.
                 if mock_error is not None:
                     tc_info["response_status"] = mock_error
-                elif len(result_content) > 1 and any(
-                    derive_response_status(block["text"], is_error) == 422
-                    for block in result_content
-                ):
-                    tc_info["response_status"] = 422
                 else:
-                    tc_info["response_status"] = derive_response_status(
-                        result_text, is_error, call_name=call_name
+                    tc_info["response_status"] = _tool_result_status(
+                        result_text, result_content, is_error, call_name
                     )
                     is_error = is_error or tc_info["response_status"] == 500
 

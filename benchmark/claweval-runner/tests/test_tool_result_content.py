@@ -192,6 +192,41 @@ def test_sandbox_operation_error_in_normal_mcp_reply(
     assert sum(call.args[0] == body for call in loads.call_args_list) == 1
 
 
+@pytest.mark.parametrize(
+    ("name", "blocks", "status"),
+    [
+        ("ce-sb-T093__Bash", ["command output", '{"exit_code":-1}'], 500),
+        ("ce-sb-T093__Bash", ['{"exit_code":-9}', "interrupted"], 500),
+        ("ce-sb-T093__Read", ["response follows", '{"error":"missing file"}'], 500),
+        ("ce-sb-T093__Bash", ['{"exit_code":', "-1}"], 500),
+        ("ce-sb-T093__Bash", ["command output", '{"exit_code":1}'], 200),
+        ("ce-sb-T093__Read", ['{"content":', '{"error":"data"}', "}"], 200),
+        ("ce-sb-T093__Read", ["[", '{"error":"data"}', "]"], 200),
+        ("ce-mock-T093__lookup", ["response follows", '{"error":"data"}'], 200),
+        (
+            "ce-sb-T093__Read",
+            ['{"error":"missing"}', '{"detail":[{"type":"x","loc":[],"msg":"y"}]}'],
+            422,
+        ),
+    ],
+)
+def test_multipart_sandbox_status(
+    tmp_path: Path, name: str, blocks: list[str], status: int
+) -> None:
+    content = [{"type": "text", "text": text} for text in blocks]
+    events = _convert(tmp_path, content, tool_name=name)
+    dispatch = next(event for event in events if event["type"] == "tool_dispatch")
+    result = next(
+        event["message"]["content"][0]
+        for event in events
+        if event["type"] == "message" and event["message"]["role"] == "user"
+    )
+    assert dispatch["response_status"] == status
+    assert dispatch["response_body"] == "\n".join(blocks)
+    assert result["is_error"] is (status == 500)
+    assert result["content"] == content
+
+
 def test_sandbox_validation_status_preserves_explicit_tool_error(
     tmp_path: Path,
 ) -> None:
