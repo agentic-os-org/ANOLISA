@@ -453,3 +453,76 @@ def test_prompt_task_rejects_conflicting_transcripts(tmp_path, monkeypatch):
 
     prompt_task, config, _ = _prompt_task_fixture(tmp_path, monkeypatch, write)
     assert prompt_task._send_prompt("hello", "worker", 10, config_path=config) == ""
+
+def test_latest_rejects_headerless_sibling_for_fresh_index_entry(tmp_path):
+    index = tmp_path / "sessions.json"
+    index.write_text(
+        json.dumps(
+            {"agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42}}
+        ),
+        encoding="utf-8",
+    )
+    snapshot = SessionSnapshot(tmp_path)
+    index.write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42},
+                "agent:worker:openai:new": {"sessionId": "target", "updatedAt": 43},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sibling = tmp_path / "sibling.jsonl"
+    sibling.write_text("answer\n", encoding="utf-8")
+    _stamp(sibling, 2)
+    assert snapshot.latest("agent:worker:openai:") == ""
+    assert snapshot.latest_after("agent:worker:openai:", 42) == ""
+
+
+def test_latest_rejects_headerless_sibling_for_changed_same_timestamp_entry(tmp_path):
+    index = tmp_path / "sessions.json"
+    index.write_text(
+        json.dumps(
+            {"agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42}}
+        ),
+        encoding="utf-8",
+    )
+    snapshot = SessionSnapshot(tmp_path)
+    index.write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42},
+                "agent:worker:openai:new": {"sessionId": "target", "updatedAt": 42},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sibling = tmp_path / "sibling.jsonl"
+    sibling.write_text("answer\n", encoding="utf-8")
+    _stamp(sibling, 2)
+    assert snapshot.latest("agent:worker:openai:") == ""
+
+
+def test_latest_accepts_changed_headerless_direct_for_fresh_index_entry(tmp_path):
+    index = tmp_path / "sessions.json"
+    index.write_text(
+        json.dumps(
+            {"agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42}}
+        ),
+        encoding="utf-8",
+    )
+    snapshot = SessionSnapshot(tmp_path)
+    index.write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:old": {"sessionId": "old", "updatedAt": 42},
+                "agent:worker:openai:new": {"sessionId": "target", "updatedAt": 43},
+            }
+        ),
+        encoding="utf-8",
+    )
+    target = tmp_path / "target.jsonl"
+    target.write_text("answer\n", encoding="utf-8")
+    _stamp(target, 2)
+    assert snapshot.latest("agent:worker:openai:") == str(target)
+    assert snapshot.latest_after("agent:worker:openai:", 42) == str(target)

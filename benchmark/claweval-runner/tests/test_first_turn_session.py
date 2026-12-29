@@ -349,3 +349,13 @@ def test_http_first_turn_keeps_requested_prefix_for_fresh_index(first_turn):
 
     assert run(write, "") == ""
     assert agent.last_agent_error() == "session_file_missing"
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_rejects_new_headerless_sibling_for_fresh_id(first_turn):
+    sessions, run = first_turn
+
+    def write():
+        (sessions / "sibling.jsonl").write_text("answer\n", encoding="utf-8")
+
+    assert run(write) == ""
+    assert agent.last_agent_error() == "session_file_missing"
