@@ -2,33 +2,42 @@
 # Print one server data directory for a disk check on the database host.
 
 query_datadir() {
-    local output extra extra_rc=0
+    local output extra
     local -a statuses
+    local -a client=(mysql)
+    # A standalone timeout cannot invoke a shell function. Some hosts have
+    # no timeout command, or an unrelated command with the same name.
+    if [[ $(type -t mysql) == file && $(timeout --help 2>/dev/null) == *-k* ]]; then
+        client=(timeout -k 1 10 mysql)
+    fi
     # MySQL requires the optional defaults file before other client options.
     # Append a NUL sentinel and read with -d '': a second NUL means mysql
     # emitted NUL before command substitution could silently drop it. Drain
     # the pipe so mysql never gets SIGPIPE before wait/PIPESTATUS.
     {
         local rc=0
-        mysql "$@" --batch --raw -N -e 'SELECT @@datadir;' || rc=$?
+        "${client[@]}" "$@" --batch --raw -N -e 'SELECT @@datadir;' || rc=$?
         printf '\0'
         exit "$rc"
-    } | {
+    } | (
+        # Keep exit local to the reader even if Bash inherited lastpipe.
         IFS= read -r -d '' output
-        IFS= read -r -d '' extra
-        extra_rc=$?
-        while IFS= read -r -d '' _; do :; done
-        if (( extra_rc == 0 )); then
+        if IFS= read -r -d '' extra; then
+            while IFS= read -r -d '' _; do :; done
             exit 42
         fi
         printf '%s' "$output"
-    }
+    )
     statuses=("${PIPESTATUS[@]}")
+    if (( statuses[0] == 124 )) && [[ ${client[0]} == timeout ]]; then
+        printf 'mysql_datadir: SELECT @@datadir timed out after 10 seconds\n' >&2
+        return 124
+    fi
     if (( statuses[0] != 0 )); then
         printf 'mysql_datadir: SELECT @@datadir failed (mysql exit %d)\n' "${statuses[0]}" >&2
         return "${statuses[0]}"
     fi
-    if (( statuses[1] == 42 )); then
+    if (( statuses[1] != 0 )); then
         printf 'mysql_datadir: expected one absolute path from @@datadir\n' >&2
         return 1
     fi
