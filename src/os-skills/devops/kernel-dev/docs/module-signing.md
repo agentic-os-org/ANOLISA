@@ -176,10 +176,10 @@ dmesg | tail -20
 ### Q3: 忘记密码
 
 ```bash
-# 清除 MOK
-sudo mokutil --clear-mok
+# 撤销待处理的导入请求（取消忘记密码的那次 MOK 注册）
+sudo mokutil --revoke-import
 
-# 或重置所有 MOK
+# 或重置所有 MOK（清除已注册的全部 MOK 密钥）
 sudo mokutil --reset
 ```
 

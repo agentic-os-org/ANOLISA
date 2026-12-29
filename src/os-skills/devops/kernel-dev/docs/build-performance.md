@@ -188,15 +188,9 @@ clean:
 
 ---
 
-## 6. 预编译头文件
+## 6. 预编译头文件（内核不支持）
 
-### 启用预编译头文件
-
-```bash
-# 在内核配置中启用
-echo "CONFIG_PREEMPT=y" >> .config
-make olddefconfig
-```
+Linux 内核的 Kbuild 不支持预编译头文件（PCH），也没有对应的 `CONFIG_` 选项。`CONFIG_PREEMPT` 是抢占模型选项，只影响运行时延迟，不会加快编译，不要把它当作编译加速开关。配置层面的编译加速请参考第 7 节（关闭调试信息等）。
 
 ---
 

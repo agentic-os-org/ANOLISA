@@ -12,13 +12,17 @@ DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 
 FORBIDDEN = {
     "troubleshooting.md": ("install * /bin/true",),
-    "module-signing.md": ("sudo scripts/sign-file",),
-    "build-performance.md": ("ccache --clean", "make CC=distcc gcc"),
+    "module-signing.md": ("sudo scripts/sign-file", "mokutil --clear-mok"),
+    "build-performance.md": ("ccache --clean", "make CC=distcc gcc", "CONFIG_PREEMPT=y"),
 }
 
 REQUIRED = {
     "troubleshooting.md": ("mokutil --disable-validation",),
-    "module-signing.md": ("Change Secure Boot state", "scripts/sign-file"),
+    "module-signing.md": (
+        "Change Secure Boot state",
+        "scripts/sign-file",
+        "mokutil --revoke-import",
+    ),
     "build-performance.md": (
         "ccache --clear",
         "mkdir -p ~/.distcc",
