@@ -3455,8 +3455,17 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
         // Repeated samples for one metric must not multiply its verdict or
         // let their input order pick which after-value wins. Identical
         // duplicates collapse; conflicting ones are unverifiable.
-        let conflicting_samples = before_rows.iter().skip(1).any(|row| row.value != b.value)
-            || after_rows.iter().skip(1).any(|row| row.value != a.value);
+        // A number in a different unit is not comparable, even if the
+        // magnitudes match. Check repeats as well as the two representatives.
+        let conflicting_samples = b.unit != a.unit
+            || before_rows
+                .iter()
+                .skip(1)
+                .any(|row| row.value != b.value || row.unit != b.unit)
+            || after_rows
+                .iter()
+                .skip(1)
+                .any(|row| row.value != a.value || row.unit != a.unit);
 
         let change = (a.value - b.value) / b.value * 100.0;
 
