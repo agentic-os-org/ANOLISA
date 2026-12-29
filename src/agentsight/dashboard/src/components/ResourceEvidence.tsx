@@ -41,20 +41,21 @@ export function ResourceTrend({ row }: { row: TrendSelection }) {
   const { t } = useI18n();
   const locale = useLocaleTag();
   const [cpu, setCpu] = useState(row.events?.every(e => e.kind === 'sustained_cpu') ?? false);
-  const [points, setPoints] = useState<TrendPoint[]>();
-  const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
+  // Scope both success and failure to the window before the next effect runs.
+  const key = `${row.pid}:${row.process_start_ticks}:${row.timestamp_ns}:${retry}`;
+  const [result, setResult] = useState<{ key: string; points: TrendPoint[] | null }>();
+  const points = result?.key === key ? result.points : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
-    setFailed(false);
     fetchTrend(row, controller.signal).then(({ points }) => {
-      if (!controller.signal.aborted) setPoints(withGaps(points));
+      if (!controller.signal.aborted) setResult({ key, points: withGaps(points) });
     }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
+      if (!controller.signal.aborted) setResult({ key, points: null });
     });
     return () => controller.abort();
-  }, [row, retry]);
+  }, [row, key]);
 
   const metric = cpu ? 'cpu_percent' : 'write_bps';
   const samples = points?.flatMap(p => p[metric] ?? []) ?? [];
@@ -73,9 +74,10 @@ export function ResourceTrend({ row }: { row: TrendSelection }) {
         {t('res.peak', { n: format(Math.max(...samples)) })}
       </span>}
     </div>
-    {failed ? <div role="alert" className="text-sm text-red-700">
+    {points === null ? <div role="alert" className="text-sm text-red-700">
       {t('res.trendError')} <button className="underline" onClick={() => setRetry(n => n + 1)}>{t('common.retry')}</button>
-    </div> : !samples.length ? <div className="py-8 text-center text-sm text-gray-500">
+    </div> : !samples.length ? <div className={'text-center text-sm text-gray-500 ' +
+      (points ? 'py-8' : 'flex h-[210px] items-center justify-center')}>
       {points ? t('res.noTrend') : t('app.loading')}
     </div> : <ResponsiveContainer width="100%" height={210}>
       <AreaChart data={points} margin={{ top: 16, right: 32, bottom: 0, left: 0 }}>

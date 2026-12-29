@@ -129,6 +129,90 @@ function deferredFetchStubs(names) {
 
 const componentStub = (name) => ({ [name]: () => null });
 
+test('recent resource trend only displays samples for the selected window', async () => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs(['fetchTrend']);
+  const { ResourceTrend } = loadPageModule('src/components/ResourceEvidence.tsx', {
+    recharts: { AreaChart: 'AreaChart', XAxis: 'XAxis' },
+    '../i18n': { useI18n: () => ({ t: (key, args) => args ? key + ' ' + args.n : key }), useLocaleTag: () => 'en-US' },
+    '../utils/resources': { ...stubs, withGaps: points => points, bytes: String },
+  }, driver);
+  const first = { pid: 17, process_start_ticks: 7, timestamp_ns: 1_000_000_000_000 };
+  const next = { ...first, timestamp_ns: 1_600_000_000_000 };
+  const render = row => driver.render(ResourceTrend, { row });
+  const button = (element, label) => collectElements(element, node =>
+    node.type === 'button' && node.children.includes(label))[0];
+  const stop = render(first).effects[0]();
+  calls.fetchTrend[0].resolve({ points: [{ time_ms: 1_000_000, write_bps: 5678, cpu_percent: 20, sample_count: 60 }] });
+  await settle();
+  const loaded = render(first).element;
+  assert.ok(collectText(loaded).includes('res.peak 5678/s'));
+  assert.ok(collectText(loaded).includes('res.minuteMeans'));
+  button(loaded, 'CPU').props.onClick();
+  stop();
+
+  // The first render happens before the effect can reset anything.
+  const pending = render(next);
+  assert.ok(collectText(pending.element).includes('app.loading'));
+  assert.doesNotMatch(collectText(pending.element).join(' '), /res\.peak|res\.minuteMeans/);
+  assert.equal(collectElements(pending.element, node => node.type === 'AreaChart').length, 0);
+  const cancel = pending.effects[0]();
+  calls.fetchTrend[1].reject(new Error('trend unavailable'));
+  await settle();
+  const failed = render(next).element;
+  assert.ok(collectText(failed).includes('res.trendError'));
+  assert.doesNotMatch(collectText(failed).join(' '), /res\.peak|res\.minuteMeans/);
+  button(failed, 'common.retry').props.onClick();
+  cancel();
+  const retry = render(next);
+  assert.ok(collectText(retry.element).includes('app.loading'));
+  retry.effects[0]();
+  assert.deepEqual(calls.fetchTrend[2].args[0], next);
+  calls.fetchTrend[2].resolve({ points: [{ time_ms: 1_600_000, write_bps: 456, cpu_percent: 30 }] });
+  await settle();
+  const fresh = render(next).element;
+  assert.ok(collectText(fresh).includes('res.peak 30%'));
+  assert.deepEqual(collectElements(fresh, node => node.type === 'XAxis')[0].props.domain, [1_480_000, 1_720_000]);
+});
+
+test('recent resource trend keeps one window per refresh for the same process', async () => {
+  const driver = createHooksDriver();
+  // Preserve memoized identities across renders, as the trend effect depends on its row.
+  driver.useMemo = (factory, deps) => {
+    const ref = driver.useRef();
+    if (!ref.current || deps.some((dep, index) => !Object.is(dep, ref.current.deps[index]))) {
+      ref.current = { deps, value: factory() };
+    }
+    return ref.current.value;
+  };
+  const { calls, stubs } = deferredFetchStubs(['fetchAnomalies', 'fetchTargets']);
+  const { ResourceAnomaliesPage } = loadPageModule('src/pages/ResourceAnomaliesPage.tsx', {
+    '../components/ResourceEvidence': { ResourceTrend: 'ResourceTrend' },
+    '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US' },
+    '../utils/apiClient': {}, '../utils/datetime': {},
+    '../utils/resources': { ...stubs, groupProcesses: () => [] },
+  }, driver);
+  const page = () => driver.render(ResourceAnomaliesPage);
+  const click = label => collectElements(page().element, node =>
+    node.type === 'button' && node.children.includes(label))[0].props.onClick();
+  const current = () => collectElements(page().element, node => node.type === 'ResourceTrend')[0].props.row;
+  const resolve = async index => {
+    calls.fetchAnomalies[index].resolve({ observations: [] });
+    calls.fetchTargets[index].resolve({ targets: [{ pid: 17, process_start_ticks: 7 }] });
+    await settle();
+  };
+  page().effects[1]();
+  await resolve(0);
+  click('res.recentTrend');
+  const original = current();
+  click('common.refresh');
+  const refreshed = current();
+  assert.notEqual(refreshed, original);
+  page().effects[1]();
+  await resolve(1);
+  assert.equal(current(), refreshed, 'a fresh target object must not restart the request');
+});
+
 for (const cached of [{ summary: 'older cached evaluation' }, null]) {
   test(`a background evaluation lookup cannot replace a completed manual result (${cached ? 'cached' : 'empty'})`, async () => {
     const driver = createHooksDriver();
