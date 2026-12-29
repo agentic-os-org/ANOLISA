@@ -101,7 +101,8 @@ def _parse_assistant_response(session_file: str) -> str:
         # A reused session can end before this prompt has an answer.
         if msg["role"] == "user" or session_order.failed_stop_reason(msg):
             return ""
-        return session_order.message_text(msg)
+        text = session_order.message_text(msg)
+        return text if text and text.strip() else None
 
     return session_order.latest_value(
         session_file,
