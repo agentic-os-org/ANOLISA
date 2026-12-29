@@ -289,29 +289,69 @@ aliyun ecs DescribeAutoSnapshotPolicyEX \
 
 ### 从快照新建云盘（不影响当前数据，可 CLI 执行）
 
-这是更安全的恢复方式——从快照创建新云盘，挂载后手动拷贝所需文件：
+从快照创建新云盘，挂载后手动拷贝所需文件。将下方示例保存为 Bash 脚本，替换 `SNAPSHOT_ID`，并导出第一步确认的 `REGION`、`ZONE` 和 `INSTANCE_ID`。
+
+[创建云盘](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createdisk)后，在控制台按返回的云盘 ID 核对可用区和状态。云盘与实例在同一可用区且状态为 `Available` 时，才确认[挂载](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-attachdisk)。中途退出不会释放云盘，重试前请先核对已有资源，避免重复创建和计费。
 
 ```bash
-SNAPSHOT_ID="s-bp1xxxxxxxxxxxx"
+#!/bin/bash
+set -euo pipefail
 
-NEW_DISK_RESULT=$(aliyun ecs CreateDisk \
+: "${REGION:?请先确认地域}" "${ZONE:?请先确认可用区}" "${INSTANCE_ID:?请先确认实例 ID}"
+command -v python3 >/dev/null || { echo "请先安装 Python 3" >&2; exit 1; }
+SNAPSHOT_ID="s-bp1xxxxxxxxxxxx"
+DISK_NAME="restored-$(date +%Y%m%d-%H%M%S)"
+
+echo "将从快照 $SNAPSHOT_ID 在 $REGION 的 $ZONE 创建云盘 ${DISK_NAME}，会产生费用。确认创建？[y/N]"
+read -r CONFIRM
+[[ "$CONFIRM" == y ]] || exit 0
+
+NEW_DISK_ID=$(aliyun ecs CreateDisk \
     --region "$REGION" \
     --ZoneId "$ZONE" \
     --SnapshotId "$SNAPSHOT_ID" \
-    --DiskName "restored-$(date +%Y%m%d)" \
-    --DiskCategory cloud_essd)
+    --DiskName "$DISK_NAME" \
+    --DiskCategory cloud_essd \
+    | python3 -c '
+import json, re, sys
 
-NEW_DISK_ID=$(echo "$NEW_DISK_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['DiskId'])")
-echo "[OK] 新云盘已创建：$NEW_DISK_ID"
-echo "  可挂载到实例后手动拷贝所需文件，无需停机"
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
 
-# 挂载新云盘到当前实例
+def reject_constant(token):
+    raise ValueError("non-standard JSON number")
+
+try:
+    response = json.load(sys.stdin.buffer, object_pairs_hook=unique_fields,
+                         parse_constant=reject_constant)
+except (ValueError, RecursionError, OSError):
+    sys.exit("无法解析 CreateDisk 响应")
+disk = response.get("DiskId") if isinstance(response, dict) else None
+if not isinstance(disk, str) or not re.fullmatch(r"d-[A-Za-z0-9][A-Za-z0-9-]*", disk):
+    sys.exit("CreateDisk 响应缺少有效的 DiskId")
+print(disk)
+') || {
+    echo "无法确认创建结果，未请求挂载。请按名称 $DISK_NAME 核对云盘状态" >&2
+    exit 1
+}
+
+echo "创建请求返回云盘 ID：${NEW_DISK_ID}。请确认云盘位于 $ZONE 且状态为 Available"
+echo "确认将 $NEW_DISK_ID 挂载到实例 ${INSTANCE_ID}？[y/N]"
+read -r CONFIRM
+[[ "$CONFIRM" == y ]] || exit 0
+
 aliyun ecs AttachDisk \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
-    --DiskId "$NEW_DISK_ID"
+    --DiskId "$NEW_DISK_ID" || {
+    echo "无法确认挂载结果，请核对云盘 $NEW_DISK_ID 与实例 $INSTANCE_ID 的挂载关系" >&2
+    exit 1
+}
 
-echo "[OK] 云盘已挂载，使用 lsblk 查看设备名后手动挂载文件系统"
+echo "[OK] 挂载请求已提交。确认云盘 $NEW_DISK_ID 已挂载到实例后，使用 lsblk 核对设备名再手动挂载文件系统"
 ```
 
 ---

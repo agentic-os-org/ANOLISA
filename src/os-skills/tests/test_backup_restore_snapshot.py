@@ -46,6 +46,15 @@ aliyun() {
             fi
             echo '{"SnapshotId":"s-test"}'
             ;;
+        CreateDisk)
+            echo CreateDisk >> calls
+            printf '%s\n' "$TEST_REPLY"
+            return "$TEST_STATUS"
+            ;;
+        AttachDisk)
+            echo "$*" >> calls
+            return "$ATTACH_STATUS"
+            ;;
         *) return 8 ;;
     esac
 }
@@ -182,6 +191,89 @@ class SnapshotInventoryTests(unittest.TestCase):
         result, calls = self.run_example([])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [])
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+class SnapshotRestoreTests(unittest.TestCase):
+    def restore(
+        self,
+        reply: str = '{"DiskId":"d-restored","RequestId":"test"}',
+        *,
+        create_status: int = 0,
+        attach_status: int = 0,
+        answers: str = "y\ny\n",
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        section = DOC.read_text(encoding="utf-8").split("### 从快照新建云盘", 1)[1]
+        script = section.split("```bash\n", 1)[1].split("```", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            calls.touch()
+            result = subprocess.run(
+                ["bash", "-c", STUBS + script],
+                cwd=tmp,
+                input=answers,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env={
+                    "HOME": tmp,
+                    "PATH": os.environ["PATH"],
+                    "REGION": "cn-hangzhou",
+                    "ZONE": "cn-hangzhou-b",
+                    "INSTANCE_ID": "i-local",
+                    "TEST_REPLY": reply,
+                    "TEST_STATUS": str(create_status),
+                    "ATTACH_STATUS": str(attach_status),
+                },
+            )
+            return result, calls.read_text().splitlines()
+
+    def test_unconfirmed_creation_never_attaches(self) -> None:
+        for status, reply in (
+            (9, '{"DiskId":"d-stale"}'),
+            (0, "invalid"),
+            (0, "{}"),
+            (0, '{"DiskId":null}'),
+            (0, '{"DiskId":123}'),
+            (0, '{"DiskId":"s-wrong"}'),
+            (0, '{"DiskId":"d-one","other":NaN}'),
+            (0, r'{"DiskId":"d-one\n"}'),
+            (0, r'{"DiskId":"d-one","Disk\u0049d":"d-two"}'),
+        ):
+            with self.subTest(status=status, reply=reply):
+                result, calls = self.restore(reply, create_status=status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, ["CreateDisk"])
+                self.assertNotIn("[OK]", result.stdout)
+                self.assertIn("restored-", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_cancel_before_each_request(self) -> None:
+        for answers, expected in (("n\n", []), ("y\nn\n", ["CreateDisk"])):
+            with self.subTest(answers=answers):
+                result, calls = self.restore(answers=answers)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, expected)
+
+    def test_failed_attachment_reports_disk_for_recovery(self) -> None:
+        result, calls = self.restore(attach_status=7)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("d-restored", result.stderr)
+        self.assertNotIn("挂载请求已提交", result.stdout)
+        self.assertNotIn("云盘已挂载", result.stdout)
+
+    def test_attach_only_the_returned_disk(self) -> None:
+        result, calls = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0], "CreateDisk")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("ecs AttachDisk ", calls[1])
+        self.assertIn("--InstanceId i-local", calls[1])
+        self.assertIn("--DiskId d-restored", calls[1])
+        self.assertIn("挂载请求已提交", result.stdout)
+        self.assertNotIn("云盘已挂载", result.stdout)
 
 
 if __name__ == "__main__":
