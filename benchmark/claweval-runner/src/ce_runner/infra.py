@@ -257,9 +257,10 @@ def restart_gateway(config_path: str, gateway_port: int):
     if result.returncode != 0:
         stderr = result.stderr.decode(errors="replace").strip()
         stdout = result.stdout.decode(errors="replace").strip()
-        log(f"[WARN] gateway restart exited with code {result.returncode}: {stderr}")
+        log(f"[ERROR] gateway restart exited with code {result.returncode}: {stderr}")
         if stdout:
-            log(f"[WARN] gateway restart stdout: {stdout}")
+            log(f"[ERROR] gateway restart stdout: {stdout}")
+        return False
 
     time.sleep(2)
 
