@@ -869,8 +869,11 @@ and keep the original run directory for inspection.
 Only one `evaluate` process can use a given run ID in the same output
 directory at a time. A competing evaluation stops before reading saved
 verdicts or publishing predictions. Wait for the first command to finish
-or choose another `--run-id`. Runs with different IDs can proceed in
-parallel. The files under `evaluate/.evaluation-locks/` stay in place
+or choose another `--run-id`. Runs with different IDs in separate processes
+can proceed in parallel. Within one Python process only one evaluation may
+run at a time because SWE-bench uses a process-wide working directory; an
+overlapping call stops before resolving relative inputs or publishing
+anything. The files under `evaluate/.evaluation-locks/` stay in place
 after exit. The operating system releases the lock when the process exits.
 Leave those files in place while evaluations are running.
 
