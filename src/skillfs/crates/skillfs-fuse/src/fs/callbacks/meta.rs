@@ -1222,6 +1222,7 @@ impl SkillFs {
                 let live_path = self.source_base().join(category).join(skill_name);
                 let read_path = match self.nested_access_read_path(category, skill_name, None) {
                     Some(path) => path,
+                    None if self.evaluate_trusted_writer(req).is_allowed() => live_path.clone(),
                     None => return reply.error(libc::ENOENT),
                 };
                 let result = self.check_activated_access_result(&read_path, &live_path, mask, req);

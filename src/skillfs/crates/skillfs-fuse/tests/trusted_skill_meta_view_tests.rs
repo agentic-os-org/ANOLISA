@@ -1030,6 +1030,15 @@ fn hermes_trusted_hidden_meta_no_ordinary_files() {
     assert!(manifest.contains("\"live\":true"));
     let skill = fx.nested_skill_dir("apple", "apple-notes");
     assert!(skill.is_dir());
+    let path = std::ffi::CString::new(skill.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: The NUL-terminated path stays valid for the call.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, 0) };
+    assert_eq!(
+        rc,
+        0,
+        "trusted faccessat: {}",
+        std::io::Error::last_os_error()
+    );
     assert_hidden_from_stat(&skill);
     assert_hidden_from_stat(&skill.join(".skill-meta"));
     assert_hidden_from_stat(&skill.join(".skill-meta/manifest.json"));
