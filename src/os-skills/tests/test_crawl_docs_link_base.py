@@ -138,6 +138,25 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
             (cache / "old-start.md").read_text(encoding="utf-8"),
         )
 
+    def test_relative_targets_preserve_empty_path_segments(self) -> None:
+        html = (
+            '<div class="markdown-body">'
+            '<a href="assets//tenant/file?x=//y#part">file</a>'
+            '<a href="../next?">next</a>'
+            '<a href="//cdn.example.org/x//y">external</a>'
+            '<img src="./images//logo.svg" alt="logo"></div>'
+        )
+        targets, _ = self._crawl({"/old": (SITE + "/v2//docs/start?lang=en", html)})
+        self.assertEqual(
+            targets["/old"],
+            [
+                SITE + "/v2//docs/assets//tenant/file?x=//y#part",
+                SITE + "/v2//next?",
+                "https://cdn.example.org/x//y",
+                SITE + "/v2//docs/images//logo.svg",
+            ],
+        )
+
     def test_explicit_empty_query_clears_redirect_filter(self) -> None:
         page = SITE + "/v2/docs/start"
         html = (
