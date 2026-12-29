@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for kernel-dev install-deps.sh build directory verification."""
+"""Regression tests for kernel-dev install-deps.sh."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,8 @@ def run_install_deps(
     bash: str,
     *,
     build_dir_mode: str,
+    kernel_release: str = KERNEL_VER,
+    uname_release_status: int = 0,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = root / "bin"
@@ -36,7 +39,8 @@ def run_install_deps(
             "#!/bin/sh\n"
             'case "$1" in\n'
             "  -m) echo x86_64 ;;\n"
-            f"  -r) echo {KERNEL_VER} ;;\n"
+            f"  -r) printf '%s\\n' {shlex.quote(kernel_release)}; "
+            f"exit {uname_release_status} ;;\n"
             "  *)  echo Linux ;;\n"
             "esac\n"
         ),
@@ -119,6 +123,42 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         cls.bash = shutil.which("bash")
         if not cls.bash:
             raise unittest.SkipTest("bash not available")
+
+    def test_multiline_kernel_release_is_rejected_before_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                kernel_release=f"{KERNEL_VER}\nunexpected second line",
+            )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("invalid running kernel version from uname -r", proc.stderr)
+        self.assertNotIn("Installing common dependencies", proc.stdout)
+
+    def test_single_line_kernel_release_with_crlf_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                kernel_release=KERNEL_VER + "\r",
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("Installation Complete!", proc.stdout)
+
+    def test_uname_release_failure_is_rejected_even_with_valid_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_release_status=7,
+            )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("failed to detect running kernel version (uname -r failed)", proc.stderr)
+        self.assertNotIn("Installing common dependencies", proc.stdout)
 
     def test_valid_build_symlink_with_makefile_is_verified(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
