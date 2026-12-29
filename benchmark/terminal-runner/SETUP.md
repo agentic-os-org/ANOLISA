@@ -29,3 +29,10 @@ arguments exit with status 2 and print usage on stderr.
 and must not contain whitespace or control characters. Violations exit with
 status 2 before any clone, checkout, or venv work. The script header and this
 file both record the pinned Harbor default `v0.15.0`.
+
+When Python < 3.12 and `.venv` does not yet exist, `setup.sh` initializes the
+conda bash hook from an existing `conda` shell function, `conda` on `PATH` or
+`CONDA_EXE` (via `conda info --base` or `conda shell.bash hook`), or standard
+install prefixes (`~/miniconda3`, `~/anaconda3`, `~/miniforge3`,
+`~/mambaforge`, `/opt/conda`, `/opt/miniconda3`, `/opt/anaconda3`,
+`/opt/miniforge3`, `/opt/mambaforge`).

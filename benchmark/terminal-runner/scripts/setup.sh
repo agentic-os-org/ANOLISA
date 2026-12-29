@@ -110,7 +110,7 @@ echo "    Dataset:  $DATASET_URL  ($DATASET_REF)"
 
 # --- Virtual environment ---
 # harbor requires Python >= 3.12.  If the system python3 is too old,
-# try to use conda (Miniconda / Anaconda) to provision a 3.12 env.
+# try to use conda (Miniconda / Anaconda / Miniforge / Mambaforge) to provision a 3.12 env.
 _min_python_version() {
     local ver="$1" req="$2"  # e.g. "3.11.6" "3.12"
     local major minor
@@ -137,29 +137,103 @@ if [ ! -d "$VENV_DIR" ]; then
     else
         echo "==> Python < 3.12 detected, attempting conda fallback ..."
 
-        # Source conda init if available
+        _conda_is_initialized() {
+            [ "$(type -t conda 2>/dev/null || true)" = "function" ]
+        }
+
+        _conda_source_sh() {
+            local conda_sh="$1"
+            local had_nounset=0 rc=0
+            [ -f "$conda_sh" ] || return 1
+            case "$-" in *u*) had_nounset=1; set +u ;; esac
+            # shellcheck disable=SC1090
+            source "$conda_sh" 2>/dev/null || rc=$?
+            if [ "$had_nounset" -eq 1 ]; then
+                set -u
+            fi
+            if [ "$rc" -ne 0 ]; then
+                unset -f conda 2>/dev/null || true
+                return "$rc"
+            fi
+            _conda_is_initialized
+        }
+
+        _conda_init_from_bin() {
+            local conda_bin="$1"
+            local conda_base="" hook=""
+            [ -n "$conda_bin" ] && [ -f "$conda_bin" ] && [ -x "$conda_bin" ] || return 1
+
+            if conda_base="$("$conda_bin" info --base 2>/dev/null)"; then
+                conda_base="${conda_base%$'\r'}"
+                if [ -n "$conda_base" ] && _conda_source_sh "$conda_base/etc/profile.d/conda.sh"; then
+                    return 0
+                fi
+            fi
+
+            if hook="$("$conda_bin" shell.bash hook 2>/dev/null)" && [ -n "$hook" ]; then
+                local had_nounset=0 rc=0
+                case "$-" in *u*) had_nounset=1; set +u ;; esac
+                eval "$hook" 2>/dev/null || rc=$?
+                if [ "$had_nounset" -eq 1 ]; then
+                    set -u
+                fi
+                if [ "$rc" -eq 0 ] && _conda_is_initialized; then
+                    return 0
+                fi
+                unset -f conda 2>/dev/null || true
+            fi
+
+            return 1
+        }
+
+        # Load the conda bash shell hook so `conda activate` works in non-interactive shells.
         _conda_init() {
-            if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
-                source "$HOME/miniconda3/etc/profile.d/conda.sh" 2>/dev/null && return 0
-            fi
-            if [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then
-                source "$HOME/anaconda3/etc/profile.d/conda.sh" 2>/dev/null && return 0
-            fi
-            if [ -f "/opt/miniconda3/etc/profile.d/conda.sh" ]; then
-                source "/opt/miniconda3/etc/profile.d/conda.sh" 2>/dev/null && return 0
-            fi
-            if [ -f "/opt/anaconda3/etc/profile.d/conda.sh" ]; then
-                source "/opt/anaconda3/etc/profile.d/conda.sh" 2>/dev/null && return 0
-            fi
-            if command -v conda &>/dev/null; then
+            local conda_bin="" prefix=""
+            local -a prefixes=()
+
+            if _conda_is_initialized; then
                 return 0
             fi
+
+            if conda_bin="$(type -P conda 2>/dev/null)" && _conda_init_from_bin "$conda_bin"; then
+                return 0
+            fi
+
+            if [ -n "${CONDA_EXE:-}" ] && [ "$CONDA_EXE" != "$conda_bin" ] && _conda_init_from_bin "$CONDA_EXE"; then
+                return 0
+            fi
+
+            if [ -n "${HOME:-}" ]; then
+                prefixes+=(
+                    "$HOME/miniconda3"
+                    "$HOME/anaconda3"
+                    "$HOME/miniforge3"
+                    "$HOME/mambaforge"
+                )
+            fi
+            prefixes+=(
+                "/opt/conda"
+                "/opt/miniconda3"
+                "/opt/anaconda3"
+                "/opt/miniforge3"
+                "/opt/mambaforge"
+            )
+
+            for prefix in "${prefixes[@]}"; do
+                if _conda_source_sh "$prefix/etc/profile.d/conda.sh"; then
+                    return 0
+                fi
+                if _conda_init_from_bin "$prefix/bin/conda" || _conda_init_from_bin "$prefix/condabin/conda"; then
+                    return 0
+                fi
+            done
+
             return 1
         }
 
         if ! _conda_init; then
             echo "ERROR: Python >= 3.12 is required (found $PY_VERSION)" >&2
-            echo "       conda not found.  Install Miniconda:" >&2
+            echo "       conda not found or shell hook unavailable.  Install Miniconda:" >&2
             echo "         curl -sLO https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh" >&2
             echo "         bash Miniconda3-latest-Linux-x86_64.sh -b -p ~/miniconda3" >&2
             exit 1
