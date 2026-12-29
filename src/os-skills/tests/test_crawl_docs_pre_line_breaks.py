@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -281,6 +282,7 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("Details only", text)
 
     def test_saved_shell_continuation_still_runs(self) -> None:
+        shell = shutil.which("sh")
         for line_break in ("<br>", "<br/>", "\n"):
             with self.subTest(line_break=line_break):
                 content = self._saved(
@@ -288,8 +290,10 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 code = content.split("```")[1]
                 self.assertEqual(code, "\nprintf '%s' \\\n  'guide-ok'\n")
+                if shell is None:
+                    self.skipTest("executing the saved command requires sh")
                 result = subprocess.run(
-                    ["/bin/sh", "-c", code], capture_output=True, text=True, timeout=10
+                    [shell, "-c", code], capture_output=True, text=True, timeout=10
                 )
                 self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
 
