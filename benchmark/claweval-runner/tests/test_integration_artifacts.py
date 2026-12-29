@@ -338,6 +338,42 @@ def test_integration_checks_any_pass_count(
         assert key in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("entries", "any_pass", "mean", "exit_code"),
+    [
+        ([{"passed": True}, {"passed": False}], 1, 1, 1),
+        ([{"passed": True}, {"error": "timeout", "passed": True}], 1, 0.5, 0),
+        ([{}, {}], 1, 0, 1),
+        ([{}, {}], 1, 0.5, 0),
+        ([{}, {}], None, 0.25, 1),
+        ([{}, {}], None, False, 1),
+        ([{"passed": True}, {}, {"passed": False}], 1, 1 - 2 / 3, 0),
+    ],
+)
+def test_integration_checks_single_attempt_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entries: list[dict],
+    any_pass: int | None,
+    mean: float,
+    exit_code: int,
+) -> None:
+    trials = len(entries)
+
+    def produce(command: str) -> None:
+        rows = [{"task_id": "T001", "trials": entries}]
+        summary = {f"pass_hat_{trials}": 0, "mean_pass_at_1": mean}
+        if any_pass is not None:
+            summary[f"pass_at_{trials}"] = any_pass
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    status = _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials)
+    assert status == exit_code
+    if exit_code:
+        assert "mean_pass_at_1" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("pass_at", "exit_code"), [(1, 1), (2, 0)])
 def test_native_extra_cannot_hide_mixed_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass_at: int, exit_code: int

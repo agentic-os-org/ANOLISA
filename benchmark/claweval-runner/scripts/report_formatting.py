@@ -290,6 +290,62 @@ def trial_totals(data: list) -> tuple[int, int, float]:
     return counts["input_tokens"], counts["output_tokens"], seconds
 
 
+def _minimum_passes(
+    bounds: list[tuple[int, int]],
+    k: int,
+    any_passed: int | None,
+    all_passed: int | None,
+) -> int:
+    """Fewest passing trials consistent with the task counts."""
+    total = sum(low for low, _ in bounds)
+    if any_passed is not None:
+        # Count one pass for each additional passing task.
+        total += any_passed - sum(low > 0 for low, _ in bounds)
+    if all_passed is not None:
+        # Complete tasks with the most known passes first. With pass_at
+        # specified, each chosen task already contributes at least one pass.
+        first = 1 if any_passed is not None else 0
+        costs = sorted(k - max(first, low) for low, high in bounds if high == k)
+        total += sum(costs[:all_passed])
+    return total
+
+
+def pass_count_bounds(
+    bounds: list[tuple[int, int]],
+    k: int,
+    any_passed: int | None,
+    all_passed: int | None,
+) -> tuple[int, int]:
+    """Apply validated task counters to the per-task ranges of passing trials."""
+    minimum = _minimum_passes(bounds, k, any_passed, all_passed)
+    # Maximize passes by minimizing failures. A task with at least
+    # one failure is precisely a task that did not pass every trial.
+    maximum = len(bounds) * k - _minimum_passes(
+        [(k - high, k - low) for low, high in bounds],
+        k,
+        len(bounds) - all_passed if all_passed is not None else None,
+        len(bounds) - any_passed if any_passed is not None else None,
+    )
+    return minimum, maximum
+
+
+def validate_pass_rate(
+    rate: object, attempts: int, min_passes: int, max_passes: int
+) -> None:
+    """Check whether a nonempty batch can produce the recorded mean pass rate."""
+    if type(rate) not in (int, float) or not 0 <= rate <= 1:
+        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+    # With equal trial counts, each pass contributes exactly 1 / attempts.
+    # Keep attempts in integer arithmetic for large task-only archives.
+    numerator, denominator = rate.as_integer_ratio()
+    nearest = (numerator * attempts + denominator // 2) // denominator
+    # A valid mean can round past a bound. Compare with the closest
+    # permitted count, allowing for roundoff in the per-task estimates.
+    passes = min(max_passes, max(min_passes, nearest))
+    if not math.isclose(rate, passes / attempts):
+        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+
+
 def count_passed_trials(trials: list[dict[str, Any]]) -> int:
     """Match the runner even when a retained error still carries a pass."""
     return sum(1 for t in trials if not t.get("error") and t.get("passed"))
