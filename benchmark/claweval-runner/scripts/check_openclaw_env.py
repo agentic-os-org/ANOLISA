@@ -589,24 +589,49 @@ def check_docker_containers() -> list[str]:
     return [f"stale container: {c}" for c in containers]
 
 
-def _iterdir_safe(directory: Path) -> tuple[list[Path], str | None]:
-    """Return sorted child paths or an error string when listing fails."""
+def _config_entries(config: Path) -> set[Path]:
+    """Keep the chosen config, its link chain and the backups written with it."""
+    protected: set[Path] = set()
+    target = config.resolve()
+    for base in (config, target):
+        for suffix in ("", ".bak", ".last-good"):
+            path = Path(str(base) + suffix).absolute()
+            # Keep intermediate links too. Removing one can break the
+            # selected profile even if the final target survives.
+            while True:
+                entry = path.parent.resolve() / path.name
+                if entry in protected:
+                    break
+                protected.update((path, entry))
+                if not entry.is_symlink():
+                    break
+                path = entry.parent / entry.readlink()
+
+    # An agent or workspace directory may contain the active profile.
+    return protected.union(*(path.parents for path in protected))
+
+
+def _iterdir_safe(directory: Path, config: Path) -> tuple[list[Path], str | None]:
+    """List cleanup candidates without reporting protected entries as stale."""
     try:
-        return sorted(directory.iterdir()), None
-    except OSError as exc:
+        protected = _config_entries(config)
+        parent = directory.resolve()
+        return sorted(p for p in directory.iterdir() if parent / p.name not in protected), None
+    except (OSError, RuntimeError) as exc:
         return [], f"cannot inspect directory {directory}: {exc}"
 
 
 def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Check filesystem for ce-runner artifacts."""
     issues: list[str] = []
-    openclaw_dir = resolve_openclaw_config_path(config_path).parent
+    config_file = resolve_openclaw_config_path(config_path)
+    openclaw_dir = config_file.parent
 
     if not openclaw_dir.is_dir():
         return []
 
     # Check workspace-claweval-* directories
-    entries, err = _iterdir_safe(openclaw_dir)
+    entries, err = _iterdir_safe(openclaw_dir, config_file)
     if err is not None:
         issues.append(err)
     for d in entries:
@@ -616,7 +641,7 @@ def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Check agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        agent_entries, err = _iterdir_safe(agents_dir)
+        agent_entries, err = _iterdir_safe(agents_dir, config_file)
         if err is not None:
             issues.append(err)
         for d in agent_entries:
@@ -626,7 +651,7 @@ def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Check mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        mcporter_entries, err = _iterdir_safe(mcporter_dir)
+        mcporter_entries, err = _iterdir_safe(mcporter_dir, config_file)
         if err is not None:
             issues.append(err)
         for f in mcporter_entries:
@@ -850,13 +875,14 @@ def _remove_artifact_path(path: Path) -> None:
 def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Remove leftover ce-runner directories and files."""
     removed: list[str] = []
-    openclaw_dir = resolve_openclaw_config_path(config_path).parent
+    config_file = resolve_openclaw_config_path(config_path)
+    openclaw_dir = config_file.parent
 
     if not openclaw_dir.is_dir():
         return []
 
     # Remove workspace-claweval-* directories
-    entries, err = _iterdir_safe(openclaw_dir)
+    entries, err = _iterdir_safe(openclaw_dir, config_file)
     if err is not None:
         print(f"  ⚠️  {err}")
     for d in entries:
@@ -870,7 +896,7 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        agent_entries, err = _iterdir_safe(agents_dir)
+        agent_entries, err = _iterdir_safe(agents_dir, config_file)
         if err is not None:
             print(f"  ⚠️  {err}")
         for d in agent_entries:
@@ -884,7 +910,7 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        mcporter_entries, err = _iterdir_safe(mcporter_dir)
+        mcporter_entries, err = _iterdir_safe(mcporter_dir, config_file)
         if err is not None:
             print(f"  ⚠️  {err}")
         for f in mcporter_entries:
