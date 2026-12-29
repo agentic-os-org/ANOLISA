@@ -8,9 +8,10 @@ return to read-only diagnostics.
 
 - [ ] A read-only inventory of the objects to be deleted has been produced
       (`docker ps -a`, `docker image ls`, `docker volume ls`,
-      `docker system df -v | head -80`) and shown to the user; on hosts
-      with many objects, bound the listing with `--format` plus
-      `head` / `--filter`
+      `bash -o pipefail -c 'docker system df -v | sed -n 1,80p'`) and shown
+      to the user; on hosts with many objects, bound the listing with
+      `--format` plus `sed -n` / `--filter` under `bash -o pipefail` (a plain
+      `| head` hides Docker's failure status)
 - [ ] `docker system df` baseline recorded so the reclaimed space can be
       compared afterwards
 - [ ] Stopped containers are not being actively investigated by a human
