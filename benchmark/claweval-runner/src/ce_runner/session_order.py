@@ -169,14 +169,20 @@ def decode_event(line: str, line_number: int) -> Any:
 
 
 def _dialogue_records(path: str) -> Iterator[dict]:
+    seen_header = False
     with open(path, encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, start=1):
             try:
                 event = decode_event(line, number)
             except json.JSONDecodeError:
                 continue
-            if isinstance(event, dict):
-                yield event
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "session":
+                if seen_header:
+                    raise InvalidHistory(f"Second session header at line {number}")
+                seen_header = True
+            yield event
 
 
 def _dialogue_fields(msg: dict) -> dict:
