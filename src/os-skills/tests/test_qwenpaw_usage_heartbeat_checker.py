@@ -182,6 +182,37 @@ class CheckerTests(unittest.TestCase):
                     "day-of-week", self.mod._parse_every(f"0 9 * * {field}")[1] or ""
                 )
 
+    def test_single_weekday_with_step_matches_named_weekday(self) -> None:
+        # QwenPaw turns a single numeric weekday into a name (6 -> sat), and
+        # APScheduler accepts named weekdays with any positive step suffix.
+        for field in ("6/2", "5/2", "4/3", "3/4", "2/5", "1/6", "0/7", "7/7",
+                      "7/2", "1,6/2", "6/2,0"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self.mod._parse_every(f"0 9 * * {field}"), (None, None)
+                )
+        for field in ("6/0", "0/0", "7/0", "6/", "1/", "6/2,0-6"):
+            with self.subTest(field=field):
+                self.assertIn(
+                    "day-of-week", self.mod._parse_every(f"0 9 * * {field}")[1] or ""
+                )
+
+    def test_cli_accepts_single_weekday_with_step(self) -> None:
+        self.set_heartbeat({"enabled": True, "every": "0 9 * * 6/2"})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Heartbeat is enabled", proc.stdout)
+        self.set_heartbeat({"enabled": True, "every": "0 9 * * 6/0"})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("day-of-week", proc.stdout)
+
     def test_cli_checks_sunday_ranges_without_rewriting_config(self) -> None:
         config = self.workspace / "agent.json"
         for field, status in (("0-6", 1), ("6-0", 0), ("7", 0)):

@@ -57,6 +57,11 @@ def _cron_dow_in_range(field: str) -> bool:
         # QwenPaw converts single-digit crontab endpoints to names. APScheduler
         # orders them from Monday (0) to Sunday (6), so 6-0 becomes sat-sun.
         base, slash, step = part.partition("/")
+        if slash and re.fullmatch(r"[0-7]", base) and step.isdecimal() and step.strip("0"):
+            # QwenPaw turns a single weekday into a name (6 -> sat) before
+            # scheduling, and named weekdays ignore the step suffix, so 6/2
+            # runs like sat/2 while a zero step stays rejected.
+            return "0"
         if re.fullmatch(r"[0-7]-[0-7]", base):
             base = "-".join(str((int(day) - 1) % 7) for day in base.split("-"))
         elif base == "7":
