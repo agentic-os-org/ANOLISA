@@ -919,7 +919,7 @@ def grade_trace(
     # Snapshot raw trace events upfront so concurrent edits/deletes during
     # grading do not corrupt or fail post-grade publication reads.
     try:
-        with open(trace_path, encoding="utf-8") as _f:
+        with open(trace_path, encoding="utf-8-sig") as _f:
             _existing = [
                 decode_event(line, number)
                 for number, line in enumerate(_f, start=1)

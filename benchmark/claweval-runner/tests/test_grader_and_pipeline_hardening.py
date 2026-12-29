@@ -2747,3 +2747,26 @@ def test_regrading_the_same_trace_requires_a_fresh_publication(
     grader_env.module.grade_trace(str(sample_trace), "task.yaml")
     row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
     assert "grading_attempt_id" not in row
+
+
+def test_grade_trace_accepts_bom_prefixed_trace(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = grader_env.module
+    bom_trace = tmp_path / "bom_trace.jsonl"
+    bom_trace.write_bytes(b"\xef\xbb\xbf" + sample_trace.read_bytes())
+    start, messages, dispatches, media, end, audit = module.load_trace(
+        str(sample_trace)
+    )
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda _path: (start, messages, dispatches, media, end, audit),
+    )
+
+    module.grade_trace(str(bom_trace), "task.yaml")
+
+    assert grader_env.grade_calls
