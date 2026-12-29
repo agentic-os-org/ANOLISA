@@ -27,13 +27,35 @@ REQUIRED = {
 }
 
 
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
 def describe_os_error(exc: OSError) -> str:
     return exc.strerror or type(exc).__name__
 
 
+def _is_junction(path: Path, st=None) -> bool:
+    """Return True if path is a Windows NTFS directory junction."""
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    if os.name != "nt":
+        return False
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+    return getattr(st, "st_reparse_tag", 0) == _JUNCTION_REPARSE_TAG
+
+
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
     try:
-        if path.is_symlink():
+        if path.is_symlink() or _is_junction(path):
             return [f"{path.name}: symlink not allowed"]
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -52,14 +74,14 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
 
 def check_docs_dir(docs_dir: Path) -> list[str]:
     try:
-        mode = docs_dir.lstat().st_mode
+        st = docs_dir.lstat()
     except FileNotFoundError:
         return ["docs directory: missing"]
     except OSError as exc:
         return [f"docs directory: cannot access directory: {describe_os_error(exc)}"]
-    if stat.S_ISLNK(mode):
+    if stat.S_ISLNK(st.st_mode) or _is_junction(docs_dir, st):
         return ["docs directory: symlink not allowed"]
-    if not stat.S_ISDIR(mode):
+    if not stat.S_ISDIR(st.st_mode):
         return ["docs directory: not a directory"]
     if not os.access(docs_dir, os.R_OK | os.X_OK):
         return ["docs directory: not readable"]
@@ -69,14 +91,14 @@ def check_docs_dir(docs_dir: Path) -> list[str]:
 def check_document(docs_dir: Path, name: str, forbidden: tuple[str, ...]) -> list[str]:
     path = docs_dir / name
     try:
-        mode = path.lstat().st_mode
+        st = path.lstat()
     except FileNotFoundError:
         return [f"{name}: missing file"]
     except OSError as exc:
         return [f"{name}: cannot access file: {describe_os_error(exc)}"]
-    if stat.S_ISLNK(mode):
+    if stat.S_ISLNK(st.st_mode) or _is_junction(path, st):
         return [f"{name}: symlink not allowed"]
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(st.st_mode):
         return [f"{name}: not a regular file"]
     return check_file(path, forbidden, REQUIRED.get(name, ()))
 
