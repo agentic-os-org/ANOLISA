@@ -108,6 +108,11 @@ audits non-`NotFound` metadata-probe errors before returning them.
 `mem_snapshot_list` audits the serialized snapshot response length rather than
 the number of snapshots; `mem_snapshot` audits the archive size.
 
+## Journald audit fields
+
+Journald fan-out escapes control characters and caps field values so a path or
+error message cannot inject additional journal fields or break field framing.
+
 ## Read cap convention
 
 `mem_read` and `mem_diff` enforce `max_read_bytes` on the bytes actually read

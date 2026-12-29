@@ -6,6 +6,7 @@
 //! on hosts where the journald socket is unreachable (e.g. CI sandboxes
 //! without systemd, macOS, or containers without /run/systemd/journal).
 
+use agent_memory::audit::journald::sanitize_journal_field;
 use agent_memory::audit::{AuditEntry, AuditLogger};
 use tempfile::tempdir;
 
@@ -57,4 +58,14 @@ fn enabled_journald_does_not_break_on_log_failure() {
     let v: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(v["ok"], false);
     assert_eq!(v["error"], "e");
+}
+
+#[test]
+fn journald_field_values_escape_control_characters() {
+    assert_eq!(
+        sanitize_journal_field("notes/a\nANOLISA_OK=true\r\t\0"),
+        "notes/a\\nANOLISA_OK=true\\r\\t\\u{0}"
+    );
+    let long = sanitize_journal_field(&"x".repeat(600));
+    assert_eq!(long.chars().count(), 512);
 }

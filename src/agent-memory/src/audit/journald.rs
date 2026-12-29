@@ -15,6 +15,24 @@ use crate::audit::AuditEntry;
 /// SYSLOG_IDENTIFIER value for `journalctl -t agent-memory`.
 const SYSLOG_IDENTIFIER: &str = "agent-memory";
 
+const MAX_FIELD_CHARS: usize = 512;
+
+/// Keep journal field values on one line so paths and errors cannot inject
+/// additional journal fields or break the native field framing.
+pub fn sanitize_journal_field(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars().take(MAX_FIELD_CHARS) {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Set after the first send failure so operators see one warning per
 /// process lifetime instead of either (a) zero feedback or (b) a flood
 /// of warns on every audit entry when the socket is permanently down.
@@ -47,19 +65,22 @@ pub fn probe() {
 /// the warn-once latch below.
 pub fn fanout(entry: &AuditEntry) {
     let mut fields: HashMap<&str, String> = HashMap::new();
-    fields.insert("ANOLISA_TOOL", entry.tool.to_string());
+    let tool = sanitize_journal_field(entry.tool);
+    let path = sanitize_journal_field(&entry.path);
+    fields.insert("ANOLISA_TOOL", tool.clone());
     if !entry.path.is_empty() {
-        fields.insert("ANOLISA_PATH", entry.path.clone());
+        fields.insert("ANOLISA_PATH", path.clone());
     }
     if let Some(b) = entry.bytes {
         fields.insert("ANOLISA_BYTES", b.to_string());
     }
     fields.insert("ANOLISA_OK", entry.ok.to_string());
-    if let Some(ref e) = entry.error {
+    let error = entry.error.as_deref().map(sanitize_journal_field);
+    if let Some(ref e) = error {
         fields.insert("ANOLISA_ERROR", e.clone());
     }
     if let Some(ref t) = entry.trace_id {
-        fields.insert("ANOLISA_TRACE_ID", t.clone());
+        fields.insert("ANOLISA_TRACE_ID", sanitize_journal_field(t));
     }
     fields.insert("SYSLOG_IDENTIFIER", SYSLOG_IDENTIFIER.into());
 
@@ -69,13 +90,11 @@ pub fn fanout(entry: &AuditEntry) {
         Priority::Warning
     };
     let summary = if entry.ok {
-        format!("{} {}", entry.tool, entry.path)
+        format!("{tool} {path}")
     } else {
         format!(
-            "{} {} FAILED: {}",
-            entry.tool,
-            entry.path,
-            entry.error.as_deref().unwrap_or("(no message)")
+            "{tool} {path} FAILED: {}",
+            error.as_deref().unwrap_or("(no message)")
         )
     };
     let pairs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
