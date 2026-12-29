@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import shutil
 import stat
 import subprocess
@@ -822,6 +823,10 @@ def _run_batch(
     grade_parallel = getattr(args, "grade_parallel", 0) or min(parallel, 2)
     log(f"Grade pool workers: {grade_parallel} (judge API rate-limit guard)")
     grade_futures: dict = {}
+    grade_done: queue.Queue = queue.Queue()
+
+    def _notify_grade_done(_fut) -> None:
+        grade_done.put(_fut)
 
     # atexit hook — keeps a reference to the *current* chunk's setup_info
     # so it can clean up if the process dies mid-chunk.
@@ -882,7 +887,17 @@ def _run_batch(
     def _collect_completed(*, recovering: bool = False) -> None:
         """Record completed grades, omitting progress output during cleanup."""
         nonlocal finished_count
-        done_futs = [f for f in grade_futures if f.done()]
+        if recovering:
+            done_futs = [f for f in grade_futures if f.done()]
+        else:
+            done_futs = []
+            while True:
+                try:
+                    fut = grade_done.get_nowait()
+                except queue.Empty:
+                    break
+                if fut in grade_futures and fut.done():
+                    done_futs.append(fut)
         # An interrupt can land between recording an entry and retiring
         # its future. Only the recovery pass needs to check for that gap.
         recorded = set()
@@ -1296,6 +1311,7 @@ def _run_batch(
                     expected_grader_sha256=task_meta[task_id].get("task_grader_sha256", "missing"),
                 )
                 grade_futures[gfut] = (task_id, trial, timer, sid, session_file)
+                gfut.add_done_callback(_notify_grade_done)
                 log(f"  >> grading {task_id} trial {trial}")
 
                 _collect_completed()
@@ -1309,8 +1325,14 @@ def _run_batch(
         # Wait for this chunk's grading to complete before cleanup
         # (grading may need mock services for audit-data fetching)
         while grade_futures:
-            time.sleep(0.5)
             _collect_completed()
+            if not grade_futures:
+                break
+            try:
+                completed = grade_done.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            grade_done.put(completed)
 
         # Persist chunk progress atomically before tearing down services
         try:

@@ -22,6 +22,7 @@ import shutil
 import stat
 import sys
 import threading
+import time
 import types
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -2441,3 +2442,61 @@ def test_run_batch_resumes_legacy_batch_with_damaged_summary(
     assert summary["tasks"] == 2
     assert summary["avg_score"] == 0.9
     assert summary["errored"] == 0
+
+
+def test_completed_grade_wakes_chunk_checkpoint_without_polling(tmp_path, monkeypatch):
+    tasks = tmp_path / "tasks"
+    _make_task_dir(tasks, "T001", "T001")
+    out = tmp_path / "traces"
+    out.mkdir()
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    calls = []
+    real_sleep = time.sleep
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=calls,
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    monkeypatch.setattr(batch_runner.time, "sleep", lambda seconds: real_sleep(seconds) if seconds == 0.5 else None)
+    grade = batch_runner.convert_and_grade_sandbox
+    started = threading.Event()
+    submitted = threading.Event()
+    release = threading.Event()
+    checkpoints = []
+    original_write = batch_runner.write_batch_checkpoint
+
+    def blocked_grade(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=10)
+        return grade(*args, **kwargs)
+
+    def wrapped_write(*args, **kwargs):
+        checkpoints.append(time.monotonic())
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", blocked_grade)
+    monkeypatch.setattr(batch_runner, "write_batch_checkpoint", wrapped_write)
+    monkeypatch.setattr(batch_runner, "kill_mcp_bridges", lambda *args: submitted.set() if args else None)
+
+    def run():
+        batch_runner.run_batch(
+            _make_batch_args(tasks, trials=1),
+            lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            lambda _: {},
+            run_task.discover_tasks,
+        )
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(timeout=10)
+    assert submitted.wait(timeout=10)
+    time.sleep(0.05)
+    release.set()
+    completed = time.monotonic()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert checkpoints
+    assert checkpoints[0] - completed < 0.2

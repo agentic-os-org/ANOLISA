@@ -527,6 +527,12 @@ records the save time, which can precede worker cleanup. If that save
 failed or a resume had no work left, the runner writes all three files
 before publishing the summary.
 
+Completed grading futures notify the chunk collector instead of being polled
+on a fixed interval. A finished grade wakes the collector immediately so the
+chunk checkpoint can be written as soon as the last grade returns, while
+pending grades retain their task, trial and timer metadata for error handling,
+pool shutdown and emergency recovery.
+
 In `batch_results.json`, `task_name` and `difficulty` preserve strings and
 use `""` for missing or non-string values. Quote dates such as `"2026-12-20"`
 in `task.yaml` to keep them as text. Resume checks still use the full parsed
