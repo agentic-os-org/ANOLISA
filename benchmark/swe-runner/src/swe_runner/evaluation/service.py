@@ -23,6 +23,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import tarfile
@@ -333,8 +334,71 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         )
 
 
-def _local_instance_ids(source: Path) -> Iterator[str]:
-    """Stream JSONL rows and read only the ID column from Parquet."""
+def _dataset_array(
+    chunks: Iterator[str], nesting_error: str, fields: Callable[[list[tuple[str, Any]]], dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    """Read one complete object at a time, leaving JSON syntax checks to the decoder."""
+    buffer = ""
+    pos = 0
+    decoder = json.JSONDecoder(object_pairs_hook=fields)
+    token = re.compile(r"[^ \t\r\n]")
+
+    def peek() -> str:
+        nonlocal buffer, pos
+        while True:
+            match = token.search(buffer, pos)
+            if match:
+                pos = match.start()
+                return buffer[pos]
+            buffer = next(chunks, "")
+            pos = 0
+            if not buffer:
+                return ""
+
+    if peek() != "[":
+        # Keep decoder diagnostics for malformed inputs and excessive nesting.
+        _decode_input_json(buffer[pos:], nesting_error, object_pairs_hook=fields)
+        raise ValueError("Expected a JSON array of dataset rows")
+    pos += 1
+    if peek() != "]":
+        while True:
+            if peek() != "{":
+                raise json.JSONDecodeError("Expected a dataset object", buffer, pos)
+            # An object has an unambiguous end. Retry a partial object only
+            # after doubling the available input, not once per short read.
+            while True:
+                try:
+                    row, pos = decoder.raw_decode(buffer, pos)
+                    break
+                except RecursionError as exc:
+                    raise PredictionInputError(nesting_error) from exc
+                except json.JSONDecodeError:
+                    remaining = buffer[pos:]
+                    parts = [remaining]
+                    size = 0
+                    while size < len(remaining):
+                        chunk = next(chunks, "")
+                        if not chunk:
+                            if not size:
+                                raise
+                            break
+                        parts.append(chunk)
+                        size += len(chunk)
+                    buffer = "".join(parts)
+                    pos = 0
+            yield row
+            if peek() == "]":
+                break
+            if peek() != ",":
+                raise json.JSONDecodeError("Expected a comma between dataset rows", buffer, pos)
+            pos += 1
+    pos += 1
+    if peek():
+        raise json.JSONDecodeError("Extra data after dataset", buffer, pos)
+
+
+def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None = None) -> Iterator[str]:
+    """Stream dataset rows, optionally hashing the exact bytes of text inputs."""
     try:
         if source.suffix == ".parquet":
             from pyarrow.parquet import ParquetFile  # type: ignore[import-untyped]
@@ -355,18 +419,25 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
             except ValueError as exc:
                 raise PredictionInputError(str(exc)) from exc
 
-        with source.open(encoding="utf-8") as text:
+        # Do not translate CRLF or lone CR: existing run identities hash the
+        # original bytes. Strict UTF-8 round-trips without normalization.
+        with source.open(encoding="utf-8", newline="") as text:
+            def chunks() -> Iterator[str]:
+                blocks = iter(lambda: text.read(64 * 1024), "") if source.suffix == ".json" else iter(text)
+                for block in blocks:
+                    if update is not None:
+                        update(block.encode("utf-8"))
+                    yield block
+
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
-                rows = _decode_input_json(text.read(), nesting_error, object_pairs_hook=dataset_fields)
-                if not isinstance(rows, list):
-                    raise ValueError("Expected a JSON array of dataset rows")
+                rows = _dataset_array(chunks(), nesting_error, dataset_fields)
             else:
                 # Match SWE-bench's read_text().splitlines() without holding the whole file.
                 # A blank record or a literal Unicode line separator can break its parser.
                 rows = (
                     _decode_input_json(line, nesting_error, object_pairs_hook=dataset_fields)
-                    for chunk in text
+                    for chunk in chunks()
                     for line in chunk.splitlines()
                 )
             for row in rows:
@@ -452,9 +523,13 @@ def _check_local_dataset(report: Path, run_id: str, dataset_name: str, split: st
         # before looking for the record so a concurrent creator is not ignored.
         file_backed = directory or (local and source.is_file())
         files = [source]
+        text_digest = None
         if directory:
             ids, files = _directory_split(source, split)
             _check_selected_ids(ids, selected)
+        elif file_backed and source.suffix in {".json", ".jsonl"}:
+            text_digest = hashlib.sha256()
+            _check_selected_ids(_local_instance_ids(source, update=text_digest.update), selected)
         elif file_backed:
             _check_selected_ids(_local_instance_ids(source), selected)
         if from_directory:
@@ -472,11 +547,14 @@ def _check_local_dataset(report: Path, run_id: str, dataset_name: str, split: st
             raise PredictionInputError(error)
         # Combine fixed-size digests in load order. Retain the original
         # single-file digest so existing runs can still resume.
-        parts = []
-        for path in files:
-            with path.open("rb") as stream:
-                parts.append(hashlib.file_digest(stream, "sha256").digest())
-        identity = parts[0] if len(parts) == 1 else hashlib.sha256(b"".join(parts)).digest()
+        if text_digest is not None:
+            identity = text_digest.digest()
+        else:
+            parts = []
+            for path in files:
+                with path.open("rb") as stream:
+                    parts.append(hashlib.file_digest(stream, "sha256").digest())
+            identity = parts[0] if len(parts) == 1 else hashlib.sha256(b"".join(parts)).digest()
         digest = identity.hex().encode("ascii")
         if initialize:
             run.mkdir(parents=True, exist_ok=True)

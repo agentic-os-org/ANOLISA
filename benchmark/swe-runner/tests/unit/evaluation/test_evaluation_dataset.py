@@ -25,7 +25,7 @@ from typer.testing import CliRunner
 
 from swe_runner.cli import app
 from swe_runner.common.dataset_registry import get_dataset_name
-from swe_runner.evaluation import PredictionInputError, run_evaluation
+from swe_runner.evaluation import PredictionInputError, run_evaluation, service
 
 _LITE = json.dumps(get_dataset_name("lite"))
 
@@ -717,3 +717,65 @@ def test_saved_split_missing_shard_does_not_bind_run(tmp_path: Path) -> None:
         assert result.exit_code == 1 and "--split" in result.output
         backend.assert_not_called()
         assert not (tmp_path / "evaluate/logs/run_evaluation/manual").exists()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_text_dataset_one_pass(tmp_path: Path, suffix: str, newline: str) -> None:
+    source = tmp_path / f"tasks{suffix}"
+    records = [
+        json.dumps({"instance_id": name, "meta": {"body": '雪"\\},[' * 30000}}, ensure_ascii=False)
+        for name in ["first", "last"]
+    ]
+    data = newline.join(records) + newline
+    if suffix == ".json":
+        data = "[" + ("," + newline).join(records) + "]" + newline
+    source.write_bytes(data.encode())
+    report = tmp_path / "grading.json"
+    opened = []
+    original = Path.open
+
+    def track(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == source:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+
+    for _ in range(2):
+        opened.clear()
+        with patch.object(Path, "open", track):
+            service._check_local_dataset(report, "check", str(source), "test", {"last"})
+        assert opened == [source]
+    digest = tmp_path / "logs/run_evaluation/check/local-dataset.sha256"
+    assert digest.read_bytes() == hashlib.sha256(data.encode()).hexdigest().encode()
+    source.write_bytes(data.replace("first", "other").encode())
+    with pytest.raises(PredictionInputError, match="has changed"):
+        service._check_local_dataset(report, "check", str(source), "test", {"last"})
+
+
+def test_array_yields_before_reading_the_tail(tmp_path: Path) -> None:
+    source = tmp_path / "tasks.json"
+    # A multibyte value and an escaped quote span several reads.
+    row = json.dumps({"instance_id": "last", "text": '雪"\\' * 50000}, ensure_ascii=False)
+    source.write_text('[{"instance_id":"first"},' + row + "]", encoding="utf-8")
+    consumed = []
+    ids = service._local_instance_ids(source, update=lambda b: consumed.append(len(b)))
+    assert next(ids) == "first"
+    assert sum(consumed) < source.stat().st_size
+    assert list(ids) == ["last"]
+    assert sum(consumed) == source.stat().st_size
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        ",]", "] []", '{"instance_id":"other"}]', ",null]", ",", "",
+        ',{"instance_id":"other","nested":{"a":1,"a":2}}]',
+        ',{"instance_id":"selected"}]',
+    ],
+)
+def test_array_validates_tail_before_binding_run(tmp_path: Path, tail: str) -> None:
+    source = tmp_path / "tasks.json"
+    source.write_text('[{"instance_id":"selected"}' + " " * 70000 + tail, encoding="utf-8")
+    with pytest.raises(PredictionInputError):
+        service._check_local_dataset(tmp_path / "grading.json", "check", str(source), "test", {"selected"})
+    assert not list(tmp_path.rglob("local-dataset.sha256"))
