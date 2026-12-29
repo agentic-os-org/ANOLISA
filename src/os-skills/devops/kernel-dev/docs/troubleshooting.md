@@ -44,7 +44,7 @@ sudo yum install -y perl-Data-Dumper
 sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
-  dwarves perl perl-devel python3 python3-devel \
+  bc dwarves perl perl-devel python3 python3-devel \
   git wget curl kmod \
   rpm-build rpmdevtools yum-utils asciidoc
 ```

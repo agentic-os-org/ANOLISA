@@ -75,7 +75,7 @@ sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison \
   elfutils-libelf-devel openssl-devel ncurses-devel \
-  dwarves perl python3 python3-devel \
+  bc dwarves perl python3 python3-devel \
   git wget curl kmod \
   rpm-build rpmdevtools
 
@@ -201,7 +201,7 @@ fi
 sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
-  dwarves perl python3 git \
+  bc dwarves perl python3 git \
   rpm-build rpmdevtools yum-utils
 
 # 创建 RPM 构建目录
@@ -403,7 +403,7 @@ sudo swapon /swapfile
 
 ```bash
 # 1. 缺少依赖
-sudo yum install gcc make flex bison elfutils-libelf-devel ncurses-devel
+sudo yum install gcc make flex bison elfutils-libelf-devel ncurses-devel bc
 
 # 2. 内存不足
 free -h

@@ -190,7 +190,7 @@ sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison \
   elfutils-libelf-devel openssl-devel ncurses-devel \
-  perl python3 python3-devel \
+  bc perl python3 python3-devel \
   git dwarves wget curl kmod
 ```
 
@@ -205,6 +205,7 @@ sudo yum install -y \
 | elfutils-libelf-devel | ELF 文件处理 | ✓ | 通用 |
 | openssl-devel | SSL/TLS 库 | ✓ | 通用 |
 | ncurses-devel | 终端 UI 库 | ✓ | 通用 |
+| bc | 任意精度计算器（内核构建 `timeconst.h` 必需） | ✓ | 通用 |
 | dwarves (pahole) | DWARF 调试工具 | ✓ | 通用 |
 | kmod | 内核模块工具 | ✓ | 通用 |
 | git | 版本控制 | ○ | 通用 |
@@ -218,7 +219,7 @@ sudo yum install -y \
 
 ```bash
 echo "当前架构: $(uname -m)"
-for pkg in gcc make flex bison elfutils-libelf-devel openssl-devel ncurses-devel dwarves perl python3 kmod; do
+for pkg in gcc make flex bison elfutils-libelf-devel openssl-devel ncurses-devel bc dwarves perl python3 kmod; do
     if rpm -q $pkg &>/dev/null; then
         echo "[✓] $pkg 已安装"
     else

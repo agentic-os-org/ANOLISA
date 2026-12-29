@@ -124,7 +124,7 @@ set_apt_package_lists() {
 # shellcheck disable=SC2034
 set_rpm_package_lists() {
     PACKAGES=(gcc gcc-c++ make binutils flex bison elfutils-libelf-devel openssl-devel
-              ncurses-devel dwarves perl python3 kmod)
+              ncurses-devel bc dwarves perl python3 kmod)
     KERNEL_PACKAGES=("kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER")
     COMMON_PACKAGES=("${PACKAGES[@]}" python3-devel git wget curl)
 }

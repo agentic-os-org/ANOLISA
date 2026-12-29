@@ -18,7 +18,7 @@ DEB_COMMON = {
 }
 RPM_COMMON = {
     "gcc", "gcc-c++", "make", "binutils", "flex", "bison", "elfutils-libelf-devel", "openssl-devel",
-    "ncurses-devel", "dwarves", "perl", "python3", "kmod", "python3-devel",
+    "ncurses-devel", "bc", "dwarves", "perl", "python3", "kmod", "python3-devel",
     "git", "wget", "curl",
 }
 REAL_TOOLS = ("dirname", "readlink", "env")
