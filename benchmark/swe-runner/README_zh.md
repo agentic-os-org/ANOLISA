@@ -964,10 +964,15 @@ Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。�
 如果字符串格式错误或有重复键，轨迹仍保留工具调用和原始参数，但不计入命令次数。
 要更新已有统计，请从归档会话重新采集轨迹。
 
-统计每次 `exec` 调用的测试、差异对比和搜索命令时，分析器会检查
-`bash -lc 'pytest -q'` 中的脚本。`grep "run pytest here" notes.md`
-中的引号内容是搜索词，因此这条命令只计入搜索。在 `pwd # pytest -q` 中，
-`pytest` 位于 Shell 注释中，不计入测试次数。下一行的命令仍会计入。
+统计每次 `exec` 调用的测试、差异对比和搜索命令时，分析器会检查直接或经透明包装器
+调用的 shell `-c` 脚本，例如 `bash -lc 'pytest -q'`、
+`docker exec -w /repo container bash -c 'pytest -q'`、
+`timeout 120 bash -lc '...'`、`env FOO=1 sh -c '...'` 或
+`conda run -n testbed bash -c '...'`（会剥离前置环境变量赋值以及 `docker exec`、
+`timeout`、`env`、`conda run`、`sudo`、`command`、`nohup`、`nice`、`stdbuf`
+等透明包装器，同时忽略 `$0` 及后续参数和 `command -v` 等探测命令）。
+`grep "run pytest here" notes.md` 中的引号内容是搜索词，因此这条命令只计入搜索。
+在 `pwd # pytest -q` 中，`pytest` 位于 Shell 注释中，不计入测试次数。下一行的命令仍会计入。
 引号外未被转义的反斜杠紧接换行符时，两行会直接拼接，不会额外插入空格。
 例如，在 `git diff` 的空格后使用反斜杠续行，仍会计入一次差异检查。
 这些统计依据命令文本，无法证明测试通过。

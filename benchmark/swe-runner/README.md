@@ -1175,13 +1175,18 @@ duplicate keys, the trace retains the tool call and its original arguments
 without counting a command. Recollect archived sessions to update metrics.
 
 For each recorded `exec` call, the test, diff and search counters inspect the
-script in commands such as `bash -lc 'pytest -q'`. A quoted search term such as
-`grep "run pytest here" notes.md` counts as a search. Shell comments such as
-`pwd # pytest -q` do not count as tests. Commands on the next line still
-count. Outside quotes, an unescaped backslash immediately followed by a
-newline joins the lines without adding a space. For example, splitting
-`git diff` after the space preserves the diff count. These heuristics do
-not establish that a test passed.
+script in direct or wrapped shell `-c` commands such as `bash -lc 'pytest -q'`,
+`docker exec -w /repo container bash -c 'pytest -q'`, `timeout 120 bash -lc '...'`,
+`env FOO=1 sh -c '...'`, or `conda run -n testbed bash -c '...'` (peeling
+leading environment assignments and transparent wrappers such as `docker exec`,
+`timeout`, `env`, `conda run`, `sudo`, `command`, `nohup`, `nice`, and `stdbuf`,
+while ignoring `$0`/trailing operands and lookup probes such as `command -v`).
+A quoted search term such as `grep "run pytest here" notes.md` counts as a
+search. Shell comments such as `pwd # pytest -q` do not count as tests.
+Commands on the next line still count. Outside quotes, an unescaped backslash
+immediately followed by a newline joins the lines without adding a space. For
+example, splitting `git diff` after the space preserves the diff count. These
+heuristics do not establish that a test passed.
 
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
