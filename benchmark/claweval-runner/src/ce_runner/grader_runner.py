@@ -46,6 +46,7 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
@@ -554,8 +555,9 @@ def _prepare_judge_score(choice: Any) -> str | None:
         return "missing verdict object"
     start = content.index("{")
     try:
-        pairs, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(content, start)
-    except (ValueError, RecursionError):
+        decoder = json.JSONDecoder(object_pairs_hook=list, parse_float=Decimal)
+        pairs, end = decoder.raw_decode(content, start)
+    except (ValueError, RecursionError, InvalidOperation):
         # Even a normal stop can leave a numeric prefix or a complete
         # subscore that the pinned parser accepts as the final verdict.
         return "malformed verdict object"
@@ -577,9 +579,15 @@ def _prepare_judge_score(choice: Any) -> str | None:
         value = float(score)
         if not math.isfinite(value):
             return "non-finite score"
-        # The pinned judge clamps before logging, turning e.g. 2/10 into 1.
-        if not 0 <= value <= 1:
+        # Check the original number or numeric string. Float conversion alone
+        # can round an out-of-range verdict to 1.0 or signed zero.
+        exact = Decimal(score)
+        if not 0 <= exact <= 1:
             return "score outside [0, 1]"
+        if value == 0 and exact != 0:
+            return "score underflows to zero"
+    except InvalidOperation:
+        return "invalid overall score"
     except OverflowError:
         return "non-finite score"
     except (TypeError, ValueError):
@@ -591,6 +599,8 @@ def _prepare_judge_score(choice: Any) -> str | None:
         # literal braces so the judge's regex sees one object and its JSON
         # decoder restores the exact explanation for the call log.
         reason = str(verdict.get("reasoning", ""))
+        if isinstance(score, Decimal):
+            score = value
         raw = json.dumps({"score": score, "reasoning": reason})
         body = raw[1:-1].replace("{", r"\u007b").replace("}", r"\u007d")
         message.content = "{" + body + "}"
