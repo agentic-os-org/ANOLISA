@@ -550,14 +550,18 @@ def prompt_guidance(runs, hosts_map):
         p = f"{runs}/{hdir}/prompt_disclosure_audit.json"
         if os.path.exists(p):
             try:
-                audits[host] = json.load(open(p))
+                with open(p, encoding="utf-8") as audit_file:
+                    audits[host] = json.load(audit_file)
             except (OSError, json.JSONDecodeError) as error:
                 raise SystemExit(f"{host}: unreadable prompt disclosure audit: {error}")
         pp = f"{runs}/{hdir}/prompts.provenance"
         if os.path.exists(pp):
-            values = dict(
-                line.strip().split("=", 1) for line in open(pp) if "=" in line
-            )
+            with open(pp, encoding="utf-8") as provenance_file:
+                values = dict(
+                    line.strip().split("=", 1)
+                    for line in provenance_file
+                    if "=" in line
+                )
             try:
                 corpus_files[host] = int(values["corpus_files"])
             except (KeyError, ValueError):
