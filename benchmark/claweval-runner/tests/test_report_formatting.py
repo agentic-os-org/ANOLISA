@@ -907,6 +907,16 @@ def test_bad_trace_rejected_before_export(entrypoint, tmp_path, monkeypatch, inv
     )
 
 
+def test_shared_trace_uses_the_recorded_platform(entrypoint: ModuleType) -> None:
+    trials = [{"trace": r"C:\run\a.jsonl"}, {"trace_file": "C:/run/a.jsonl"}]
+    with pytest.raises(ValueError, match=r"shared trace.*T001\.trials\[0\].*T001\.trials\[1\]"):
+        entrypoint.validate_pass_flags([{"task_id": "T001", "trials": trials}])
+
+    # On POSIX a backslash can be part of the file name.
+    trials = [{"trace": r"/run/a\b.jsonl"}, {"trace": "/run/a/b.jsonl"}]
+    entrypoint.validate_pass_flags([{"task_id": "T001", "trials": trials}])
+
+
 def test_null_trace_keeps_trial_like_missing_trace(entrypoint: ModuleType) -> None:
     batch = [
         {

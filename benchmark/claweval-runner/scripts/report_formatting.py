@@ -22,6 +22,7 @@ import os
 import posixpath
 import sys
 import unicodedata
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 
@@ -234,6 +235,7 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
 
     check_container(data, list, "batch root")
     seen: set[str] = set()
+    trace_owners: dict[PurePath, tuple[str, int]] = {}
     for index, task in enumerate(data):
         check_container(task, dict, f"task[{index}]")
         check_error(task, f"task[{index}]")
@@ -252,6 +254,20 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
         for trial_index, trial in enumerate(trials):
             check_container(trial, dict, f"task[{index}].trials[{trial_index}]")
             check_error(trial, f"task[{index}].trials[{trial_index}]")
+            # Archived traces may be offline. Compare the full recorded paths
+            # without opening files or merging identical names in different runs.
+            path = trial.get("trace") or trial.get("trace_file")
+            if isinstance(path, str) and path and not trial.get("error"):
+                key: PurePath = PureWindowsPath(path)
+                if path.startswith("/") or not key.is_absolute():
+                    key = PurePosixPath(path)
+                if key in trace_owners:
+                    previous, index_in_task = trace_owners[key]
+                    raise ValueError(
+                        f"shared trace for {previous}.trials[{index_in_task}] "
+                        f"and {task_id}.trials[{trial_index}]"
+                    )
+                trace_owners[key] = (task_id, trial_index)
             # Analyze can refresh trial reports before the table reads these paths.
             trace = trial.get("trace")
             if trace is not None and not isinstance(trace, str):

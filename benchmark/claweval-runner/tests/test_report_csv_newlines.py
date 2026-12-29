@@ -819,6 +819,24 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(output.read_bytes(), b"previous")
         self.assertFalse(self.run_output.exists())
 
+    def test_one_trace_cannot_supply_two_numbered_passes(self) -> None:
+        task = json.loads(self.input_file.read_bytes())[0]
+        first = task["trials"][0]
+        task.update(trials=[first, dict(first, trial=2)], avg_score=1, pass_at_1=1, pass_hat_k=1)
+        self.input_file.write_text(json.dumps([task]), encoding="utf-8")
+        self.run_output.mkdir(parents=True)
+        report = self.run_output / "report.json"
+        report.write_bytes(b"previous")
+        for script, args in (
+            ("summarize_results.py", ("--input", self.input_file, "-o", report)),
+            ("analyze.py", ("-t", self.trace_dir, "-o", self.output_base)),
+        ):
+            with self.subTest(script=script):
+                result = self.run_cli(script, *map(str, args), expected_returncode=1)
+                self.assertIn(b"shared trace", result.stderr)
+                self.assertIn(b"T001", result.stderr)
+                self.assertEqual(report.read_bytes(), b"previous")
+
     def test_repeated_task_id_does_not_inflate_batch_totals(self) -> None:
         task = json.loads(self.input_file.read_bytes())[0]
         self.input_file.write_text(json.dumps([task, task]), encoding="utf-8")
