@@ -184,51 +184,50 @@ def _uri_rest(uri):
     return rest if separator else ""
 
 
-def _split_uri(uri):
+def _split_uri(uri: str) -> Tuple[str, str]:
+    """Return raw userinfo and the host/port field, which may be absent."""
     rest = _uri_rest(uri)
+    # Match redis-cli's first @ before looking for the database separator.
+    # A slash in userinfo must still reach password validation.
     userinfo = ""
     if "@" in rest:
         userinfo, rest = rest.split("@", 1)
     return userinfo, rest.split("/", 1)[0]
 
 
-def _uri_host(uri):
-    if _supported_uri_scheme(uri) is None:
-        return False, ""
-    rest = _uri_rest(uri)
-    if "@" in rest:
-        rest = rest.split("@", 1)[1]
-    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+def _uri_host(uri: str) -> Optional[str]:
+    """Return the host override from a validated URI, if present."""
+    _, authority = _split_uri(uri)
+    # For redis:// and redis:///db the client keeps its current host.
+    # Test the whole field before splitting off a port.
+    if not authority:
+        return None
+    authority = authority.split("?", 1)[0].split("#", 1)[0]
     if authority.startswith("["):
-        end = authority.find("]")
-        host = authority[1:end] if end != -1 else authority[1:]
+        host = authority[1:].split("]", 1)[0]
     else:
         host = authority.split(":", 1)[0]
-    return _is_local_host(host), host
+    return host or None
 
 
-def _connection_target(args):
+def _connection_target(args: Sequence[str]) -> Tuple[bool, str]:
+    """Apply validated connection options in order, then classify the host."""
     host = "127.0.0.1"
-    local = True
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "-s" and index + 1 < len(args):
+    options = iter(args)
+    for arg in options:
+        if arg not in VALUE_OPTIONS:
+            continue
+        # Consume even unrelated values: a client name can look like -s.
+        value = next(options)
+        if arg == "-s":
             return True, ""
-        if arg == "-h" and index + 1 < len(args):
-            host = args[index + 1]
-            local = _is_local_host(host)
-            index += 2
-            continue
-        if arg == "-u" and index + 1 < len(args):
-            local, host = _uri_host(args[index + 1])
-            index += 2
-            continue
-        if arg in VALUE_OPTIONS and index + 1 < len(args):
-            index += 2
-            continue
-        index += 1
-    return local, host
+        if arg == "-h":
+            host = value
+        elif arg == "-u":
+            override = _uri_host(value)
+            if override is not None:
+                host = override
+    return _is_local_host(host), host
 
 
 def _classify_error(text):

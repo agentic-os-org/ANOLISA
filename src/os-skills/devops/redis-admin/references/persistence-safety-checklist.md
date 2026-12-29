@@ -49,12 +49,29 @@ and return to read-only diagnostics.
 - [ ] `latest_fork_usec` checked - a fork cost near or above the
       latency budget means the event loop will stall; state the expected
       stall from the last observed fork
-- [ ] Disk space under `CONFIG GET dir` checked (`df -h`) against
-      dataset size (RDB) or current AOF size (rewrite can transiently
-      need up to 2x: old + new file); resolve the dir with
-      `scripts/redis_persistence_dir.py` - a non-zero exit names the
-      real cause (relative dir, NOAUTH, NOPERM/renamed CONFIG, CLI or
-      connection failure, or a remote host where `df -h` must run)
+- [ ] Confirm the target of `CONFIG GET dir`. Pass the instance's connection
+      options in their original order after `--for-df` when calling
+      `scripts/redis_persistence_dir.py`.
+      - For TCP, check the last explicit host in `-h` or `-u`. A later
+        `-u redis:///2` selects database 2 on that same host. Use `-p` or
+        a URI with an explicit host to change the port: a port-only URI
+        such as `redis://:6380/2` has an empty host, fails name resolution
+        and exits `5`. An earlier
+        `-u rediss://cache.example:6380` followed by `-u rediss:///2`
+        still targets `cache.example`.
+      - For a Unix socket (`-s`), verify the socket belongs to the intended
+        local instance.
+- [ ] Check the helper's exit status before using the directory.
+      - `0` — Run `df -h "$dir"` locally. Confirm the path is on the same
+        filesystem Redis sees, especially for a container or forwarded port.
+      - `6` — The printed directory belongs to the remote server. Run the
+        check on the host named on stderr. A matching path on the client
+        gives no evidence of free space on that server.
+      - Any other status — Stop and resolve the reported path, authentication,
+        ACL, connection, reply or argument error before proceeding.
+- [ ] Compare available space on the verified filesystem with the dataset
+      size for RDB or the current AOF size for a rewrite. The old and new
+      AOF files can temporarily occupy up to twice the current size.
 - [ ] Record `rdb_saves` or `aof_rewrites` from `INFO persistence` as a
       baseline for the requested job
 - [ ] `rdb_last_bgsave_status` / `aof_last_bgrewrite_status` from the
