@@ -490,7 +490,9 @@ metadata or use a separate output directory.
 
 If a number or nested value in `run/preds.json` exceeds the JSON decoder's
 limits, the runner preserves the file and stops. Check the indicated file
-or select a new output directory before retrying.
+or select a new output directory before retrying. This also applies to
+non-finite values, including numbers such as `1e400` that overflow on read.
+Otherwise appending a prediction could turn the file into invalid JSON.
 
 By default, resume skips instances with readable results. Each new result
 stores the dataset row hash (`row_sha256`) alongside the outcome. An

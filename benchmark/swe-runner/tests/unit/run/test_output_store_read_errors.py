@@ -25,6 +25,30 @@ from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, load_
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
+@pytest.mark.parametrize("number", ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"])
+def test_nonfinite_prediction_preserves_history(tmp_path: Path, number: str) -> None:
+    store = RunOutputStore(tmp_path)
+    original = b'{"old":{"model_patch":"p","metrics":[' + number.encode() + b']}}'
+    store.predictions_path.write_bytes(original)
+    new = Prediction(instance_id="new", model_name_or_path="test", model_patch="patch")
+    with pytest.raises(RunResumeError, match="preds.json.*non-finite"):
+        store.check_resume("test", successful_only=False, candidates=[])
+    with pytest.raises(RunResumeError, match="preds.json.*non-finite"):
+        store.write_prediction(new)
+    assert store.predictions_path.read_bytes() == original
+
+
+def test_prediction_exponent_can_follow_a_chunk_boundary(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    # The mantissa alone overflows, but the exponent in the next read makes it finite.
+    prefix = '{"old":{"model_patch":"Infinity","cost":' + "1" + "0" * 400 + ".0"
+    store.predictions_path.write_text(prefix.rjust(64 * 1024) + "e-400}}", encoding="utf-8")
+    store.write_prediction(Prediction(instance_id="new", model_name_or_path="test", model_patch="patch"))
+    saved = json.loads(store.predictions_path.read_bytes())
+    assert saved["old"] == {"model_patch": "Infinity", "cost": 1.0}
+    assert "new" in saved
+
+
 def test_read_error_preserves_existing_predictions_and_allows_retry(tmp_path: Path) -> None:
     store = RunOutputStore(tmp_path)
     old = Prediction(instance_id="old", model_name_or_path="test", model_patch="old patch")

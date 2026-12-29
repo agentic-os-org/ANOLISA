@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json as _json
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -98,7 +99,18 @@ def _read_predictions(source: TextIO) -> Any:
             duplicates = True
         return fields
 
-    decoder = json.JSONDecoder(object_pairs_hook=checked_fields)
+    nonfinite = False
+
+    def checked_number(raw: str) -> float:
+        nonlocal nonfinite
+        number = float(raw)
+        if not math.isfinite(number):
+            nonfinite = True
+        return number
+
+    decoder = json.JSONDecoder(
+        object_pairs_hook=checked_fields, parse_float=checked_number, parse_constant=checked_number
+    )
     chunk_size = 64 * 1024
     buffer = ""
     pos = 0
@@ -116,6 +128,9 @@ def _read_predictions(source: TextIO) -> Any:
                 return ""
 
     def decode() -> tuple[Any, int]:
+        nonlocal nonfinite
+        # An overflowing mantissa may still acquire an exponent on the next read.
+        nonfinite = False
         try:
             return decoder.raw_decode(buffer, pos)
         except json.JSONDecodeError:
@@ -140,14 +155,19 @@ def _read_predictions(source: TextIO) -> Any:
                 # A number at the edge can still acquire a fraction or exponent.
                 if end < len(buffer) and buffer[end] in " \t\r\n:,}":
                     pos = end
-                    return item
+                    break
             # Grow geometrically for a single large patch rather than decoding
             # it from the beginning after every fixed-size read.
             more = source.read(max(chunk_size, len(buffer) - pos))
             if not more:
                 item, pos = decode()
-                return item
+                break
             buffer, pos = buffer[pos:] + more, 0
+        if nonfinite:
+            raise RunResumeError(
+                f"{_PREDICTIONS_FILE} contains a non-finite number. Restore it or use a new --output directory."
+            )
+        return item
 
     if peek() != "{":
         result = value()
