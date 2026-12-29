@@ -362,6 +362,36 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
         return True
 
 
+VENV_MANAGED_SUBDIRS = ("bin", "lib", "lib64", "include", "share", "Scripts")
+
+
+def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
+    """Return True when a managed venv subdirectory or pyvenv.cfg is a link or wrong type."""
+    try:
+        for name in VENV_MANAGED_SUBDIRS:
+            subdir = venv_dir / name
+            if _is_link_or_junction(subdir):
+                if name == "lib64" and subdir.is_symlink():
+                    try:
+                        target = os.readlink(str(subdir))
+                    except OSError:
+                        return True
+                    lib_dir = venv_dir / "lib"
+                    if (
+                        target == "lib"
+                        and not _is_link_or_junction(lib_dir)
+                        and (not lib_dir.exists() or lib_dir.is_dir())
+                    ):
+                        continue
+                return True
+            if subdir.exists() and not subdir.is_dir():
+                return True
+        cfg_path = venv_dir / "pyvenv.cfg"
+        return _is_link_or_junction(cfg_path) or (cfg_path.exists() and cfg_path.is_dir())
+    except OSError:
+        return True
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
     venv_bin = VENV_DIR / "bin"
@@ -376,6 +406,7 @@ def check_venv() -> bool:
             or not venv_bin.is_dir()
             or not venv_python.exists()
             or not venv_python.is_file()
+            or _has_unsafe_venv_subdirs(VENV_DIR)
         ):
             return False
     except OSError:
