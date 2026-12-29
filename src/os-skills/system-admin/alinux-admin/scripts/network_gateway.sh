@@ -40,6 +40,21 @@ default_gateway() {
         printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
         return "$rc"
     }
+    if [ -n "$gateway" ] && ! is_ipv4 "$gateway"; then
+        local candidates candidate
+        candidates="$(ip route show default | awk '/^default via / {print $3}')" || {
+            rc=$?
+            printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
+            return "$rc"
+        }
+        gateway=""
+        while IFS= read -r candidate; do
+            if is_ipv4 "$candidate"; then
+                gateway="$candidate"
+                break
+            fi
+        done <<< "$candidates"
+    fi
     if [ -z "$gateway" ] || ! is_ipv4 "$gateway"; then
         echo "Error: no IPv4 default gateway found" >&2
         return 1

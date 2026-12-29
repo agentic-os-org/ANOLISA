@@ -210,6 +210,16 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
 
+    def test_non_ipv4_default_gateway_is_skipped_for_first_ipv4_gateway(self) -> None:
+        routes = [
+            "default via 2001:db8::1 dev eth0",
+            "default via 192.168.1.1 dev eth1",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
     def test_invalid_ipv4_gateway_fails_without_ping(self) -> None:
         for route in (
             "default via not-an-ip dev eth0",
