@@ -126,14 +126,14 @@ class QwenPawUnicodeSurrogatesTestCase(unittest.TestCase):
 
             hook_rep, home_rep = tmp / "hook_rep", tmp / "home_rep"
             hook_rep.mkdir()
-            _seed_existing_configs(home_rep)
+            originals = _seed_existing_configs(home_rep)
             (hook_rep / "sitecustomize.py").write_text(
                 "import errno, os\n_o = os.replace\n"
                 "os.replace = lambda s, d, *a, **kw: (_ for _ in ()).throw(OSError(errno.EIO, 'simulated atomic replace failure', str(d))) if str(d).endswith('active_model.json') else _o(s, d, *a, **kw)\n",
                 encoding="utf-8",
             )
             res_rep = self._run_setup_bytes(SKILL_DIR / "scripts" / "setup.sh", home_rep, stubs, ["sk-test", "ding-id", "ding-sec"], {"PYTHONPATH": str(hook_rep)})
-            rep_err = res_rep.stderr.decode("utf-8", "replace")
+            rep_err = self._assert_clean_failure(res_rep, originals)
             self.assertTrue(res_rep.returncode != 0 and "Traceback (most recent call last)" not in rep_err and "active_model.json" in rep_err and "simulated atomic replace failure" in rep_err, msg=rep_err)
             providers = home_rep / ".qwenpaw.secret" / "providers"
             self.assertEqual(list((home_rep / ".qwenpaw").glob(".config.json.*")) + list((providers / "builtin").glob(".dashscope.json.*")) + list(providers.glob(".active_model.json.*")), [])
@@ -147,6 +147,136 @@ class QwenPawUnicodeSurrogatesTestCase(unittest.TestCase):
                     self.assertIn("dashscope.json", self._assert_clean_failure(self._run_setup_bytes(skill_ro / "scripts" / "setup.sh", home_ro, stubs, ["sk-test", "ding-id", "ding-sec"]), seeded_ro))
                 finally:
                     tpl_ro.chmod(0o644)
+
+    def test_failed_rename_restores_previous_or_absent_configs(self) -> None:
+        for failed in ("dashscope.json", "active_model.json"):
+            for existing in ("fresh", "mixed", "linked"):
+                with (
+                    self.subTest(failed=failed, existing=existing),
+                    tempfile.TemporaryDirectory() as td,
+                ):
+                    root = Path(td)
+                    home, stubs = root / "home", root / "stubs"
+                    _create_stubs(stubs)
+                    seeded = _seed_existing_configs(home)
+                    config, provider, _ = seeded
+                    if existing == "fresh":
+                        for path in seeded:
+                            path.unlink()
+                    elif existing == "mixed":
+                        provider.unlink()
+                    else:
+                        config.unlink()
+                        config.symlink_to("missing")
+                        os.link(provider, root / "previous")
+                    (stubs / "sitecustomize.py").write_text(
+                        "import os\n"
+                        "replace = os.replace\n"
+                        "def publish(src, dst):\n"
+                        "    if os.path.basename(dst) == os.environ['FAIL_NAME']:\n"
+                        "        raise OSError('simulated rename error')\n"
+                        "    replace(src, dst)\n"
+                        "os.replace = publish\n",
+                        encoding="utf-8",
+                    )
+                    result = self._run_setup_bytes(
+                        SKILL_DIR / "scripts" / "setup.sh",
+                        home,
+                        stubs,
+                        ["sk-test", "ding-id", "ding-sec"],
+                        {"PYTHONPATH": str(stubs), "FAIL_NAME": failed},
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(failed.encode(), result.stderr)
+                    self.assertIn(b"simulated rename error", result.stderr)
+                    self.assertNotIn(b"Traceback", result.stderr)
+                    self.assertFalse((config.parent / "qwenpaw.pid").exists())
+                    for path, before in seeded.items():
+                        self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+                        if existing == "fresh" or (existing == "mixed" and path == provider):
+                            self.assertFalse(os.path.lexists(path))
+                        elif existing == "linked" and path == config:
+                            self.assertEqual(os.readlink(path), "missing")
+                        else:
+                            self.assertEqual(path.read_bytes(), before)
+                            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    if existing == "linked":
+                        self.assertTrue(provider.samefile(root / "previous"))
+
+    def test_rollback_warns_and_retains_backup_if_restore_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, stubs = Path(td) / "home", Path(td) / "stubs"
+            originals = _seed_existing_configs(home)
+            config, provider, model = originals
+            _create_stubs(stubs)
+            (stubs / "sitecustomize.py").write_text(
+                "import os\n"
+                "replace = os.replace\n"
+                "def publish(src, dst):\n"
+                "    if os.path.basename(dst) == 'active_model.json':\n"
+                "        raise OSError('model update failed')\n"
+                "    if os.path.basename(dst) == 'dashscope.json' and "
+                "os.path.basename(src) == 'previous':\n"
+                "        raise OSError('provider restore failed')\n"
+                "    replace(src, dst)\n"
+                "os.replace = publish\n",
+                encoding="utf-8",
+            )
+            result = self._run_setup_bytes(
+                SKILL_DIR / "scripts" / "setup.sh",
+                home,
+                stubs,
+                ["sk-test", "ding-id", "ding-sec"],
+                {"PYTHONPATH": str(stubs)},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"model update failed", result.stderr)
+            self.assertIn(b"provider restore failed", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"sk-test", result.stderr)
+            self.assertNotIn(b"sk-prev", result.stderr)
+            self.assertEqual(config.read_bytes(), originals[config])
+            self.assertEqual(model.read_bytes(), originals[model])
+            copies = list(provider.parent.glob(".dashscope.json.*/previous"))
+            self.assertEqual(len(copies), 1)
+            self.assertIn(os.fsencode(copies[0]), result.stderr)
+            self.assertEqual(copies[0].read_bytes(), originals[provider])
+            self.assertEqual(stat.S_IMODE(copies[0].parent.stat().st_mode), 0o700)
+
+    def test_rollback_does_not_unlink_a_new_writer_after_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, stubs = Path(td) / "home", Path(td) / "stubs"
+            home.mkdir()
+            _create_stubs(stubs)
+            (stubs / "sitecustomize.py").write_text(
+                "import os\n"
+                "from pathlib import Path\n"
+                "replace, read = os.replace, Path.read_bytes\n"
+                "def publish(src, dst):\n"
+                "    if os.path.basename(dst) == 'dashscope.json':\n"
+                "        raise OSError('provider publish failed')\n"
+                "    replace(src, dst)\n"
+                "def read_then_swap(path):\n"
+                "    data = read(path)\n"
+                "    if path.name == 'config.json':\n"
+                "        other = path.with_name('new')\n"
+                "        other.write_bytes(b'independent')\n"
+                "        replace(other, path)\n"
+                "    return data\n"
+                "os.replace, Path.read_bytes = publish, read_then_swap\n",
+                encoding="utf-8",
+            )
+            result = self._run_setup_bytes(
+                SKILL_DIR / "scripts" / "setup.sh",
+                home,
+                stubs,
+                ["sk-test", "ding-id", "ding-sec"],
+                {"PYTHONPATH": str(stubs)},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"provider publish failed", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertEqual((home / ".qwenpaw" / "config.json").read_bytes(), b"independent")
 
     def test_validation_failure_in_later_template_creates_zero_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
