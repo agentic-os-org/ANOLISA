@@ -70,6 +70,7 @@ python3 <skill-dir>/scripts/check_docs.py
 
 缓存页的一级标题也会保留参数名和字面量。例如，Markdown 首行 `# Set &lt;PATH&gt; and &amp;copy;` 渲染后显示为 `Set <PATH> and &copy;`。
 爬取摘要 `crawl_summary.json` 的 `results[].title` 保留提取出的纯文本标题。
+摘要中的 `crawl_time` 和每个成功条目的 `results[].crawl_time` 都带有本地 UTC 偏移量，例如 `2026-12-19T14:43:07+08:00`。跨时区比较时，请按偏移量换算到同一时区。
 
 ```
 ~/.cache/anolisa/

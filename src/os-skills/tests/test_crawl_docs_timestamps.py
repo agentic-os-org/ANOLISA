@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -101,6 +102,36 @@ class CrawlTimeZoneTests(unittest.TestCase):
                 instant = datetime(2026, 11, 1, hour, 30, tzinfo=timezone.utc)
                 self._write(zone, instant)
                 self.assertEqual(self._saved_time(UTC), instant)
+
+    def test_summary_distinguishes_repeated_local_hours(self) -> None:
+        zone = "EST5EDT,M3.2.0,M11.1.0"
+        page = {
+            "title": "FAQ", "full_url": "/faq", "last_modified": "", "content": "ok"
+        }
+        for hour in (5, 6):
+            instant = NOW.replace(month=11, day=1, hour=hour, minute=30, second=0)
+            with (
+                self.subTest(hour=hour),
+                self._enter(self.crawl_docs, zone, instant),
+                mock.patch.object(self.crawl_docs, "DOC_URLS", [("faq", "/faq")]),
+                mock.patch.object(
+                    self.crawl_docs, "get_page_content", return_value="html"
+                ),
+                mock.patch.object(
+                    self.crawl_docs, "extract_markdown", return_value=page
+                ),
+                mock.patch.object(self.crawl_docs.time, "sleep"),
+                mock.patch("builtins.print"),
+            ):
+                self.crawl_docs.crawl_all_docs(self.cache)
+                path = self.cache / "crawl_summary.json"
+                summary = json.loads(path.read_text(encoding="utf-8"))
+                for entry in (summary, summary["results"][0]):
+                    stamp = datetime.fromisoformat(entry["crawl_time"])
+                    self.assertEqual(stamp, instant)
+                    self.assertEqual(
+                        stamp.utcoffset(), instant.astimezone().utcoffset()
+                    )
 
     def test_expiry_and_future_limits_hold_across_zones(self) -> None:
         week = timedelta(days=self.check_docs.MAX_DAYS)
