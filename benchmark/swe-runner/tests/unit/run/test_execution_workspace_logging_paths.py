@@ -189,3 +189,40 @@ def test_execution_apis_validate_output_dir_before_cleanup_or_prepare(
     assert lifecycle._output_dir == tmp_path / "~" / "anchored-out"
     assert lifecycle._output_store.output_dir == tmp_path / "~" / "anchored-out"
     assert orchestrator.run_batch([], "./~/empty-batch-out") == []
+
+
+def test_setup_logging_rejects_linked_and_non_regular_log_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_home_env(monkeypatch, "   ")
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    root = logging.Logger("isolated-logging-destination")
+    sentinel = logging.NullHandler()
+    root.addHandler(sentinel)
+
+    with patch("swe_runner.common.logging_config.logging.getLogger", return_value=root):
+        (out / "swe-runner.log").symlink_to(victim)
+        with pytest.raises(ValueError, match="symlink"):
+            setup_logging(out)
+        assert victim.read_text(encoding="utf-8") == "keep"
+        assert root.handlers == [sentinel]
+
+        (out / "swe-runner.log").unlink()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(out / "swe-runner.log")
+            with pytest.raises(ValueError, match="regular file"):
+                setup_logging(out)
+            assert root.handlers == [sentinel]
+            (out / "swe-runner.log").unlink()
+
+        setup_logging(out, suffix="run")
+        runner_handlers = [handler for handler in root.handlers if type(handler).__name__ == "_RunFileHandler"]
+        assert len(runner_handlers) == 1
+        assert (out / "swe-runner.run.log").is_file()
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+            handler.close()
