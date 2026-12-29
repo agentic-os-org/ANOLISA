@@ -889,6 +889,12 @@ records and checks that file directly on subsequent runs. If an
 older run used a path with `[`, `?` or `*`, use a fresh `--run-id` to
 avoid reusing results from a different file.
 
+When resuming, SWE-bench rereads `run.json` and any saved `report.json`
+for the submitted instances. Use UTF-8 without a byte order mark (BOM).
+A BOM can interrupt the run or cause a completed instance to count as an
+error. If either file starts with a BOM, `evaluate` stops before replacing
+the latest predictions. Use a fresh `--run-id` to keep the old run intact.
+
 If the runner cannot decode a saved `report.json` or finds duplicate fields,
 it cannot verify the verdict. Use a fresh `--run-id` to regrade the patches
 and keep the original run directory for inspection.

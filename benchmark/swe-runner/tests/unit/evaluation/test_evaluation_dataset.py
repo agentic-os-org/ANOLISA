@@ -79,6 +79,7 @@ def test_latest_predictions_cannot_replace_grading_data(tmp_path: Path, kind: st
         '{"dataset": "other/tasks", "split": "test"}',
         f'{{"dataset": {_LITE}, "split": "dev"}}',
         f'{{"dataset": {_LITE}, "split": "test", "task_repo": "other/tasks"}}',
+        f'\ufeff{{"dataset": {_LITE}, "split": "test"}}',
         f'{{"dataset": {_LITE}}}',
         "null",
         # A matching last value cannot identify the source of the saved pass.

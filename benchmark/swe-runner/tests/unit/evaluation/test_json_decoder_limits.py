@@ -204,7 +204,7 @@ class JsonDecoderLimitTests(unittest.TestCase):
                     self.assertRaises(RecursionError) as raised,
                 ):
                     self._evaluate()
-                read.assert_called_once_with(path, encoding="utf-8-sig")
+                read.assert_called_once_with(path, encoding="utf-8")
                 self.assertIs(raised.exception, error)
                 self._assert_no_side_effects()
 
