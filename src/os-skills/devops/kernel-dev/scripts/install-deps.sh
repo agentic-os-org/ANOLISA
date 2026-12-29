@@ -8,7 +8,7 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-OS_RELEASE_FILE="/etc/os-release"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 usage() {
     printf '%s\n' \
