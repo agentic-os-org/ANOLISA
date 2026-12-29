@@ -64,7 +64,8 @@ def test_start_rejects_missing_or_blank_service_name(
         (False, 50, "integer 'port'"),
         ("9100", 0, "integer 'port'"),
         (65530, 50, "outside 1..65535"),
-        (10, -20, "outside 1..65535"),
+        (0, 0, "outside 1..65535"),
+        (10, -20, "port_offset must be non-negative"),
     ],
 )
 def test_start_rejects_invalid_or_overflowing_port(

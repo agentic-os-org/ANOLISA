@@ -1056,6 +1056,12 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
 `audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
 
+在 POSIX 系统上，`ce_runner.parallel.start_mock_services_with_offset()` 会在独立
+会话与进程组中启动每个模拟服务（`start_new_session=True`），在启动任何服务前拒绝
+负数 `port_offset`，将就绪轮询中的健康检查超时和重试等待时间限制在剩余的
+`ready_timeout` 预算内，并在启动失败或中断回滚时按隔离进程组发送 `SIGTERM`/`SIGKILL`
+清理服务及其工作子孙进程（同时始终避开调用方自身进程组），避免孤儿进程占住端口。
+
 评分器计算工具失败后的恢复情况时，独立的 MCPorter 调用只计一次。
 轨迹保留原始 `exec` 和匹配的 `process` 轮询，并用 `mcporter_transport_for`
 指向虚拟工具调用。工具调用失败时，启动或轮询成功不会额外得分。
