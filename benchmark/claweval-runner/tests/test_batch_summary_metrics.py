@@ -250,10 +250,45 @@ def test_partial_mean_uses_all_tasks_and_allows_roundoff(tmp_path, monkeypatch):
         _check(tmp_path, module, data, {**summary, "mean_pass_at_1": 0.25})
 
 
+@pytest.mark.parametrize("rows", [{}, {"trials": []}])
+def test_retained_estimates_constrain_batch_without_trial_rows(tmp_path, monkeypatch, rows):
+    module = _analyze(monkeypatch)
+    task = {"task_id": "A", "pass_at_1": 1, "pass_hat_k": 1, **rows}
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "pass_at_2": 0}
+    with pytest.raises(ValueError, match="pass_at_2"):
+        _check(tmp_path, module, [task], summary)
+
+    _check(tmp_path, module, [task], dict(summary, pass_at_2=1))
+    _check(tmp_path, module, [task], {"trials_per_task": 2, "pass_at_2": 0})
+    task["pass_at_1"] = 0.5
+    with pytest.raises(ValueError, match="pass_hat_k"):
+        _check(tmp_path, module, [task], summary)
+    task["pass_hat_k"] = None
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, [task, {"task_id": "B"}], dict(summary, pass_at_2=1, mean_pass_at_1=0))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_archived_errors_need_a_nonpass_in_a_distinct_task(tmp_path, monkeypatch, reverse):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "pass_at_1": 1}, {"task_id": "B", "pass_at_1": 0.5}]
+    if reverse:
+        data.reverse()
+    summary = {
+        "trials_per_task": 2, "trial_score_sum": "fsum", "errored": 1,
+        "pass_at_2": 2, "pass_hat_2": 1, "mean_pass_at_1": 0.75,
+    }
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="errored"):
+        _check(tmp_path, module, data, dict(summary, errored=2))
+
+
 def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     summary = {"trials_per_task": 10**310, "mean_pass_at_1": 0.5}
     _check(tmp_path, module, [{"task_id": "A"}], summary)
+    task = {"task_id": "A", "pass_at_1": 0.5, "pass_hat_k": 0.0}
+    _check(tmp_path, module, [task], dict(summary, trial_score_sum="fsum"))
 
 
 @pytest.mark.parametrize("tasks", [1, 2])

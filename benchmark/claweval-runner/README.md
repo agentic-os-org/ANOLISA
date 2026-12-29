@@ -1685,8 +1685,10 @@ In the same runner archives, a task with N trial rows and C passes reports
 The two estimates must fit the same whole number of passes, even if some
 verdicts are missing. For example, one pass in two attempts gives 0.5 and
 0.25. An error counts as an attempt and cannot pass. The analyzer uses
-the remaining possible counts when checking the batch totals. Missing
-estimates and tasks without trial rows need no reconstruction.
+the remaining possible counts when checking the batch totals. When only
+the estimates survive, `trials_per_task` supplies N. Without either source,
+the task starts with zero to N possible passes. Each reported error task
+still needs at least one non-passing attempt.
 
 If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
