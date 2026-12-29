@@ -505,19 +505,29 @@ def create_venv():
     os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 
-def ensure_uv():
+_UV_CHECK_TIMEOUT = 15
+
+
+def ensure_uv(*, check_timeout: float = _UV_CHECK_TIMEOUT):
     """Ensure uv is available. Install via official standalone installer if missing.
 
     Fatal — exits if uv cannot be obtained. uv is the sole package manager
     used by this setup; there is no pip fallback.
     """
     try:
-        result = subprocess.run(["uv", "--version"], capture_output=True, text=True)
+        result = subprocess.run(
+            ["uv", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=check_timeout,
+        )
         if result.returncode == 0:
             log(f"  ✅ uv detected: {result.stdout.strip()}")
             return
     except FileNotFoundError:
         pass
+    except subprocess.TimeoutExpired:
+        log(f"  [WARN] existing 'uv --version' timed out after {check_timeout}s; reinstalling uv...")
 
     log("  uv not found, installing via official installer...")
     install = run(
@@ -541,7 +551,16 @@ def ensure_uv():
         log("  Add ~/.local/bin to your PATH and re-run")
         sys.exit(1)
 
-    result = subprocess.run(["uv", "--version"], capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            ["uv", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=check_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"ERROR: installed 'uv --version' timed out after {check_timeout}s")
+        sys.exit(1)
     log(f"  ✅ uv installed: {result.stdout.strip()}")
 
 
