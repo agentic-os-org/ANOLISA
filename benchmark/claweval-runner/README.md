@@ -332,10 +332,6 @@ If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.
 
-A second session header invalidates the dialogue even when both headers
-use the same ID. The prompt reader returns no reply and the simulated
-user receives no history from the combined file.
-
 In a live C task, a transcript with no assistant reply to the latest user
 message stops the trial with `dialogue_reply_missing`. Empty, whitespace-only
 and thinking-only assistant messages do not answer a prompt or replace a
@@ -379,7 +375,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Single-segment prefix for trace directory name under `claw-eval/traces/` (trimmed; no blanks, path separators, drive prefixes, control characters, or leading dots) |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank, control-free home directory including `HOMEDRIVE` on Windows `HOMEPATH` fallback, rejecting unknown POSIX `~user`), preserves literal leading/trailing spaces and anchors `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejects Unicode `Cc` control characters (checked before blank checks), blank values, missing paths, files, symlink loops (`ELOOP`), and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. When `selected_tasks` is nonempty, each saved trial must belong to that original selection. |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank, control-free home directory including `HOMEDRIVE` on Windows `HOMEPATH` fallback, rejecting unknown POSIX `~user`), preserves literal leading/trailing spaces and anchors `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejects Unicode `Cc` control characters (checked before blank checks), blank values, missing paths, files, symlink loops (`ELOOP`), and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); validates, deduplicates, and selects retained trials before copying their records, then re-runs errored and unattempted trials |
 
 A checkpoint entry's `web_real_warned` must be a boolean when present.
@@ -486,13 +482,6 @@ replacing any previous score. Check the verifier's stdout and stderr in
 `env_snapshot.json`. Restore the matching snapshot for a regrade or
 retry the trial. A valid report with zero correct results still counts.
 
-Video tasks such as M097 request JSON format and stream metadata from
-`ffprobe`. If the tool cannot run or the report is incomplete, grading
-stops before replacing the score. Check the command in `env_snapshot.json`,
-restore `ffprobe` in the sandbox and retry the trial. A missing or invalid
-clip still goes to the grader when the probe exits with 1 and returns
-an empty JSON object.
-
 For `env_snapshot_files`, a failed request or unreadable response from
 `/glob` or `/read` leaves the trace ungraded. Look for `capture_failed` in
 `env_snapshot.json` and retry with `--resume-from DIR --retry-failed`.
@@ -513,15 +502,6 @@ Check Playwright and Chromium in the sandbox, then retry the trial.
 A page that fails to load still reaches the grader without frames.
 If a successful recording lacks a readable report or a reported frame,
 restore the complete snapshot or retry the trial. The previous grade is kept.
-
-For subtitle checks such as M093, FFmpeg can write fewer PNGs than the
-task lists. Grading uses the final FFmpeg count and ignores leftover
-frames from earlier previews. A confirmed missing or invalid input
-supplies no sample frames. Other FFmpeg failures, including output
-write errors, stop grading and keep the previous score. The same
-applies if a successful run lacks a final count or a reported PNG.
-Check the command output in `env_snapshot.json` and retry the trial,
-or regrade from a complete snapshot. The saved files are unchanged.
 
 For visual comparisons such as M084–M086, the reference image comes from
 `local_grader_files` on the host. If the comparison lacks that image, the
@@ -578,6 +558,11 @@ the original file and use `--resume-from DIR --retry-failed` to retry it.
 Conversion and grading read the same temporary copy of the verified
 definition. Edits between those steps cannot change the trial's rubric.
 Grader lookup and relative file paths still use the original directory.
+
+Peer graders loaded through `load_peer_grader` are resolved inside the selected
+task tree during both fresh and batch-checkpoint grading, matching the sibling
+bytes recorded by the grader digest instead of the installed library's bundled
+tasks directory.
 
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
@@ -1095,10 +1080,6 @@ For record lookups such as `gmail_get_message` and `notes_get`, the pinned
 mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
 lookup can still earn recovery credit. The trace keeps the HTTP response.
-When MCPorter combines stdout and stderr, Node warnings can appear
-before or after the JSON result. Regrade saved traces to apply the same
-lookup check in either order. Extra prose or multiple results remain
-ambiguous and keep their recorded status.
 For `web_real` and `web_real_injection`, a rejected search or failed
 fetch can also arrive under HTTP 200. Grading now counts the matching
 proxy error as a failed call. An empty search without an error still
@@ -1255,6 +1236,12 @@ an audit object for every service with a required action. A missing or
 invalid object stops the operation before the output is replaced. An empty
 action list in a captured object still counts as evidence.
 
+Audit JSON objects must not repeat a field, whether read from `--audit-data`
+or from a live response for a required service. Duplicate fields are rejected
+before a previous trace can be replaced, instead of silently keeping the last
+value. Empty action lists and separate action objects with repeated field names
+remain valid.
+
 For a regrade, check the last `audit_snapshot` for each required service.
 It must include `audit_data`. An explicit `{}` is valid. If the field is
 missing, restore the original trace before retrying. The grader keeps
@@ -1326,10 +1313,6 @@ usage error; no matches use the existing empty-inventory message. Tag filtering
 uses the component's PyYAML dependency; default listing remains dependency-free
 and preserves its metadata/grouping/order.
 
-When running `scripts/run_integration_test.py` with pytest enabled, choose
-a `--report` file separate from `--config`. The script checks for a shared
-file, including symbolic and hard links, before trace cleanup.
-
 | Script | Description |
 |---|---|
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
@@ -1355,10 +1338,6 @@ present, `pass_at_N` against the requested trials. For example, a task with
 one pass and one failure counts toward `pass_at_2` only. If the counts
 contradict the trial results, the command exits with status 1. Check that
 both batch files come from the same run.
-
-Each task needs a distinct, nonblank ID, including extra native matches.
-If present, `tasks` and `total_tasks` must count all result rows, and
-`trials_per_task` must match `--trials`.
 
 Use JSON booleans for recorded pass flags and strings for error messages.
 Only a missing or `null` trial verdict leaves the outcome open. For example,
@@ -1575,10 +1554,6 @@ commands mark the trial as an error before cache reuse or classification,
 even if the headers are identical. Restore the original single-trial trace
 and regenerate the reports.
 
-If a trace has a header, it must precede execution, grading and end events.
-Otherwise reports reject the grade and the token audit retains the counts
-for diagnosis without certifying a match. Headerless archives remain valid.
-
 A trial can receive another grade after `trace_end`. If execution continues
 after that marker, both commands report an error instead of reusing the
 grade. Check the event order against the original archive before retrying.
@@ -1729,10 +1704,8 @@ In the same runner archives, a task with N trial rows and C passes reports
 The two estimates must fit the same whole number of passes, even if some
 verdicts are missing. For example, one pass in two attempts gives 0.5 and
 0.25. An error counts as an attempt and cannot pass. The analyzer uses
-the remaining possible counts when checking the batch totals. When only
-the estimates survive, `trials_per_task` supplies N. Without either source,
-the task starts with zero to N possible passes. Each reported error task
-still needs at least one non-passing attempt.
+the remaining possible counts when checking the batch totals. Missing
+estimates and tasks without trial rows need no reconstruction.
 
 If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover

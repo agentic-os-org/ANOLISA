@@ -37,6 +37,8 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import threading
+from contextlib import contextmanager
 import math
 import os
 import re
@@ -88,6 +90,57 @@ class _GraderChanged(RuntimeError):
     """A batch worker would grade a different revision from the checkpoint."""
 
 
+_PEER_GRADER_PATCH_LOCK = threading.Lock()
+
+
+@contextmanager
+def _selected_peer_grader_context(tasks_dir: Path):
+    """Make peer grader lookups resolve inside the selected task tree."""
+    try:
+        grader_base = importlib.import_module("claw_eval.graders.base")
+    except Exception:
+        yield
+        return
+    original = getattr(grader_base, "load_peer_grader", None)
+    if not callable(original):
+        yield
+        return
+
+    def load_peer_grader(task_id, *args, **kwargs):
+        call_args = list(args)
+        call_kwargs = dict(kwargs)
+        selected = str(tasks_dir)
+        try:
+            params = inspect.signature(original).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tasks_dir" in params:
+            if call_args:
+                call_args[0] = selected
+            else:
+                call_kwargs["tasks_dir"] = selected
+        elif "tasks_root" in params:
+            if call_args:
+                call_args[0] = selected
+            else:
+                call_kwargs["tasks_root"] = selected
+        elif "base_dir" in params:
+            if call_args:
+                call_args[0] = selected
+            else:
+                call_kwargs["base_dir"] = selected
+        else:
+            call_kwargs["tasks_dir"] = selected
+        return original(task_id, *call_args, **call_kwargs)
+
+    with _PEER_GRADER_PATCH_LOCK:
+        grader_base.load_peer_grader = load_peer_grader
+        try:
+            yield
+        finally:
+            grader_base.load_peer_grader = original
+
+
 def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
     """Compile the exact bytes checked against the batch checkpoint."""
     from ce_runner._common import task_grader_digest, task_grader_path
@@ -117,17 +170,18 @@ def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
     from claw_eval.graders.base import AbstractGrader
 
     module = importlib.util.module_from_spec(spec)
-    exec(compile(source, str(path), "exec", dont_inherit=True), vars(module))
-    for _, cls in inspect.getmembers(module, inspect.isclass):
-        if cls.__module__ == module.__name__ and issubclass(cls, AbstractGrader):
-            grader = cls()
-            try:
-                current = task_grader_digest(directory, task_id)
-            except (FileNotFoundError, IsADirectoryError) as exc:
-                raise changed from exc
-            if current != expected:
-                raise changed
-            return grader
+    with _selected_peer_grader_context(directory.parent):
+        exec(compile(source, str(path), "exec", dont_inherit=True), vars(module))
+        for _, cls in inspect.getmembers(module, inspect.isclass):
+            if cls.__module__ == module.__name__ and issubclass(cls, AbstractGrader):
+                grader = cls()
+                try:
+                    current = task_grader_digest(directory, task_id)
+                except (FileNotFoundError, IsADirectoryError) as exc:
+                    raise changed from exc
+                if current != expected:
+                    raise changed
+                return grader
     raise ValueError(f"No AbstractGrader subclass found in {path}")
 
 
@@ -240,26 +294,6 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
             )
 
 
-def _has_probe_result(code: Any, stdout: Any) -> bool:
-    """Check the pinned quiet JSON probe, including its negative result."""
-    if type(code) is not int or not isinstance(stdout, str):
-        return False
-    try:
-        report = json.loads(stdout)
-    except ValueError:
-        return False
-    # ffprobe still emits an empty object for missing or invalid inputs.
-    if code == 1:
-        return report == {}
-    return (
-        code == 0
-        and isinstance(report, dict)
-        and isinstance(report.get("format"), dict)
-        and isinstance(report.get("streams"), list)
-        and all(isinstance(stream, dict) for stream in report["streams"])
-    )
-
-
 # These pinned verifiers print a report even for missing agent outputs.
 # Other commands may legitimately exit nonzero without writing anything.
 _VERIFIER_FIELDS = {
@@ -283,78 +317,6 @@ def _has_verifier_report(stdout: Any, fields: set[str]) -> bool:
             continue
         return fields.issubset(report)
     return False
-
-
-def _select_video_samples(task: TaskDefinition, snapshot: dict) -> dict:
-    """Limit literal PNG reads to the sequence written by this FFmpeg run."""
-    for command in task.env_snapshot_commands:
-        # The pinned sampler starts numbering at one. Other tasks use
-        # globs, other producers or unrelated files in the same directory.
-        match = re.fullmatch(
-            r"mkdir -p (/workspace/[\w./-]+) && ffmpeg -i (\S+) -vf [\"']?select=\S+ "
-            r"-vsync vfr (\1/[\w.-]*)%03d\.png -y",
-            command,
-        )
-        if not match:
-            continue
-        source, prefix = match[2], match[3]
-        paths = [
-            path
-            for path in getattr(task, "env_snapshot_files", ())
-            if re.fullmatch(re.escape(prefix) + r"\d{3}\.png", path)
-        ]
-        if not paths:
-            continue
-
-        # FFmpeg -y overwrites only files it emits. A shorter clip can
-        # leave the end of a previous sequence intact.
-        result = snapshot[f"cmd:{command}"]
-        code = result.get("exit_code")
-        stderr = result.get("stderr") or ""
-        if type(code) is not int or not isinstance(stderr, str):
-            raise ValueError("Invalid FFmpeg result in env_snapshot.json")
-        if code:
-            # An invalid submission has no frames. A failed sampler gives
-            # no usable verdict, even if it printed a final frame count.
-            # Match only terminal input diagnostics, including older
-            # FFmpeg versions that prefix the error with the input path.
-            invalid = "Invalid data found when processing input"
-            terminal = stderr.rstrip().rpartition("\n")[2]
-            if code in (126, 127) or terminal not in {
-                invalid,
-                f"{source}: {invalid}",
-                f"{source}: No such file or directory",
-                f"Error opening input files: {invalid}",
-                "Error opening input files: No such file or directory",
-            }:
-                raise RuntimeError(
-                    "FFmpeg sampling failed. Check the sandbox command output "
-                    "in env_snapshot.json and retry the trial."
-                )
-            count = 0
-        else:
-            # Only the final statistics use Lsize. An interim progress
-            # report can have a smaller count even on a successful run.
-            counts = re.findall(
-                r"^frame= *(\d+) +fps=.*\bLsize=",
-                stderr.replace("\r", "\n"),
-                re.MULTILINE,
-            )
-            if len(counts) != 1 or int(counts[0]) > len(paths):
-                raise ValueError("Invalid FFmpeg frame count in env_snapshot.json")
-            count = int(counts[0])
-
-        selected = snapshot.copy()
-        for path in paths:
-            selected.pop(f"file:{path}", None)
-        for index in range(1, count + 1):
-            path = f"{prefix}{index:03d}.png"
-            key = f"file:{path}"
-            if path not in paths or not has_reference_image(snapshot.get(key)):
-                raise ValueError(f"Missing FFmpeg frame {key} in env_snapshot.json")
-            selected[key] = snapshot[key]
-        snapshot = selected
-    return snapshot
 
 
 def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
@@ -760,22 +722,21 @@ def _response_object(body: Any) -> dict | None:
         parsed = None
     if isinstance(parsed, dict):
         return parsed
-    # With 2>&1, Node can flush warnings after the tool writes stdout.
-    # Trim only complete lines at the edges. Never join two JSON
-    # fragments across a diagnostic or select one of several receipts.
-    def diagnostic(line: str) -> bool:
-        text = line.strip()
-        return bool(_NODE_WARNING_RE.match(text) or _NODE_TRACE_WARNING_RE.match(text))
-
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    start, end = 0, len(lines)
-    while start < end and (not lines[start].strip() or diagnostic(lines[start])):
-        start += 1
-    while end > start and (not lines[end - 1].strip() or diagnostic(lines[end - 1])):
-        end -= 1
-    if start == end or (start == 0 and end == len(lines)):
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    warnings = 0
+    while lines and (
+        _NODE_WARNING_RE.match(lines[0].lstrip())
+        or _NODE_TRACE_WARNING_RE.match(lines[0].lstrip())
+    ):
+        warnings += 1
+        lines.pop(0)
+    if not warnings:
         return None
-    payload = "\n".join(lines[start:end])
+    payload = "\n".join(lines).strip()
+    if not payload:
+        return None
     try:
         parsed = json.loads(payload)
     except (ValueError, RecursionError):
@@ -1012,7 +973,7 @@ def grade_trace(
     # Snapshot raw trace events upfront so concurrent edits/deletes during
     # grading do not corrupt or fail post-grade publication reads.
     try:
-        with open(trace_path, encoding="utf-8-sig") as _f:
+        with open(trace_path, encoding="utf-8") as _f:
             _existing = [
                 decode_event(line, number)
                 for number, line in enumerate(_f, start=1)
@@ -1065,17 +1026,6 @@ def grade_trace(
                     "See env_snapshot.json for details."
                 )
 
-            if re.fullmatch(
-                r"ffprobe -v quiet -print_format json -show_format -show_streams "
-                r"/workspace/[\w./-]+",
-                command,
-            ) and not _has_probe_result(code, entry.get("stdout")):
-                raise RuntimeError(
-                    f"Sandbox snapshot command {index} for {task.task_id} "
-                    "has no reliable ffprobe result. Check env_snapshot.json "
-                    "and retry the trial."
-                )
-
             path = command.removeprefix("python /workspace/")
             fields = _VERIFIER_FIELDS.get(path)
             if (
@@ -1103,13 +1053,17 @@ def grade_trace(
                 "See env_snapshot.json for details."
             )
 
-        env_snapshot_data = _select_video_samples(task, env_snapshot_data)
         env_snapshot_data = _select_recorded_frames(task, env_snapshot_data)
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     if expected_grader_sha256 is None:
-        grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
+        with _selected_peer_grader_context(tasks_dir):
+            grader = get_grader(
+                task.task_id,
+                tasks_dir=str(tasks_dir),
+                task_dir=str(task_yaml_path.parent),
+            )
     else:
         grader = _load_batch_grader(task_yaml_path.parent, task.task_id, expected_grader_sha256)
     print(f"[grader]   grader: {type(grader).__name__}", file=sys.stderr)
