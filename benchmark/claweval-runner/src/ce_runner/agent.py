@@ -889,9 +889,11 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     own MCP tool allowlist).
     """
     task = load_task_yaml(task_yaml)
-    prompt = task.get("prompt", {})
-    text = prompt if isinstance(prompt, str) else prompt.get("text", "")
-    attachments = prompt.get("attachments", []) if isinstance(prompt, dict) else []
+    prompt = task.get("prompt")
+    text = prompt if isinstance(prompt, str) else (
+        prompt.get("text") or "" if isinstance(prompt, dict) else ""
+    )
+    attachments = (prompt.get("attachments") or []) if isinstance(prompt, dict) else []
 
     task_dir = str(Path(task_yaml).parent)
     image_attachments: list = []
