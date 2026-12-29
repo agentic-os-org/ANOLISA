@@ -310,6 +310,24 @@ swe-runner run \
 `start()` 时再次校验。registry 和镜像代理规则仍记录在
 [`DOCKER_REFS.md`](DOCKER_REFS.md) 中。
 
+### Docker 工作区超时
+
+工作区初始化阶段的 Docker 命令均带有显式超时限制，避免 Docker daemon 卡死或
+大仓库 `/testbed` 复制挂起导致 worker 线程永久阻塞：
+
+- `docker pull`：默认 `1200` 秒（`DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS`，可通过
+  `pull_timeout` 覆盖）。
+- `docker create` / `docker run -d`：默认 `120` 秒（`DEFAULT_DOCKER_START_TIMEOUT_SECONDS`，
+  可通过 `prepare_workspace_from_image()` 的 `create_timeout` 或 `DockerManager` 的
+  `start_timeout` 覆盖）。
+- `docker cp`（复制 `/testbed/.`）：默认 `300` 秒（`DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS`，
+  可通过 `prepare_workspace_from_image()` 或 `DockerManager` 的 `copy_timeout` 覆盖）。
+
+所有超时参数必须是正的有限非布尔数值，非法值会在调用 Docker 或修改 `work_dir`
+之前抛出 `ValueError`（`DockerManager` 在 `start()` 时也会再次校验）。当
+`docker create`、`docker run -d` 或 `docker cp` 触发 `subprocess.TimeoutExpired`
+时，清理逻辑会先强制移除容器并删除不完整的 `work_dir`，再向上抛出超时异常。
+
 ### Prompt 资源目录
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。

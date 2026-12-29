@@ -339,6 +339,26 @@ and `DockerManager`. The manager validates the name again at `start()` in case
 the caller changed it after construction. Registry and mirror rules remain in
 [`DOCKER_REFS.md`](DOCKER_REFS.md).
 
+### Docker workspace timeouts
+
+Workspace bootstrap commands apply explicit timeouts so a stalled Docker daemon
+or hung `/testbed` copy cannot block a worker thread indefinitely:
+
+- `docker pull`: `1200` seconds by default (`DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS`,
+  override via `pull_timeout`).
+- `docker create` / `docker run -d`: `120` seconds by default
+  (`DEFAULT_DOCKER_START_TIMEOUT_SECONDS`, override via `create_timeout` on
+  `prepare_workspace_from_image()` or `start_timeout` on `DockerManager`).
+- `docker cp` (`/testbed/.` extraction): `300` seconds by default
+  (`DEFAULT_DOCKER_COPY_TIMEOUT_SECONDS`, override via `copy_timeout` on
+  `prepare_workspace_from_image()` or `DockerManager`).
+
+Timeout overrides must be positive finite non-boolean numbers; invalid values
+raise `ValueError` before Docker runs or `work_dir` is modified (`DockerManager`
+re-validates them on `start()`). When `docker create`, `docker run -d`, or
+`docker cp` expires with `subprocess.TimeoutExpired`, cleanup removes both the
+container and any partial `work_dir` before propagating the timeout.
+
 ### Prompt Resource Directories
 
 `--use-skill` and `--per-case-prompt` are mutually exclusive. Both options load
