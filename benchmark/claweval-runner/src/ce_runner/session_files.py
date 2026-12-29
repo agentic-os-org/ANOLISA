@@ -281,15 +281,19 @@ class SessionSnapshot:
         if expected:
             if any(recorded and recorded != expected for _, _, recorded in changed):
                 return ""
-            matches = [
+            matched = self.by_id(expected)
+            if matched:
+                return matched
+            # Preserve a pre-existing headerless transcript that was appended
+            # to, but never adopt a newly created sibling for a fresh ID.
+            legacy = [
                 (mtime, str(path))
                 for path, mtime, recorded in changed
-                if recorded == expected
+                if not recorded and path in self._before
             ]
-            if len(matches) > 1:
-                return ""
-            if matches:
-                return matches[0][1]
+            if len(changed) == 1 and len(legacy) == 1:
+                return legacy[0][1]
+            return ""
         if len({recorded for _, _, recorded in changed if recorded}) > 1:
             return ""
         recorded = [
