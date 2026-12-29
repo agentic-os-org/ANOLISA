@@ -45,3 +45,14 @@ def test_cli_rejects_relative_home_without_touching_cwd(tmp_path: Path, home_val
     assert res.returncode == 2
     assert "home directory is unavailable or blank" in res.stderr
     assert "Checking" not in res.stdout and cwd_cfg.read_text(encoding="utf-8") == polluted and cwd_ws.is_dir()
+
+
+def test_parse_ps_entries_rejects_non_ascii_and_underscore_pids() -> None:
+    stdout = "  PID PPID CMD\n 1_23 1 a\n \u0661\u0662\u0663 1 b\n 456 1 c\n"
+    assert [pid for pid, _, _ in CHECK_ENV._parse_ps_entries(stdout)] == [456]
+
+
+def test_parse_ps_entries_keeps_unicode_line_separator_in_command() -> None:
+    stdout = "  PID PPID CMD\n 700 1 python -c 'x\u2028 456 1 python mock_services/e'\n 800 1 python mock_services/r\n"
+    entries = CHECK_ENV._parse_ps_entries(stdout)
+    assert [pid for pid, _, _ in entries] == [700, 800] and entries[0][2].endswith("mock_services/e'")

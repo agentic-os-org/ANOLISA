@@ -33,6 +33,7 @@ import io
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -474,20 +475,20 @@ def _is_mock_service_args(args: str) -> bool:
 
 def _parse_ps_entries(stdout: str) -> list[tuple[int, int | None, str]]:
     """Parse ``ps -ww -eo pid,ppid,args`` (or legacy 2-col ``pid,args``) output."""
-    lines = stdout.splitlines()
-    if not lines:
+    # Other Unicode line separators can be part of a process argument.
+    lines = stdout.strip().split("\n")
+    if not lines[0].strip():
         return []
-    has_ppid = "PPID" in lines[0].upper().split()
+    has_ppid = "PPID" in lines.pop(0).upper().split()
     entries: list[tuple[int, int | None, str]] = []
-    for line in lines[1:]:
+    for line in lines:
         parts = line.strip().split(None, 2 if has_ppid else 1)
         if len(parts) < (3 if has_ppid else 2):
             continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1]) if has_ppid else None
-        except ValueError:
+        if not all(re.fullmatch(r"[0-9]{1,10}", field) for field in parts[:-1]):
             continue
+        pid = int(parts[0])
+        ppid = int(parts[1]) if has_ppid else None
         if pid > 0:
             entries.append((pid, ppid, parts[2] if has_ppid else parts[1]))
     return entries
