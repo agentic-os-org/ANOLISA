@@ -166,7 +166,7 @@ def run(
     except (ResultScanError, RunResumeError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
-    except (CommandUsageError, DuplicateInstanceError) as e:
+    except (CommandUsageError, DuplicateInstanceError, ValueError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
