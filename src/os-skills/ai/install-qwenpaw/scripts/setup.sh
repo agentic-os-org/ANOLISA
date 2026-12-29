@@ -203,6 +203,41 @@ validate_home_dir() {
 
 validate_home_dir
 
+# Setup only writes the default profile. Check other runtime selections
+# before installing packages or replacing any files in that profile.
+if [ -n "${QWENPAW_WORKING_DIR:-}" ] || [ -e "$HOME/.copaw" ] ||
+   [ "${QWENPAW_SECRET_DIR+x}" = x ]; then
+  python3 - "$QWENPAW_DIR" "$SECRET_DIR" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+
+def check_root(selected, expected, source):
+    try:
+        if Path(selected).expanduser().resolve() == expected.resolve():
+            return
+    except (OSError, RuntimeError, ValueError):
+        raise SystemExit(f"错误: 无法解析 {source} 指定的目录。")
+    raise SystemExit(
+        f"错误: {source} 与默认部署目录不一致。"
+        "脚本只配置 ~/.qwenpaw 和 ~/.qwenpaw.secret，请按 SKILL.md 核对目标实例。"
+    )
+
+
+workspace, secret_root = map(Path, sys.argv[1:])
+working = os.environ.get("QWENPAW_WORKING_DIR")
+legacy = workspace.parent / ".copaw"
+if working:
+    check_root(working, workspace, "QWENPAW_WORKING_DIR")
+elif legacy.exists():
+    check_root(legacy, workspace, "~/.copaw")
+# An unset provider root follows the workspace. An empty one selects cwd.
+if "QWENPAW_SECRET_DIR" in os.environ:
+    check_root(os.environ["QWENPAW_SECRET_DIR"], secret_root, "QWENPAW_SECRET_DIR")
+PY
+fi
+
 echo "=============================="
 echo " QwenPaw 安装部署"
 echo "=============================="

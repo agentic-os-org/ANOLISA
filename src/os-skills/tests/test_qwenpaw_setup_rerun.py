@@ -64,14 +64,17 @@ class QwenPawSetupRerunTests(unittest.TestCase):
             '[ "$1" != --version ] || echo qwenpaw-fixture',
         )
 
-    def run_setup(self):
-        result = subprocess.run(
+    def invoke_setup(self):
+        return subprocess.run(
             ["/bin/bash", str(SETUP_SCRIPT), "sk-fixture", "fixture-id", "fixture-value"],
             env=self.env,
             capture_output=True,
             text=True,
             timeout=10,
         )
+
+    def run_setup(self):
+        result = self.invoke_setup()
         events = self.log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr + str(events))
         self.assertTrue((self.home / ".qwenpaw/config.json").is_file())
@@ -81,6 +84,47 @@ class QwenPawSetupRerunTests(unittest.TestCase):
                 return events
             time.sleep(0.01)
         self.fail(f"fixture did not complete: {events}")
+
+    def assert_other_profile_rejected(self, source):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        write_stub(self.stubs / "uv", 'echo uv >> "$EVENT_LOG"; echo uv-fixture')
+        config = self.home / ".qwenpaw/config.json"
+        config.write_bytes(b'{"previous": true}')
+
+        result = self.invoke_setup()
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(source, result.stderr)
+        self.assertEqual(self.log.read_bytes(), b"")
+        self.assertEqual(config.read_bytes(), b'{"previous": true}')
+        self.assertFalse((self.home / ".qwenpaw.secret").exists())
+
+    def test_custom_workspace_stops_before_install(self):
+        other = self.home / "team data"
+        self.env["QWENPAW_WORKING_DIR"] = str(other)
+        self.assert_other_profile_rejected("QWENPAW_WORKING_DIR")
+        self.assertFalse(other.exists())
+
+    def test_custom_provider_directory_stops_before_install(self):
+        other = self.home / "team providers"
+        self.env["QWENPAW_SECRET_DIR"] = str(other)
+        self.assert_other_profile_rejected("QWENPAW_SECRET_DIR")
+        self.assertFalse(other.exists())
+
+    def test_empty_provider_directory_selects_the_current_directory(self):
+        self.env["QWENPAW_SECRET_DIR"] = ""
+        self.assert_other_profile_rejected("QWENPAW_SECRET_DIR")
+
+    def test_legacy_workspace_precedes_the_default(self):
+        (self.home / ".copaw").mkdir()
+        self.assert_other_profile_rejected(".copaw")
+
+    def test_explicit_default_workspace_precedes_legacy(self):
+        (self.home / ".copaw").mkdir()
+        self.env["QWENPAW_WORKING_DIR"] = str(self.home / ".qwenpaw") + "/"
+        self.env["QWENPAW_SECRET_DIR"] = "~/.qwenpaw.secret"
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        self.assertIn("local:app", self.run_setup())
 
     def test_non_login_rerun_reuses_installed_qwenpaw(self):
         self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
