@@ -144,9 +144,12 @@ def _cleanup_debug_resources(state: dict) -> None:
         steps.append(("cleanup_mock_services", cleanup_mock_services))
     for label, action in steps:
         try:
-            action()
+            outcome = action()
             if label == "stop_container":
-                log("  Container: stopped")
+                if outcome is False:
+                    log("  [warn] stop_container: failed to stop container")
+                else:
+                    log("  Container: stopped")
         except Exception as e:
             log(f"  [warn] {label}: {e}")
         except BaseException as exc:
