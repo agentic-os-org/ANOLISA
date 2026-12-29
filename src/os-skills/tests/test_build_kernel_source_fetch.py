@@ -102,6 +102,36 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertIn("-bc kernel.spec", (root / "build.log").read_text())
             self.assertFalse((top / "SPECS/build.log").exists())
 
+    def test_tilde_path_overrides_expand_to_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            home.mkdir()
+            (home / "build.log").write_text("tilde log line\n")
+            result = self._run_bash(
+                f"""
+                cd "{root}"
+                HOME="{home}"
+                OUTPUT_DIR="~/rpmbuild"
+                WORK_DIR="~"
+                LOG_FILE="~/build.log"
+                OS_RELEASE_FILE="~/os-release"
+                BOOT_CONFIG_DIR="~/boot"
+                source "{SCRIPT}"
+                printf '%s\n' "$OUTPUT_DIR" "$WORK_DIR" "$LOG_FILE" "$OS_RELEASE_FILE" "$BOOT_CONFIG_DIR"
+                ps() {{ :; }}
+                show_status
+                """
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"{home}/rpmbuild", result.stdout)
+            self.assertIn(f"\n{home}\n", result.stdout)
+            self.assertIn(f"{home}/build.log", result.stdout)
+            self.assertIn(f"{home}/os-release", result.stdout)
+            self.assertIn(f"{home}/boot", result.stdout)
+            self.assertIn("tilde log line", result.stdout)
+            self.assertFalse((root / "~").exists())
+
     def test_build_srpm_resolves_default_latest_to_running_kernel(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
