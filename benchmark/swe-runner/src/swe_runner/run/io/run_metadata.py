@@ -125,12 +125,14 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
         ]
     )
     existing_agent_names = existing.get("agent_names")
+    current_agent_names = current.get("agent_names")
     agent_names = _ordered_unique_strings(
         [
             item
             for item in [
                 *(_metadata_string_values(existing_agent_names) if isinstance(existing_agent_names, list) else []),
                 existing.get("agent_name"),
+                *(_metadata_string_values(current_agent_names) if isinstance(current_agent_names, list) else []),
                 current.get("agent_name"),
             ]
             if isinstance(item, str) and item
