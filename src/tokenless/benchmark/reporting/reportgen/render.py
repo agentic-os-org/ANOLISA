@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 from statistics import median
 
+from .model import operation_keys
 from .privacy import anonymous, safe_choice
 from .statistics import describe, independent, percentile, summary
 from .terms import (
@@ -17,7 +18,6 @@ from .terms import (
     PRODUCTS,
     RECOVERY,
     glossary,
-    operation_keys,
 )
 
 

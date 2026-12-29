@@ -50,11 +50,14 @@ CATEGORIES = {
 }
 DISPOSITIONS = {
     "applied": "采用处理结果",
+    "dry_run": "已测量候选结果，返回原文",
     "compressed": "采用处理结果",
     "passthrough": "原样保留",
     "no_savings": "没有有效节省，保留原文",
     "tool_error": "工具失败，保留原文",
     "no-entry": "当前规则不适用",
+    "unavailable": "候选结果不可用",
+    "invalid-evidence": "测量依据无效",
     "expanded": "处理后更长",
     "recoverability_unavailable": "缺少原文恢复条件，未采用",
     "candidate-rejected": "尝试结果未采用",
@@ -80,33 +83,25 @@ COMPONENT_OPERATIONS = {
     "TabularCompressor": {"Compaction": "tabular_compaction"},
 }
 OPERATIONS = {
+    "schema_compression": "精简工具说明",
+    "terminal_cleanup": "移除终端显示格式",
     "json_cleanup": "结构化文本格式整理",
     "json_record_reduction": "精简结构化记录",
     "search_path_sharing": "搜索路径共享前缀",
     "build_log_reduction": "构建日志进度折叠",
     "html_extraction": "网页正文抽取",
     "tabular_compaction": "表格格式精简",
+    "tabular_row_reduction": "精简表格行",
+    "diff_reduction": "精简差异上下文",
+    "vcs_status_reduction": "精简版本库状态",
+    "vcs_log_reduction": "精简版本库日志",
+    "browser_snapshot_reduction": "精简浏览器快照",
+    "json_truncation": "截短过长的结构化数据",
+    "toon": "转换为 TOON 格式",
     "hook": "工具调用前后处理",
     "context-engine": "模型上下文处理",
     "baseline": "未压缩对照",
 }
-
-
-def operation_keys(row):
-    """按报告展示顺序返回已识别的处理方式，忽略组件的诊断文本。"""
-    markers = row.mechanism
-    if row.layer == "l1" and row.side == "tokenless" and isinstance(markers, str):
-        component, _, details = markers.partition(" [")
-        tags, separator, _ = details.partition("]:")
-        aliases = COMPONENT_OPERATIONS.get(component)
-        if aliases and separator:
-            markers = {aliases.get(tag, tag) for tag in tags.split("+")}
-    if row.layer in ("l1", "l2") and not isinstance(markers, set):
-        # Do not match a known operation inside an unrecognized identifier.
-        if not isinstance(markers, str):
-            return ()
-        markers = {part.strip() for part in markers.split(" + ")}
-    return tuple(key for key in OPERATIONS if key in markers)
 
 
 def glossary():

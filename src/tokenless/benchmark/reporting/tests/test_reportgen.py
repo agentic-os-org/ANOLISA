@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import re
 import subprocess
 import sys
 from codecs import BOM_UTF8
@@ -22,6 +23,7 @@ from reportgen.privacy import check_output
 from reportgen.render import comparisons, report
 from reportgen.semantic import attach
 from reportgen.statistics import summary
+from reportgen.terms import DISPOSITIONS, OPERATIONS
 
 
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
@@ -701,10 +703,73 @@ def test_duplicate_recovery(tmp_path, layer, loader, stored, lost, reverse, caps
 
 
 @pytest.mark.parametrize(
+    "kind,labels", [("Disposition", DISPOSITIONS), ("AppliedOperation", OPERATIONS)]
+)
+def test_report_labels_cover_protocol_wire_names(kind, labels):
+    source = Path(__file__).resolve().parents[3] / "crates/tokenless-protocol/src/lib.rs"
+    protocol = source.read_text(encoding="utf-8")
+    impl = protocol.split(f"impl {kind} {{", 1)[1].split("\n}", 1)[0]
+    names = set(re.findall(r'Self::\w+\s*=>\s*"([^"]+)"', impl))
+    assert names and names <= labels.keys()
+
+
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+def test_embedded_operation_names_are_not_reported(tmp_path, layer):
+    source = data(tmp_path)[layer]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    row = doc["rows"][0]
+    if layer == "l1":
+        row["mechanism"] = "rtk json_cleanup"
+    else:
+        row["row"]["entry"]["post_tool"]["applied_operations"] = ["json_cleanup(v2)"]
+    save(source, doc)
+    args = parser().parse_args([f"--{layer}", str(source), "--out", str(tmp_path / "out")])
+    for document in generate(args).values():
+        assert "原测量未提供已知处理标记" in document
+        assert "结构化文本格式整理" not in document
+
+
+@pytest.mark.parametrize("layer,loader", [("l1", l1), ("l2", l2)])
+def test_partial_labels_remain_visible_after_merging(tmp_path, layer, loader):
+    (row,) = loader(data(tmp_path)[layer])
+    row.recovery = "retrievable"
+    row.disposition = "applied"
+    partial = dataclasses.replace(
+        row,
+        recovery="retrievable + private-marker",
+        disposition="private-alias + compressed",
+    )
+    for rows in ((row, partial, row), (partial, row, row), (row, row, partial)):
+        (merged,) = combine(rows)
+        assert merged.recovery == "retrievable + unknown"
+        assert merged.disposition == "applied + unknown"
+        document = report([merged])
+        assert "原文可从存储找回，需要调用；未记录/不适用" in document
+        assert "采用处理结果；未记录/不适用" in document
+        assert "private-marker" not in document and "private-alias" not in document
+        assert merged.observations == 3
+
+
+def test_dry_run_reports_measurement_without_adoption(tmp_path):
+    source = data(tmp_path)["l2"]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc["rows"][0]["row"]["entry"]["post_tool"]["disposition"] = "dry_run"
+    save(source, doc)
+    args = parser().parse_args(["--l2", str(source), "--out", str(tmp_path / "out")])
+    for document in generate(args).values():
+        assert "已测量候选结果，返回原文" in document
+
+
+@pytest.mark.parametrize(
     "layer,field,left,right,message",
     [
         ("l1", "disposition", "compressed", "passthrough", "处理结果"),
         ("l2", "disposition", "applied", "passthrough", "处理结果"),
+        ("l2", "disposition", "dry_run", "applied", "处理结果"),
+        ("l1", "disposition", "unavailable", "no-entry", "处理结果"),
+        ("l1", "disposition", "invalid-evidence", "unavailable", "处理结果"),
+        ("l2", "applied_operations", ["toon"], ["json_truncation"], "处理方式"),
+        ("l2", "applied_operations", ["json_cleanup", "toon"], ["json_cleanup"], "处理方式"),
         ("l2", "applied_operations", ["json_cleanup"], ["html_extraction"], "处理方式"),
         (
             "l1",
