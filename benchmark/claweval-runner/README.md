@@ -624,7 +624,9 @@ inputs. A retry retaining no grades can use newly downloaded files.
 Batch checkpoints also record the contents of regular files named by
 `tasks/...` values in `services[].env`, such as `NOTES_FIXTURES`. Workers
 recheck these inputs before running and before handing trials to the
-grader. Directory contents are outside this check. Restore changed
+grader. For `CAPTION_FIXTURES`, the service reads `caption.txt` inside
+the configured directory. The check includes that file, even when
+missing, without scanning other directory entries. Restore changed
 files before resuming. For a task with service files and retained grades,
 start a fresh batch if older results lack these digests. A retry that
 retains no grades can use different files.

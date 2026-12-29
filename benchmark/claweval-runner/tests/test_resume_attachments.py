@@ -500,9 +500,60 @@ def test_service_files_can_change_if_no_grade_is_retained(batch):
     assert work == [("T001", 1), ("T001", 1)]
 
 
-def test_service_file_changes_while_queued(batch, monkeypatch):
+def _caption_service(task: Path, *, shared: bool = False) -> Path:
+    owner = "shared" if shared else "T001"
+    folder = task.parent / owner / "fixtures"
+    folder.mkdir(parents=True)
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(
+            "services:\n"
+            "  - name: caption\n"
+            f"    env: {{CAPTION_FIXTURES: tasks/{owner}/fixtures/}}\n"
+        )
+    caption = folder / "caption.txt"
+    caption.write_text("blue", encoding="utf-8")
+    return caption
+
+
+@pytest.mark.parametrize("change", ["edit", "removed", "restored", "legacy"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_caption_service_input_on_resume(
+    batch: tuple, change: str, shared: bool
+) -> None:
+    task, traces, work, gateway, _, run = batch
+    caption = _caption_service(task, shared=shared)
+    if change == "restored":
+        caption.unlink()
+    run()
+    moved = task.rename(task.with_name("moved"))
+    if not shared:
+        caption = moved / "fixtures" / caption.name
+    (caption.parent / "cache.txt").write_bytes(b"ignored")
+    run(resume=True)
+    if change == "legacy":
+        checkpoint = traces / "batch_checkpoint.json"
+        data = json.loads(checkpoint.read_bytes())
+        data["task_service_files_sha256"]["T001"] = []
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    elif change == "removed":
+        caption.unlink()
+    else:
+        caption.write_bytes(b"gray")
+    before = snapshot(traces)
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=True)
+    assert not gateway
+    assert work == [("T001", 1)]
+    assert snapshot(traces) == before
+
+
+@pytest.mark.parametrize("caption", [False, True])
+def test_service_file_changes_while_queued(
+    batch: tuple, monkeypatch: pytest.MonkeyPatch, caption: bool
+) -> None:
     task, _, work, _, _, run = batch
-    local, _ = service_inputs(task)
+    local = _caption_service(task) if caption else service_inputs(task)[0]
     setup = batch_runner.setup_parallel_workers
 
     def swap(*args, **kwargs):
