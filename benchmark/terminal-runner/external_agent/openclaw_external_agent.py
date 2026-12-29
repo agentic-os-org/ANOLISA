@@ -642,6 +642,30 @@ def _ensure_provider_models(
     return existing_models
 
 
+def _disable_selected_agent_sandbox(
+    agents_config: dict[str, Any], agent_id: str
+) -> None:
+    """Disable per-agent sandbox overrides on the selected ``agents.list`` entry."""
+    raw_list = agents_config.get("list")
+    if not isinstance(raw_list, list):
+        return
+
+    target_id = agent_id.strip().lower()
+    entries = [entry for entry in raw_list if isinstance(entry, dict)]
+    matched = [
+        entry
+        for entry in entries
+        if isinstance(entry.get("id"), str)
+        and entry["id"].strip().lower() == target_id
+    ]
+    if not matched and target_id == "main":
+        matched = [entry for entry in entries if entry.get("default") is True]
+
+    for entry in matched:
+        if "sandbox" in entry:
+            entry["sandbox"] = {"mode": "off"}
+
+
 def _no_output_timeout(stdout: str, stderr: str) -> bool:
     """Only the guard's final diagnostic line signals a no-output retry."""
     if stdout:
@@ -1084,6 +1108,7 @@ class OpenClawExternalAgent(BaseAgent):
         defaults = _dict_or_empty(agents_config.get("defaults"))
         agents_config["defaults"] = defaults
         defaults["sandbox"] = {"mode": "off"}
+        _disable_selected_agent_sandbox(agents_config, agent_id)
 
         # Update the agent's default model and visibility whitelist to
         # match the model selected via ``-m``.  openclaw enforces a

@@ -343,6 +343,8 @@ Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived f
 
 The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides and scrubbing inherited `OPENCLAW_HOME` and `OPENCLAW_CONFIG` (unless explicitly provided in the call environment) so retries use the same trial files.
 
+When generating the trial `openclaw.json`, the runner sets `sandbox` to `{"mode": "off"}` in `agents.defaults` and overrides any `sandbox` field on the selected `agents.list` entry (matched case-insensitively by `OPENCLAW_AGENT_ID`, falling back to `"default": true` when using `"main"` without an explicit `"main"` entry) without modifying other entries or host `~/.openclaw/openclaw.json`.
+
 ### Auto-skill
 
 Skill hints are loaded per-task (highest priority first):
