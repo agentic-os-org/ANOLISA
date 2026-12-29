@@ -1720,6 +1720,13 @@ If a task has trial rows and every trial reports an error, the runner
 records `avg_score` as `0.0` and `avg_passed` as `false`. The analyzer
 rejects a conflicting value before export.
 
+In these runner archives, a timeout followed by a successful retry still
+counts toward the batch's `errored` total. The task's own `error` must
+be clear because at least one attempt ran without an error. If the task
+and all trials retain their `error` fields, the analyzer checks this
+distinction before replacing reports. A task error requires an error
+on every attempt.
+
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
 check the other tasks.

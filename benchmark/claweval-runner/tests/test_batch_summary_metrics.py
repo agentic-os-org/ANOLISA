@@ -185,6 +185,33 @@ def test_all_errored_trials_rule_out_a_passing_grade(
     _check(tmp_path, module, [task], {"trials_per_task": 2})
 
 
+@pytest.mark.parametrize(
+    ("task_error", "trial_errors"),
+    [
+        ("old timeout", [None, None]),
+        ("old timeout", ["timeout", None]),
+        (None, ["a", "b"]),
+    ],
+)
+def test_runner_task_error_requires_all_trials_to_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_error: str | None,
+    trial_errors: list[str | None],
+) -> None:
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    trials = [{"error": error} for error in trial_errors]
+    task = {"task_id": "A", "trials": trials}
+    _check(tmp_path, module, [task], summary)  # No task error field to verify.
+    task["error"] = trial_errors[0] if all(trial_errors) else None
+    _check(tmp_path, module, [task], summary)
+    task["error"] = task_error
+    _check(tmp_path, module, [task], {"trials_per_task": 2})  # Native archive.
+    with pytest.raises(ValueError, match="error.*task 'A'"):
+        _check(tmp_path, module, [task], summary)
+
+
 @pytest.mark.parametrize("keep_first", [True, False])
 def test_pass_counts_cannot_restore_an_archived_task_mean(
     tmp_path, monkeypatch, keep_first

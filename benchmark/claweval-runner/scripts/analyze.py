@@ -373,6 +373,14 @@ def _check_task_grades(data: list) -> None:
                         f"invalid or repeated trial {number!r} for task {task['task_id']!r}"
                     )
                 seen.add(number)
+        # A single timeout counts toward the batch's errored total, but
+        # aggregate_trials marks the task itself only if every attempt failed.
+        if "error" in task and all("error" in trial for trial in trials):
+            all_errored = all(trial["error"] for trial in trials)
+            if bool(task["error"]) != all_errored:
+                raise ValueError(
+                    f"error disagrees with trials for task {task['task_id']!r}"
+                )
         scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
         if any(type(score) not in (int, float) for score in scores):
             continue  # Other tasks may still have complete evidence.
