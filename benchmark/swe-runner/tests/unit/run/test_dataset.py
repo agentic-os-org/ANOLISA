@@ -197,6 +197,27 @@ class TestLoadDataset:
 
         assert load_dataset(DatasetConfig(subset=str(root), split="test")) == [_mock_instances()[0]]
 
+    @pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+    @pytest.mark.parametrize(
+        ("duplicate", "key"),
+        [
+            (r'"base_\u0063ommit":"other"', "base_commit"),
+            ('"instance_id":"other"', "instance_id"),
+            ('"metadata":{"test":1,"test":2}', "test"),
+        ],
+    )
+    def test_repeated_keys_stop_generation_before_selection(
+        self, tmp_path: Path, suffix: str, duplicate: str, key: str
+    ) -> None:
+        path = tmp_path / f"cases[1]{suffix}"
+        rows = [json.dumps(row) for row in MOCK_DATASET_ROWS]
+        rows[-1] = rows[-1][:-1] + ", " + duplicate + "}"
+        path.write_text("[" + ",".join(rows) + "]" if suffix == ".json" else "\n".join(rows), encoding="utf-8")
+        config = DatasetConfig(subset=str(path), instance_ids=[MOCK_DATASET_ROWS[0]["instance_id"]])
+        with pytest.raises(ValueError, match=f"Duplicate JSON key '{key}'") as exc:
+            load_dataset(config)
+        assert path.name in str(exc.value)
+
     @pytest.mark.parametrize("name", ["cases.json", "cases[1].jsonl", "cases.parquet"])
     def test_load_local_file(self, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")

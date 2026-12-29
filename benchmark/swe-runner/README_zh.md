@@ -194,6 +194,8 @@ swe-runner run \
 该文件中的数据对应指定的 split。支持 JSON 数组（`.json`）、每行一个对象的
 JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正则表达式
 和切片过滤用例。
+对于本地 JSON 和 JSONL 文件，`run` 会在过滤前逐行检查重复键。与 `evaluate`
+一样，每个对象中的字段只能出现一次，嵌套的元数据也遵循这一规则。
 
 如果 `tasks.jsonl` 等符号链接指向无扩展名的缓存文件，`run` 和 `evaluate`
 都会按链接名选择文件格式。链接指向的内容变化后，请使用新的评估运行 ID。
