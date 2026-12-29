@@ -124,10 +124,14 @@ def _indexed_session_id(
     directory: Path,
     before: dict[str, tuple[int | float, object]] | None = None,
     key_prefix: str = "",
+    *,
+    after_ts: float = 0,
 ) -> tuple[bool, str]:
-    """Return whether fresh entries exist and the newest matching session ID."""
+    """Return freshness and the unique newest matching ID, if any."""
     entries = []
     for key, (ts, sid) in _index_state(directory).items():
+        if ts <= after_ts:
+            continue
         if before is not None and before.get(key) == (ts, sid):
             continue
         if not isinstance(sid, str) or not valid_session_id(sid):
@@ -140,7 +144,11 @@ def _indexed_session_id(
         return True, ""
     if len({_index_prefix(key) for key, _, _ in matching}) != 1:
         return True, ""
-    return True, max(matching, key=lambda item: item[1])[2]
+    # Several index keys can name one session. Different IDs tied at
+    # the latest timestamp cannot be distinguished by JSON key order.
+    latest = max(ts for _, ts, _ in matching)
+    ids = {sid for _, ts, sid in matching if ts == latest}
+    return True, ids.pop() if len(ids) == 1 else ""
 
 
 def _next_session_id(directory: Path, invalid_id: str) -> str:
@@ -252,6 +260,13 @@ class SessionSnapshot:
         if len({recorded for _, recorded in fallback if recorded}) > 1:
             return ""
         return str(fallback[0][0]) if len(fallback) == 1 else ""
+
+    def latest_after(self, key_prefix: str, after_ts: float) -> str:
+        """Poll only indexed transcripts newer than the request watermark."""
+        _, expected = _indexed_session_id(
+            self.directory, key_prefix=key_prefix, after_ts=after_ts
+        )
+        return self.by_id(expected) if expected else ""
 
     def latest(self, key_prefix: str = "") -> str:
         """Fall back to a changed transcript when the gateway assigns a new ID."""

@@ -288,6 +288,12 @@ the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from
 an earlier trial cannot supply the answer.
 
+For an image request, two different session IDs for the same agent can
+share the latest `updatedAt` in `sessions.json`. The runner waits for an
+index update to resolve the tie. If it persists, the trial reports
+`session_file_missing` and skips grading. Multiple keys naming the same
+session are allowed.
+
 For CLI turns, a transcript header with a different session ID rules out
 that file. A custom filename is supported when one changed transcript
 has the expected ID. If the CLI returns no ID or the transcript has no

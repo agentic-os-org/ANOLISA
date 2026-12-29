@@ -435,17 +435,7 @@ def _find_new_session_by_timestamp(
     immediately after the API response is sent.
     """
     for _ in range(10):
-        best_ts = after_ts
-        best_sid = ""
-        for ts, entry in _session_updates(before.directory, key_prefix):
-            sid = entry.get("sessionId")
-            if not isinstance(sid, str) or not sid.strip() or not sid.isprintable():
-                continue
-            if ts > best_ts:
-                best_ts = ts
-                best_sid = sid
-
-        session = before.by_id(best_sid)
+        session = before.latest_after(key_prefix, after_ts)
         if session:
             return session
 
