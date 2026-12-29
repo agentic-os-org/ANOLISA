@@ -479,6 +479,25 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertNotIn("cwd-secret-file.txt", proc.stdout)
         self.assertEqual(dracut_calls, [])
 
+    def test_blank_initramfs_command_fails_before_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "etc" / "mdadm.conf"
+            proc, mdadm_calls, dracut_calls, sudo_calls = run_mdadm_config(
+                root,
+                self.bash,
+                "--config",
+                config.as_posix(),
+                extra_env={"MDADM_INITRAMFS_CMD": " \t  "},
+            )
+            self.assertFalse(config.exists())
+            self.assertFalse((root / "etc").exists())
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Empty initramfs command", proc.stderr)
+        self.assertEqual(mdadm_calls, [])
+        self.assertEqual(dracut_calls, [])
+        self.assertEqual(sudo_calls, [])
+
     def test_help_documents_root_and_merge_semantics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
