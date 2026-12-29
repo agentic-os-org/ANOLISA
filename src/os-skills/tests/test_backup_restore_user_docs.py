@@ -95,6 +95,45 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
                 self.assertEqual((home / "keep").read_text(), "mine\n")
                 self.assertFalse((home / "home").exists())
 
+    def test_ssh_backup_requires_source_directory(self) -> None:
+        result = self._run(_block("方法三：SSH 密钥备份"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("SSH 密钥已备份", result.stdout)
+        self.assertEqual(list(self.backups.glob("ssh/*")), [])
+
+    def test_ssh_backup_cleans_up_failed_copy_and_chmod(self) -> None:
+        self._write(self.home / ".ssh/config", "Host local\n")
+        for name, body in (
+            ("cp", 'mkdir -p "${!#}"\necho partial > "${!#}/config"\nexit 1'),
+            ("chmod", "exit 1"),
+        ):
+            with self.subTest(command=name):
+                self._stub(name, body)
+                result = self._run(_block("方法三：SSH 密钥备份"))
+                (self.stubs / name).unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("SSH 密钥已备份", result.stdout)
+                self.assertEqual(list(self.backups.glob("ssh/*")), [])
+
+    def test_ssh_backup_keeps_previous_copy_on_timestamp_collision(self) -> None:
+        self._stub("date", "echo 20240315_143022")
+        config = self.home / ".ssh/config"
+        self._write(config, "Host first\n")
+        config.parent.chmod(0o755)
+        script = _block("方法三：SSH 密钥备份")
+        first = self._run(script)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = self.backups / "ssh/ssh_20240315_143022"
+        self.assertIn(str(saved), first.stdout)
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o700)
+        self._write(config, "Host second\n")
+        second = self._run(script)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertNotIn("SSH 密钥已备份", second.stdout)
+        self.assertEqual((saved / "config").read_text(), "Host first\n")
+        self.assertFalse((saved / ".ssh").exists())
+        self.assertEqual(list(saved.parent.iterdir()), [saved])
+
     def _ssh_restore(self) -> subprocess.CompletedProcess:
         saved = self._saved("ssh/ssh_*")
         script, count = re.subn(
