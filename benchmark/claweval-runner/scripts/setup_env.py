@@ -571,7 +571,9 @@ def check_prerequisites() -> tuple[list[str], list[str]]:
             log_verbose(f"  node: {node_ver}")
             # Extract major version from vXX.Y.Z
             match = re.match(r"v?(\d+)", node_ver)
-            if match and int(match.group(1)) < 18:
+            if not match:
+                errors.append(f"node: cannot parse version {node_ver!r}")
+            elif int(match.group(1)) < 18:
                 errors.append(f"Node.js >= 18 required, found {node_ver}")
     except FileNotFoundError:
         errors.append("node (Node.js) not installed (required for openclaw and mcporter)")
@@ -588,26 +590,29 @@ def check_prerequisites() -> tuple[list[str], list[str]]:
     # openclaw: version must be >= 2026.4.22
     try:
         result = run(["openclaw", "--version"], check=False)
-        version = result.stdout.strip().split("\n")[0].strip()
-        # Extract version number from strings like "OpenClaw 2026.4.22 (00bd2cf)"
-        match = re.search(r"(\d+\.\d+\.\d+)", version)
-        if not match:
-            errors.append(f"openclaw: cannot parse version {version!r}")
+        if result.returncode != 0:
+            errors.append("openclaw installed but not working")
         else:
-            version_clean = match.group(1)
-            version_tuple = _parse_version_tuple(version_clean)
-            if version_tuple is None:
+            version = result.stdout.strip().split("\n")[0].strip()
+            # Extract version number from strings like "OpenClaw 2026.4.22 (00bd2cf)"
+            match = re.search(r"(\d+\.\d+\.\d+)", version)
+            if not match:
                 errors.append(f"openclaw: cannot parse version {version!r}")
-            elif version_tuple < _REQUIRED_VERSION_TUPLE:
-                errors.append(
-                    f"openclaw version too old: found {version!r}, "
-                    f"require >= {REQUIRED_OPENCLAW_VERSION}"
-                )
-            elif version_tuple > _REQUIRED_VERSION_TUPLE:
-                warnings.append(
-                    f"openclaw {version_clean}: newer than tested {REQUIRED_OPENCLAW_VERSION}, "
-                    f"compatibility not guaranteed"
-                )
+            else:
+                version_clean = match.group(1)
+                version_tuple = _parse_version_tuple(version_clean)
+                if version_tuple is None:
+                    errors.append(f"openclaw: cannot parse version {version!r}")
+                elif version_tuple < _REQUIRED_VERSION_TUPLE:
+                    errors.append(
+                        f"openclaw version too old: found {version!r}, "
+                        f"require >= {REQUIRED_OPENCLAW_VERSION}"
+                    )
+                elif version_tuple > _REQUIRED_VERSION_TUPLE:
+                    warnings.append(
+                        f"openclaw {version_clean}: newer than tested {REQUIRED_OPENCLAW_VERSION}, "
+                        f"compatibility not guaranteed"
+                    )
     except FileNotFoundError:
         errors.append("openclaw not installed")
 
