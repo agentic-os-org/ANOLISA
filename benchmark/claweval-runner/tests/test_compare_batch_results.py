@@ -730,8 +730,59 @@ def test_output_alias_to_candidate_preserves_input(tmp_path: Path, link_type):
     assert candidate.read_bytes() == original
 
 
+def test_output_follows_relative_symlink_and_preserves_access(tmp_path: Path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    target = reports / "daily.csv"
+    target.write_bytes(b"previous")
+    target.chmod(0o640)
+    output = tmp_path / "latest.csv"
+    try:
+        output.symlink_to(target.relative_to(tmp_path))
+    except OSError as error:
+        pytest.skip(f"symlink fixture unavailable: {error}")
+
+    result, _, _ = invoke(tmp_path, [], [task("new", True, 1)], "-o", str(output))
+
+    assert result.returncode == 0, result.stderr
+    assert output.is_symlink()
+    assert output.samefile(target)
+    with target.open(encoding="utf-8", newline="") as stream:
+        assert [row["task_id"] for row in csv.DictReader(stream)] == ["new"]
+    if os.name == "posix":
+        assert target.stat().st_mode & 0o777 == 0o640
+    assert not list(reports.glob(".batch-comparison-*"))
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "dangling"])
+def test_comparison_does_not_split_output_links(tmp_path: Path, kind):
+    target = tmp_path / "daily.csv"
+    output = tmp_path / "latest.csv"
+    try:
+        if kind == "hardlink":
+            target.write_bytes(b"previous")
+            os.link(target, output)
+        else:
+            output.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"link fixture unavailable: {error}")
+
+    result, _, _ = invoke(tmp_path, [], [], "-o", str(output))
+
+    assert result.returncode == 1
+    assert str(output) in result.stderr
+    assert "Traceback" not in result.stderr
+    if kind == "hardlink":
+        assert output.samefile(target)
+        assert target.read_bytes() == b"previous"
+    else:
+        assert output.is_symlink()
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
 def test_publication_failure_preserves_previous_output_and_cleans_temp(
-    tmp_path: Path, monkeypatch, capsys, comparison
+    tmp_path: Path, monkeypatch, capsys, comparison, linked
 ):
     module = comparison
     baseline, candidate = tmp_path / "baseline.json", tmp_path / "candidate.json"
@@ -739,8 +790,18 @@ def test_publication_failure_preserves_previous_output_and_cleans_temp(
     candidate.write_text("[]", encoding="utf-8")
     output = tmp_path / "comparison.csv"
     output.write_text("previous", encoding="utf-8")
+    destination = output
+    if linked:
+        (tmp_path / "links").mkdir()
+        output = tmp_path / "links" / "latest.csv"
+        try:
+            output.symlink_to(destination)
+        except OSError as error:
+            pytest.skip(f"symlink fixture unavailable: {error}")
 
-    def failed(*args):
+    def failed(source, target):
+        assert source.parent == target.parent == destination.resolve().parent
+        assert target == destination.resolve()
         raise OSError("cannot publish comparison")
 
     monkeypatch.setattr(module.os, "replace", failed)
@@ -758,7 +819,8 @@ def test_publication_failure_preserves_previous_output_and_cleans_temp(
         == 1
     )
     assert output.read_text(encoding="utf-8") == "previous"
-    assert not list(tmp_path.glob(".batch-comparison-*.tmp"))
+    assert output.is_symlink() == linked
+    assert not list(tmp_path.rglob(".batch-comparison-*.tmp"))
     assert "cannot publish" in capsys.readouterr().err
 
 
