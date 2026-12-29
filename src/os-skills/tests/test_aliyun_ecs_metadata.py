@@ -382,6 +382,43 @@ class TestAliyunEcsMetadata(unittest.TestCase):
                 self.assertEqual(len(calls), 1, calls)
                 self.assertIn("/latest/api/token", calls[0])
 
+    def test_v2_token_request_failure_exits_1_without_metadata_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bindir, log = prepare_fake_curl(root)
+            curl = bindir / "curl"
+            curl.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+                'echo "curl: (7) connection refused" >&2\n'
+                "exit 7\n",
+                encoding="utf-8",
+            )
+            curl.chmod(0o755)
+            env = {
+                "PATH": str(bindir),
+                "HOME": str(root),
+                "CURL_LOG": str(log),
+                "LC_ALL": "C",
+                "TERM": "dumb",
+            }
+            proc = subprocess.run(
+                [self.bash, str(SCRIPT), "--v2", "instance-id"],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("Failed to obtain valid IMDSv2 token", proc.stderr)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("/latest/api/token", calls[0])
+
     def test_v2_strips_trailing_cr_from_token(self) -> None:
         for token_output in ("test-token\r\n", "test-token\r"):
             with self.subTest(token=token_output), tempfile.TemporaryDirectory() as tmp:
