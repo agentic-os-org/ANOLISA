@@ -385,6 +385,8 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
             if svc_name in required:
                 if isinstance(e, httpx.HTTPStatusError):
                     reason = f"HTTP {e.response.status_code}"
+                elif isinstance(e, json.JSONDecodeError):
+                    reason = f"JSONDecodeError: {e}"
                 elif isinstance(e, ValueError):
                     reason = str(e) or type(e).__name__
                 else:
@@ -400,6 +402,12 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
             raise RequiredAuditError(f"audit {svc_name} expected a JSON object")
         audit_data[svc_name] = snapshot
 
+    # A missing service or reset endpoint never reaches the request checks.
+    # Wait until all declarations have had a chance to supply the audit.
+    missing = required.difference(audit_data)
+    if missing:
+        names = ", ".join(sorted(missing))
+        raise RequiredAuditError(f"Missing required audit endpoint for {names}")
     return audit_data
 
 

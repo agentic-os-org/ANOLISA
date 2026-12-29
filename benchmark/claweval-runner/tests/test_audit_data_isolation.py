@@ -265,3 +265,45 @@ def test_saved_required_service_must_have_an_audit_object(tmp_path, calendar):
             )
         fetch.assert_not_called()
     assert trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "services", [[], [{"name": "calendar"}], [{"name": "calendar", "reset_endpoint": ""}]]
+)
+@pytest.mark.parametrize(
+    "action", [{"service": "calendar"}, {"service": "calendar", "required": True}]
+)
+def test_missing_live_audit_preserves_previous_trace(tmp_path, services, action):
+    from ce_runner.session_trace_converter import RequiredAuditError, convert_session_to_trace
+
+    task = {
+        "task_id": "T086",
+        "services": services,
+        "expected_actions": [{"service": "notes", "required": False}, action],
+    }
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        json.dumps({"type": "message", "message": {"role": "user", "content": []}}),
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace.jsonl"
+    # The same task can be replayed from a complete saved audit without live services.
+    convert_session_to_trace(
+        str(session), task, str(trace), preloaded_audit_data={"calendar": {"created_events": []}}
+    )
+    previous = trace.read_bytes()
+
+    with pytest.raises(RequiredAuditError, match="calendar"):
+        convert_session_to_trace(str(session), task, str(trace))
+
+    assert trace.read_bytes() == previous
+
+
+def test_missing_optional_audit_needs_no_endpoint():
+    from ce_runner.session_trace_converter import fetch_audit_data
+
+    task = {
+        "services": [{"name": "calendar"}],
+        "expected_actions": [{"service": "calendar", "required": False}],
+    }
+    assert fetch_audit_data(task) == {}

@@ -1364,6 +1364,10 @@ a successful response. Remote audit URLs keep the default HTTPX behavior.
 
 If a task requires an action in `expected_actions` (`required` defaults to
 `true`), the runner needs that service's audit response to grade the trial.
+For live capture, declare each required service with a `reset_endpoint`.
+If a service or its endpoint is missing, conversion stops before replacing
+the trace. Restore the service configuration or supply the original
+snapshot with `--audit-data` when replaying a session.
 Grading stops if the request fails or the response is not a JSON object.
 `ce-runner run` reports the error and exits. `ce-runner batch` records a trial
 error in `batch_results.json`. After the service recovers, resume with

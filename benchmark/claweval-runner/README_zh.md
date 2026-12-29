@@ -1062,7 +1062,10 @@ HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使�
 转换器也会停止转换。远程审计地址仍使用 HTTPX 的默认行为。
 
 当任务在 `expected_actions` 中指定必需操作（`required` 默认为 `true`）时，
-评分需要对应服务的审计响应。若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
+评分需要对应服务的审计响应。实时采集时，每个必需服务都应声明
+`reset_endpoint`。缺少服务或端点时，转换器会在覆盖轨迹前停止。
+请补全服务配置，或在重放会话时用 `--audit-data` 提供原始快照。
+若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
 本次试验会停止评分。`ce-runner run` 会报错退出，`ce-runner batch` 会在
 `batch_results.json` 中记录试验错误。服务恢复后，可用
 `--resume-from DIR --retry-failed` 续跑。若审计成功且操作列表为空，仍会正常评分，
