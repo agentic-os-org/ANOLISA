@@ -306,9 +306,14 @@ agentsight --version
 ```
 
 RPM keeps your `/etc/agentsight/config.json` (`%config(noreplace)`). If the new release bumps
-`schema_version`, AgentSight copies your file to `config.json.bak.<unix-seconds>` on the next start
-and writes a merged one: current defaults with your top-level customisations overlaid, so your Agent
-rules survive the upgrade. Databases carry over; no migration step is needed.
+`schema_version`, AgentSight shallow-merges your top-level keys onto the current defaults, updates
+`schema_version`, and validates the merged document on the next start: if valid, it copies your
+file to `config.json.bak.<unix-seconds>` and writes the merged file so your top-level
+customisations (including Agent rules) survive the upgrade; if validation fails (for example,
+because an existing section still carries a removed nested key such as `check_interval_inserts`),
+AgentSight skips the backup and rewrite (emitting a `log::warn!` when a logger is active) and
+leaves the original file untouched, so `serve` prints the rejection error naming the rejected
+setting to `stderr` and exits non-zero. Databases carry over; no migration step is needed.
 
 ## Uninstall
 
