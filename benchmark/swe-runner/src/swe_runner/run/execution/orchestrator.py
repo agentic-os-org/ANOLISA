@@ -56,6 +56,39 @@ def _check_result_paths(store: RunOutputStore, instance_ids: Iterable[str]) -> N
                 )
 
 
+def select_batch(
+    instances: list[SWEInstance],
+    store: RunOutputStore,
+    agent_name: str,
+    *,
+    redo: bool,
+    retry_failed: bool,
+) -> tuple[list[SWEInstance], list[str]]:
+    """Return pending cases and skipped IDs in dataset order for both preview and execution."""
+    if not instances:
+        return [], []
+
+    counts = Counter(instance.instance_id for instance in instances)
+    duplicate_ids = sorted(instance_id for instance_id, count in counts.items() if count > 1)
+    if duplicate_ids:
+        raise DuplicateInstanceError(f"Duplicate instance IDs in selected batch: {', '.join(duplicate_ids)}")
+
+    _check_result_paths(store, counts)
+    # Even --redo retains predictions for cases outside the selected batch.
+    attempted = store.check_resume(agent_name, successful_only=retry_failed, candidates=() if redo else instances)
+    if redo or not attempted:
+        return instances, []
+
+    pending = []
+    skipped = []
+    for case in instances:
+        if case.instance_id in attempted:
+            skipped.append(case.instance_id)
+        else:
+            pending.append(case)
+    return pending, skipped
+
+
 class Orchestrator:
     """Orchestrates the SWE-bench evaluation pipeline."""
 
@@ -86,28 +119,17 @@ class Orchestrator:
     def run_batch(self, instances: list[SWEInstance], output_dir: Path | str) -> list[InstanceResult]:
         """Run instances sequentially or concurrently based on workers setting."""
         resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
-        if not instances:
-            return []
-
-        counts = Counter(instance.instance_id for instance in instances)
-        duplicate_ids = sorted(instance_id for instance_id, count in counts.items() if count > 1)
-        if duplicate_ids:
-            raise DuplicateInstanceError(f"Duplicate instance IDs in selected batch: {', '.join(duplicate_ids)}")
-
-        store = RunOutputStore(resolved_output_dir)
-        _check_result_paths(store, counts)
-        # Even --redo retains predictions for cases outside the selected batch.
-        attempted = store.check_resume(
-            self._agent.name, successful_only=self._retry_failed, candidates=() if self._redo else instances
+        instances, skipped = select_batch(
+            instances,
+            RunOutputStore(resolved_output_dir),
+            self._agent.name,
+            redo=self._redo,
+            retry_failed=self._retry_failed,
         )
-        if attempted and not self._redo:
-            skipped = [i for i in instances if i.instance_id in attempted]
-            instances = [i for i in instances if i.instance_id not in attempted]
-            if skipped:
-                logger.info(
-                    "SKIP_ATTEMPTED instance=global skipped=%s retry_failed=%s", len(skipped), self._retry_failed
-                )
-
+        if skipped:
+            logger.info(
+                "SKIP_ATTEMPTED instance=global skipped=%s retry_failed=%s", len(skipped), self._retry_failed
+            )
         if not instances:
             return []
 

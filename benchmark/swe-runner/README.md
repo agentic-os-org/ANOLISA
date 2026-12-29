@@ -266,6 +266,30 @@ The Git diff kept after patch filtering must be valid UTF-8. If it contains
 undecodable bytes, the instance fails with a post-processing error instead
 of submitting a prediction with altered bytes or only part of the edit.
 
+### Preview the batch
+
+```bash
+swe-runner run --agent cosh --subset lite --slice 0:3 --output ./out --retry-failed --dry-run
+```
+
+Before spending agent time, review the JSON on stdout. If the first case
+succeeded, the second failed and the third is new, the plan looks like this
+(with shortened IDs):
+
+```json
+{"selected_count": 3, "pending_ids": ["second", "third"], "skipped_ids": ["first"]}
+```
+
+The count is after ID selection, filtering and slicing, before resume. Each
+list keeps dataset order. Default resume skips both prior attempts in this
+example. With `--redo` all three are pending. The usual checks for duplicate
+IDs, incompatible paths and saved results still apply.
+
+A preview loads the dataset, which can download or cache data. It does not
+create run outputs, set up logging, check Docker or start an agent. It does
+not reserve work or guarantee the runtime is ready. A real run checks the
+current selection and saved results again.
+
 ### Resume and Rerun
 
 Each selected instance needs a distinct result path. For example,
@@ -491,6 +515,7 @@ injected files are written; source permissions are preserved when copied.
 | `--seed` | none | Sampling seed override (takes effect above temperature `0`); currently supported by `openclaw` |
 | `--redo` | `false` | Rerun instances that already have result files |
 | `--retry-failed` | `false` | Retry unsuccessful saved runs and run new instances; keep saved successes |
+| `--dry-run` | `false` | Print the selection and resume plan as JSON without starting the run |
 | `--verbose, -v` | `false` | Write DEBUG logs |
 
 Agent-specific options (`--tokenless`, `--headroom`, `--base-config`,

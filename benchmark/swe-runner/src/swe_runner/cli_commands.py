@@ -39,7 +39,8 @@ from swe_runner.common.dataset_registry import resolve_dataset_source
 from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
-from swe_runner.run.dataset import check_run_dataset_alias
+from swe_runner.run.dataset import check_run_dataset_alias, load_dataset
+from swe_runner.run.execution.orchestrator import select_batch
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
@@ -151,8 +152,9 @@ def run_instances_command(
     redo: bool,
     verbose: bool,
     retry_failed: bool = False,
-) -> RunReport:
-    """Build run settings, execute a run session, and return its report."""
+    dry_run: bool = False,
+) -> RunReport | dict[str, object]:
+    """Preview the selected batch or execute a run session and return its report."""
     if redo and retry_failed:
         raise CommandUsageError("--redo and --retry-failed are mutually exclusive")
     settings = build_run_settings(
@@ -192,6 +194,18 @@ def run_instances_command(
     for target in (log, store.predictions_path, store.run_metadata_path):
         _check_output_inputs(target, *inputs)
     store.check_resume(settings.agent.name)
+    if dry_run:
+        try:
+            selected = load_dataset(settings.dataset)
+        except (KeyError, OSError, ValueError) as exc:
+            raise CommandUsageError(f"Cannot preview dataset: {exc}") from exc
+        pending, skipped = select_batch(selected, store, settings.agent.name, redo=redo, retry_failed=retry_failed)
+        return {
+            "selected_count": len(selected),
+            "pending_ids": [case.instance_id for case in pending],
+            "skipped_ids": skipped,
+        }
+
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
     return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 

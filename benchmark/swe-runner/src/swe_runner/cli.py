@@ -127,6 +127,9 @@ def run(
         "--seed",
         help="Sampling seed override; vary it across repeats, which only takes effect above temperature 0",
     ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print pending and skipped instance IDs as JSON without starting an agent"
+    ),
     redo: bool = typer.Option(False, "--redo", help="Re-run already completed instances"),
     retry_failed: bool = typer.Option(
         False,
@@ -161,6 +164,7 @@ def run(
             seed=seed,
             redo=redo,
             retry_failed=retry_failed,
+            dry_run=dry_run,
             verbose=verbose,
         )
     except (ResultScanError, RunResumeError) as e:
@@ -175,6 +179,10 @@ def run(
     except KeyError as e:
         console.print("[red]Error:[/red]", Text(str(e)), soft_wrap=True)
         raise typer.Exit(code=1) from None
+
+    if isinstance(report, dict):
+        typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+        return
 
     if report.total == 0:
         console.print("[yellow]No instances to process.[/yellow]")
