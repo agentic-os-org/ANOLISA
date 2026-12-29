@@ -811,10 +811,13 @@ endpoint. For unknown action formats, it still rejects an audited endpoint
 used only by a discarded branch. Shortened results with the original call
 remain supported.
 
-If a session line starts with `{` after whitespace but is not valid JSON,
-conversion reports its line number and preserves the previous trace. Restore
-the complete session and retry. Blank lines and plain diagnostic text are
-still ignored. A complete final record needs no trailing newline.
+If the runner cannot decode a session line starting with `{` after
+whitespace, the prompt helper returns no reply. A live C task stops
+with `dialogue_reply_missing` before sending partial history to the
+simulated user. Conversion reports the line number and preserves the
+previous trace. Restore the complete session and retry. Blank lines
+and plain diagnostic text are still ignored. A complete final record
+needs no trailing newline.
 
 Use each field name only once per JSON object, including nested objects.
 If a session or trace repeats a field, the runner reports the line and

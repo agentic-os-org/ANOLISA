@@ -1259,11 +1259,7 @@ def convert_session_to_trace(
                 try:
                     event = decode_session_event(line, line_number)
                 except json.JSONDecodeError:
-                    # Ignore plain diagnostics, but never grade a partial session.
-                    if line.startswith("{"):
-                        raise ValueError(
-                            f"Invalid session JSON object at line {line_number}"
-                        ) from None
+                    # The shared reader rejects broken objects before this point.
                     continue
                 # Tool dispatches and the final answer must come from one session.
                 if problem := boundary.observe(event):

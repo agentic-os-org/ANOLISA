@@ -195,6 +195,25 @@ def test_archived_session_only_reports_observed_replies(tmp_path, enabled):
     assert _outcome(output) == ((1, 4, False) if enabled else (0, 0, False))
 
 
+def test_cut_off_followup_stops_before_simulated_user(tmp_path, monkeypatch):
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: C001\nuser_agent:\n  max_rounds: 1\n", encoding="utf-8")
+    session = tmp_path / "turns.jsonl"
+    session.write_text(
+        _message("assistant", "Which day?") + _message("user", "Friday").rstrip()[:-1],
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agent, "run_agent", Mock(return_value=str(session)))
+    user = Mock(return_value=None)
+    error = Mock()
+    monkeypatch.setattr(agent, "_call_user_agent_llm", user)
+    monkeypatch.setattr(agent, "_set_agent_error", error)
+
+    assert agent.run_agent_with_user_agent("C001", str(task), 10, {}) == ""
+    user.assert_not_called()
+    error.assert_called_once_with("dialogue_reply_missing")
+
+
 @pytest.mark.parametrize("pending", [True, False])
 def test_reordered_assistant_events_control_dialogue(tmp_path, monkeypatch, pending):
     task = tmp_path / "task.yaml"

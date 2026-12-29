@@ -190,7 +190,16 @@ def decode_event(line: str, line_number: int) -> Any:
 
 def decode_session_event(line: str, line_number: int) -> Any:
     """Older sessions omit the message tag. Explicit event types take precedence."""
-    event = decode_event(line, line_number)
+    try:
+        event = decode_event(line, line_number)
+    except InvalidHistory:
+        raise  # Keep the duplicate-field diagnostic.
+    except (ValueError, RecursionError):
+        # Plain diagnostics may be interleaved with events. A damaged
+        # object can hide a new prompt or change the active branch.
+        if line.lstrip().startswith("{"):
+            raise InvalidHistory(f"Invalid session JSON object at line {line_number}") from None
+        raise
     if isinstance(event, dict) and isinstance(event.get("message"), dict):
         event.setdefault("type", "message")
     return event
