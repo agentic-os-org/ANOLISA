@@ -48,11 +48,14 @@ the source files untouched and writes both reports as UTF-8 without a BOM.
 | L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Native scenarios and capability overlays have separate savings and paired comparisons. Rows with neither origin flag form a separate group labelled 场景来源未记录 (origin unrecorded). When present, `headroom_native` and `capability_overlay` must be booleans. If both are present they must be opposite, or report generation stops with a row error. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. Shared reference timing is labelled. Conflicting retention counts for duplicate scenarios within one document stop generation. |
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Each resolved ID must occur in the selected tasks and in the predictions matching that digest. Object-form predictions use a non-empty nested `instance_id` when present, otherwise the dictionary key; list-form entries require a unique, nonblank `instance_id`; colliding or blank identities are refused. Missing recorded run identity is explicit: evidence fingerprints identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; a partial evaluation whose submitted task is listed in `error_ids` also stays unscored, and completed zero-prediction tasks stay in the denominator. |
 
-When repeated L1 or L2 observations of one measurement agree on a recovery
-label, the report keeps all timings and counts one sample. A recognized
-label takes precedence over missing or unknown values. If recognized
-labels conflict, the command exits with status 2 before writing either
-report. Check L1 `retention_form` or L2 `recoverability` before retrying.
+Repeated L1 or L2 observations of one measurement count as one sample and
+retain all timings. The reports compare the recognized recovery labels,
+dispositions and operations separately. Label order and repetition do not
+matter. `compressed` and `applied` describe the same disposition. Known
+labels take precedence over missing or unknown values. Conflicting known
+sets in any one field stop the command with status 2 before either report
+is written. Check L1 `retention_form`, `disposition` and `mechanism` or L2
+`recoverability`, `disposition` and `applied_operations` before retrying.
 
 For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
 field or set it to `null` to use only the referenced text. Any other inline

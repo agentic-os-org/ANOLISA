@@ -92,6 +92,23 @@ OPERATIONS = {
 }
 
 
+def operation_keys(row):
+    """按报告展示顺序返回已识别的处理方式，忽略组件的诊断文本。"""
+    markers = row.mechanism
+    if row.layer == "l1" and row.side == "tokenless" and isinstance(markers, str):
+        component, _, details = markers.partition(" [")
+        tags, separator, _ = details.partition("]:")
+        aliases = COMPONENT_OPERATIONS.get(component)
+        if aliases and separator:
+            markers = {aliases.get(tag, tag) for tag in tags.split("+")}
+    if row.layer in ("l1", "l2") and not isinstance(markers, set):
+        # Do not match a known operation inside an unrecognized identifier.
+        if not isinstance(markers, str):
+            return ()
+        markers = {part.strip() for part in markers.split(" + ")}
+    return tuple(key for key in OPERATIONS if key in markers)
+
+
 def glossary():
     rows = [
         ("Token", "模型处理文本的单位，不等于字数或字节数；必须用同一种计数工具比较。"),

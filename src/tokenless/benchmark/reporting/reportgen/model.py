@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .terms import RECOVERY
+from .terms import DISPOSITIONS, RECOVERY, operation_keys
 
 
 class ReportError(ValueError):
@@ -134,10 +134,32 @@ class Row:
         )
 
 
-def _known_recovery(value: object) -> str | None:
-    """Only recognized labels count as recovery evidence."""
-    label = value.strip() if isinstance(value, str) else None
-    return label if label in RECOVERY else None
+def _known_labels(value, choices):
+    """按展示词表识别复合标签，忽略空白、顺序和重复值。"""
+    if not isinstance(value, str):
+        return ()
+    labels = {part.strip() for part in value.split(" + ")} & choices.keys()
+    if choices is DISPOSITIONS and "compressed" in labels:
+        labels.remove("compressed")
+        labels.add("applied")
+    return tuple(sorted(labels))
+
+
+def _merge_processing(existing, row):
+    def merge(attribute, first, later, title):
+        if first and later and first != later:
+            raise ReportError(f"{row.layer.upper()} 同一测量的{title}不一致")
+        if first or later:
+            setattr(existing, attribute, " + ".join(first or later))
+
+    for attribute, choices, title in (
+        ("recovery", RECOVERY, "可恢复状态"),
+        ("disposition", DISPOSITIONS, "处理结果"),
+    ):
+        first = _known_labels(getattr(existing, attribute), choices)
+        later = _known_labels(getattr(row, attribute), choices)
+        merge(attribute, first, later, title)
+    merge("mechanism", operation_keys(existing), operation_keys(row), "处理方式")
 
 
 def combine(rows):
@@ -157,12 +179,7 @@ def combine(rows):
                     f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
                 )
             if row.layer in ("l1", "l2") and row.evidence_kind == "row":
-                first = _known_recovery(existing.recovery)
-                later = _known_recovery(row.recovery)
-                if first and later and first != later:
-                    raise ReportError(f"{row.layer.upper()} 同一测量的可恢复状态不一致")
-                if later and not first:
-                    existing.recovery = later
+                _merge_processing(existing, row)
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))

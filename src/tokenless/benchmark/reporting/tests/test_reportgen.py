@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """任意层子集、未知字段、评分绑定与匿名输出的离线回归。"""
 
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -697,6 +698,73 @@ def test_duplicate_recovery(tmp_path, layer, loader, stored, lost, reverse, caps
         (merged,) = combine(rows[::-1] if reverse else rows)
         assert merged.recovery == stored
         assert merged.observations == 2 and merged.latency_ms == [10, 10]
+
+
+@pytest.mark.parametrize(
+    "layer,field,left,right,message",
+    [
+        ("l1", "disposition", "compressed", "passthrough", "处理结果"),
+        ("l2", "disposition", "applied", "passthrough", "处理结果"),
+        ("l2", "applied_operations", ["json_cleanup"], ["html_extraction"], "处理方式"),
+        (
+            "l1",
+            "mechanism",
+            "JsonCompressor [json-cleanup]: private",
+            "BuildLogCompressor [build-log-reduction]: private",
+            "处理方式",
+        ),
+        ("l2", "recoverability", "retrievable + unrecoverable", "unrecoverable", "可恢复状态"),
+    ],
+)
+def test_conflicting_processing_does_not_replace_reports(
+    tmp_path, layer, field, left, right, message, capsys
+):
+    doc = json.loads(data(tmp_path)[layer].read_text(encoding="utf-8"))
+    row = doc["rows"][0]
+    source = row if layer == "l1" else row["row"]["entry"]["post_tool"]
+    files = []
+    for i, value in enumerate((left, right)):
+        source[field] = value
+        files.append(str(save(tmp_path / f"private-{i}.json", doc)))
+
+    out = tmp_path / "reports"
+    out.mkdir()
+    reports = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+    for target in reports:
+        target.write_bytes(b"previous")
+    for a, b in (files, files[::-1]):
+        assert main([f"--{layer}", a, f"--{layer}", b, "--out", str(out)]) == 2
+        err = capsys.readouterr().err
+        assert f"{layer.upper()} 同一测量的{message}不一致" in err
+        assert "private" not in err and "original" not in err
+        assert all(target.read_bytes() == b"previous" for target in reports)
+
+
+@pytest.mark.parametrize("layer,loader", [("l1", l1), ("l2", l2)])
+@pytest.mark.parametrize("unknown", ["private", None, "future_html_extraction_2"])
+def test_equivalent_processing_keeps_all_timings(tmp_path, layer, loader, unknown):
+    (known,) = loader(data(tmp_path)[layer])
+    known.recovery = " retrievable + lossless "
+    known.disposition = "compressed"
+    known.mechanism = "json_cleanup + json_record_reduction"
+    alternate = dataclasses.replace(
+        known,
+        recovery="lossless + retrievable + lossless",
+        disposition=" applied ",
+        mechanism=(
+            "JsonCompressor [json-record-reduction+json-cleanup]: private"
+            if layer == "l1"
+            else "json_record_reduction + json_cleanup"
+        ),
+    )
+    missing = dataclasses.replace(known, recovery="unknown", disposition=None, mechanism=unknown)
+    for rows in itertools.permutations([known, alternate, missing]):
+        (merged,) = combine(rows)
+        assert merged.observations == 3 and merged.latency_ms == [10, 10, 10]
+        assert merged.recovery == "lossless + retrievable"
+        assert merged.disposition == "applied"
+        assert merged.mechanism == "json_cleanup + json_record_reduction"
+    assert known.recovery == " retrievable + lossless "
 
 
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):

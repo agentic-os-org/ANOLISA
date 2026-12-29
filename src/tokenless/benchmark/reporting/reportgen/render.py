@@ -10,7 +10,6 @@ from .privacy import anonymous, safe_choice
 from .statistics import describe, independent, percentile, summary
 from .terms import (
     CATEGORIES,
-    COMPONENT_OPERATIONS,
     DISPOSITIONS,
     L3_ORIGINS,
     MODES,
@@ -18,6 +17,7 @@ from .terms import (
     PRODUCTS,
     RECOVERY,
     glossary,
+    operation_keys,
 )
 
 
@@ -74,14 +74,7 @@ def joined_choices(value, choices):
 
 
 def operation_name(row):
-    markers = row.mechanism
-    if row.layer == "l1" and row.side == "tokenless" and isinstance(markers, str):
-        component, _, details = markers.partition(" [")
-        tags, separator, _ = details.partition("]:")
-        aliases = COMPONENT_OPERATIONS.get(component)
-        if aliases and separator:
-            markers = {aliases.get(tag, tag) for tag in tags.split("+")}
-    names = [title for key, title in OPERATIONS.items() if key in markers]
+    names = [OPERATIONS[key] for key in operation_keys(row)]
     return "；".join(names) or "原测量未提供已知处理标记；需查看私有原始记录"
 
 
