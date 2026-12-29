@@ -3,6 +3,7 @@
 
 import gzip
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -129,6 +130,56 @@ class WorkspaceDumpTests(unittest.TestCase):
         self.assertEqual(sorted(self.out.iterdir()), files)
         for archive in files:
             self.assertEqual(gzip.decompress(archive.read_bytes()), b"sample SQL\n")
+
+    def test_dump_stage_does_not_read_script_stdin(self):
+        self.stub("mysqldump", 'printf "SQL\\n"; cat')
+        block = GUIDE.split(f"### {MYSQL}\n", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+        block = block.replace("/backups/db", str(self.out))
+        result = subprocess.run(
+            ["bash", "-c", block], cwd=SKILL, text=True, capture_output=True,
+            input="secret-input\n", timeout=10,
+            env=dict(os.environ, HOME=str(self.root), PATH=f"{self.root}:/usr/bin:/bin",
+                     DUMP_RC="0", DB_NAME="myapp"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archives = sorted(self.out.iterdir())
+        self.assertEqual(len(archives), 2)
+        for archive in archives:
+            self.assertEqual(gzip.decompress(archive.read_bytes()), b"SQL\n")
+
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("setsid"),
+        "requires POSIX pty and util-linux setsid",
+    )
+    def test_dump_stage_reads_password_from_terminal(self):
+        import pty
+
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        out_dir, tmp_dir = self.root / "pty-out", self.root / "pty-tmp"
+        out_dir.mkdir()
+        tmp_dir.mkdir()
+        self.stub("mysqldump", 'printf "SQL\\n"; IFS= read -r line; printf "PW:%s\\n" "$line"')
+        self.stub("gzip", 'if [ "$1" = "-dc" ]; then exec cat "$3"; else exec cat; fi')
+        master, slave = pty.openpty()
+        env = {"HOME": str(self.root), "TMPDIR": str(tmp_dir), "PATH": f"{self.root}:/usr/bin:/bin"}
+        proc = subprocess.Popen(
+            [bash, str(SKILL / "scripts/dump_sql_gzip.sh"), str(out_dir / "backup.sql.gz"), "mysqldump", "myapp"],
+            cwd=self.root, env=env, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        os.close(slave)
+        try:
+            os.write(master, b"secret\n")
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 0, stdout + stderr)
+        archive = out_dir / "backup.sql.gz"
+        self.assertTrue(archive.exists())
+        self.assertEqual(archive.read_bytes(), b"SQL\nPW:secret\n")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
     def test_sigterm_stops_workspace_example_and_cleans_up(self):
