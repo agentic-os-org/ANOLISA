@@ -407,10 +407,32 @@ else
     BUILD_LOG="$TEST_DIR/build.log"
     # Keep the caller's directory intact, including when cd or fixture writes fail.
     (
+        make_running() {
+            [[ "$(jobs -pr)" == "$make_pid" || "$(jobs -ps)" == "$make_pid" ]]
+        }
+
+        stop_make() {
+            local tick
+            trap '' TERM INT HUP
+            if [ -n "$make_pid" ]; then
+                kill "$make_pid" 2>/dev/null || true
+                # Give make time to stop its jobs, but bound cleanup if it ignores TERM.
+                for ((tick = 0; tick < 10; tick++)); do
+                    make_running || break
+                    sleep 0.1 || break
+                done
+                if make_running; then
+                    kill -KILL "$make_pid" 2>/dev/null || true
+                fi
+                wait "$make_pid" 2>/dev/null || true
+            fi
+            exit "$1"
+        }
+
         make_pid=""
-        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 143' TERM
-        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 130' INT
-        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 129' HUP
+        trap 'stop_make 143' TERM
+        trap 'stop_make 130' INT
+        trap 'stop_make 129' HUP
         export TMPDIR="$TEST_DIR"
         CDPATH= cd -- "$TEST_DIR" || exit 1
         cat > test_module.c << 'EOF' || exit 1
@@ -435,7 +457,12 @@ clean:
 	$(MAKE) -C "$$KERNEL_DIR" M="$$MODULE_DIR" clean
 EOF
 
-        make -s > "build.log" 2>&1 &
+        # The make function runs a subshell. Apply its environment cleanup
+        # here so the PID we signal and wait for belongs to make itself.
+        (
+            clear_make_env
+            exec make -s
+        ) > "build.log" 2>&1 &
         make_pid=$!
         wait "$make_pid" || exit 2
         make_pid=""
