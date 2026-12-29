@@ -95,3 +95,42 @@ def test_invalid_command_batch_never_runs_a_partial_turn(
     assert result["returncode"] != 0
     assert "invalid command" in result["stderr"]
     assert result["harbor_executions"] == []
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("suffix", ["\\ ", "\\\t", "\u00a0"])
+def test_literal_argument_whitespace_reaches_harbor(
+    runner: Any, structured: bool, suffix: str
+) -> None:
+    command = "printf '<%s>' report" + suffix
+    reply: dict[str, Any]
+    if structured:
+        arguments = json.dumps({"command": command})
+        reply = {"meta": {"toolCalls": [{"name": "exec", "arguments": arguments}]}}
+    else:
+        reply = {"payloads": [{"text": f"```bash\n{command}\n```"}]}
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "literal-whitespace"
+    agent._run_openclaw = AsyncMock(
+        side_effect=[
+            (0, json.dumps(reply), ""),
+            (0, '{"payloads":[{"text":"TASK_COMPLETE"}]}', ""),
+        ]
+    )
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0))
+    result = asyncio.run(agent._run_agent_loop("task", SimpleNamespace(exec=execute)))
+    execute.assert_awaited_once_with(command)
+    assert result["returncode"] == 0
+    assert result["harbor_executions"][0]["command"] == command
+    argv = agent._run_openclaw.await_args.args[0]
+    assert f"Command: {command}\nExit code: 0" in argv[argv.index("--message") + 1]
+
+
+def test_padding_does_not_duplicate_a_mirrored_call(runner: Any) -> None:
+    def tool(command: str) -> dict[str, Any]:
+        return {"id": "1", "name": "exec", "arguments": {"command": command}}
+
+    reply = {"meta": {"toolCalls": [tool("ls"), tool(" ls  "), tool(" \t ")]}}
+    agent = runner.OpenClawExternalAgent()
+    assert agent._extract_commands(reply) == ["ls"]
+    assert agent._extract_commands_from_text("```bash\n \t \n```") == []

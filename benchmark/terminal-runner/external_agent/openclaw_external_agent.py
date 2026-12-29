@@ -477,7 +477,8 @@ def _command_from_tool_entry(entry: Any) -> str | None:
         return None
     command = raw_args.get("command")
     if isinstance(command, str) and command.strip():
-        return command.strip()
+        # A backslash can make the last space part of a shell argument.
+        return command
     return None
 
 
@@ -2295,7 +2296,9 @@ class OpenClawExternalAgent(BaseAgent):
                 return
             call_id = entry.get("id")
             if isinstance(call_id, str) and call_id.strip():
-                key = (call_id, command)
+                # Preserve the existing comparison for padded mirrors without
+                # changing the command that reaches Harbor.
+                key = (call_id, command.strip())
                 if key in seen:
                     return
                 seen.add(key)
@@ -2331,10 +2334,9 @@ class OpenClawExternalAgent(BaseAgent):
                 segment.is_fenced
                 and segment.closed
                 and segment.language in _SHELL_FENCE_LANGS
+                and segment.content.strip()
             ):
-                body = segment.content.strip()
-                if body:
-                    commands.append(body)
+                commands.append(segment.content)
         return commands
 
     @staticmethod

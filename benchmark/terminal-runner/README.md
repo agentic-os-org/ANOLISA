@@ -218,6 +218,10 @@ When a fenced shell command spans reply blocks, the runner preserves blank
 lines and whitespace-only rows in the command. For example, a here-document
 can include an empty line between mail headers and the message body.
 
+For both shell fences and `exec` calls, the runner checks for a blank
+command without trimming the command sent to Harbor. An escaped space
+at the end of a file name remains part of the last shell argument.
+
 A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
 A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 
