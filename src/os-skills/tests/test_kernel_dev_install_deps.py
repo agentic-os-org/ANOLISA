@@ -73,12 +73,14 @@ def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subproces
     else:
         raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
 
-    shutil.copy(INSTALL_DEPS_SH.with_name("packages.sh"), root)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    shutil.copy(INSTALL_DEPS_SH.with_name("packages.sh"), scripts)
     source = INSTALL_DEPS_SH.read_text(encoding="utf-8")
     source = source.replace('[ "$EUID" -ne 0 ]', "false")
     source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))
     source = source.replace("/lib/modules/", str(root / "lib" / "modules") + os.sep)
-    script = root / "install-deps-under-test.sh"
+    script = scripts / "install-deps.sh"
     script.write_text(source, encoding="utf-8")
     script.chmod(0o755)
 
@@ -90,7 +92,7 @@ def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subproces
         "TERM": "dumb",
     }
     return subprocess.run(
-        [bash, str(script)],
+        [bash, "./scripts/install-deps.sh"],
         cwd=str(root),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -116,6 +118,7 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Kernel build directory verified", proc.stdout)
         self.assertIn("Installation Complete!", proc.stdout)
+        self.assertIn("Run ./scripts/check-env.sh to verify", proc.stdout)
 
     def test_dangling_build_symlink_fails_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,6 +126,7 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("Kernel build directory verified", proc.stdout)
         self.assertIn("symlink is broken", proc.stdout)
+        self.assertIn("then run ./scripts/check-env.sh to verify", proc.stdout)
         self.assertIn("Installation Incomplete", proc.stdout)
 
     def test_symlink_to_regular_file_fails_incomplete(self) -> None:

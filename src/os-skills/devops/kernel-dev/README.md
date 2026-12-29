@@ -98,7 +98,7 @@ dwarves, perl, python3, kmod
 可选工具：
 
 ```bash
-git, ccache, dwarves, wget, curl
+git, wget, curl
 ```
 
 > 注意：Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）。如需使用 ccache，请自行单独安装。
