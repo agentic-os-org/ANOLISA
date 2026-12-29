@@ -37,6 +37,10 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret
 bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinking-2507
 ```
 
+一键脚本只配置 `~/.qwenpaw` 和 `~/.qwenpaw.secret`。QwenPaw 优先使用非空的 `QWENPAW_WORKING_DIR`，否则优先使用已存在的旧目录 `~/.copaw`。未设置 `QWENPAW_SECRET_DIR` 时，模型配置目录由工作目录加上 `.secret` 得到。
+
+如果目录与脚本的写入位置不一致，脚本会在检查 uv 前退出，保留原有配置。若要继续使用旧实例或自定义实例，请按实际目录核对下方手动部署步骤中的配置路径。若要另行部署默认实例，请先备份默认目录中已有的配置，在运行脚本和后续管理命令的终端中设置 `export QWENPAW_WORKING_DIR="$HOME/.qwenpaw"`，并确认 `QWENPAW_SECRET_DIR` 未设置或指向 `~/.qwenpaw.secret`。将后者设为空字符串会选择当前目录。
+
 脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。传入 `-h` / `--help` 会直接打印用法并正常退出（不执行任何安装或配置写入）；参数校验会在修改环境前去除首尾 ASCII 空白并拒绝裸 `sk-`、纯空白以及包含内部空白或控制字符的凭证或模型名称。
 
 脚本对四个参数只去除首尾的 ASCII 空格、制表符（Tab）、回车（CR）和换行（LF）。这些字符出现在内部时会报错。请先检查复制的原始值，尤其是模型名称的首尾。以下字符出现在任何位置都会使脚本在检查 uv 前以状态码 `1` 退出。
