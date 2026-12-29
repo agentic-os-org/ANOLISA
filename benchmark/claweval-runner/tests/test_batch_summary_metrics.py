@@ -359,6 +359,35 @@ def test_archived_errors_need_a_nonpass_in_a_distinct_task(tmp_path, monkeypatch
         _check(tmp_path, module, data, dict(summary, errored=2))
 
 
+@pytest.mark.parametrize("rows", [{}, {"trials": []}])
+def test_archived_task_error_uses_one_error_slot_and_no_passes(tmp_path, monkeypatch, rows):
+    module = _analyze(monkeypatch)
+    failed = {"task_id": "A", "error": "timeout", **rows}
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    data = [failed, {"task_id": "B", "pass_at_1": 1}]
+    _check(tmp_path, module, data, dict(summary, errored=1, pass_at_2=1, mean_pass_at_1=0.5))
+    with pytest.raises(ValueError, match="errored"):
+        _check(tmp_path, module, data, dict(summary, errored=2))
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.75))
+    for field in ("pass_at_1", "pass_hat_k", "avg_score", "avg_passed"):
+        with pytest.raises(ValueError, match=field):
+            _check(tmp_path, module, [dict(failed, **{field: True if field == "avg_passed" else 1})], summary)
+    # A native worker error does not carry the runner's all-attempts guarantee.
+    _check(tmp_path, module, [failed], {"trials_per_task": 2, "pass_at_2": 1})
+
+
+def test_omitted_failed_trials_stay_out_of_the_score_denominator(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 1, "trial_score_sum": "fsum", "avg_score": 0.8}
+    data = [{"task_id": "A", "error": "timeout"}, {"task_id": "B", "trials": [{"task_score": 0.8}]}]
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, dict(summary, avg_score=0.4))
+    with pytest.raises(ValueError, match="errored"):
+        _check(tmp_path, module, [{"task_id": "A", "error": None}], dict(summary, errored=1))
+
+
 def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     summary = {"trials_per_task": 10**310, "mean_pass_at_1": 0.5}

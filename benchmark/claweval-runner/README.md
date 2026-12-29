@@ -1806,6 +1806,11 @@ task error before replacing reports, even when another trial omits
 explicitly reports no error, the analyzer rejects that value only
 when every trial records an error.
 
+If the archive retains the task error but omits the trial rows, that task
+still counts once toward `errored` and has zero passes. Its attempts stay
+in the pass rate denominator. The task contributes no score to the batch
+average. A batch error count alone does not imply that every attempt failed.
+
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
 check the other tasks.
