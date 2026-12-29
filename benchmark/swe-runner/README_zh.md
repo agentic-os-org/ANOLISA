@@ -581,7 +581,10 @@ OpenClaw profile、session 和 sandbox agent。
 `plugins.deny`，并从中移除本次指定的插件。
 
 Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完全一致的记录。
-代理、实例与时间戳使用生成列时，也按普通列的规则校验。
+代理、实例与时间戳使用生成列时，也按普通列的规则校验。SQLite `TEXT` 列中的
+非 UTF-8 字节不会中断查询：无法解码的 `event_json` 行会将 SQLite 观测标记为
+`partial` 并继续统计其余有效行，非 UTF-8 的身份或时间戳单元格仅按行排除或
+跳过，不会清空整段会话证据。
 
 基础 OpenClaw 配置路径解析顺序：
 
