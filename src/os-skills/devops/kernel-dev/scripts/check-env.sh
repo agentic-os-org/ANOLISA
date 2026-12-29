@@ -20,6 +20,10 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+case "$OS_RELEASE_FILE" in
+    "~") [ -n "${HOME:-}" ] && OS_RELEASE_FILE="$HOME" ;;
+    "~/"*) [ -n "${HOME:-}" ] && OS_RELEASE_FILE="$HOME/${OS_RELEASE_FILE:2}" ;;
+esac
 
 echo "========================================"
 echo "  Kernel Development Environment Check"

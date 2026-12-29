@@ -38,6 +38,10 @@ print_error() {
 }
 
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+case "$OS_RELEASE_FILE" in
+    "~") [ -n "${HOME:-}" ] && OS_RELEASE_FILE="$HOME" ;;
+    "~/"*) [ -n "${HOME:-}" ] && OS_RELEASE_FILE="$HOME/${OS_RELEASE_FILE:2}" ;;
+esac
 
 # Detect architecture
 ARCH=$(uname -m)
