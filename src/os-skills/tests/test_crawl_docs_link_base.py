@@ -157,6 +157,25 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
             ],
         )
 
+    def test_explicit_empty_fragment_targets_the_top_of_the_page(self) -> None:
+        page = SITE + "/docs/start"
+        html = (
+            '<div class="markdown-body"><a href="#">top</a>'
+            '<a href="next#">next</a><a href="?#">reset</a>'
+            '<a href="#part#">section</a><a href="next">plain</a></div>'
+        )
+        targets, _ = self._crawl({"/old": (page + "?lang=en#previous", html)})
+        self.assertEqual(
+            targets["/old"],
+            [
+                page + "?lang=en#",
+                SITE + "/docs/next#",
+                page + "?#",
+                page + "?lang=en#part#",
+                SITE + "/docs/next",
+            ],
+        )
+
     def test_explicit_empty_query_clears_redirect_filter(self) -> None:
         page = SITE + "/v2/docs/start"
         html = (
