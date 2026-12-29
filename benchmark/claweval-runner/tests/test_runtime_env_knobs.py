@@ -165,7 +165,7 @@ def test_batch_orphan_sweep_interval_rejects_busy_loop_and_overflow_values(
         ("make_trace_dir", lambda _p: str(trace_dir)), ("check_gateway", lambda _p: 18789),
         ("ensure_user_session_persistent", lambda: None), ("run_preflight_checks", lambda: (True, [])),
         ("find_missing_fixtures", lambda _d: {}), ("restart_gateway", lambda *_a, **_kw: True),
-        ("stop_gateway", lambda: None), ("cleanup_mock_services", lambda: 0),
+        ("stop_gateway", lambda *_a, **_kw: None), ("cleanup_mock_services", lambda: 0),
         ("kill_mcp_bridges", lambda *_a: 0), ("cleanup_parallel_workers", lambda *_a, **_kw: None),
         ("reap_orphan_agent_processes", lambda *_a, **_kw: None),
         ("setup_parallel_workers", lambda *_a, **_kw: {"task_slots": {}}),

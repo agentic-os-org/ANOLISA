@@ -137,7 +137,7 @@ def runner(workspace: Workspace, monkeypatch: pytest.MonkeyPatch) -> Workspace:
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(tool_injector, "init_config_defaults", lambda _config_path=None: None)
     monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
-    monkeypatch.setattr(infra, "_gateway_env", dict)
+    monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
     monkeypatch.setattr(infra.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         infra.httpx, "get", lambda *_args, **_kwargs: SimpleNamespace(status_code=200)

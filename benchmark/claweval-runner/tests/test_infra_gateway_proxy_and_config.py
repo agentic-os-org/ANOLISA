@@ -32,7 +32,7 @@ from ce_runner import infra
 def restart(monkeypatch):
     """Keep gateway commands and waits local to this module's tests."""
     command = Mock(return_value=SimpleNamespace(returncode=0))
-    monkeypatch.setattr(infra, "_gateway_env", dict)
+    monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
     monkeypatch.setattr(infra, "_check_user_bus", Mock())
     monkeypatch.setattr(infra, "subprocess", SimpleNamespace(run=command))
     monkeypatch.setattr(infra, "time", SimpleNamespace(sleep=Mock()))

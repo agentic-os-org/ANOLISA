@@ -1406,7 +1406,7 @@ def _run_batch(
 
         # ── Phase 3: Cleanup this chunk ───────────────────────────────────
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Cleaning up...")
-        stop_gateway()
+        stop_gateway(openclaw_config_path)
         cleanup_mock_services()
         kill_mcp_bridges()
         cleanup_parallel_workers(

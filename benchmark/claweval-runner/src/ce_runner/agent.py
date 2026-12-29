@@ -47,12 +47,25 @@ _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
 
 def _resolve_agent_openclaw_config() -> str:
-    """Resolve the active OpenClaw config path for multimodal gateway calls."""
+    """Resolve the active OpenClaw config path for gateway and CLI calls."""
     if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
         override = str(os.fspath(OPENCLAW_CONFIG)).strip()
         if override:
             return os.path.expanduser(override)
     return _resolve_openclaw_config_path()
+
+
+def _agent_cli_env() -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config."""
+    abs_config = os.path.abspath(
+        os.path.expanduser(_resolve_agent_openclaw_config())
+    )
+    env = os.environ.copy()
+    env.pop("OPENCLAW_HOME", None)
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
+    return env
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -837,9 +850,12 @@ def _agent_cli(
         flags.extend(["--agent", agent_id])
     target = ["agent", "--session-id", session_id]
     cmd = ["openclaw", *target, "--message", message, *flags]
+    env = _agent_cli_env()
     with open(result_path, "w") as out, open(err_log, "w") as err:
         try:
-            proc = subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=True)
+            proc = subprocess.Popen(
+                cmd, stdout=out, stderr=err, start_new_session=True, env=env
+            )
         except OSError as exc:
             if exc.errno != errno.E2BIG:
                 raise
@@ -859,7 +875,7 @@ def _agent_cli(
                 cmd = [*node, str(entry), *target, "--message", str(path), *flags]
             try:
                 proc = subprocess.Popen(
-                    cmd, stdout=out, stderr=err, start_new_session=True
+                    cmd, stdout=out, stderr=err, start_new_session=True, env=env
                 )
             except OSError as exc:
                 if exc.errno != errno.E2BIG:
