@@ -16,6 +16,9 @@
 
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
 
 
@@ -53,9 +56,6 @@ class TestAgentConfig:
 
     def test_workers_validation(self) -> None:
         """Verify workers must be >= 1."""
-        import pytest
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             AgentConfig(name="cosh", workers=0)
 
@@ -64,25 +64,16 @@ class TestAgentConfig:
 
     def test_agent_config_rejects_tokenless_with_headroom(self) -> None:
         """Verify the two context-optimization layers cannot be enabled together."""
-        import pytest
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError, match="mutually exclusive"):
             AgentConfig(name="openclaw", tokenless=True, headroom=True)
 
     def test_skill_and_per_case_prompt_are_mutually_exclusive(self) -> None:
         """Verify only one guidance injection mode can be enabled."""
-        import pytest
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError, match="mutually exclusive"):
             AgentConfig(name="openclaw", use_skill=True, per_case_prompt=True)
 
     def test_temperature_rejects_non_finite_and_out_of_range_values(self) -> None:
         """Verify non-finite and out-of-range temperatures are rejected clearly."""
-        import pytest
-        from pydantic import ValidationError
-
         for non_finite in (float("nan"), float("inf"), float("-inf")):
             with pytest.raises(ValidationError, match="finite"):
                 AgentConfig(name="openclaw", temperature=non_finite)
@@ -102,6 +93,20 @@ class TestDatasetConfig:
         assert config.filter_regex is None
         assert config.slice_range is None
         assert config.instance_ids is None
+
+    @pytest.mark.parametrize("value", ["", "5", "0:1:2", "start:5", "0:end", " :5"])
+    def test_rejects_malformed_slice_at_configuration(self, value: str) -> None:
+        with pytest.raises(ValidationError, match="slice_range"):
+            DatasetConfig(slice_range=value)
+
+    @pytest.mark.parametrize(
+        "pattern",
+        ["[", "a{4294967296}", "(" * 2000 + ")" * 2000],
+        ids=["unterminated", "repeat-overflow", "deeply-nested"],
+    )
+    def test_rejects_malformed_regex_at_configuration(self, pattern: str) -> None:
+        with pytest.raises(ValidationError, match="filter_regex"):
+            DatasetConfig(filter_regex=pattern)
 
     def test_dataset_config_slice_parsing(self) -> None:
         """Test slice_range parsing."""

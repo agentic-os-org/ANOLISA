@@ -213,8 +213,11 @@ Filters are applied in this order:
 2. `--filter`
 3. `--slice`
 
-The CLI checks the syntax of the Python regular expression in `--filter`
-before checking the agent environment or loading the dataset.
+The CLI checks the Python regular expression in `--filter` and the `--slice`
+expression before checking the agent environment or loading the dataset.
+Use `start:end` with integer bounds; either bound can be omitted, and a
+negative bound counts from the end. For example, `0:-1` excludes the last
+matching instance, while `0:` includes it.
 
 Examples:
 
