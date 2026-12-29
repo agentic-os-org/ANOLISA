@@ -1781,8 +1781,9 @@ Names mode emits exact directory names for `--tasks-file`, including when a YAML
 (including a tab), a backslash or a drive prefix such as `T:`, batch rejects the
 selection. Names mode exits with status 2 before writing any rows in these cases.
 Use JSON to inspect the original directory names. Empty selections produce `[]` JSON or an empty
-names stream. Both machine formats write UTF-8, including when the console's default
-encoding cannot represent task names. Both `scripts/list_tasks.py` and
+names stream. All three formats write UTF-8, so the default grouped listing
+can print Unicode task IDs even when redirected to an ASCII stream.
+Both `scripts/list_tasks.py` and
 `scripts/task_index_map.py` expand leading `~` in `--tasks-dir` only when a
 non-blank, control-free home directory is available (preserving literal spaces
 and anchoring `./~/...` to the current directory), exit with status 2 on blank,
