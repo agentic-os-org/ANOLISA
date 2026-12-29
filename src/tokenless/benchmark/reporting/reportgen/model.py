@@ -5,6 +5,7 @@
 import hashlib
 import json
 import math
+from codecs import BOM_UTF8
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,10 +15,14 @@ class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
 
 
+def json_input_bytes(path: Path) -> bytes:
+    """读取和识别同一采集窗口时都忽略单个 UTF-8 签名，保留其余字节。"""
+    return path.read_bytes().removeprefix(BOM_UTF8)
+
+
 def read_json(path):
     try:
-        with Path(path).open(encoding="utf-8") as stream:
-            return json.load(stream)
+        return json.loads(json_input_bytes(Path(path)).decode("utf-8"))
     except (OSError, ValueError) as error:
         # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error

@@ -6,6 +6,7 @@ import itertools
 import json
 import subprocess
 import sys
+from codecs import BOM_UTF8
 from pathlib import Path
 from unittest.mock import patch
 
@@ -880,7 +881,7 @@ def test_l4_metadata_identity_survives_relocation(tmp_path):
     relocated = load(moved)[0]
     assert original.sample == relocated.sample
     assert any("运行标识未记录" in note for note in original.notes)
-    assert any("原始字节摘要派生" in note for note in original.notes)
+    assert any("输入标识由采集证据" in note and "UTF-8 BOM" in note for note in original.notes)
     combined = combine([original, relocated])
     assert len(combined) == 1 and combined[0].observations == 2
 
@@ -1005,6 +1006,56 @@ def score_l4_snapshot(root, resolved):
     (evaluation / ".eval-complete").write_text(
         digest((arm / "run/preds.json").read_text()) + " run\n"
     )
+
+
+@pytest.mark.parametrize("run_id", [None, "recorded-run"])
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "selection.json",
+        "run/run_metadata.json",
+        "run/preds.json",
+        "report.json",
+        "tool-results.json",
+    ],
+)
+def test_l4_utf8_signature_keeps_one_window(tmp_path, run_id, relative):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path, run_id)
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "tool-results.json", {"changed_results": 1})
+    source = arm / relative
+    before = load(root)[0]
+    marked = BOM_UTF8 + source.read_bytes()
+    source.write_bytes(marked)
+    after = load(root)[0]
+
+    assert source.read_bytes() == marked
+    assert after.task == before.task
+    assert after.input_hash == before.input_hash
+    assert after.source_run == before.source_run
+    assert after.sample == before.sample
+    for rows in ([before, after], [after, before]):
+        combined = combine(rows)
+        assert len(combined) == 1 and combined[0].observations == 2
+        assert combined[0].task["selected"] == 1 and combined[0].task["prompt_tokens"] == 100
+        assert any("同一采集窗口被多次导入" in note for note in combined[0].notes)
+
+
+def test_l4_utf8_signature_does_not_rebind_a_prediction_score(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    score_l4_snapshot(root, ["fixture"])
+    before = load(root)[0]
+    source = root / "out/repeat-1/arm-b/run/preds.json"
+    source.write_bytes(BOM_UTF8 + source.read_bytes())
+    after = load(root)[0]
+
+    assert before.task["resolved"] == 1
+    assert after.task["status"] == "unscored" and after.task["resolved"] is None
+    assert after.input_hash == before.input_hash
 
 
 def test_copied_l4_windows_count_usage_once_and_keep_changed_evidence(tmp_path):
@@ -1209,7 +1260,8 @@ def test_mixed_score_directories_keep_scored_rows_and_directory_limits(
         key: value for key, value in os.environ.items() if key in ("PATH", "HOME", "LANG", "TMPDIR")
     }
     env["REPORTGEN_SALT"] = "fixture-only-labels"
-    result = subprocess.run(arguments, env=env, text=True, capture_output=True, timeout=30)
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(arguments, env=env, encoding="utf-8", capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr
     unused_index = 1 if reverse else 2
     assert f"L3 模型目录 {unused_index}" in result.stderr
@@ -1272,10 +1324,11 @@ def test_unused_score_directory_is_visible_in_cli_and_reports(tmp_path, empty):
             if key in ("PATH", "HOME", "LANG", "TMPDIR")
         }
         env["REPORTGEN_SALT"] = "fixture-only-labels"
-        result = subprocess.run(arguments, env=env, text=True, capture_output=True)
+        env["PYTHONIOENCODING"] = "utf-8"
+        result = subprocess.run(arguments, env=env, encoding="utf-8", capture_output=True)
         assert result.returncode == 0, result.stderr
         assert ("未绑定" in result.stderr) is supplied
-        text = (tmp_path / str(supplied) / "tokenless-report_zh.md").read_text()
+        text = (tmp_path / str(supplied) / "tokenless-report_zh.md").read_text(encoding="utf-8")
         assert "91.0%" not in text
         assert ("显式提供的模型测题证据未绑定" in text) is supplied
         assert str(scores) not in result.stderr + text
@@ -1498,6 +1551,37 @@ def data(tmp):
         {"instance_ids": ["fixture", "timeout"], "attempt_complete": True},
     )
     return files
+
+
+@pytest.mark.parametrize("input_name", ["l1", "l2", "l3", "plan.json", "stats.json"])
+def test_utf8_signature_does_not_change_saved_reports(tmp_path, input_name):
+    if input_name in ("plan.json", "stats.json"):
+        path, directory = score_import_fixture(tmp_path)
+        source = directory / input_name
+        arguments = ["--l3", str(path), "--llm", f"l3={directory}"]
+    else:
+        source = data(tmp_path)[input_name]
+        arguments = [f"--{input_name}", str(source)]
+
+    def reports(out):
+        assert main([*arguments, "--out", str(out)]) == 0
+        names = ("tokenless-report_zh.md", "comparison-report_zh.md")
+        return [(out / name).read_bytes() for name in names]
+
+    expected = reports(tmp_path / "plain")
+    marked = BOM_UTF8 + source.read_bytes()
+    source.write_bytes(marked)
+    assert reports(tmp_path / "marked") == expected
+    assert source.read_bytes() == marked
+
+
+@pytest.mark.parametrize("prefix", [BOM_UTF8 * 2, BOM_UTF8 + b"\xff"])
+def test_only_one_utf8_signature_is_accepted(tmp_path, prefix):
+    source = data(tmp_path)["l1"]
+    source.write_bytes(prefix + source.read_bytes())
+    out = tmp_path / "out"
+    assert main(["--l1", str(source), "--out", str(out)]) == 2
+    assert not out.exists()
 
 
 SUBSETS = [

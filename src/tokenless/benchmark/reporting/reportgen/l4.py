@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, number, read_json
+from .model import ReportError, Row, count, digest, json_input_bytes, number, read_json
 
 
 def valid_end_time(value: object) -> bool:
@@ -53,6 +53,7 @@ def read_predictions(path):
     if not path.is_file():
         return set(), None
     try:
+        # .eval-complete 绑定评分器收到的原始预测文件，独立于采集窗口的去重规则。
         raw = path.read_bytes()
         doc = json.loads(raw)
     except (OSError, ValueError) as error:
@@ -190,7 +191,7 @@ def input_window_hash(arm, locator=None):
     ):
         path = arm / relative
         fingerprints[relative] = (
-            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            hashlib.sha256(json_input_bytes(path)).hexdigest() if path.is_file() else None
         )
     if not any(fingerprints.values()):
         prefix = f"L4 {locator}" if locator is not None else "L4 arm 目录"
@@ -321,7 +322,9 @@ def load(path, input_index=1):
                 ]
                 if not identified:
                     row.notes.append("运行标识未记录；仅作本次输入定位，不能跨采集关联")
-                    row.notes.append("输入标识由采集证据原始字节摘要派生；不是生产端记录的运行标识")
+                    row.notes.append(
+                        "输入标识由采集证据的字节摘要派生（忽略开头的单个 UTF-8 BOM），仅用于定位输入窗口"
+                    )
                 if count(meta.get("run_count")) is not None and meta["run_count"] > 1:
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":
