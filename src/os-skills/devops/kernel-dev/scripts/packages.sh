@@ -173,6 +173,49 @@ trim_os_release_value() {
     printf '%s' "$value"
 }
 
+# Tabs separate the IDs in ID_LIKE, so they stay legal whitespace; every
+# other control character and invalid UTF-8 is rejected.
+os_release_value_has_control_char() {
+    local value="${1:-}"
+    contains_control_char "${value//$'\t'/}"
+}
+
+# Strip optional outer quotes from an os-release value. Malformed pairs
+# (unclosed quotes, unmatched stray quotes, same-type quotes left over after
+# the outer pair is removed) and values carrying control characters or
+# invalid UTF-8 are rejected so callers can fall back.
+parse_os_release_value() {
+    local value
+    value="$(trim_os_release_value "${1:-}")"
+    os_release_value_has_control_char "$value" && return 1
+    case "$value" in
+        \"*)
+            value="${value#\"}"
+            case "$value" in
+                *\") value="${value%\"}" ;;
+                *) return 1 ;;
+            esac
+            case "$value" in
+                *\"*) return 1 ;;
+            esac
+            ;;
+        \'*)
+            value="${value#\'}"
+            case "$value" in
+                *\') value="${value%\'}" ;;
+                *) return 1 ;;
+            esac
+            case "$value" in
+                *\'*) return 1 ;;
+            esac
+            ;;
+        *[\"\']*)
+            return 1
+            ;;
+    esac
+    printf '%s' "$value"
+}
+
 # Parse an exact uppercase key from an os-release file using last-assignment
 # precedence, stripping optional outer single/double quotes and rejecting empty
 # or whitespace-only values.
@@ -186,12 +229,8 @@ read_os_release_field() {
             ""|\#*) continue ;;
             "${key}="*)
                 # Prefix removal is case-sensitive even with nocasematch.
-                value="$(trim_os_release_value "${trimmed#*=}")"
-                if [ "${#value}" -ge 2 ]; then
-                    case "$value" in
-                        \"*\") value="${value#\"}"; value="${value%\"}" ;;
-                        \'*\') value="${value#\'}"; value="${value%\'}" ;;
-                    esac
+                if ! value="$(parse_os_release_value "${trimmed#*=}")"; then
+                    value=""
                 fi
                 found=1
                 ;;
@@ -218,13 +257,10 @@ is_alinux_marker() {
 }
 
 # Strip optional padding and outer quotes from an identity field value.
+# Malformed quotes and control characters yield an empty value so the field
+# cannot act as an identity marker.
 normalize_alinux_identity_value() {
-    local value
-    value="$(trim_os_release_value "$1")"
-    case "$value" in
-        \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
-    esac
-    printf '%s' "$value"
+    parse_os_release_value "${1:-}" || true
 }
 
 # Strong identity fields use their own delimiters. Display names match a
