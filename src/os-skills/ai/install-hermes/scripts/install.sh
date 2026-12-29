@@ -183,6 +183,9 @@ validate_home_dir() {
 }
 
 validate_home_dir
+# Remember an explicit choice even when it overrides a different inherited home
+# with the default path. The calling shell will not inherit our export.
+HERMES_HOME_SELECTED="${HERMES_HOME:+yes}"
 export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 
 # Default the checkout under the selected HERMES_HOME unless overridden via
@@ -208,6 +211,14 @@ if [[ "$INSTALL_DIR" != /* ]]; then
 fi
 if [[ "$HERMES_HOME" != /* ]]; then
     HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+
+# Display only. Never use the quoted hint as an executable.
+HERMES_CLI_HINT=hermes
+if [[ -n "$HERMES_HOME_SELECTED" ]]; then
+    # Keep non-ASCII paths readable even in the C locale.
+    quoted_home=${HERMES_HOME//\'/\'\\\'\'}
+    HERMES_CLI_HINT="HERMES_HOME='$quoted_home' hermes"
 fi
 
 # ============================================================================
@@ -814,7 +825,11 @@ install_node() {
         return 0
     fi
 
-    log_info "Extracting to ~/.hermes/node/..."
+    local node_label="${HERMES_HOME%/}/node"
+    if [[ "$node_label" == "${HOME%/}/.hermes/node" ]]; then
+        node_label='~/.hermes/node'
+    fi
+    log_info "Extracting to $node_label/..."
     local tar_flags=xf
     if [[ "$tarball_name" != *.tar.xz ]]; then
         tar_flags=xzf
@@ -873,7 +888,7 @@ install_node() {
         fi
 
         export PATH="$node_dir/bin:$PATH"
-        log_success "Node.js $installed_ver installed to ~/.hermes/node/"
+        log_success "Node.js $installed_ver installed to $node_label/"
         HAS_NODE=true
     else
         log_warn "Installed Node.js at $node_dir/bin/node could not run; continuing without optional Node.js"
@@ -1894,9 +1909,13 @@ _replace_env_file() {
 copy_config_templates() {
     log_info "Setting up configuration files..."
 
-    # Create ~/.hermes directory structure (config at top level, code in subdir)
+    # Create the selected data directory independently of the checkout.
     mkdir -p "$HERMES_HOME"/{cron,sessions,logs,pairing,hooks,image_cache,audio_cache,memories,skills}
 
+    local home_label="${HERMES_HOME%/}"
+    if [[ "$home_label" == "${HOME%/}/.hermes" ]]; then
+        home_label='~/.hermes'
+    fi
     local env_file="$HERMES_HOME/.env"
     if [ -f "$env_file" ]; then
         if [ ! -L "$env_file" ]; then
@@ -1914,9 +1933,9 @@ copy_config_templates() {
                 log_warn "Restricted permissions on $env_file by removing group and other access"
             fi
         fi
-        log_info "~/.hermes/.env already exists, keeping it"
+        log_info "$home_label/.env already exists, keeping it"
     elif [ ! -e "$env_file" ] || { [ -L "$env_file" ] && [ -d "$env_file" ]; }; then
-        local env_tmp created_message="Created ~/.hermes/.env"
+        local env_tmp created_message="Created $home_label/.env"
         if ! env_tmp="$(umask 077 && mktemp "$env_file.XXXXXX")"; then
             log_error "Could not stage a private .env file in $HERMES_HOME"
             return 1
@@ -1926,7 +1945,7 @@ copy_config_templates() {
                 rm -f "$env_tmp"
                 return 1
             fi
-            created_message="Created ~/.hermes/.env from template"
+            created_message="Created $home_label/.env from template"
         fi
         # Rename the directory entry itself on every platform, including when
         # .env is a symlink to a directory that mv would treat as a destination.
@@ -1941,11 +1960,11 @@ copy_config_templates() {
         return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml privately (0600), replacing
+    # Create config.yaml privately (0600), replacing
     # dangling or directory symlinks atomically and rejecting non-regular paths.
     local config_file="$HERMES_HOME/config.yaml"
     if [ -f "$config_file" ]; then
-        log_info "~/.hermes/config.yaml already exists, keeping it"
+        log_info "$home_label/config.yaml already exists, keeping it"
     elif [ ! -e "$config_file" ] || { [ -L "$config_file" ] && [ -d "$config_file" ]; }; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
             local config_tmp
@@ -1962,7 +1981,7 @@ copy_config_templates() {
                 log_error "Could not install a private config.yaml file at $config_file"
                 return 1
             fi
-            log_success "Created ~/.hermes/config.yaml from template"
+            log_success "Created $home_label/config.yaml from template"
         elif [ -L "$config_file" ] && [ -d "$config_file" ]; then
             log_error "Cannot set up $config_file: expected a regular file, found an unsupported path"
             return 1
@@ -2005,22 +2024,22 @@ SOUL_EOF
             log_error "Could not install a private SOUL.md file at $soul_file"
             return 1
         fi
-        log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
+        log_success "Created $home_label/SOUL.md (edit to customize personality)"
     else
         log_error "Cannot set up $soul_file: expected a regular file, found an unsupported path"
         return 1
     fi
 
-    log_success "Configuration directory ready: ~/.hermes/"
+    log_success "Configuration directory ready: $home_label/"
 
-    # Seed bundled skills into ~/.hermes/skills/ (manifest-based, one-time per skill)
-    log_info "Syncing bundled skills to ~/.hermes/skills/ ..."
+    # Seed bundled skills into the selected home (manifest-based, one-time per skill)
+    log_info "Syncing bundled skills to $home_label/skills/ ..."
     local sync_python="$INSTALL_DIR/venv/bin/python"
     if [ "$USE_VENV" = false ]; then
         sync_python="$PYTHON_PATH"
     fi
     if "$sync_python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
-        log_success "Skills synced to ~/.hermes/skills/"
+        log_success "Skills synced to $home_label/skills/"
     elif [ -d "$INSTALL_DIR/skills" ]; then
         # A plain copy cannot merge personal edits. Inspect only direct entries
         # and ignore the exact manifest name, never parts of other names.
@@ -2191,7 +2210,7 @@ install_node_deps() {
 
 run_setup_wizard() {
     if [ "$RUN_SETUP" = false ]; then
-        log_info "Setup wizard skipped (run with --with-setup to configure interactively, or run 'hermes setup' later)"
+        log_info "Setup wizard skipped (run with --with-setup to configure interactively, or run $HERMES_CLI_HINT setup later)"
         return 0
     fi
 
@@ -2199,7 +2218,7 @@ run_setup_wizard() {
     # install script itself is piped (curl | bash). Only skip if no
     # terminal is available at all (e.g. Docker build, CI).
     if ! can_use_tty; then
-        log_info "Setup wizard skipped (no terminal available). Run 'hermes setup' after install."
+        log_info "Setup wizard skipped (no terminal available). Run $HERMES_CLI_HINT setup after install."
         return 0
     fi
 
@@ -2367,12 +2386,12 @@ maybe_start_gateway() {
                 "$HERMES_CMD" whatsapp || true
             fi
         else
-            log_info "WhatsApp pairing skipped (non-interactive). Run 'hermes whatsapp' to pair."
+            log_info "WhatsApp pairing skipped (non-interactive). Run $HERMES_CLI_HINT whatsapp to pair."
         fi
     fi
 
     if ! can_use_tty; then
-        log_info "Gateway setup skipped (no terminal available). Run 'hermes gateway install' later."
+        log_info "Gateway setup skipped (no terminal available). Run $HERMES_CLI_HINT gateway install later."
         return 0
     fi
 
@@ -2444,10 +2463,10 @@ maybe_start_gateway() {
                 if "$HERMES_CMD" gateway start 2>/dev/null; then
                     log_success "Gateway started! Your bot is now online."
                 else
-                    log_warn "Service installed but failed to start. Try: hermes gateway start"
+                    log_warn "Service installed but failed to start. Try: $HERMES_CLI_HINT gateway start"
                 fi
             else
-                log_warn "Systemd install failed. You can start manually: hermes gateway"
+                log_warn "Systemd install failed. You can start manually: $HERMES_CLI_HINT gateway"
             fi
         else
             if [ "$DISTRO" = "termux" ]; then
@@ -2461,19 +2480,19 @@ maybe_start_gateway() {
             GATEWAY_PID=$!
             gateway_pause
             if ! gateway_process_is_live "$GATEWAY_PID"; then
-                log_warn "Gateway did not start (PID $GATEWAY_PID). Check ~/.hermes/logs/gateway.log"
-                log_info "Start it later with: hermes gateway"
+                log_warn "Gateway did not start (PID $GATEWAY_PID). Check ${HERMES_HOME%/}/logs/gateway.log"
+                log_info "Start it later with: $HERMES_CLI_HINT gateway"
                 return 0
             fi
-            log_success "Gateway started (PID $GATEWAY_PID). Logs: ~/.hermes/logs/gateway.log"
+            log_success "Gateway started (PID $GATEWAY_PID). Logs: ${HERMES_HOME%/}/logs/gateway.log"
             log_info "To stop: kill $GATEWAY_PID"
-            log_info "To restart later: hermes gateway"
+            log_info "To restart later: $HERMES_CLI_HINT gateway"
             if [ "$DISTRO" = "termux" ]; then
                 log_warn "Android may stop background processes when Termux is suspended or the system reclaims resources."
             fi
         fi
     else
-        log_info "Skipped. Start the gateway later with: hermes gateway"
+        log_info "Skipped. Start the gateway later with: $HERMES_CLI_HINT gateway"
     fi
 }
 
@@ -2552,25 +2571,31 @@ print_success() {
     printf '%s\n' "${NC}"
     echo ""
 
-    # Show file locations
-    printf '%s\n' "${CYAN}${BOLD}📁 Your files (all in ~/.hermes/):${NC}"
+    local home_label="${HERMES_HOME%/}" code_label="${INSTALL_DIR%/}"
+    if [[ "$home_label" == "${HOME%/}/.hermes" ]]; then
+        home_label='~/.hermes'
+    fi
+    if [[ "$code_label" == "${HOME%/}/.hermes/hermes-agent" ]]; then
+        code_label='~/.hermes/hermes-agent'
+    fi
+    printf '%s\n' "${CYAN}${BOLD}📁 Your files:${NC}"
     echo ""
-    printf '%s\n' "   ${YELLOW}Config:${NC}    ~/.hermes/config.yaml"
-    printf '%s\n' "   ${YELLOW}API Keys:${NC}  ~/.hermes/.env"
-    printf '%s\n' "   ${YELLOW}Data:${NC}      ~/.hermes/cron/, sessions/, logs/"
-    printf '%s\n' "   ${YELLOW}Code:${NC}      ~/.hermes/hermes-agent/"
+    printf '%s\n' "   ${YELLOW}Config:${NC}    $home_label/config.yaml"
+    printf '%s\n' "   ${YELLOW}API Keys:${NC}  $home_label/.env"
+    printf '%s\n' "   ${YELLOW}Data:${NC}      $home_label/cron/, sessions/, logs/"
+    printf '%s\n' "   ${YELLOW}Code:${NC}      $code_label/"
     echo ""
 
     printf '%s\n' "${CYAN}─────────────────────────────────────────────────────────${NC}"
     echo ""
     printf '%s\n' "${CYAN}${BOLD}🚀 Commands:${NC}"
     echo ""
-    printf '%s\n' "   ${GREEN}hermes${NC}              Start chatting"
-    printf '%s\n' "   ${GREEN}hermes setup${NC}        Configure API keys & settings"
-    printf '%s\n' "   ${GREEN}hermes config${NC}       View/edit configuration"
-    printf '%s\n' "   ${GREEN}hermes config edit${NC}  Open config in editor"
-    printf '%s\n' "   ${GREEN}hermes gateway install${NC} Install gateway service (messaging + cron)"
-    printf '%s\n' "   ${GREEN}hermes update${NC}       Update to latest version"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT}${NC}              Start chatting"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT} setup${NC}        Configure API keys & settings"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT} config${NC}       View/edit configuration"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT} config edit${NC}  Open config in editor"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT} gateway install${NC} Install gateway service (messaging + cron)"
+    printf '%s\n' "   ${GREEN}${HERMES_CLI_HINT} update${NC}       Update to latest version"
     echo ""
 
     printf '%s\n' "${CYAN}─────────────────────────────────────────────────────────${NC}"
