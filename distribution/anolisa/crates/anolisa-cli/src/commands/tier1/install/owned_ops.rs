@@ -25,7 +25,7 @@ use anolisa_core::facts::JournalInventory;
 use anolisa_core::install_runner::{InstallRunner, InstalledFile, PreparedFileSet};
 use anolisa_core::lifecycle::prepare_backup;
 use anolisa_core::owned_executor::{OwnedOpError, OwnedOps, StepSuccess};
-use anolisa_core::path_safety::{lexical_roots, validate_owned_path};
+use anolisa_core::path_safety::validate_owned_path;
 use anolisa_core::planner::{HookKind, RecordWrite};
 use anolisa_core::state::{FileOwner, ObjectKind, OwnedFile, OwnedFileKind, ServiceRef};
 use anolisa_core::state_store::StateStore;
@@ -51,6 +51,7 @@ use super::raw::{
     strict_unrunnable_hook_phase_reason, unrunnable_hook_phase_warnings,
 };
 use super::render::artifact_type_wire;
+use super::replay_dirs::{ReplayDirs, owned_boundary};
 use super::types::{PreparedInstall, RawResolution};
 
 /// Late-bound effect backends shared by raw execution and compensation.
@@ -156,6 +157,8 @@ pub(crate) struct RawReplayOps<'a> {
     /// Capability assignments the backend confirmed this run.
     applied_capabilities: Vec<CapabilityRequest>,
     backups: Vec<ReplayBackup>,
+    /// Directory layout before the replay, set by `remove_owned_files`.
+    dirs: ReplayDirs,
     backup_root: PathBuf,
     /// Activation result, read back by the record commit.
     service_run: Option<ServiceRunOutcome>,
@@ -201,6 +204,7 @@ impl<'a> RawReplayOps<'a> {
             manifest_path: None,
             applied_capabilities: Vec::new(),
             backups: Vec::new(),
+            dirs: ReplayDirs::default(),
             backup_root,
             service_run: None,
             runtime_preflight: false,
@@ -226,6 +230,23 @@ impl<'a> RawReplayOps<'a> {
     /// committed; a failed plan keeps its backups on disk for forensics.
     pub(crate) fn discard_backups(&self) {
         let _ = fs::remove_dir_all(&self.backup_root);
+    }
+
+    /// Directories that held the prior version's files.
+    fn prior_dirs(&self) -> Vec<PathBuf> {
+        self.prior
+            .files
+            .iter()
+            .filter_map(|file| file.path.parent().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// Files the new version is about to place; empty once they are placed.
+    fn incoming_files(&self) -> Vec<InstalledFile> {
+        self.prepared_files
+            .as_ref()
+            .map(|prepared| prepared.preview().files)
+            .unwrap_or_default()
     }
 
     fn prepared(&self) -> Result<&PreparedInstall, OwnedOpError> {
@@ -408,6 +429,9 @@ impl OwnedOps for RawReplayOps<'_> {
             Ok(path) => {
                 self.placed = outcome.files;
                 self.manifest_path = Some(path);
+                // The new record no longer lists files in directories only
+                // the prior version used, so uninstall would not reach them.
+                prune_emptied_dirs(self.layout, self.prior_dirs());
                 Ok(StepSuccess::clean())
             }
             Err(err) => {
@@ -476,6 +500,12 @@ impl OwnedOps for RawReplayOps<'_> {
     }
 
     fn remove_owned_files(&mut self) -> Result<StepSuccess, OwnedOpError> {
+        let incoming = self.incoming_files();
+        self.dirs = ReplayDirs::capture(
+            self.layout,
+            self.prior.files.iter().map(|file| file.path.as_path()),
+            incoming.iter().map(|file| file.path.as_path()),
+        );
         for file in &self.prior.files {
             match fs::remove_file(&file.path) {
                 Ok(()) => {}
@@ -486,6 +516,26 @@ impl OwnedOps for RawReplayOps<'_> {
                         file.path.display()
                     )));
                 }
+            }
+        }
+        // A directory the new version ships as a file blocks placement, even
+        // when empty. The directory holding that file is still needed, so the
+        // climb ends there and the directory keeps its mode and owner.
+        for dir in self.prior_dirs() {
+            let Some(root) = owned_boundary(self.layout, &dir) else {
+                continue;
+            };
+            let holder = incoming
+                .iter()
+                .find(|file| dir.starts_with(&file.path))
+                .and_then(|file| file.path.parent());
+            if let Some(holder) = holder {
+                let boundary = if holder.starts_with(root) {
+                    holder
+                } else {
+                    root
+                };
+                prune_up_to(self.layout, dir, boundary);
             }
         }
         Ok(StepSuccess::clean())
@@ -571,7 +621,7 @@ impl OwnedOps for RawReplayOps<'_> {
     }
 
     fn restore_backup(&mut self) -> Vec<String> {
-        let mut warnings = Vec::new();
+        let mut warnings = self.dirs.restore();
         for backup in &self.backups {
             match restore_backup_file(
                 &backup.source,
@@ -1199,34 +1249,30 @@ impl OwnedOps for RawTeardownOps<'_> {
 /// pruning is cosmetic and must never fail an otherwise-successful
 /// teardown.
 fn prune_emptied_dirs(layout: &FsLayout, start_dirs: Vec<PathBuf>) {
-    let roots = lexical_roots(layout);
     for start in start_dirs {
-        // Deepest owned root containing this path — the hard boundary
-        // that must survive the climb.
-        let Some(boundary) = roots
-            .iter()
-            .filter(|root| start.starts_with(root))
-            .max_by_key(|root| root.components().count())
-        else {
-            continue;
-        };
-        let mut dir = start;
-        while dir != **boundary {
-            if validate_owned_path(layout, &dir).is_err() {
-                break;
-            }
-            match fs::remove_dir(&dir) {
-                Ok(()) => {}
-                // Already pruned via another file's parent chain — keep
-                // climbing so shared ancestors are still considered.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                // Non-empty or unremovable: everything above is also
-                // non-empty, stop here.
-                Err(_) => break,
-            }
-            let Some(parent) = dir.parent() else { break };
-            dir = parent.to_path_buf();
+        if let Some(root) = owned_boundary(layout, &start) {
+            prune_up_to(layout, start, root);
         }
+    }
+}
+
+/// Remove `dir` and its emptied ancestors below `boundary`, which stays.
+fn prune_up_to(layout: &FsLayout, mut dir: PathBuf, boundary: &Path) {
+    while dir != boundary {
+        if validate_owned_path(layout, &dir).is_err() {
+            break;
+        }
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
+            // Already pruned via another file's parent chain — keep
+            // climbing so shared ancestors are still considered.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            // Non-empty or unremovable: everything above is also
+            // non-empty, stop here.
+            Err(_) => break,
+        }
+        let Some(parent) = dir.parent() else { break };
+        dir = parent.to_path_buf();
     }
 }
 
