@@ -139,26 +139,30 @@ def conflicts_with_profile_inputs(root: Path, destination: Path) -> bool:
     )
 
 
-def _recorded_profile_names(root: Path) -> dict[str, str]:
+def _recorded_profile_names(root: Path) -> dict[str, set[str]]:
     """Use run metadata only to disambiguate directories under this root."""
     metadata = root.parent / "run_metadata.json"
     if metadata.is_symlink() or not metadata.is_file():
         return {}
     try:
-        payload = json.loads(metadata.read_text(encoding="utf-8-sig"))
+        # Preserve repeated owner and mapping keys until we know which
+        # directories still exist. JSON arrays remain lists.
+        payload = json.loads(metadata.read_text(encoding="utf-8-sig"), object_pairs_hook=tuple)
     except (OSError, ValueError):
         logger.warning("Cannot read profile mappings from %s", metadata)
         return {}
-    paths = payload.get("openclaw_profile_dirs") if isinstance(payload, dict) else None
-    if not isinstance(paths, dict):
+    if not isinstance(payload, tuple):
         return {}
     resolved = root.resolve()
-    names = {}
-    for owner, path in paths.items():
-        if isinstance(path, str) and Path(path).parent == resolved:
-            with contextlib.suppress(ValueError):
-                validate_profile_instance_id(owner)
-                names[owner] = normalize("NFC", Path(path).name)
+    names: dict[str, set[str]] = {}
+    for key, paths in payload:
+        if key != "openclaw_profile_dirs" or not isinstance(paths, tuple):
+            continue
+        for owner, path in paths:
+            if isinstance(path, str) and Path(path).parent == resolved:
+                with contextlib.suppress(ValueError):
+                    validate_profile_instance_id(owner)
+                    names.setdefault(owner, set()).add(normalize("NFC", Path(path).name))
     return names
 
 
@@ -197,7 +201,10 @@ def active_profile_dirs(root: Path) -> dict[str, Path]:
         # Prefer a recorded installation. Otherwise follow the same allocation
         # order as a redo, even if an older directory was touched more recently.
         installed = {normalize("NFC", p.name): p for p in paths}
-        current = installed.get(recorded.get(owner, ""))
+        matches = recorded.get(owner, set()) & installed.keys()
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous recorded OpenClaw profiles for {owner!r} in run_metadata.json")
+        current = installed[next(iter(matches))] if matches else None
         if current is None:
             candidates = _profile_candidates(root, owner, owned=set(installed))
             current = next((installed[p.name] for p in candidates), None)
@@ -209,17 +216,19 @@ def active_profile_dirs(root: Path) -> dict[str, Path]:
     # such evidence a marked replacement supersedes its old unmarked slug.
     # Some filesystems return decomposed names. Never normalize the raw ID.
     replaced = {normalize("NFC", safe_session_component(owner)) for owner in marked}
-    distinct = {
-        name: owner
-        for owner, name in recorded.items()
-        if owner not in marked and normalize("NFC", safe_session_component(owner)) == name
-    }
+    distinct: dict[str, set[str]] = {}
+    for owner, names in recorded.items():
+        slug = normalize("NFC", safe_session_component(owner))
+        if owner not in marked and slug in names:
+            distinct.setdefault(slug, set()).add(owner)
     for name, path in legacy.items():
         key = normalize("NFC", name)
         if key not in replaced:
             active.setdefault(name, path)
-        elif key in distinct:
-            active[distinct[key]] = path
+        elif owners := distinct.get(key):
+            if len(owners) > 1:
+                raise ValueError(f"ambiguous owners for legacy OpenClaw profile {name!r} in run_metadata.json")
+            active[next(iter(owners))] = path
     return active
 
 

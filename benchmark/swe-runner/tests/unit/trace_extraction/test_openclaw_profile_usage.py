@@ -97,6 +97,60 @@ def test_colliding_owners_and_unrelated_legacy_store(tmp_path: Path) -> None:
     assert {key: u.input_tokens for key, u in usages.items()} == {"legacy": 5, **cases}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retained_legacy_profile_needs_one_owner(tmp_path: Path, reverse: bool) -> None:
+    root = tmp_path / "openclaw-profiles"
+    legacy, current = root / "a-b", root / "a-b--current"
+    _store(legacy, 900)
+    _store(current, 10)
+    (current / ".swe-runner-instance-id").write_bytes(b"a-b")
+    owners = ["a/b", "a#b"]
+    if reverse:
+        owners.reverse()
+    paths = {owner: str(legacy) for owner in owners}
+    paths["a-b"] = str(current)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.write_text(json.dumps({"openclaw_profile_dirs": paths}), encoding="utf-8")
+    report = tmp_path / "report.json"
+    report.write_bytes(b"previous")
+    args = ["token-report", "--profiles-dir", str(root), "--arm", "local", "-o", str(report)]
+    runner = CliRunner()
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert "ambiguous" in result.output and "a-b" in result.output
+    assert report.read_bytes() == b"previous"
+
+    del paths[owners[1]]
+    metadata.write_text(json.dumps({"openclaw_profile_dirs": paths}), encoding="utf-8")
+    retry = runner.invoke(app, args)
+    assert retry.exit_code == 0, retry.output
+    instances = json.loads(report.read_bytes())["instances"]
+    assert {k: v["input_tokens"] for k, v in instances.items()} == {owners[0]: 900, "a-b": 10}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_repeated_recorded_owner_cannot_choose_between_installed_profiles(tmp_path: Path, reverse: bool) -> None:
+    root = tmp_path / "openclaw-profiles"
+    paths = [root / "a-b", root / "a-b--current"]
+    for directory, tokens in zip(paths, (10, 900), strict=True):
+        _store(directory, tokens)
+        (directory / ".swe-runner-instance-id").write_bytes(b"a/b")
+    if reverse:
+        paths.reverse()
+    fields = ",".join(f'"a/b":{json.dumps(str(path))}' for path in paths)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.write_text('{"openclaw_profile_dirs":{' + fields + "}}", encoding="utf-8-sig")
+    with pytest.raises(SqliteUsageError, match="ambiguous.*a/b"):
+        read_profiles_usage(root)
+
+    # A stale path and repeated references to one surviving installation agree.
+    choices = (paths[0], paths[0], root / "archived")
+    fields = ",".join(f'"a/b":{json.dumps(str(path))}' for path in choices)
+    metadata.write_text('{"openclaw_profile_dirs":{' + fields + "}}", encoding="utf-8")
+    assert read_profiles_usage(root)["a/b"].input_tokens == (900 if reverse else 10)
+
+
 @pytest.mark.parametrize(("old_id", "new_id"), [("a-b", "a/b"), ("a#b", "a-b")])
 def test_recorded_distinct_legacy_owner_survives_slug_collision(tmp_path: Path, old_id: str, new_id: str) -> None:
     root = tmp_path / "openclaw-profiles"

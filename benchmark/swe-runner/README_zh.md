@@ -968,6 +968,10 @@ swe-runner analyze-traces \
 未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
 其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
 
+如果两个实例 ID 指向同一个需要保留的旧 profile，或元数据为同一实例指定了两个已安装的
+profile，`token-report` 会在替换报告前停止。请检查 `run_metadata.json` 中的
+`openclaw_profile_dirs`，为每个实例仅保留一个核实过的目录。
+
 如果无法列出当前 profile 的 agent 或检查候选 SQLite 库，命令会停止，不会创建或覆盖报告。
 请检查目录权限和符号链接后重试。没有 SQLite 库的 agent 仍不计入用量。
 
