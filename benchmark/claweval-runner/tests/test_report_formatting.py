@@ -895,6 +895,24 @@ def test_unidentified_tasks_rejected_and_preserve_previous_summary(
     _expect_rejected_archive(entrypoint, trace, tmp_path, monkeypatch, batch, field)
 
 
+@pytest.mark.parametrize(
+    "field", ["task_id", "task_name", "difficulty", "error", "trial.error", "trial.trace"]
+)
+def test_unencodable_archive_text(entrypoint, tmp_path, monkeypatch, field):
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    trial = {"passed": False}
+    task = {"task_id": "good", "trials": [trial]}
+    if field.startswith("trial."):
+        name = field.split(".")[1]
+        trial[name] = "bad\udc00"
+        location = rf"task\[0\]\.trials\[0\]\.{name}"
+    else:
+        task[field] = "bad\ud800"
+        location = rf"task\[0\]\.{field}"
+    _expect_rejected_archive(entrypoint, trace, tmp_path, monkeypatch, [task], location)
+
+
 def test_valid_task_ids_preserved_exact_without_trimming_or_case_folding(
     entrypoint: ModuleType,
 ) -> None:
