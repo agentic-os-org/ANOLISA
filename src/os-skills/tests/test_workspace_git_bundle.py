@@ -94,6 +94,34 @@ class WorkspaceGitBundleTests(unittest.TestCase):
         self.git("checkout", "-q", "--detach", "HEAD~1")
         self.git("commit", "-q", "--allow-empty", "-m", "detached")
         self.assertEqual(self.run_example(BACKUP).returncode, 0)
+        (bundle,) = self.published()
+        result = self.run_example(RESTORE, bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.git("rev-parse", "HEAD", cwd=self.target),
+            self.git("rev-parse", "HEAD"),
+        )
+
+    def test_unborn_head_does_not_replace_a_backup(self):
+        self.assertEqual(self.run_example(BACKUP).returncode, 0)
+        (previous,) = self.published()
+        content = previous.read_bytes()
+        # Only the tag remains, so a mirror can match every ref without a HEAD.
+        self.git("checkout", "-q", "--orphan", "unborn")
+        self.git("branch", "-D", "side", "main")
+        self.assert_not_published(self.run_example(BACKUP), [previous])
+        self.assertEqual(previous.read_bytes(), content)
+
+    def test_tag_only_restore_stops_before_changing_origin(self):
+        bundle = self.root / "tags.bundle"
+        self.git("bundle", "create", str(bundle), "--tags")
+        url = "https://example.org/repo.git"
+        result = self.run_example(RESTORE, bundle, url)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("已恢复", result.stdout)
+        if (self.target / ".git").is_dir():
+            origin = self.git("remote", "get-url", "origin", cwd=self.target)
+            self.assertNotEqual(origin.strip(), url)
 
     def test_incomplete_bundle_is_not_published(self):
         self.assertEqual(self.run_example(BACKUP).returncode, 0)

@@ -86,6 +86,8 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 
 适合：将完整 Git 历史打包为单个可移植文件
 
+要让恢复命令自动检出工作区，备份时 `HEAD` 必须指向已有提交，处于分离状态（detached HEAD）也可以。如果当前分支尚无提交，脚本会在创建备份前停止。
+
 `git bundle verify` 只检查文件头和所需的先决提交，不读取对象数据，截断的文件也能通过。下面先把 bundle 克隆到临时仓库，确认历史完整且引用与源仓库一致，再发布备份。任一步失败都会返回非零状态，不留下新备份。备份期间不要更新源仓库，`DEST` 使用绝对路径，并留出约三倍于 bundle 的空间。浅克隆缺少历史，须先运行 `git fetch --unshallow`。
 
 ```bash
@@ -94,6 +96,10 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
     REPO="/path/to/repo"
     DEST="/backups"
     BUNDLE_FILE="$DEST/repo_$(date +%Y%m%d_%H%M%S).bundle"
+    git -C "$REPO" show-ref --verify --quiet HEAD || {
+        echo "源仓库没有可检出的 HEAD，停止备份" >&2
+        exit 1
+    }
     mkdir -p -- "$DEST" || exit 1
     work=$(mktemp -d "$DEST/.repo_bundle.XXXXXX") || exit 1
     trap 'rm -rf -- "$work"' EXIT
@@ -238,7 +244,7 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 
 ### 从 Git Bundle 恢复
 
-恢复到不存在的目录。旧备份可能未经完整校验，因此克隆后还会检查历史。失败时不要使用该目录。
+恢复到不存在的目录。旧备份可能只有标签，克隆成功后工作区仍为空。因此克隆后会检查历史并确认已检出提交，再修改远程地址。失败时不要使用该目录。
 
 ```bash
 (
@@ -249,6 +255,10 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
     # 从 bundle 克隆仓库
     git clone -- "$BUNDLE_FILE" "$RESTORE_TO" || exit 1
     git -C "$RESTORE_TO" fsck --connectivity-only --no-dangling || exit 1
+    git -C "$RESTORE_TO" show-ref --verify --quiet HEAD || {
+        echo "未检出任何提交，停止恢复" >&2
+        exit 1
+    }
 
     # 修复远程地址（bundle 克隆后 origin 指向 bundle 文件）
     if [ -n "$REMOTE_URL" ]; then
