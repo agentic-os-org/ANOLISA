@@ -88,6 +88,11 @@ class HeartbeatDocsTests(unittest.TestCase):
         self.assertIn("scripts/check_heartbeat.py", text)
         self.assertTrue(any(e.get("enabled") is True for e in _heartbeat_examples(text)))
 
+    def test_weekday_step_rule_is_documented(self):
+        text = _text()
+        self.assertIn("单个星期数字带正步长（如 `6/2`）会转成 `sat/2`", text)
+        self.assertIn("周字段的数字范围按转换后的星期跨度检查步长", text)
+
     def test_checker_documents_single_component_validation(self):
         text = _text()
         self.assertIn("--agent-id", text)
