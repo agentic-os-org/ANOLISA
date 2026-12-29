@@ -33,6 +33,7 @@ Usage:
 import argparse
 import math
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -337,30 +338,47 @@ def update_config_file(path: Path | str, model: dict, judge: dict,
     save_yaml(expanded_path, data)
 
 
-def _restore_target(target: Path, existed: bool, content: bytes | None, mode: int | None) -> None:
-    """Restore one snapshot produced by update_config_files."""
-    if not existed:
-        with suppress(FileNotFoundError):
-            target.unlink()
-        return
-    assert content is not None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".restore", dir=target.parent
-    )
+def _stage_original(target: Path) -> tuple[Path, int] | None:
+    """Keep a restorable file beside the destination before the first save."""
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        if mode is not None:
-            with suppress(OSError):
-                os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_path)
-        raise
+        original = target.open("rb")
+    except FileNotFoundError:
+        return None
+
+    with original:
+        mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".restore", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as staged:
+                shutil.copyfileobj(original, staged)
+                staged.flush()
+                os.fsync(staged.fileno())
+            return Path(name), mode
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.unlink(name)
+            raise
+
+
+def _restore_target(target: Path, snapshot: tuple[Path, int] | None) -> None:
+    """Roll back without allocating a new file. Keep a blocked recovery copy private."""
+    if snapshot is None:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Could not remove new config {target}: {exc}", file=sys.stderr)
+        return
+
+    backup, mode = snapshot
+    try:
+        os.replace(backup, target)
+    except OSError as exc:
+        print(f"Could not restore {target}: {exc}. Original saved at {backup}", file=sys.stderr)
+        return
+    try:
+        os.chmod(target, mode)
+    except OSError as exc:
+        print(f"Restored {target} but could not restore permissions: {exc}", file=sys.stderr)
 
 
 def update_config_files(paths: list[Path | str], model: dict, judge: dict,
@@ -376,7 +394,7 @@ def update_config_files(paths: list[Path | str], model: dict, judge: dict,
         # realpath() also accepts a symlink loop, which load_yaml() then reports.
         shared.setdefault(os.path.realpath(expanded_path), []).append(expanded_path)
 
-    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    prepared: list[tuple[Path, dict, Path]] = []
     for aliases in shared.values():
         expanded_path = aliases[0]
         data = _updated_config_data(
@@ -384,23 +402,32 @@ def update_config_files(paths: list[Path | str], model: dict, judge: dict,
             names=[alias.name for alias in aliases],
         )
         target = expanded_path.resolve() if expanded_path.is_symlink() else expanded_path
-        existed = target.exists()
-        content = target.read_bytes() if existed else None
-        mode = stat.S_IMODE(target.stat().st_mode) if existed else None
-        prepared.append((expanded_path, data, target, existed, content, mode))
+        prepared.append((expanded_path, data, target))
 
-    written: list[tuple[Path, bool, bytes | None, int | None]] = []
+    # Only files followed by another save can need rollback. Reserve their
+    # original bytes up front, while there is still space to do so.
+    backups: dict[Path, tuple[Path, int] | None] = {}
+    written: list[Path] = []
     try:
-        for expanded_path, data, target, existed, content, mode in prepared:
+        for _, _, target in prepared[:-1]:
+            backups[target] = _stage_original(target)
+        for expanded_path, data, target in prepared:
             save_yaml(expanded_path, data)
-            written.append((target, existed, content, mode))
+            if target in backups:
+                written.append(target)
     except BaseException:
-        for target, existed, content, mode in reversed(written):
-            try:
-                _restore_target(target, existed, content, mode)
-            except OSError:
-                pass
+        for target in reversed(written):
+            # Do not delete the recovery copy if even the rename is blocked.
+            _restore_target(target, backups.pop(target))
         raise
+    finally:
+        for snapshot in backups.values():
+            if snapshot is not None:
+                backup, _ = snapshot
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"Could not remove rollback copy {backup}: {exc}", file=sys.stderr)
 
 
 def run_interactive(config_dir: Path | str, api_key: str = None):
