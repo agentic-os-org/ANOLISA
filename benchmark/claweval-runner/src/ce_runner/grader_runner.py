@@ -42,7 +42,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from datetime import datetime, timezone
@@ -1282,6 +1282,35 @@ def grade_trace(
     return result
 
 
+@contextmanager
+def _peer_grader_root(root: Path, *, attested: bool) -> Iterator[None]:
+    """Bind the pinned loader's default in this single-trial CLI process."""
+    # The registry imports base before it imports any task. Task modules
+    # import load_peer_grader by name, so bind it before loading the entry.
+    base = sys.modules.get("claw_eval.graders.base")
+    original = getattr(base, "load_peer_grader", None)
+    if base is None or original is None:
+        yield
+        return
+
+    def load_peer_grader(task_id: str, tasks_dir: str | Path = root) -> type:
+        if attested:
+            # The checkpoint covers only siblings in the selected tree.
+            if Path(tasks_dir).resolve() != root.resolve():
+                raise _GraderChanged(
+                    "Peer grader directory differs from the selected tasks directory. "
+                    "Use the selected sibling or run the grading command directly."
+                )
+            return original(task_id, root)
+        return original(task_id, tasks_dir)
+
+    base.load_peer_grader = load_peer_grader
+    try:
+        yield
+    finally:
+        base.load_peer_grader = original
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run claw-eval grader on a trace")
     parser.add_argument(
@@ -1332,7 +1361,13 @@ def main():
     # A same-size edit in the same second can leave a timestamp-based
     # .pyc valid. Even -B allows cache reads. Isolate the grader process
     # without deleting a task's cache or changing the registry lookup.
-    with TemporaryDirectory(prefix="ce-grader-") as cache:
+    with (
+        TemporaryDirectory(prefix="ce-grader-") as cache,
+        _peer_grader_root(
+            task_yaml_path.parent.parent,
+            attested=args.expected_grader_sha256 is not None,
+        ),
+    ):
         previous = sys.pycache_prefix
         sys.pycache_prefix = cache
         try:

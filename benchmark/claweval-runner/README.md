@@ -588,6 +588,18 @@ the grader requires restoring the original file or starting a new batch.
 This also applies to successful trials retained by `--retry-failed`. Tasks
 with no retained trials can use a new grader.
 
+For tasks that inherit a grader through `load_peer_grader`, the grading
+command and batch workers look for the peer in the selected tasks directory.
+For example, when copying T044 to a custom `--tasks-dir`, copy its T043zh
+sibling there as well. A missing sibling stops grading. Batch workers
+reject a loader override pointing to a different directory before loading
+that peer. Only the selected sibling is covered by the checkpoint.
+Direct grading without a batch digest still honors an explicit directory.
+
+Start a fresh batch for peer-graded tasks with older grader digests.
+Those runs could have executed a different copy of the peer. Standalone
+grader digests are unchanged.
+
 The runner also checks the contents of files listed under
 `prompt.attachments` at selection and during execution. Restoring a
 missing attachment changes the input just as editing or removing one

@@ -528,6 +528,111 @@ def test_cli_legacy_archive_still_checks_failed_end(
     assert trace.read_bytes() == original
 
 
+def test_old_peer_digest_cannot_certify_the_executed_grader(tmp_path: Path) -> None:
+    from ce_runner._common import task_grader_digest
+
+    entry = tmp_path / "T001"
+    source = b'load_peer_grader("T002")'
+    peer = tmp_path / "T002" / "grader.py"
+    peer.parent.mkdir()
+    peer.write_bytes(b"local")
+    own = hashlib.sha256(source).hexdigest()
+    sibling = hashlib.sha256(peer.read_bytes()).hexdigest()
+    old = hashlib.sha256(f"{own}\nT002:{sibling}".encode()).hexdigest()
+    digest = task_grader_digest(entry, "T001", source=source)
+    assert digest and digest != old
+    standalone = b"score = 1"
+    assert (
+        task_grader_digest(entry, "T001", source=standalone)
+        == hashlib.sha256(standalone).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("queued", [True, False])
+@pytest.mark.parametrize(
+    "mode", ["selected", "missing", "explicit", "positional", "same"]
+)
+def test_worker_uses_selected_peer_root(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+    mode: str,
+) -> None:
+    from ce_runner._common import task_grader_digest
+
+    tasks = trace.parent / "selected"
+    entry = tasks / "T001"
+    entry.mkdir(parents=True)
+    peer = tasks / "T002" / "grader.py"
+    peer.parent.mkdir()
+    if mode != "missing":
+        peer.write_text("selected", encoding="utf-8")
+    bundled = trace.parent / "bundled"
+    (bundled / "T002").mkdir(parents=True)
+    (bundled / "T002" / "grader.py").write_text("bundled", encoding="utf-8")
+    root_arg = {
+        "explicit": f", tasks_dir={str(bundled)!r}",
+        "positional": f", {str(bundled)!r}",
+        "same": f", tasks_dir={str(tasks)!r}",
+    }.get(mode, "")
+    (entry / "grader.py").write_text(
+        "from claw_eval.graders.base import load_peer_grader\n"
+        f"class Local(load_peer_grader('T002'{root_arg})): pass\n",
+        encoding="utf-8",
+    )
+    seen = []
+    base = ModuleType("claw_eval.graders.base")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    registry = grader_module.get_grader
+
+    class AbstractGrader:
+        def __init__(self) -> None:
+            self.grade = registry().grade
+
+    def load(task_id: str, tasks_dir: Path = bundled) -> type:
+        source = Path(tasks_dir) / task_id / "grader.py"
+        seen.append(source.read_text(encoding="utf-8"))
+        return AbstractGrader
+
+    base.AbstractGrader = AbstractGrader
+    base.load_peer_grader = load
+    argv = ["grader", "--trace", str(trace), "--task-yaml", str(entry / "task.yaml")]
+    if queued:
+        digest = task_grader_digest(entry, "T001")
+        assert digest
+        argv.extend(["--expected-grader-sha256", digest])
+    else:
+
+        def lookup(*args: Any, **kwargs: Any) -> AbstractGrader:
+            if mode == "explicit":
+                return base.load_peer_grader("T002", tasks_dir=bundled)()
+            if mode == "positional":
+                return base.load_peer_grader("T002", bundled)()
+            if mode == "same":
+                return base.load_peer_grader("T002", tasks_dir=tasks)()
+            return base.load_peer_grader("T002")()
+
+        monkeypatch.setattr(grader_module, "get_grader", lookup)
+    monkeypatch.setattr(sys, "argv", argv)
+    before = trace.read_bytes()
+    override = mode in ("explicit", "positional")
+    if queued and override:
+        with pytest.raises(SystemExit) as exc:
+            grader_module.main()
+        assert exc.value.code == getattr(os, "EX_TEMPFAIL", 75)
+        assert seen == []
+        assert trace.read_bytes() == before
+    elif mode == "missing":
+        with pytest.raises(FileNotFoundError):
+            grader_module.main()
+        assert trace.read_bytes() == before
+    else:
+        grader_module.main()
+        assert seen == ["bundled" if override else "selected"]
+    assert base.load_peer_grader is load
+
+
 @pytest.mark.parametrize("replacement", ["score = 0.2", "score = ???"])
 @pytest.mark.parametrize("redirected", [False, True])
 def test_cli_loads_current_grader_source(
