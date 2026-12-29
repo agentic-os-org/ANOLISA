@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -839,3 +840,51 @@ def test_invalid_output_preflights_before_reading_inputs(tmp_path: Path) -> None
     blocker.write_text("file", encoding="utf-8")
     res = run_comparison(tmp_path / "missing_a.json", tmp_path / "missing_b.json", "-o", str(blocker / "out.csv"))
     assert res.returncode == 1 and "non-directory ancestor" in res.stderr and "missing_a.json" not in res.stderr
+
+def test_linked_output_publishes_beside_target_and_keeps_symlink(tmp_path: Path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    daily = reports / "daily.csv"
+    daily.write_bytes(b"previous")
+    daily.chmod(0o640)
+    latest = tmp_path / "latest.csv"
+    latest.symlink_to("reports/daily.csv")
+    before, after = tmp_path / "before.json", tmp_path / "after.json"
+    before.write_text(json.dumps([task("a", True, 0.8)]), encoding="utf-8")
+    after.write_text(json.dumps([task("a", False, 0.5)]), encoding="utf-8")
+    result = run_comparison(before, after, "--output", str(latest))
+    assert result.returncode == 0, result.stderr
+    assert latest.is_symlink()
+    assert os.readlink(latest) == "reports/daily.csv"
+    assert daily.read_text(encoding="utf-8").startswith("task_id,")
+    assert latest.read_text(encoding="utf-8") == daily.read_text(encoding="utf-8")
+    assert stat.S_IMODE(daily.stat().st_mode) == 0o640
+
+
+def test_dangling_output_symlink_is_rejected_without_removal(tmp_path: Path):
+    latest = tmp_path / "latest.csv"
+    latest.symlink_to("reports/missing.csv")
+    before, after = tmp_path / "before.json", tmp_path / "after.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text("[]", encoding="utf-8")
+    result = run_comparison(before, after, "--output", str(latest))
+    assert result.returncode == 1
+    assert latest.is_symlink()
+    assert "symlink" in result.stderr
+    assert not (tmp_path / "reports/missing.csv").exists()
+
+
+def test_hard_linked_output_is_rejected_without_splitting_aliases(tmp_path: Path):
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+    second = tmp_path / "second.csv"
+    os.link(output, second)
+    before, after = tmp_path / "before.json", tmp_path / "after.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text("[]", encoding="utf-8")
+    result = run_comparison(before, after, "--output", str(output))
+    assert result.returncode == 1
+    assert "hard link" in result.stderr
+    assert output.read_bytes() == b"previous"
+    assert second.read_bytes() == b"previous"
+    assert output.stat().st_ino == second.stat().st_ino

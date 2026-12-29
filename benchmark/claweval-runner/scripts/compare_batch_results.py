@@ -277,7 +277,9 @@ def _write_rows(stream: IO[str], rows: Iterable[dict[str, str]]) -> None:
     writer.writerows(rows)
 
 
-def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
+def _preflight_output(
+    output: Path, sources: tuple[Path, Path]
+) -> tuple[Path, int | None]:
     """Validate destination path, ancestors, aliasing, and type before I/O."""
     try:
         resolved = resolve_file_path(
@@ -297,23 +299,49 @@ def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
         ) from error
     if aliases_source:
         raise BatchComparisonError(f"Output aliases a batch input: {output}")
+    try:
+        link_stat = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved, None
+    except OSError as error:
+        raise BatchComparisonError(
+            f"Cannot inspect output path {output}: {error}"
+        ) from error
+    if stat.S_ISLNK(link_stat.st_mode):
+        try:
+            target = resolved.resolve(strict=True)
+            validate_parent_ancestors(target, label="--output")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise BatchComparisonError(
+                f"Output is a dangling or unresolvable symlink: {output}"
+            ) from error
+        try:
+            target_stat = target.stat()
+        except OSError as error:
+            raise BatchComparisonError(
+                f"Cannot inspect output target {output}: {error}"
+            ) from error
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise BatchComparisonError(f"Output target is not a regular file: {output}")
+        if target_stat.st_nlink > 1:
+            raise BatchComparisonError(
+                f"Output target has multiple hard links: {output}"
+            )
+        return target, stat.S_IMODE(target_stat.st_mode)
     # Replacing a FIFO would disconnect its reader and leave an ordinary
     # CSV at the pipe path. File output requires a regular destination.
-    try:
-        mode = resolved.stat().st_mode
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(mode):
-            raise BatchComparisonError(f"Output is not a regular file: {output}")
-    return resolved
+    if not stat.S_ISREG(link_stat.st_mode):
+        raise BatchComparisonError(f"Output is not a regular file: {output}")
+    if link_stat.st_nlink > 1:
+        raise BatchComparisonError(f"Output has multiple hard links: {output}")
+    return resolved, stat.S_IMODE(link_stat.st_mode)
 
 
 def write_comparison(
     output: Path, sources: tuple[Path, Path], rows: Iterable[dict[str, str]]
 ) -> None:
     """Publish a complete UTF-8 comparison through an owned temporary file."""
-    output = _preflight_output(output, sources)
+    output, mode = _preflight_output(output, sources)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -328,6 +356,8 @@ def write_comparison(
         ) as stream:
             temporary = Path(stream.name)
             _write_rows(stream, rows)
+        if mode is not None:
+            os.chmod(temporary, mode)
         os.replace(temporary, output)
     finally:
         if temporary is not None:
