@@ -833,6 +833,12 @@ predictions or recording a dataset digest. Correct the inputs and retry
 with the same ID if this was a new run. Duplicates outside the selection
 do not block grading.
 
+SWE-bench collects all instance IDs before filtering rows. If an
+`instance_id` is an array or object, even outside the selection,
+`evaluate` reports the row number and leaves the latest predictions
+untouched. Replace the ID with a string and retry the new run with the
+same `--run-id`.
+
 Use each JSON field once within an object. A repeated `test_patch` can
 silently replace the grading tests. The runner names the duplicate key
 and local dataset before saving a run digest.
