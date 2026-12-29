@@ -746,3 +746,117 @@ def test_no_proxy_cannot_be_blanked_by_task_env(
     assert env["NO_PROXY"] == "localhost,127.0.0.1,::1"
     assert env["no_proxy"] == "localhost,127.0.0.1,::1"
     assert env["CUSTOM"] == "ok"
+
+
+# ── 7. Tool definition validation before MCP registration ────────────────────
+
+
+@pytest.mark.parametrize("bad_tools", ["not-a-list", {"name": "lookup"}, 123, False])
+def test_manager_rejects_non_list_tools(tmp_path: Path, bad_tools: object) -> None:
+    path = _write_task(tmp_path, {"tools": bad_tools})
+    with pytest.raises(ValueError, match="task 'tools' must be a list"):
+        MockServiceManager(path)
+
+
+@pytest.mark.parametrize(
+    ("tools", "match"),
+    [
+        ([{"input_schema": {"properties": {"q": {"type": "string"}}}}], r"tools\[0\] must declare a non-empty string name"),
+        ([{"name": ""}], r"tools\[0\] must declare a non-empty string name"),
+        ([{"name": 42}], r"tools\[0\] must declare a non-empty string name"),
+        (["lookup"], r"tools\[0\] must be a mapping"),
+        ([{"name": "lookup"}, {"name": "   "}], r"tools\[1\] must declare a non-empty string name"),
+    ],
+)
+def test_manager_rejects_tool_entries_without_names(
+    tmp_path: Path, tools: list[object], match: str
+) -> None:
+    path = _write_task(tmp_path, {"tools": tools})
+    with pytest.raises(ValueError, match=match):
+        MockServiceManager(path)
+
+
+@pytest.mark.parametrize(
+    "prop_name", ["user-id", "from", "class", "2fa", 123, "_id", "__typename", "model_config"]
+)
+def test_manager_rejects_tool_properties_that_are_not_parameter_names(
+    tmp_path: Path, prop_name: object
+) -> None:
+    path = _write_task(
+        tmp_path,
+        {
+            "tools": [
+                {
+                    "name": "lookup",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {prop_name: {"type": "string"}},
+                    },
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="cannot be used as a mock tool parameter name") as excinfo:
+        MockServiceManager(path)
+    message = str(excinfo.value)
+    assert "lookup" in message
+    assert repr(prop_name) in message
+
+
+def test_manager_rejects_non_list_tool_required(tmp_path: Path) -> None:
+    path = _write_task(
+        tmp_path,
+        {
+            "tools": [
+                {
+                    "name": "lookup",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": "q",
+                    },
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="required must be a list"):
+        MockServiceManager(path)
+
+
+def test_manager_accepts_tool_without_schema(tmp_path: Path) -> None:
+    path = _write_task(
+        tmp_path, {"tools": [{"name": "lookup", "input_schema": None}, {"name": "ping"}]}
+    )
+    mgr = MockServiceManager(path)
+    assert [tool["name"] for tool in mgr.tool_endpoints] == ["lookup", "ping"]
+
+
+def test_standalone_mock_cli_reports_invalid_tool_schema_before_startup(
+    tmp_path: Path,
+) -> None:
+    path = _write_task(
+        tmp_path,
+        {
+            "tools": [
+                {
+                    "name": "lookup",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"user-id": {"type": "string"}},
+                    },
+                }
+            ]
+        },
+    )
+    script = Path(__file__).resolve().parents[1] / "src/ce_runner/mcp_mock_services.py"
+    result = subprocess.run(
+        [sys.executable, "-E", str(script), "--task-yaml", str(path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "lookup" in result.stderr
+    assert "user-id" in result.stderr
+    assert "Traceback" not in result.stderr

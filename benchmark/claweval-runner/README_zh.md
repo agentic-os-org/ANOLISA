@@ -894,6 +894,12 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 字面空格与 POSIX 尾随 `\` 会被保留，`./~/...` 锚定在当前目录，`mcp_sandbox_tools`
 省略 `--task-yaml` 或传入尚不存在的普通文件路径时仍默认使用 `sandbox` 服务名。
 
+`mcp_mock_services` 还会在启动任何模拟服务前校验任务的 `tools`：每一项必须是
+映射并带有非空字符串 `name`，`input_schema.properties` 的每个键都必须是可用作
+Python 参数名的字符串标识符（且不是关键字、不以 `_` 开头、也不是
+`model_config`），`input_schema.required` 若提供必须是列表。非法工具定义会以
+状态码 2 退出并指出出错的条目或属性，而不是在注册 FastMCP 工具时抛出堆栈。
+
 沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
 仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
 对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，

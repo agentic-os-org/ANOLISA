@@ -29,6 +29,7 @@ import argparse
 import inspect
 import ipaddress
 import json
+import keyword
 import math
 import os
 import shlex
@@ -213,6 +214,48 @@ def _validate_services_list(services: Any) -> list:
     return services
 
 
+def _validate_tool_definition(tool: object, index: int) -> None:
+    """Reject tool entries that would crash MCP tool registration later."""
+    if not isinstance(tool, dict):
+        raise ValueError(
+            f"tools[{index}] must be a mapping, got {type(tool).__name__}"
+        )
+    name = tool.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"tools[{index}] must declare a non-empty string name")
+    schema = tool.get("input_schema")
+    if not isinstance(schema, dict):
+        return
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for prop_name in properties:
+            if (
+                not isinstance(prop_name, str)
+                or not prop_name.isidentifier()
+                or keyword.iskeyword(prop_name)
+                or prop_name.startswith("_")
+                or prop_name == "model_config"
+            ):
+                raise ValueError(
+                    f"tool {name!r} input_schema property {prop_name!r} "
+                    "cannot be used as a mock tool parameter name"
+                )
+    required = schema.get("required")
+    if required is not None and not isinstance(required, list):
+        raise ValueError(f"tool {name!r} input_schema.required must be a list")
+
+
+def _validate_tools_list(tools: Any) -> list:
+    if tools is None:
+        return []
+    if not isinstance(tools, list):
+        kind = type(tools).__name__
+        raise ValueError(f"task 'tools' must be a list when provided, got {kind}")
+    for index, tool in enumerate(tools):
+        _validate_tool_definition(tool, index)
+    return tools
+
+
 def _validate_service_name(svc: dict) -> str:
     name = svc.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -382,16 +425,14 @@ class MockServiceManager:
         self._audit_log: list[dict] = []
 
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
-        tools = self.task.get("tools") or []
+        tools = _validate_tools_list(self.task.get("tools"))
         endpoints: dict[str, dict] = {}
         for ep in self.task.get("tool_endpoints") or []:
             if isinstance(ep, dict) and ep.get("tool_name"):
                 endpoints.setdefault(ep["tool_name"], ep)
         self.tool_endpoints = []
         for tool in tools:
-            if not isinstance(tool, dict):
-                continue
-            name = tool.get("name", "")
+            name = tool["name"]
             ep = endpoints.get(name)
             entry = dict(tool)
             if ep:
