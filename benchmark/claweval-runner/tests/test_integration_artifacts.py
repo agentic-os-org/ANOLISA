@@ -423,6 +423,27 @@ def test_native_extra_cannot_hide_mixed_task(
     assert _run_cli(tmp_path, monkeypatch, "native", produce, trials=2) == exit_code
 
 
+@pytest.mark.parametrize(
+    ("second", "error", "exit_code"),
+    [
+        ("first/./pass.jsonl", None, 1),
+        ("other/pass.jsonl", None, 0),
+        ("first/pass.jsonl", "timeout", 0),
+    ],
+)
+def test_native_batch_checks_shared_trace_paths(tmp_path, monkeypatch, second, error, exit_code):
+    def produce(command):
+        rows = [
+            {"task_id": "T001", "trials": [{"trace": "first/pass.jsonl", "passed": True}]},
+            {"task_id": "T002", "trials": [{"trace": second, "passed": True, "error": error}]},
+        ]
+        run = tmp_path / "traces" / "native"
+        _write_batch(run, rows, {"pass_hat_1": 1 if error else 2})
+        (run / "T002_12345678.jsonl").write_bytes(b"{}\n")
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce, tasks="T001,T002") == exit_code
+
+
 def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]

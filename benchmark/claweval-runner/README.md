@@ -2020,6 +2020,12 @@ Unnumbered tasks and older archives retain the file-order fallback from #1.
 In `report.json`, each trial's integer `trial` field uses the same number.
 The separate `trial_id` remains the trace suffix and may be empty.
 
+The summary commands and integration checks reject two non-error trials
+that use the same recorded trace path (`trace` or `trace_file`), even when
+their trial numbers differ. Restore the original rows before exporting.
+The check works offline. Distinct directories may contain identically
+named traces, and older trials can still omit the path.
+
 To validate a batch and discard the rendered summary, pass the exact platform
 null device name to `--output` (`/dev/null` on POSIX, `nul` on Windows).
 This does not allow other devices or links to the null device.
