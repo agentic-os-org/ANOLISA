@@ -19,6 +19,14 @@ serialization; Python 3.14 may parse deeply nested balanced JSON instead of
 raising `RecursionError`. Either way the script exits cleanly, with a clean
 error (non-object or failed write) or with a clean rewrite.
 
+## Deep YAML configuration
+
+`scripts/configure_model.py` treats a YAML document that exceeds the parser's
+safe nesting depth as a configuration error and reports `YAML nesting is too
+deep` without exposing a Python traceback. The failed read does not rewrite,
+truncate, or replace the existing configuration file. The same unchanged-file
+guarantee applies when a later validation or write step fails.
+
 ```bash
 cd benchmark/claweval-runner
 uv run pytest --noconftest -q \
