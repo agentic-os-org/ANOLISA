@@ -417,6 +417,7 @@ findmnt() {
     local fs="${TEST_FS_TYPE:-xfs}"
     case " $* " in
         *" -nro FSTYPE --mountpoint / "*) echo "$fs" ;;
+        *" -nro SOURCE --mountpoint / "*) echo /dev/vda1 ;;
         *" --source /dev/vda1 --mountpoint / --options rw "*) return 0 ;;
         *) return 1 ;;
     esac
