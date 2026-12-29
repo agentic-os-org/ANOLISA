@@ -117,6 +117,18 @@ echo "   地域：$REGION_ID"
 echo ""
 
 # ========== 步骤 1: 获取系统盘信息 ==========
+# 云盘扩容无法撤销，先确定根分区所在的磁盘。LVM 等布局不适用本脚本。
+ROOT_SOURCE=$(findmnt -nro SOURCE --mountpoint /) || ROOT_SOURCE=""
+PART_DEV=${ROOT_SOURCE%%\[*}  # Btrfs 子卷会附带 [/子卷名]
+if [[ "$PART_DEV" =~ ^/dev/(nvme[0-9]+n[0-9]+)p([0-9]+)$ ]] ||
+  [[ "$PART_DEV" =~ ^/dev/((vd|sd|xvd)[a-z]+)([0-9]+)$ ]]; then
+  DEVICE=${BASH_REMATCH[1]}
+  ROOT_PARTITION=${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}
+else
+  echo "❌ 无法从根挂载点确定系统盘分区：${ROOT_SOURCE:-未找到}" >&2
+  exit 1
+fi
+
 echo "🔍 查询系统盘信息..."
 DISK_FIELDS=$(read_disk system "$INSTANCE_ID" Category) || exit 1
 IFS=$'\t' read -r SYSTEM_DISK_ID CURRENT_SIZE DISK_CATEGORY <<< "$DISK_FIELDS"
@@ -130,6 +142,7 @@ echo ""
 if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
   echo "⚠️  警告：当前容量已大于等于目标容量"
   echo "   当前：${CURRENT_SIZE}GB, 目标：${NEW_SIZE}GB"
+  echo "   若系统内尚未扩容，请从 SKILL.md 的“步骤 2: 操作系统内扩容”继续"
   exit 0
 fi
 
@@ -299,20 +312,16 @@ echo ""
 # ========== 步骤 6: OS 内重新扫描设备 ==========
 echo "🔍 OS 内重新扫描设备..."
 
-# 识别设备类型
-if lsblk | grep -q "nvme"; then
-  DEVICE="nvme0n1"
-  DEVICE_TYPE="NVMe"
-  echo 1 > /sys/block/$DEVICE/device/rescan_controller
-elif lsblk | grep -q "vd"; then
-  DEVICE="vda"
-  DEVICE_TYPE="VirtIO"
-  blockdev --rereadpt /dev/$DEVICE 2>/dev/null || true
-else
-  DEVICE="sda"
-  DEVICE_TYPE="SATA"
-  blockdev --rereadpt /dev/$DEVICE 2>/dev/null || true
-fi
+case "$DEVICE" in
+  nvme*)
+    DEVICE_TYPE="NVMe"
+    echo 1 > /sys/block/$DEVICE/device/rescan_controller
+    ;;
+  *)
+    DEVICE_TYPE="VirtIO/SATA"
+    blockdev --rereadpt /dev/$DEVICE 2>/dev/null || true
+    ;;
+esac
 
 sleep 2
 OS_SIZE=$(lsblk /dev/$DEVICE --noheadings --output SIZE | tr -d ' ')
@@ -323,17 +332,7 @@ echo ""
 # ========== 步骤 7: 扩容分区 ==========
 echo "📀 扩容分区..."
 
-# 获取根分区号并先确认文件系统受支持
-ROOT_PARTITION=$(df / | tail -1 | awk '{print $1}' | grep -o 'p[0-9]*$' | tr -d 'p')
-if [ -z "$ROOT_PARTITION" ]; then
-  ROOT_PARTITION=$(df / | tail -1 | awk '{print $1}' | grep -o '[0-9]*$')
-fi
-
-case "$DEVICE" in
-  nvme*|mmcblk*) PART_DEV="/dev/${DEVICE}p${ROOT_PARTITION}" ;;
-  *) PART_DEV="/dev/${DEVICE}${ROOT_PARTITION}" ;;
-esac
-
+# 先确认文件系统受支持
 FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
 case "$FS_TYPE" in
   xfs|ext4|btrfs) ;;
@@ -351,7 +350,15 @@ if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint /) ||
   exit 1
 fi
 echo "   根分区：$PART_DEV（$FS_TYPE）"
-growpart /dev/$DEVICE $ROOT_PARTITION
+# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$ROOT_PARTITION"); then
+  if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
+    echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
+    exit 1
+  fi
+  echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+fi
+printf '%s\n' "$GROW_OUTPUT"
 echo ""
 
 # ========== 步骤 8: 扩容文件系统 ==========
@@ -581,14 +588,18 @@ fuser -vm /dev/nvme0n1
 ### 问题 7: growpart 报错 "NOCHANGE"
 
 ```bash
-# 原因：分区表已经是最新状态
-# 解决：检查分区容量是否已更新
+# 原因 1：分区已经是最大，例如上次扩容在扩展文件系统前中断
+# 原因 2：系统还没有识别到新的云盘容量
 
+# 对比磁盘和分区容量
 lsblk /dev/nvme0n1
-# 如果分区容量已更新，跳过此步骤
 
-# 如果未更新，尝试手动删除并重建分区（危险操作！）
-# 建议先创建快照备份
+# 分区与磁盘容量接近：跳过 growpart，直接扩展文件系统
+xfs_growfs /                 # XFS
+resize2fs /dev/nvme0n1p3     # EXT4
+
+# 磁盘仍显示旧容量：先重新扫描设备，再执行 growpart
+echo 1 > /sys/block/nvme0n1/device/rescan_controller
 ```
 
 ---
