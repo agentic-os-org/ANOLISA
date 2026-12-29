@@ -217,24 +217,30 @@ def _verify_grading_inputs(predictions: dict[str, dict]) -> None:
             )
 
 
-def _verify_dataset_destination(output_dir: Path, dataset: Path) -> None:
-    """SWE-bench reopens the dataset after we publish the latest predictions."""
-    if not dataset.is_absolute():
-        return  # Hub ID
-    latest = output_dir / "predictions.normalized.json"
-    try:
-        shared = latest.samefile(dataset)
-    except FileNotFoundError:
-        return  # A fresh output has no latest copy yet.
-    except OSError as exc:
-        raise PredictionInputError("Cannot compare the local dataset with predictions.normalized.json.") from exc
-    if shared:
-        raise PredictionInputError(
-            "The dataset shares predictions.normalized.json. Use a different --output directory."
-        )
+def _verify_dataset_destinations(report: Path, files: list[Path]) -> None:
+    """Protect the files SWE-bench reopens, including the members of a directory split."""
+    for destination in (report, report.parent / "predictions.normalized.json"):
+        try:
+            info = destination.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PredictionInputError(f"Cannot check {destination.name}. Use a different --output directory.") from exc
+        try:
+            shared = any(os.path.samestat(info, path.stat()) for path in files)
+        except OSError as exc:
+            raise PredictionInputError(f"Cannot compare the local dataset with {destination.name}.") from exc
+        if shared:
+            if destination == report:
+                raise PredictionInputError(
+                    "The report would overwrite an evaluation input. Use a different --run-id or --output directory."
+                )
+            raise PredictionInputError(
+                f"The dataset shares {destination.name}. Use a different --output directory."
+            )
 
 
-def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -> None:
+def _verify_report_destination(report: Path, predictions: Path) -> None:
     """Check the summary SWE-bench opens for writing after grading."""
     remedy = "Use a different --run-id or --output directory."
     # The latest copy may not exist yet, even on a case-insensitive filesystem.
@@ -251,9 +257,7 @@ def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -
     if not stat.S_ISREG(info.st_mode):
         raise PredictionInputError(f"The report destination must be a regular file. {remedy}")
     try:
-        if os.path.samestat(info, predictions.stat()) or (
-            dataset.is_absolute() and dataset.is_file() and os.path.samestat(info, dataset.stat())
-        ):
+        if os.path.samestat(info, predictions.stat()):
             raise PredictionInputError(f"The report would overwrite an evaluation input. {remedy}")
     except OSError as exc:
         raise PredictionInputError(error) from exc
@@ -424,17 +428,18 @@ def _check_selected_ids(ids: Iterable[str], selected: set[str]) -> None:
         )
 
 
-def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str, selected: set[str]) -> None:
+def _check_local_dataset(report: Path, run_id: str, dataset_name: str, split: str, selected: set[str]) -> None:
     """Bind new file-backed runs to the bytes used for grading, not just a filename."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
 
-    logs = output_dir / RUN_EVALUATION_LOG_DIR
+    logs = report.parent / RUN_EVALUATION_LOG_DIR
     run = logs / run_id
     record = run / "local-dataset.sha256"
     source = Path(dataset_name)
     # SWE-bench prefers <split>.parquet over other directory layouts.
     # Verify that file while keeping the directory as the run.json identity.
     directory = source.is_absolute() and source.is_dir()
+    from_directory = directory
     if directory:
         parquet = source / f"{split}.parquet"
         if parquet.is_file():
@@ -452,6 +457,8 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split
             _check_selected_ids(ids, selected)
         elif file_backed:
             _check_selected_ids(_local_instance_ids(source), selected)
+        if from_directory:
+            _verify_dataset_destinations(report, files)
         initialize = file_backed and (not run.exists() or not any(run.iterdir()))
         if not initialize:
             try:
@@ -795,8 +802,10 @@ def run_evaluation(
     # SWE-bench 4 writes in the working directory, 5 in report_dir. Both use this name.
     model = next(iter(predictions.values()))["model_name_or_path"]
     report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
-    _verify_report_destination(report, preds_path, Path(source))
-    _verify_dataset_destination(output_dir, Path(source))
+    _verify_report_destination(report, preds_path)
+    dataset = Path(source)
+    if dataset.is_absolute() and dataset.is_file():
+        _verify_dataset_destinations(report, [dataset])
     # Reject collisions before binding a local dataset, but only reserve a
     # new name after validating the dataset and any completed patches.
     _check_report_owner(report, model, run_id, reserve=False)
@@ -813,7 +822,7 @@ def run_evaluation(
         # while reading the dataset, which may itself be a large JSON array.
         payload = _encode_normalized_predictions(predictions, preds_path)
         del predictions
-        _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
+        _check_local_dataset(report, run_id, source, split, set(instance_ids))
         _check_report_owner(report, model, run_id, reserve=True)
 
         from swebench import run_evaluation as swebench_run_evaluation
