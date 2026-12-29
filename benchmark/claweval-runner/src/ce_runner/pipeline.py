@@ -183,6 +183,18 @@ def _read_grading_scores(
     if trace_file is None:
         return scores, False
 
+    # Keep the event recognizable: skipping an ambiguous replacement
+    # would leave an earlier pass in force. Keys are local to each object.
+    repeated = object()
+
+    def read_fields(pairs: list[tuple[str, object]]) -> dict:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            fields.clear()
+            for key, value in pairs:
+                fields[key] = repeated if key in fields else value
+        return fields
+
     grading_result_seen = False
     header_pending = expected_trace_id is not None
     empty = scores.copy()
@@ -200,11 +212,13 @@ def _read_grading_scores(
                     raw_line = raw_line[3:]
                 text = raw_line.decode("utf-8")
                 try:
-                    event = json.loads(text)
+                    event = json.loads(text, object_pairs_hook=read_fields)
                 except (ValueError, RecursionError):
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get("type") is repeated:
+                    return empty, False
                 # A successful child can lose the path to another trial
                 # before we open it. Discard that trial's usage as well.
                 if expected_trace_id is not None:
@@ -226,6 +240,11 @@ def _read_grading_scores(
                             and event.get("grading_attempt_id") != expected_attempt_id):
                         return empty, False
                     passed = event.get("passed")
+                    raw_s = event.get("scores")
+                    if repeated in event.values() or (
+                        isinstance(raw_s, dict) and repeated in raw_s.values()
+                    ):
+                        passed = None
                     # Older traces also encode verdicts as integer flags.
                     if type(passed) is int and passed in (0, 1):
                         passed = bool(passed)
@@ -252,7 +271,6 @@ def _read_grading_scores(
                         grading_result_seen = False
                         continue
 
-                    raw_s = event.get("scores")
                     s = raw_s if isinstance(raw_s, dict) else {}
                     for key in ("completion", "robustness", "communication", "safety"):
                         dim = _parse_finite_score(s.get(key, 0.0))

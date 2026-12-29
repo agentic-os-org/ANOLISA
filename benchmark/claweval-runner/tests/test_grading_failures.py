@@ -152,6 +152,80 @@ def test_invalid_replacement_discards_grade_but_keeps_usage(
     assert (result["input_tokens"], result["output_tokens"]) == (42, 7)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        r'"passed":false,"pa\u0073sed":true,"task_score":1',
+        '"passed":true,"passed":false,"task_score":0',
+        '"passed":true,"task_score":0,"task_score":1',
+        '"passed":true,"task_score":1,"scores":{"safety":0,"safety":1}',
+    ],
+)
+def test_ambiguous_replacement_does_not_credit_a_pass(
+    pipeline: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: str
+) -> None:
+    trace = tmp_path / "replacement.jsonl"
+    start = '{"type":"trace_start","trace_id":"a"}\n'
+    trace.write_text(start, encoding="utf-8")
+
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        attempt = cmd[cmd.index("--grading-attempt-id") + 1]
+        prefix = (
+            '{"type":"grading_result","trace_id":"a",'
+            f'"grading_attempt_id":"{attempt}",'
+        )
+        trace.write_text(
+            start
+            + '{"type":"trace_end","input_tokens":42,"output_tokens":7}\n'
+            + prefix
+            + '"passed":true,"task_score":1,"scores":{"completion":1}}\n'
+            + prefix
+            + fields
+            + "}\n",
+            encoding="utf-8",
+        )
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    assert result.get("error") == "grader_result_unavailable"
+    assert result["passed"] is False
+    assert result["completion"] == result["task_score"] == 0
+    assert (result["input_tokens"], result["output_tokens"]) == (42, 7)
+
+
+@pytest.mark.parametrize("field", ["trace_id", "grading_attempt_id", "type"])
+def test_duplicate_grade_identity_cannot_claim_usage(
+    pipeline: Any, tmp_path: Path, field: str
+) -> None:
+    trace = tmp_path / "other.jsonl"
+    trace.write_text(
+        '{"type":"trace_start","trace_id":"a"}\n'
+        '{"type":"trace_end","input_tokens":5}\n'
+        f'{{"{field}":"other","type":"grading_result","trace_id":"a",'
+        '"grading_attempt_id":"mine","passed":true,"task_score":1}\n',
+        encoding="utf-8",
+    )
+    scores, seen = pipeline._read_grading_scores(
+        str(trace), expected_trace_id="a", expected_attempt_id="mine"
+    )
+    assert not seen and not scores["passed"]
+    assert "input_tokens" not in scores
+
+
+def test_clean_grade_can_replace_a_duplicate_field(
+    pipeline: Any, tmp_path: Path
+) -> None:
+    trace = tmp_path / "recovery.jsonl"
+    trace.write_text(
+        '{"type":"grading_result","passed":false,"passed":true}\n'
+        '{"type":"grading_result","passed":true,"task_score":0.9}\n',
+        encoding="utf-8",
+    )
+    scores, seen = pipeline._read_grading_scores(str(trace))
+    assert seen and scores["passed"] and scores["task_score"] == 0.9
+
+
 @pytest.mark.parametrize("verdict", [False, True, 0, 1])
 def test_valid_grade_after_invalid_verdict(
     pipeline: Any, tmp_path: Path, verdict: bool | int
