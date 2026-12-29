@@ -639,8 +639,16 @@ the working directory). Leading `~/` expands against a non-blank home directory,
 and bare command names such as `openclaw` still resolve via `PATH` even if a
 same-named directory exists locally.
 
-On both non-zero OpenClaw exits and watchdog timeouts (`AgentTimeoutError`), the
-adapter saves a per-instance diagnostic log under `<output>/run/openclaw-errors/`
+A zero OpenClaw exit can still carry a failed turn. In a single JSON reply on
+stdout, the runner checks for `meta.aborted: true`, a `meta.stopReason` of
+`aborted` or `error`, or a nonblank string in `meta.error.kind`. It keeps
+`openclaw_returncode: "0"`, marks the case unsuccessful and omits its patch
+from `preds.json` so `--retry-failed` can retry it. Plain text and stderr
+diagnostics do not override a zero exit.
+
+For these turn failures, non-zero exits and watchdog timeouts
+(`AgentTimeoutError`), the adapter saves a per-instance diagnostic log under
+`<output>/run/openclaw-errors/`
 (prefixed with `instance_id=` and `session_id=`). Distinct instance IDs whose
 sanitized stems collide or exceed filename limits write to separate bounded
 SHA-256 fallback files rather than overwriting another instance's log, while
@@ -1389,7 +1397,7 @@ exact ID. Use the recorded `input_manifest_path` / `manifest_path` to locate fil
 New writes use this convention; older recorded paths remain valid and no legacy
 directories are removed automatically.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
-| `run/openclaw-errors/*.log` | Per-instance stdout/stderr for non-zero OpenClaw local exits and timeout diagnostics (including partial output) for watchdog timeouts; colliding or overlong stems use bounded SHA-256 suffixes (exact path in `openclaw_error_log` inside `run/results/*.json`) |
+| `run/openclaw-errors/*.log` | Per-instance stdout/stderr for failed OpenClaw turns, non-zero local exits and timeout diagnostics (including partial output) for watchdog timeouts; colliding or overlong stems use bounded SHA-256 suffixes (exact path in `openclaw_error_log` inside `run/results/*.json`) |
 | `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs, including partial-output hook markers captured on watchdog timeouts (collision-safe filenames; exact path in `metadata.openclaw_tokenless_evidence_path`) |
 | `run/openclaw-headroom-evidence/*.json` | Configuration and proxy-delta evidence for `--headroom` runs, including counter deltas captured on watchdog timeouts (collision-safe filenames; exact path in `metadata.openclaw_headroom_evidence_path`) |
 | `evaluate/<model>.<run_id>.json` | SWE-bench evaluation summary report |

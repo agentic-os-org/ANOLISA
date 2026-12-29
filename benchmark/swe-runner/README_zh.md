@@ -565,7 +565,13 @@ OpenClaw profile、session 和 sandbox agent。
 以 `~/` 开头的路径会按非空主目录展开，`./~/...` 保持锚定到当前工作目录而不展开 `~`，
 而 `openclaw` 这类裸命令名即使当前目录存在同名文件夹，仍按 `PATH` 解析。
 
-在 OpenClaw 非零退出或触发 watchdog 超时（`AgentTimeoutError`）时，适配器都会在
+OpenClaw 退出码为零时，当前轮次仍可能失败。若标准输出是单个 JSON 回复，
+且其中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `aborted` 或 `error`，
+或 `meta.error.kind` 为非空白字符串，运行器会保留 `openclaw_returncode: "0"`，
+将实例标记为失败，且不把该实例的补丁写入 `preds.json`。使用 `--retry-failed` 可重试。
+普通文本和标准错误流中的诊断信息不影响零退出码的判定。
+
+遇到上述轮次失败、非零退出或 watchdog 超时（`AgentTimeoutError`）时，适配器都会在
 `<output>/run/openclaw-errors/` 下写入带 `instance_id=` 和 `session_id=` 头部的单实例
 诊断日志。不同实例 ID 规范化后的文件名冲突或超长时，会使用长度受限的 SHA-256 后缀文件
 分别保存而不会互相覆盖；同一 `instance_id` 重跑时会原地更新其已有日志。Watchdog 超时会
@@ -1143,7 +1149,7 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 `input_manifest_path` / `manifest_path` 定位文件。新写入采用此规则，旧记录路径仍有效，
 不会自动删除既有目录。
 | `run/openclaw-profiles/` | OpenClaw local 每实例 profile 和 session 产物 |
-| `run/openclaw-errors/*.log` | OpenClaw local 非零退出时的 stdout/stderr，以及 watchdog 超时的诊断日志（含已捕获的部分输出）；文件名冲突或超长时追加受限 SHA-256 后缀（精确路径见 `run/results/*.json` 中的 `openclaw_error_log`） |
+| `run/openclaw-errors/*.log` | OpenClaw 轮次失败或本地进程非零退出时的 stdout/stderr，以及 watchdog 超时的诊断日志（含已捕获的部分输出）；文件名冲突或超长时追加受限 SHA-256 后缀（精确路径见 `run/results/*.json` 中的 `openclaw_error_log`） |
 | `run/openclaw-tokenless-evidence/*.json` | `--tokenless` 运行的配置和运行期证据摘要，包含 watchdog 超时时从部分输出提取的 hook 标记（防冲突命名，精确路径见 `metadata.openclaw_tokenless_evidence_path`） |
 | `run/openclaw-headroom-evidence/*.json` | `--headroom` 运行的配置和代理计数增量证据摘要，包含 watchdog 超时时的代理流量/压缩增量（防冲突命名，精确路径见 `metadata.openclaw_headroom_evidence_path`） |
 | `evaluate/*.json` | SWE-bench evaluation 汇总报告 |

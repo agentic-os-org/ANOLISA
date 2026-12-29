@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from swe_runner.agents import AgentEnvironmentError, AgentTimeoutError, get_agent
+from swe_runner.agents import AgentEnvironmentError, AgentTimeoutError, PreparedAgentRun, get_agent
 from swe_runner.agents.openclaw.adapter import (
     OpenClawAdapter,
     build_openclaw_agent_id,
@@ -37,6 +37,8 @@ from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.agents.openclaw.sandbox import build_openclaw_agent_scope_key
 from swe_runner.common.commands import CommandResult
 from swe_runner.common.models import AgentConfig, Settings, SWEInstance
+from swe_runner.run.execution.complete import complete_instance_run
+from swe_runner.run.io.output_store import RunOutputStore
 
 
 def make_instance(instance_id: str = "django__django-13448") -> SWEInstance:
@@ -657,6 +659,77 @@ def test_run_writes_error_log_for_nonzero_openclaw_exit(tmp_path: Path) -> None:
     assert "session_id=case-1-session" in error_log.read_text(encoding="utf-8")
     assert "stdout\nstderr" in error_log.read_text(encoding="utf-8")
     assert result.error == f"OpenClaw local exited with return code 2; see {error_log}"
+
+
+@pytest.mark.parametrize(
+    ("meta", "diagnostic"),
+    [
+        ('{"aborted":true}', "meta.aborted"),
+        ('{"stopReason":"aborted"}', "meta.stopReason=aborted"),
+        ('{"stopReason":"error"}', "meta.stopReason=error"),
+        ('{"error":{"kind":"role_ordering","message":"synthetic failure"}}', "meta.error.kind"),
+        ('{"aborted":true,"aborted":false}', "meta.aborted"),
+    ],
+)
+def test_reported_turn_failure_with_partial_patch_stays_retryable(tmp_path: Path, meta: str, diagnostic: str) -> None:
+    instance = make_instance("case-1")
+    settings = make_settings(tmp_path)
+    store = RunOutputStore(settings.output.output_dir)
+    prepared = PreparedAgentRun(
+        instance=instance,
+        settings=settings,
+        work_dir=tmp_path,
+        prompt="Fix the bug",
+        timeout=30,
+        max_turns=5,
+        metadata={"session_id": "session-1", "openclaw_profile": "test"},
+    )
+    stdout = '{"payloads":[], "meta":' + meta + "}\n"
+    reply = CommandResult(("openclaw",), 0, stdout, "CLI warning\n")
+    with (
+        patch("swe_runner.agents.openclaw.client.run_command", return_value=reply),
+        patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value="partial diff"),
+    ):
+        result = complete_instance_run(
+            agent_name="openclaw",
+            prepared=prepared,
+            agent_result=OpenClawAdapter().run(prepared),
+            output_dir=store.output_dir,
+        )
+
+    assert not result.success
+    assert result.prediction is None
+    assert not store.predictions_path.exists()
+    saved = json.loads(store.result_path("case-1").read_text(encoding="utf-8"))
+    assert saved["success"] is False
+    assert saved["openclaw_returncode"] == "0"
+    assert diagnostic in saved["error"]
+    assert reply.output in Path(saved["openclaw_error_log"]).read_text(encoding="utf-8")
+    assert "case-1" not in store.check_resume("openclaw", successful_only=True)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"meta":{"aborted":false,"stopReason":"stop","error":null}}',
+        '{"meta":{"stopReason":"end_turn","error":{"kind":" "}}}',
+        '{"meta":{"stopReason":"tool_calls","aborted":"true"}}',
+        '{"payloads":[{"text":"aborted","meta":{"aborted":true}}]}',
+        'ordinary text with {"meta":{"aborted":true}}',
+        json.dumps({"payloads": [{"text": '{"meta":{"aborted":true}}'}], "meta": {"stopReason": "completed"}}),
+        '{"meta":{"stopReason":"length"}}',
+        "legacy output",
+    ],
+)
+def test_local_client_ignores_diagnostics_outside_turn_status(stdout: str) -> None:
+    reply = CommandResult(("openclaw",), 0, stdout, '{"meta":{"aborted":true}}')
+    with patch("swe_runner.agents.openclaw.client.run_command", return_value=reply):
+        outcome = OpenClawClient(profile="demo", agent_id="example").run_prompt(
+            "Fix the bug", session_id="session-1", timeout=30, max_steps=5
+        )
+    assert outcome.returncode == 0
+    assert outcome.error is None
+    assert outcome.raw_output == reply.output
 
 
 def test_local_client_builds_openclaw_command() -> None:
