@@ -411,3 +411,23 @@ if ! declare -F sudo >/dev/null 2>&1 && type -P sudo >/dev/null 2>&1; then
         run_with_clean_make_env command sudo "$@"
     }
 fi
+
+# Quoted overrides such as KERNEL_BUILD_DIR="~/kbuild" or
+# OS_RELEASE_FILE="~/os-release" reach the scripts with a literal tilde.
+# Expand a leading ~ or ~/ to $HOME like build-kernel.sh does for its path
+# overrides, keeping the rest of the value byte-for-byte so the control
+# character checks still see it.
+if [[ -n "${HOME:-}" ]]; then
+    if [ -n "${OS_RELEASE_FILE:-}" ]; then
+        case "$OS_RELEASE_FILE" in
+            "~") OS_RELEASE_FILE="$HOME" ;;
+            "~/"*) OS_RELEASE_FILE="$HOME/${OS_RELEASE_FILE:2}" ;;
+        esac
+    fi
+    if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+        case "$KERNEL_BUILD_DIR" in
+            "~") KERNEL_BUILD_DIR="$HOME" ;;
+            "~/"*) KERNEL_BUILD_DIR="$HOME/${KERNEL_BUILD_DIR:2}" ;;
+        esac
+    fi
+fi
