@@ -1273,6 +1273,9 @@ def convert_session_to_trace(
                 except json.JSONDecodeError:
                     # The shared reader rejects broken objects before this point.
                     continue
+                if not isinstance(event, dict):
+                    # Non-object JSON lines are diagnostics like plain text.
+                    continue
                 # Tool dispatches and the final answer must come from one session.
                 if problem := boundary.observe(event):
                     raise ValueError(f"{problem.capitalize()} at line {line_number}")
