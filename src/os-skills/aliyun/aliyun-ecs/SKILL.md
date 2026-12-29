@@ -53,10 +53,10 @@ lifecycle: operations
 
 | 使用场景 | 推荐模式 | 配置命令 |
 |----------|----------|----------|
-| **在ECS实例内执行** | EcsRamRole（最推荐） | `aliyun configure --mode EcsRamRole --ram-role-name <RAM角色名>` |
-| **本地开发/测试** | AK | `aliyun configure --mode AK --access-key-id <AK> --access-key-secret <SK>` |
+| **在ECS实例内执行** | EcsRamRole（最推荐） | `aliyun configure set --mode EcsRamRole --ram-role-name <RAM角色名> --region <地域ID>` |
+| **本地开发/测试** | AK | `aliyun configure set --mode AK --access-key-id <AK> --access-key-secret <SK> --region <地域ID>` |
 | **本地交互式操作** | OAuth | `aliyun configure --mode OAuth` |
-| **跨账号/精细化权限** | RamRoleArn | `aliyun configure --mode RamRoleArn --access-key-id <AK> --access-key-secret <SK> --ram-role-arn <角色ARN>` |
+| **跨账号/精细化权限** | RamRoleArn | `aliyun configure set --mode RamRoleArn --access-key-id <AK> --access-key-secret <SK> --ram-role-arn <角色ARN> --role-session-name <会话名> --region <地域ID>` |
 
 **快速配置示例：**
 
@@ -64,8 +64,8 @@ lifecycle: operations
 # 交互式配置（推荐新手使用）
 aliyun configure
 
-# 或命令行直接配置（替换<>中的参数）
-aliyun configure --mode <模式> --region <地域ID>
+# 或非交互式直接配置（以 EcsRamRole 为例，其他模式按上表补充认证参数）
+aliyun configure set --mode EcsRamRole --ram-role-name <RAM角色名> --region <地域ID>
 ```
 
 > **安全建议**：优先使用临时凭证（EcsRamRole、RamRoleArn、OAuth），避免使用长期AccessKey。详细认证方式说明及优先级建议请参考 [authentication.md](references/authentication.md)
@@ -159,7 +159,7 @@ INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance-type)
 | 操作 | 命令示例 |
 |------|----------|
 | 查询弹性网卡列表 | `aliyun ecs DescribeNetworkInterfaces` |
-| 创建弹性网卡 | `aliyun ecs CreateNetworkInterface --RegionId <地域> --VSwitchId <交换机ID>` |
+| 创建弹性网卡 | `aliyun ecs CreateNetworkInterface --RegionId <地域> --VSwitchId <交换机ID> --SecurityGroupId <安全组ID>` |
 | 挂载弹性网卡 | `aliyun ecs AttachNetworkInterface --NetworkInterfaceId <网卡ID> --InstanceId <实例ID>` |
 | 卸载弹性网卡 | `aliyun ecs DetachNetworkInterface --NetworkInterfaceId <网卡ID> --InstanceId <实例ID>` |
 | 删除弹性网卡 | `aliyun ecs DeleteNetworkInterface --NetworkInterfaceId <网卡ID>` |
