@@ -34,6 +34,35 @@ def _collect(runner: Any, root: Path, *rows: bytes) -> dict[str, Any] | None:
     )
 
 
+def test_decode_each_session_row_once(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        b'\xef\xbb\xbf{"type":"session","id":"trial"}',
+        _message(input=10, output=2, totalTokens=12),
+        b'{"type":"message",',
+        b'{"type":"message","message":{"role":"user"}}',
+        b'{"type":"session","id":"trial"}',
+        _message(input=8, output=1, totalTokens=9),
+    ]
+    loads = json.loads
+    decoded = []
+
+    def record(line: str, **kwargs: Any) -> Any:
+        decoded.append(line)
+        return loads(line, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.json, "loads", record)
+        report = _collect(runner, tmp_path, *rows)
+
+    assert report is not None
+    assert report["total_tokens"] == 21
+    assert [row["input_delta"] for row in report["rounds"]] == [10, -2]
+    lines = b"\n".join(rows).splitlines(keepends=True)
+    assert decoded == [line.decode("utf-8-sig") for line in lines]
+
+
 @pytest.mark.parametrize(
     "bad_row",
     [

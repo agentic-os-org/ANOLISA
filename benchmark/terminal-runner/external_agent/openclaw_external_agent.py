@@ -815,26 +815,12 @@ def _session_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _session_header_id(line: bytes) -> tuple[bool, str | None]:
-    """Return whether a JSONL record is a session header and its session ID."""
-    try:
-        event = json.loads(
-            line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
-        )
-    except (ValueError, RecursionError, InvalidOperation):
-        return False, None
-    if not isinstance(event, dict) or event.get("type") != "session":
-        return False, None
-    raw_id = event.get("id")
-    if raw_id is _DUPLICATE_FIELD:
-        return True, ""
-    if isinstance(raw_id, str) and raw_id.strip():
-        return True, raw_id.strip()
-    return True, None
+class _SessionHeader(NamedTuple):
+    session_id: str | None
 
 
-def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
-    """Validate a whole round before either running total can change."""
+def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None] | None:
+    """Decode once, retaining only the header ID or validated round counts."""
     try:
         event = json.loads(
             line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
@@ -842,7 +828,16 @@ def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     except (ValueError, RecursionError, InvalidOperation):
         # A damaged JSONL record must not discard neighboring measurements.
         return None
-    if not isinstance(event, dict) or event.get("type") != "message":
+    if not isinstance(event, dict):
+        return None
+    if event.get("type") == "session":
+        raw_id = event.get("id")
+        if raw_id is _DUPLICATE_FIELD:
+            return _SessionHeader("")
+        if isinstance(raw_id, str) and raw_id.strip():
+            return _SessionHeader(raw_id.strip())
+        return _SessionHeader(None)
+    if event.get("type") != "message":
         return None
     message = _dict_or_empty(event.get("message"))
     if message.get("role", "assistant") != "assistant":
@@ -1495,8 +1490,11 @@ class OpenClawExternalAgent(BaseAgent):
         try:
             with open(jsonl_path, "rb") as f:
                 for line in f:
-                    is_header, header_id = _session_header_id(line)
-                    if is_header:
+                    record = _session_record(line)
+                    if record is None:
+                        continue
+                    if isinstance(record, _SessionHeader):
+                        header_id = record.session_id
                         if header_id == "":
                             return None
                         if header_id is not None:
@@ -1506,10 +1504,7 @@ class OpenClawExternalAgent(BaseAgent):
                             if len(header_ids) > 1:
                                 return None
                         continue
-                    counts = _session_usage(line)
-                    if counts is None:
-                        continue
-                    inp, out, event_id = counts
+                    inp, out, event_id = record
                     if event_id is not None:
                         if event_id in seen_event_ids:
                             continue
