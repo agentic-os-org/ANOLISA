@@ -204,6 +204,9 @@ harbor run \
 5. 将结果反馈给 OpenClaw 进入下一轮迭代
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
+如果 shell 代码块的起始标记前有一到三个空格，运行器会从每行开头移除至多同样数量的空格。
+这样，here-document 的结束标记可以顶格，正文中额外的缩进也会保留。
+
 当一段 shell 命令分散在多个回复块中时，运行器会保留命令内的空行和仅含空白字符的行。
 例如，使用 here-document 生成邮件时，邮件头与正文之间的空行会保留。
 

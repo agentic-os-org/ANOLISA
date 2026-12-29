@@ -206,6 +206,7 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
     in_fence = False
     fence_char = ""
     fence_len = 0
+    fence_indent = 0
     fence_lang = ""
     fence_lines: list[str] = []
 
@@ -234,6 +235,10 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
+                # CommonMark permits up to three spaces before a fence.
+                # Keep the legacy handling of deeper or tabbed prefixes.
+                prefix = line[: match.start(1)]
+                fence_indent = len(prefix) if prefix in (" ", "  ", "   ") else 0
                 fence_lang = info_tokens[0].lower() if info_tokens else ""
                 fence_lines = []
                 continue
@@ -265,6 +270,11 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
             in_fence = False
             fence_lines = []
             continue
+
+        if fence_indent:
+            # Markdown padding would turn a heredoc terminator into data.
+            leading = line[:fence_indent]
+            line = leading.lstrip(" ") + line[fence_indent:]
 
         if fence_char == "`" and not fence_lines:
             rstripped = line.rstrip(" \t")
@@ -2543,10 +2553,16 @@ class OpenClawExternalAgent(BaseAgent):
         if not data:
             return None
 
+        def nonblank(value: Any) -> str | None:
+            # The opening fence can start on the very first line.
+            if isinstance(value, str) and value.strip():
+                return value if for_commands else value.strip()
+            return None
+
         meta = _dict_or_empty(data.get("meta"))
-        visible = meta.get("finalAssistantVisibleText")
-        if isinstance(visible, str) and visible.strip():
-            return visible.strip()
+        visible = nonblank(meta.get("finalAssistantVisibleText"))
+        if visible:
+            return visible
 
         payloads = data.get("payloads")
         if isinstance(payloads, list):
@@ -2579,14 +2595,13 @@ class OpenClawExternalAgent(BaseAgent):
                             value = block.get("text")
                             if isinstance(value, str):
                                 append_block(value)
-            text = "\n".join(texts).strip()
+            text = nonblank("\n".join(texts))
             if text:
                 return text
 
         # Raw drafts can still mention a command or completion marker that
         # the agent left out of the visible reply.
-        raw = meta.get("finalAssistantRawText")
-        return (raw.strip() or None) if isinstance(raw, str) else None
+        return nonblank(meta.get("finalAssistantRawText"))
 
     @staticmethod
     def _strip_ansi(text: str) -> str:
