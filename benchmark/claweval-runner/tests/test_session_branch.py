@@ -47,6 +47,26 @@ def write(path: Path, *events: dict) -> None:
     path.write_text("\n".join(map(json.dumps, [header, *events])), encoding="utf-8-sig")
 
 
+@pytest.mark.parametrize("session_id", ["new", "session"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_live_dialogue_discards_a_reply_before_a_second_session(
+    tmp_path: Path, session_id: str, linked: bool
+) -> None:
+    session = tmp_path / "session.jsonl"
+    reply = message("a", None, "assistant", "previous reply")
+    if not linked:
+        del reply["parentId"]
+    write(session, reply)
+    path = str(session)
+    assert _parse_assistant_response(path) == "previous reply"
+    assert agent._get_last_assistant_has_tool_calls(path) is False
+
+    write(session, reply, {"type": "session", "id": session_id})
+    assert _parse_assistant_response(path) == ""
+    assert agent._get_last_assistant_has_tool_calls(path) is None
+    assert agent._build_conversation_for_user_agent(path) == []
+
+
 def test_rewritten_suffix_counts_once_across_readers(tmp_path: Path) -> None:
     session, trace = tmp_path / "session.jsonl", tmp_path / "trace.jsonl"
     usage = {"input": 10, "output": 2, "totalTokens": 12}

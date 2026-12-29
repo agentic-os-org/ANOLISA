@@ -332,6 +332,10 @@ If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.
 
+A second session header invalidates the dialogue even when both headers
+use the same ID. The prompt reader returns no reply and the simulated
+user receives no history from the combined file.
+
 In a live C task, a transcript with no assistant reply to the latest user
 message stops the trial with `dialogue_reply_missing`. Empty, whitespace-only
 and thinking-only assistant messages do not answer a prompt or replace a
