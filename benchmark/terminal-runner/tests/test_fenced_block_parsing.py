@@ -38,6 +38,52 @@ def _reply(text: str, *, session_id: str = "fence-session") -> tuple[int, str, s
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "indent", "fence"),
+    [
+        ("payload", "  ", "~~~"),
+        ("finalAssistantVisibleText", "   ", "```"),
+        ("finalAssistantRawText", " ", "````"),
+    ],
+)
+def test_indented_fence_keeps_heredoc_terminator_at_column_one(
+    runner: Any, source: str, indent: str, fence: str
+) -> None:
+    command = "cat <<'EOF'\nresult\n    nested\nEOF\nprintf checked"
+    lines = [f"{fence}bash", *command.splitlines(), fence]
+    text = "\r\n".join(indent + line for line in lines)
+    reply = (
+        {"payloads": [{"text": text}]}
+        if source == "payload"
+        else {"meta": {source: text}}
+    )
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "indented-fence"
+    agent._run_openclaw = AsyncMock(
+        side_effect=[(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")]
+    )
+    execute = AsyncMock(return_value=types.SimpleNamespace(return_code=0))
+    environment = types.SimpleNamespace(exec=execute)
+    result = asyncio.run(agent._run_agent_loop("task", environment))
+    execute.assert_awaited_once_with(command)
+    assert result["returncode"] == 0
+    assert result["harbor_executions"][0]["command"] == command
+
+
+def test_each_fence_removes_only_its_own_leading_spaces(runner: Any) -> None:
+    text = (
+        "1. Write the file\n"
+        "   ```sh\n   cat <<'EOF'\n x\n   \titem \n    \nEOF\n   ```\n"
+        " ```bash\n printf done```\n"
+        "~~~bash\n  printf next\n~~~"
+    )
+    assert runner.OpenClawExternalAgent._extract_commands_from_text(text) == [
+        "cat <<'EOF'\nx\n\titem \n \nEOF",
+        "printf done",
+        "  printf next",
+    ]
+
+
 def test_extract_preserves_midline_triple_backticks_in_shell_commands(
     runner: Any,
 ) -> None:

@@ -224,6 +224,10 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+If a shell fence starts with one to three spaces, the runner removes up
+to that many leading spaces from each command line. This lets a here-document
+end at the left margin while preserving extra indentation in its body.
+
 When a fenced shell command spans reply blocks, the runner preserves blank
 lines and whitespace-only rows in the command. For example, a here-document
 can include an empty line between mail headers and the message body.
