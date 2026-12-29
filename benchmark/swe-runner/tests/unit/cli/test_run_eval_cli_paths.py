@@ -136,6 +136,41 @@ def test_run_preserves_inputs_that_alias_log(tmp_path: Path, option: str) -> Non
     assert source.read_bytes() == before
 
 
+@pytest.mark.parametrize("name", ["preds.json", "run_metadata.json"])
+@pytest.mark.parametrize("option", ["--instances-file", "--base-config", "--subset"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_run_preserves_inputs_that_alias_saved_outputs(tmp_path: Path, name: str, option: str, alias: str) -> None:
+    target = tmp_path / "run" / name
+    target.parent.mkdir()
+    target.write_bytes(b"case-1\n" if option == "--instances-file" else b"{}")
+    source = tmp_path / "source.json"
+    if alias == "direct":
+        source = target
+    elif alias == "symlink":
+        source.symlink_to(target)
+    else:
+        source.hardlink_to(target)
+    log = target.with_name("swe-runner.run.log")
+    log.write_bytes(b"previous log")
+    before = source.read_bytes()
+    result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path), option, str(source)])
+    assert result.exit_code == 1
+    assert option in result.output and name in result.output
+    assert source.read_bytes() == target.read_bytes() == before
+    assert log.read_bytes() == b"previous log"
+
+
+def test_run_allows_an_instance_list_with_a_reserved_basename_elsewhere(tmp_path: Path) -> None:
+    source = tmp_path / "preds.json"
+    source.write_bytes(b"case-1\n")
+    _write_preds(tmp_path / "run" / "preds.json")
+    args = ["run", "--agent", "cosh", "--output", str(tmp_path), "--instances-file", str(source)]
+    with patch.object(cli_commands, "setup_logging"), patch.object(cli_commands, "RunSession") as session:
+        result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    session.return_value.execute.assert_called_once()
+
+
 def test_analysis_preserves_metadata_that_aliases_log(tmp_path: Path) -> None:
     log = tmp_path / "analyze-traces" / "swe-runner.analyze-traces.log"
     log.parent.mkdir()

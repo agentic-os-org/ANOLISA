@@ -604,7 +604,9 @@ Docker 前拒绝这组输入，避免一个工作线程移除另一个线程正�
 文件，请更换 `--output`。运行器会在打开日志前检查冲突，包括两个路径是同一文件的
 硬链接的情况。
 
-`run` 也会检查日志与 `--instances-file`、`--base-config` 和本地 `--subset` 文件的冲突。
+`run` 在读取已有运行记录前，会检查 `--instances-file`、`--base-config` 和本地
+`--subset` 文件是否与运行日志、`run/preds.json` 或 `run/run_metadata.json`
+指向同一文件，包括符号链接和硬链接。其他目录中的独立同名文件仍可使用。
 `analyze-traces` 会检查日志与 `--run-metadata` 的冲突，使用 `--dry-run` 时不会打开日志。
 
 SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
