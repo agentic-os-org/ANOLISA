@@ -337,8 +337,11 @@ def phase_grade(
         "--task-yaml", resolved_task_yaml,
         "--judge-model", judge_model,
         "--judge-base-url", judge_base_url,
-        "--judge-api-key", judge_api_key,
     ]
+    # Other local users can read argv. grader_runner accepts the key from here.
+    grader_env = os.environ.copy()
+    if judge_api_key:
+        grader_env["JUDGE_API_KEY"] = judge_api_key
     if resolved_env_snapshot is not None:
         cmd.extend(["--env-snapshot", resolved_env_snapshot])
     if resolved_task_snapshot is not None:
@@ -354,7 +357,7 @@ def phase_grade(
     try:
         with open(err_log, "wb") as ef:
             rc = subprocess.run(
-                cmd, check=False, stdout=subprocess.DEVNULL, stderr=ef
+                cmd, check=False, stdout=subprocess.DEVNULL, stderr=ef, env=grader_env
             ).returncode
     except OSError as exc:
         # No grade is attributable to this launch. Only the original
