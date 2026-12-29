@@ -45,7 +45,12 @@ default_gateway() {
     }
     if [ -n "$gateway" ] && ! is_ipv4 "$gateway"; then
         local candidates candidate
-        candidates="$(ip route show default | awk '/^default via / {print $3}')" || {
+        # Rescan the same route forms as the first pass so a later nexthop
+        # route can still supply the IPv4 gateway.
+        candidates="$(ip route show default | awk '
+            /^default via / { print $3 }
+            /^default nhid [0-9]+ via / { print $5 }
+        ')" || {
             rc=$?
             printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
             return "$rc"
