@@ -665,6 +665,11 @@ or uses a foreign absolute path, the map keeps its original reference.
 The original session path stays unchanged. Older checkpoints and legacy
 results need `session_map.json` to identify the previous directory.
 
+Each retained grade needs a distinct trace when a `trace_file` is recorded.
+If two trials point to the same trace after moving the batch, restore the
+original trial records before resuming. The check uses the latest entry
+for each trial and skips errors discarded by `--retry-failed`.
+
 If you interrupt a batch during grading, workers finish their submitted
 grades before the runner saves the emergency checkpoint. Resuming keeps
 those results, including valid zeros. Add `--retry-failed` to retry grader

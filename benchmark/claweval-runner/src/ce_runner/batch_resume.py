@@ -767,6 +767,25 @@ def load_resume_state(
         ]
 
     _relocate_evidence(root, recorded_dir, retained_entries)
+    # Compare the links the session map will publish. A moved batch can
+    # collapse two different recorded paths onto the same local trace.
+    owners: dict[PurePath, tuple[str, int]] = {}
+    trace_root = os.path.join(os.path.abspath(root), "")
+    for entry in retained_entries:
+        trial = entry["trial"]
+        trace = trial.get("trace_file")
+        if trial.get("error") or not isinstance(trace, str) or not trace:
+            continue
+        link = _session_map_path(trace, trace_root)
+        recorded = _recorded_path(link)
+        path = recorded if recorded.is_absolute() else Path(link)
+        owner = (entry["task_id"], trial["trial"])
+        if path in owners:
+            raise ValueError(
+                f"{source_path}: trace_file {link!r} is shared by "
+                f"{owners[path]!r} and {owner!r}. Restore the original trials."
+            )
+        owners[path] = owner
     return retained_entries, pending_trials_by_task
 
 

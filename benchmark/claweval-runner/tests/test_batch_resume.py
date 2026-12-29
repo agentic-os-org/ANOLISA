@@ -561,6 +561,67 @@ def test_resume_rejects_inconsistent_completed_runs(tmp_path, count):
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("other_task", [False, True])
+def test_resume_cannot_credit_the_same_trace_twice(tmp_path: Path, legacy: bool, other_task: bool) -> None:
+    previous = tmp_path / "old"
+    trace = tmp_path / "T001_a.jsonl"
+    trace.touch()
+    first = _trial_entry("T001", 1, trace_file=str(previous / trace.name))
+    second = _trial_entry("T002" if other_task else "T001", 1 if other_task else 2, trace_file=str(trace))
+    if legacy:
+        batch_resume.atomic_write_json(tmp_path / "session_map.json", {"trace_dir": str(previous)})
+        rows = [{"task_id": "T001", "trials": [first["trial"]]}]
+        if other_task:
+            rows.append({"task_id": "T002", "trials": [second["trial"]]})
+        else:
+            rows[0]["trials"].append(second["trial"])
+        batch_resume.atomic_write_json(tmp_path / "batch_results.json", rows)
+    else:
+        batch_resume.atomic_write_json(
+            tmp_path / batch_resume.CHECKPOINT_FILENAME,
+            {
+                "schema_version": 1,
+                "trials_per_task": 2,
+                "trace_dir": str(previous),
+                "completed_runs": 2,
+                "entries": [first, second],
+            },
+        )
+    with pytest.raises(ValueError, match="trace_file.*T001"):
+        batch_resume.load_resume_state(tmp_path, ["T001", "T002"], 2)
+
+
+@pytest.mark.parametrize("trace", ["T001_a.jsonl", "C:/runs/T001_a.jsonl"])
+def test_repeated_trace_cannot_fill_a_second_slot(tmp_path: Path, trace: str) -> None:
+    trials = [_trial_entry("T001", n, trace_file=trace)["trial"] for n in (1, 2)]
+    batch_resume.atomic_write_json(
+        tmp_path / "batch_results.json", [{"task_id": "T001", "trials": trials}]
+    )
+    with pytest.raises(ValueError, match="trace_file.*T001"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], 2)
+
+
+def test_resume_checks_only_retained_trace_paths(tmp_path: Path) -> None:
+    trace = str(tmp_path / "t.jsonl")
+    other = str(tmp_path / "external" / "t.jsonl")
+    entries = [
+        _trial_entry("T001", 1, trace_file=trace),
+        _trial_entry("T001", 2, trace_file=trace),
+        _trial_entry("T001", 2, trace_file=other),
+        _trial_entry("T001", 3, trace_file=trace, error="timeout"),
+        _trial_entry("T001", 4),
+        _trial_entry("T001", 5),
+    ]
+    batch_resume.atomic_write_json(
+        tmp_path / batch_resume.CHECKPOINT_FILENAME,
+        {"schema_version": 1, "trials_per_task": 5, "entries": entries},
+    )
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], 5, retry_failed=True)
+    assert [entry["trial"]["trace_file"] for entry in retained] == [trace, other, None, None]
+    assert pending == {"T001": [3]}
+
+
 def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> None:
     ckpt_payload = {
         "schema_version": 1,
