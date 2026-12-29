@@ -1162,6 +1162,14 @@ to the current directory, and omitting `--task-yaml` or passing a missing
 regular file path in `mcp_sandbox_tools` continues to default to the `sandbox`
 server name.
 
+`mcp_mock_services` also validates the task's `tools` before starting any mock
+service: every entry must be a mapping with a non-empty string `name`, each
+`input_schema.properties` key must be a string identifier that is not a Python
+keyword, does not start with `_`, and is not `model_config`, and
+`input_schema.required` must be a list when present. Invalid tool definitions
+exit with status 2 and name the offending entry or property instead of failing
+later with a traceback while FastMCP tools are registered.
+
 The sandbox bridge retries connection setup failures. If the connection
 resets or the HTTP response breaks after delivery, it only retries `Read`,
 `ReadMedia`, `Glob`, `Grep` and `Download` automatically. For `Bash`, `Edit`,
