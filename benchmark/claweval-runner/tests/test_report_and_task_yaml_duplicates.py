@@ -35,6 +35,17 @@ def _write_duplicate_task(tasks: Path) -> Path:
     return manifest
 
 
+def test_report_evidence_rejects_duplicate_keys_in_merge_source(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    task = tasks / "T001"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text(
+        "task_id: T001\nprompt: {<<: {text: old, text: new}}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate key 'text'"):
+        report_evidence.load_task_info("T001", str(tasks))
+
+
 def test_report_evidence_preserves_merge_and_explicit_override(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     task = tasks / "T001"
