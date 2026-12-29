@@ -15,7 +15,6 @@ missing.
 Usage: python3 src/os-skills/tests/test_install_deps_missing_build_dir.py
 """
 
-import os
 import shutil
 import subprocess
 import tempfile
@@ -70,11 +69,9 @@ class InstallDepsBuildDirTests(unittest.TestCase):
             (self.stubs / tool).symlink_to(shutil.which(tool))
 
     def run_install(self):
-        env = dict(os.environ)
-        env["PATH"] = str(self.stubs)
         return subprocess.run(
             ["unshare", "-r", "bash", str(SCRIPT)],
-            env=env,
+            env={"PATH": str(self.stubs)},
             capture_output=True,
             text=True,
         )

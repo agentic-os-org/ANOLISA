@@ -53,7 +53,6 @@ if ! KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
     echo "Error: failed to detect running kernel version (uname -r failed)." >&2
     exit 1
 fi
-KERNEL_VER="${KERNEL_VER%%$'\n'*}"
 KERNEL_VER="${KERNEL_VER%$'\r'}"
 if ! is_valid_kernel_ver "$KERNEL_VER"; then
     echo "Error: invalid running kernel version from uname -r: '$KERNEL_VER'" >&2
