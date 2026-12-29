@@ -1,6 +1,8 @@
 """Hermes checkout and data paths must survive changes to the working directory."""
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -52,21 +54,25 @@ clone_repo
         source = SCRIPT.read_text(encoding="utf-8").rstrip()
         self.assertTrue(source.endswith("\nmain"))
         harness = (
-            source.removesuffix("main") + '\ncd "$INSTALL_DIR"\ncopy_config_templates\n'
+            source.removesuffix("main")
+            + '\ncd "$INSTALL_DIR"\ncopy_config_templates\n'
+            + "DISTRO=ubuntu HAS_NODE=true HAS_RIPGREP=true\nprint_success\n"
         )
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             checkout = root / "checkout"
             checkout.mkdir()
             template = b"example: true\n"
             (checkout / "cli-config.yaml.example").write_bytes(template)
             for name, args in (
                 ("option home", ["--hermes-home", "option home"]),
+                ("team's data [甲]", ["--hermes-home", "team's data [甲]"]),
                 ("env home", []),
                 ("absolute", ["--hermes-home", str(root / "absolute")]),
             ):
                 with self.subTest(name=name):
                     env = {
+                        "LC_ALL": "C",
                         "HOME": directory,
                         "PATH": os.environ["PATH"],
                         "HERMES_HOME": "unused" if args else name,
@@ -88,6 +94,45 @@ clone_repo
                     self.assertEqual(
                         (root / name / "config.yaml").read_bytes(), template
                     )
+                    home = root / name
+                    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout.decode())
+                    self.assertNotIn("~/.hermes/", output)
+                    self.assertIn(f"Created {home}/config.yaml from template", output)
+                    for label, path in (
+                        ("Config", home / "config.yaml"),
+                        ("API Keys", home / ".env"),
+                        ("Data", home / "cron"),
+                        ("Code", checkout),
+                    ):
+                        self.assertRegex(output, rf"{label}:\s+{re.escape(str(path))}")
+                    command = next(
+                        line.partition("Open config in editor")[0]
+                        for line in output.splitlines() if "Open config in editor" in line
+                    )
+                    self.assertEqual(
+                        shlex.split(command),
+                        [f"HERMES_HOME={home}", "hermes", "config", "edit"],
+                    )
+
+    def test_custom_checkout_keeps_default_home_in_summary(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        harness = source.removesuffix("main") + (
+            "\nDISTRO=ubuntu HAS_NODE=true HAS_RIPGREP=true\nprint_success\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            result = subprocess.run(
+                [BASH, "-s", "--"], cwd=root, input=harness, text=True,
+                env={"HOME": str(root), "PATH": os.environ["PATH"],
+                     "HERMES_INSTALL_DIR": "custom checkout/"},
+                capture_output=True, timeout=15, check=True,
+            )
+            output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+            self.assertIn("~/.hermes/config.yaml", output)
+            self.assertIn(f"{root}/custom checkout/", output)
+            self.assertNotIn("~/.hermes/hermes-agent", output)
+            self.assertNotIn("HERMES_HOME=", output)
 
     def test_rejects_missing_or_empty_option_values(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8").rstrip()

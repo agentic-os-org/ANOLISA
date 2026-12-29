@@ -449,6 +449,8 @@ hermes          # 启动对话验证
 
 > 通过 `--hermes-home <PATH>` 指定自定义数据目录时，若未单独传入 `--dir` 或 `HERMES_INSTALL_DIR`，源码默认检出至 `<PATH>/hermes-agent`，且安装过程中的子命令（技能同步、配置向导、网关及插件脚本）均继承解析后的 `HERMES_HOME`。
 
+安装脚本退出后，当前终端仍沿用原来的环境。若安装时指定了 `--hermes-home "$HOME/team data"`，上表中的配置文件就位于 `$HOME/team data/config.yaml`。编辑时请复制安装摘要中的完整命令，保留开头的 `HERMES_HOME` 赋值，例如 `HERMES_HOME="$HOME/team data" hermes config edit`。
+
 ### 常用 CLI 命令
 
 | 命令 | 说明 |
