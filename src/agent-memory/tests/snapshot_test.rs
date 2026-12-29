@@ -76,6 +76,58 @@ fn snapshot_restore_round_trips_files() {
 }
 
 #[test]
+fn snapshot_excludes_git_metadata_and_restore_preserves_live_history() {
+    let (_tmp, svc) = setup();
+    let git = svc.mount.root.join(".git");
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::write(git.join("HEAD"), "snapshot-head").unwrap();
+    std::fs::write(git.join("objects/base"), "base-commit").unwrap();
+    svc.write("doc.md", "v1 contents", false).unwrap();
+
+    let snap = svc.mem_snapshot(None).unwrap();
+    let archive_path = svc
+        .mount
+        .meta_dir
+        .join("snapshots")
+        .join(format!("{}.tar.gz", snap.id));
+    let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive_path).unwrap());
+    let mut archive = tar::Archive::new(gz);
+    let archived_paths: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(
+        archived_paths.iter().all(|path| path
+            .components()
+            .next()
+            .map(|c| c.as_os_str() != std::ffi::OsStr::new(".git"))
+            .unwrap_or(true)),
+        "snapshot archive must exclude .git: {archived_paths:?}"
+    );
+
+    // Post-snapshot live history must survive restore untouched.
+    std::fs::write(git.join("HEAD"), "live-head").unwrap();
+    std::fs::write(git.join("objects/post"), "post-commit").unwrap();
+    svc.write("doc.md", "v2 contents", true).unwrap();
+
+    svc.mem_snapshot_restore(&snap.id).unwrap();
+    assert_eq!(svc.read("doc.md").unwrap(), "v1 contents");
+    assert_eq!(
+        std::fs::read_to_string(git.join("HEAD")).unwrap(),
+        "live-head"
+    );
+    assert_eq!(
+        std::fs::read_to_string(git.join("objects/post")).unwrap(),
+        "post-commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(git.join("objects/base")).unwrap(),
+        "base-commit"
+    );
+}
+
+#[test]
 fn restore_unknown_id_returns_not_found() {
     let (_tmp, svc) = setup();
     let err = svc.mem_snapshot_restore("snap_does_not_exist").unwrap_err();

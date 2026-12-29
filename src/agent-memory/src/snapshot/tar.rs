@@ -283,11 +283,12 @@ pub fn create_tarball(mount: &MountPoint, id: &str, name: &str) -> Result<Snapsh
         tar.follow_symlinks(false);
 
         let meta_dir = mount.meta_dir.clone();
+        let git_dir = mount.root.join(".git");
         for entry in WalkDir::new(&mount.root)
             .min_depth(1)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.path().starts_with(&meta_dir))
+            .filter_entry(|e| !e.path().starts_with(&meta_dir) && e.path() != git_dir)
         {
             let entry = entry.map_err(|e| MemoryError::Other(format!("walk: {e}")))?;
             let path = entry.path();
@@ -469,6 +470,13 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
             // it) cannot drift from what restore actually refuses.
             let ty = entry.header().entry_type();
             let entry_path = entry.path()?.to_path_buf();
+            // `.git` is live metadata, not snapshot content. Archives written
+            // before create excluded it may still carry it; ignore those
+            // entries so restore never rewinds history or removes the live
+            // repository after the swap step preserves it.
+            if is_git_metadata_entry(&entry_path) {
+                continue;
+            }
             gate.admit(ty, &entry_path)?;
             match ty {
                 ::tar::EntryType::Directory => directories.push(entry),
@@ -575,7 +583,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         for entry in std::fs::read_dir(&mount.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == mount.meta_dir_name() {
+            if name == mount.meta_dir_name() || name == ".git" {
                 continue;
             }
             // Skip any leftover rollback / staging artefacts from a crashed
@@ -592,6 +600,9 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         // 2b. Move staging entries into the mount root.
         for entry in std::fs::read_dir(&staging)? {
             let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
             let from = entry.path();
             let to = mount.root.join(entry.file_name());
             rename_preserving_directory_mode(&from, &to)?;
@@ -791,6 +802,22 @@ fn write_sidecar(path: &Path, info: &SnapshotInfo) -> Result<()> {
     f.write_all(body.as_bytes())?;
     f.sync_all()?;
     Ok(())
+}
+
+/// Whether an archive entry belongs to the mount root's live git metadata.
+/// Older snapshots may contain `.git`; restore must ignore it rather than
+/// rewinding the repository or overwriting the current history.
+fn is_git_metadata_entry(path: &Path) -> bool {
+    path.components()
+        .find(|component| {
+            !matches!(
+                component,
+                std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        .is_some_and(|component| component.as_os_str() == ".git")
 }
 
 /// Stable string representation of a tar entry type — avoids Debug
