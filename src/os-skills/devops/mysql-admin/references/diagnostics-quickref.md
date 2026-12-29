@@ -93,7 +93,8 @@ Replace `<skill-dir>` with the directory containing `SKILL.md`. Pass any
 user-supplied `--defaults-extra-file=<path>` after the script name. If
 `mysql` fails or returns anything other than one absolute path, the check
 stops before `df`. Check the dump destination separately on the host writing
-the dump (see [backup preflight](../SKILL.md#backup-and-restore-governance)).
+the dump (see [backup preflight](../SKILL.md#backup-and-restore-governance));
+the dump helper refuses to publish when its completion footer cannot be read.
 
 ## Not read-only (gated - never in the tables above)
 

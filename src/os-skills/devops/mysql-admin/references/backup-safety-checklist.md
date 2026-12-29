@@ -61,9 +61,12 @@ diagnostics.
 
 - [ ] Target database named explicitly - never restore blind on top of an
       existing production schema
-- [ ] Verify mysqldump exited 0 and the trailing `-- Dump completed on`
-      line is present. Also check the expected tables and data against
-      the backup scope. A partial export can still have a completion line.
+- [ ] Dump completeness verified: mysqldump exit code 0 AND the trailing
+      `-- Dump completed on` line present and readable - a dump cut short
+      by a full disk or a killed connection is never used for restore, and
+      `mysql_dump.sh` refuses to publish when reading the footer fails.
+      Also check the expected tables and data against the backup scope. A
+      partial export can still have a completion line.
 - [ ] Dump header inspected (`grep -n -m5 -E '^(CREATE DATABASE|USE|DROP TABLE)'
       dump.sql`) for `CREATE DATABASE`, `USE`, and `DROP TABLE` statements -
       the user knows what the dump will overwrite (`head` is unreliable on
