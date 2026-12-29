@@ -125,9 +125,10 @@ does not run `VACUUM`, so freed pages remain on the SQLite freelist for later wr
 current version, AgentSight shallow-merges its top-level keys onto the current defaults and
 validates the merged document first: if valid, it backs up the file and rewrites it with
 `schema_version` set to `7`; if validation fails (for example, because an existing `storage`
-section still carries removed nested keys such as `check_interval_inserts`), AgentSight logs a
-warning, skips the backup and rewrite, and leaves the original file untouched so `serve` exits
-non-zero and names the rejected setting. Start custom files from the shipped `agentsight.json` and
+section still carries removed nested keys such as `check_interval_inserts`), AgentSight skips
+the backup and rewrite (emitting a `log::warn!` when a logger is active) and leaves the
+original file untouched so `serve` prints the rejection error naming the rejected setting to
+`stderr` and exits non-zero. Start custom files from the shipped `agentsight.json` and
 do not copy obsolete keys into the file.
 
 ## Feature switches
@@ -349,8 +350,9 @@ built-in version:
 - missing or older → AgentSight shallow-merges its top-level keys into the current defaults, sets
   the current schema version, and validates the merged document:
   - if valid → copies your file to `config.json.bak.<unix-seconds>` and writes the merged file;
-  - if invalid → logs a warning, skips the backup and rewrite, and leaves your file untouched so
-    `serve` exits non-zero and names the rejected setting.
+  - if invalid → skips the backup and rewrite (emitting a `log::warn!` when a logger is active)
+    and leaves your file untouched so `serve` prints the rejection error naming the rejected
+    setting to `stderr` and exits non-zero.
 
 Existing top-level sections are preserved and missing sections are added from the defaults. Nested
 values within an existing section are kept as written rather than recursively merged. After an

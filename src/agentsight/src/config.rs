@@ -262,8 +262,11 @@ const DEFAULT_AGENTS_JSON: &str = include_str!("../agentsight.json");
 /// Current schema version of `agentsight.json`.
 ///
 /// At startup the on-disk config's `schema_version` is compared against this
-/// value. If the on-disk version is missing or older, the config file is
-/// backed up (`.bak`) and overwritten with the embedded default.
+/// value. If the on-disk version is missing or older, its top-level keys are
+/// shallow-merged onto the embedded default and validated; if the merged
+/// document is valid, the old file is backed up (`.bak.<unix-seconds>`) and
+/// rewritten with the merged document. If validation fails, the on-disk file
+/// is left untouched with no backup created.
 pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 // ==================== TCP Target Configuration ====================
@@ -893,9 +896,11 @@ pub fn parse_json_rules(
 /// Ensure the agents configuration file exists and is up to date.
 ///
 /// - If the file does not exist, creates it with the embedded default.
-/// - If the file exists but `schema_version` is missing or older than
-///   `CURRENT_SCHEMA_VERSION`, backs up the old file and shallow-merges its
-///   top-level settings into the embedded default.
+/// - If the file exists and `schema_version` is missing or older than
+///   `CURRENT_SCHEMA_VERSION`, shallow-merges its top-level settings onto the
+///   embedded default and validates the merged document: if valid, backs up
+///   the old file and rewrites it with the merged document; if invalid, leaves
+///   the on-disk file untouched with no backup created.
 /// - If the file exists and `schema_version` matches or exceeds the current
 ///   version, leaves it untouched.
 pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
