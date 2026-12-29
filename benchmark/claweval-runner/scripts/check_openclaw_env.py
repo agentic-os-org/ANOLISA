@@ -447,31 +447,75 @@ def _unwrap_env_tokens(tokens: list[str]) -> list[str]:
     return tokens[idx:]
 
 
-def _is_mock_service_args(args: str) -> bool:
-    """Return True when *args* belongs to a spawned HTTP mock service."""
-    tokens = _tokenize_args(args)
+def _is_mock_target(token: str) -> bool:
+    path_parts = [p for p in token.replace("\\", "/").split("/") if p]
+    if "mock_services" in path_parts:
+        return True
+    last_part = path_parts[-1] if path_parts else token
+    return "mock_services" in [p for p in last_part.replace(":", ".").split(".") if p]
+
+
+def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
     unwrapped = _unwrap_env_tokens(tokens)
     if not unwrapped:
         return False
-    if _exe_basename(unwrapped[0]).removesuffix(".exe") in _NON_MOCK_SERVICE_EXECUTABLES:
-        return False
-    if any(
-        tok == "-m" and unwrapped[idx + 1].split(".")[0].lower() in _NON_MOCK_SERVICE_PY_MODULES
-        for idx, tok in enumerate(unwrapped[:-1])
-    ):
-        return False
     if any("mcp_mock_services" in tok for tok in tokens):
         return False
-    for tok in unwrapped:
-        if tok.startswith("-"):
-            continue
-        path_parts = [p for p in tok.replace("\\", "/").split("/") if p]
-        if "mock_services" in path_parts:
-            return True
-        last_part = path_parts[-1] if path_parts else tok
-        if "mock_services" in [p for p in last_part.replace(":", ".").split(".") if p]:
-            return True
-    return False
+    exe_token = unwrapped[0]
+    exe = _exe_basename(exe_token).removesuffix(".exe")
+    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
+        return False
+    if exe in {"sh", "bash", "dash", "zsh", "ksh"}:
+        if "-c" in unwrapped[1:]:
+            return False
+        idx = 1
+        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
+            idx += 1
+        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+    if exe.startswith(("python", "pypy")):
+        idx = 1
+        while idx < len(unwrapped):
+            tok = unwrapped[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok == "-c":
+                return False
+            if tok == "-m":
+                if idx + 1 >= len(unwrapped):
+                    return False
+                module = unwrapped[idx + 1]
+                if module.split(".")[0].lower() in _NON_MOCK_SERVICE_PY_MODULES:
+                    return False
+                return _is_mock_target(module)
+            if tok in {"-W", "-X"}:
+                idx += 2
+                continue
+            if tok.startswith("-") and tok != "-":
+                if not tok.startswith("--") and "c" in tok[1:]:
+                    return False
+                idx += 1
+                continue
+            break
+        if idx >= len(unwrapped):
+            return False
+        script = unwrapped[idx]
+        if _exe_basename(script) == "_service_exec.py":
+            if depth >= 3:
+                return False
+            return _is_mock_service_tokens(unwrapped[idx + 1:], depth + 1)
+        return _is_mock_target(script)
+    if exe in {"uvicorn", "gunicorn"}:
+        idx = 1
+        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
+            idx += 1
+        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+    return _is_mock_target(exe_token)
+
+
+def _is_mock_service_args(args: str) -> bool:
+    """Return True when *args* belongs to a spawned HTTP mock service."""
+    return _is_mock_service_tokens(_tokenize_args(args))
 
 
 def _parse_ps_entries(stdout: str) -> list[tuple[int, int | None, str]]:

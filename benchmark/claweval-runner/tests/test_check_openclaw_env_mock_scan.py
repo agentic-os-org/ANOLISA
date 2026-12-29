@@ -211,3 +211,46 @@ def test_fix_processes_signals_only_matched_workers_never_excluded_or_ancestors(
     assert all(pid not in excluded for pid, _ in kill_calls)
     assert any("terminated pid=901:" in a for a in actions)
     assert any("killed pid=902:" in a for a in actions)
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("python3 -c 'import time; time.sleep(120)' mock_services/data.json", False),
+        ("python report.py mock_services/data.json", False),
+        ("bash -c 'grep x /opt/mock_services/a.py'", False),
+        ("python scripts/check_openclaw_env.py --config /tmp/mock_services/openclaw.json", False),
+        ("python mock_services/gmail/server.py --port 9101", True),
+        ("env FOO=1 python3 mock_services/gmail/server.py --port 9102", True),
+        ("python -m mock_services.gmail.server --port 9103", True),
+        ("uvicorn mock_services.slack.server:app --port 9105", True),
+        (
+            "python src/ce_runner/_service_exec.py python mock_services/gmail/server.py --port 9106",
+            True,
+        ),
+    ],
+)
+def test_mock_service_classifier_inspects_only_invocation_target(
+    check_env_mod: ModuleType, args: str, expected: bool
+) -> None:
+    assert check_env_mod._is_mock_service_args(args) is expected
+
+
+def test_scan_spares_processes_that_only_mention_mock_services_as_arguments(
+    check_env_mod: ModuleType,
+) -> None:
+    res = _ps_result(
+        "  PID  PPID COMMAND",
+        [
+            " 2301     1 python3 -c 'import time; time.sleep(120)' mock_services/data.json",
+            " 2302     1 python report.py mock_services/data.json",
+            " 2303     1 bash -c 'grep x /opt/mock_services/a.py'",
+            " 2304     1 python mock_services/gmail/server.py --port 9101",
+        ],
+    )
+    with (
+        patch.object(check_env_mod.subprocess, "run", return_value=res),
+        patch.object(check_env_mod.os, "getpid", return_value=99999),
+    ):
+        found, err = check_env_mod._scan_mock_processes()
+    assert err is None
+    assert [pid for pid, _ in found] == [2304]
