@@ -176,6 +176,56 @@ def test_http_retry_cannot_grade_a_timed_out_attempt(first_turn, monkeypatch):
 
 
 @pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+@pytest.mark.parametrize("order", ["ab", "ba"])
+@pytest.mark.parametrize("watermark", [0, 42])
+def test_http_tied_index_never_grades_by_key_order(
+    first_turn: tuple, order: str, watermark: int
+) -> None:
+    sessions, run = first_turn
+    index = sessions / "sessions.json"
+    prefix = "agent:worker:openai:"
+    if watermark:
+        old = {"sessionId": "old", "updatedAt": watermark}
+        index.write_text(json.dumps({prefix + "old": old}))
+
+    def write() -> None:
+        # At the watermark the timestamp poll falls back to the changed
+        # entries. Headerless transcripts exercise that path on its own.
+        for sid in "ab":
+            row = {"type": "session", "id": sid} if not watermark else {}
+            (sessions / f"{sid}.jsonl").write_text(json.dumps(row) + "\n")
+        entries = {prefix + sid: {"sessionId": sid, "updatedAt": 42} for sid in order}
+        index.write_text(json.dumps(entries))
+
+    assert run(write, "") == ""
+    assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_tied_index_can_resolve_during_polling(
+    first_turn: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions, run = first_turn
+    index = sessions / "sessions.json"
+    prefix = "agent:worker:openai:"
+    entries = {prefix + sid: {"sessionId": sid, "updatedAt": 42} for sid in "ab"}
+
+    def write() -> None:
+        for sid in "ab":
+            (sessions / f"{sid}.jsonl").write_text("answer\n")
+        index.write_text(json.dumps(entries))
+
+    def flush(_: float) -> None:
+        latest = {"sessionId": "b", "updatedAt": 43}
+        entries.update({prefix + "b": latest, prefix + "alias": latest})
+        index.write_text(json.dumps(entries))
+
+    monkeypatch.setattr(agent.time, "sleep", flush)
+    assert run(write, "") == str(sessions / "b.jsonl")
+    assert agent.last_agent_error() == ""
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
 def test_http_first_turn_grades_custom_transcript_not_newer_sibling(first_turn):
     sessions, run = first_turn
 
