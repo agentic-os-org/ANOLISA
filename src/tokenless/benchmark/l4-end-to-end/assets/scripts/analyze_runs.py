@@ -228,6 +228,19 @@ def boot_ci(vals, reps=BOOTSTRAP_REPS):
     return [round(meds[int(0.025 * reps)], 4), round(meds[int(0.975 * reps)], 4)]
 
 
+def disputed_instances(report: dict) -> set[str]:
+    """Honor explicit exclusions even when a row has no agreement flag."""
+    aggregate = report.get("totals", {})
+    if not isinstance(aggregate, dict):
+        raise ValueError("Expected a totals object in the L4 token report")
+    disputed = aggregate.get("instances_with_disagreeing_aggregate", [])
+    if not isinstance(disputed, list) or not all(
+        isinstance(iid, str) and iid for iid in disputed
+    ):
+        raise ValueError("Invalid totals.instances_with_disagreeing_aggregate")
+    return set(disputed)
+
+
 def _pair_is_clean(clean, host, target):
     return clean[host]["a"] and clean[host][target]
 
@@ -254,7 +267,8 @@ def paired(runs, hosts_map, clean, target, clean_only):
         # Sorted: set iteration order varies with per-process string hash
         # randomization and the bootstrap draws indices positionally, so an
         # unsorted order makes the published CI bounds jitter between runs.
-        for iid in sorted(set(ares) & set(bres)):
+        rejected = disputed_instances(arep) | disputed_instances(brep)
+        for iid in sorted((set(ares) & set(bres)) - rejected):
             if not (ok_instance(ares[iid]) and ok_instance(bres[iid])):
                 continue
             a, b = ainst.get(iid), binst.get(iid)
@@ -319,7 +333,7 @@ def totals(runs, hosts_map, clean=None):
                 cell_totals = rep.get("totals", {})
                 # token-report keeps disputed turns in its raw totals for diagnosis.
                 # Pool the remaining instances when a cell contains exclusions.
-                rejected = set(cell_totals.get("instances_with_disagreeing_aggregate", []))
+                rejected = disputed_instances(rep)
                 if rejected:
                     excluded += len(rejected)
                     retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]

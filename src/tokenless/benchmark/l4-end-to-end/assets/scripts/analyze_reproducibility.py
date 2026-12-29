@@ -23,7 +23,7 @@ import os
 import re
 import statistics as st
 
-from analyze_runs import ACTIVATION_FAILURE_MARKERS
+from analyze_runs import ACTIVATION_FAILURE_MARKERS, disputed_instances
 
 EXCLUSION_NOTICE = "token-report instance exclusions (per-turn vs aggregate mismatch):"
 
@@ -134,7 +134,10 @@ def read_cell(runs, hdir, repeat, arm):
     rep_path = f"{base}/report.json"
     if not os.path.exists(rep_path):
         return None
-    inst = json.load(open(rep_path)).get("instances", {})
+    with open(rep_path, encoding="utf-8") as stream:
+        report = json.load(stream)
+    excluded.update(disputed_instances(report))
+    inst = report.get("instances", {})
     out = {}
     for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
         res = json.load(open(f))

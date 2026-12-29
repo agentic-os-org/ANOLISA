@@ -499,6 +499,11 @@ commands; they do not connect to a host, invoke Docker or call a model.
 
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
+Both paired ratios and repeat comparisons honor the exclusions in
+`totals.instances_with_disagreeing_aggregate` even if the instance rows omit
+`aggregate_agrees`. An exclusion on either arm removes that pair. Reports
+may omit the list, but an explicit list must contain only nonempty instance
+IDs. Correct malformed entries before rerunning the analysis.
 In `totals_by_arm`, the token counts, request counts and cache shares pool
 every host cell that produced a `report.json` (regardless of
 `guard_clean_map`) over its retained billing instances.
