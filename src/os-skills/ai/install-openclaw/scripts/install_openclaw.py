@@ -3070,16 +3070,29 @@ def find_tokenless_adapter_dir():
     source_candidate = script_dir / ".." / ".." / ".." / ".." / "tokenless" / "adapters" / "tokenless"
     candidates.append(str(source_candidate))
 
+    first_incomplete = None
     for candidate in candidates:
         if not candidate:
             continue
         p = Path(candidate)
         try:
-            if p.is_dir() and (p / "manifest.json").is_file():
-                return p
+            if not p.is_dir() or not (p / "manifest.json").is_file():
+                continue
         except OSError:
             continue
-    return None
+
+        script = p / "openclaw" / "scripts" / "install.sh"
+        try:
+            if stat.S_ISREG(script.stat().st_mode):
+                return p
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            # Keep the caller's diagnostic for an inaccessible script.
+            return p
+        if first_incomplete is None:
+            first_incomplete = p
+    return first_incomplete
 
 
 def install_tokenless_plugin(args):
