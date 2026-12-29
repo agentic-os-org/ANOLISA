@@ -139,8 +139,6 @@ class BackupRotationTests(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
                 self.assertEqual(calls[2][:2], ["find", dest])
                 self.assertEqual(calls[2][-3:], ["-mtime", f"+{days}", "-delete"])
-                if name == "workspace":
-                    self.assertEqual(calls[2][2:-3], ["-name", "workspace_*.tar.gz"])
                 self.assertIn("[OK]", result.stdout)
                 self.assertIn(f"已清理 {days}", result.stdout)
 
@@ -176,6 +174,36 @@ class BackupRotationTests(unittest.TestCase):
                     ["find", ".", *args[2:-1], "-print"], cwd=root, text=True, timeout=5
                 )
                 self.assertEqual(selected.splitlines(), [f"./{expired}"])
+
+    def test_workspace_rotation_selects_only_own_expired_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls, _, _ = self.run_job("workspace", archive_bytes())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            root = Path(directory)
+            expired = "workspace_20200101_120000.tar.gz"
+            (root / "hold").mkdir()
+            for name in (
+                expired,
+                f"hold/{expired}",
+                "workspace_manual.tar.gz",
+                "workspace_20200101_manual.tar.gz",
+            ):
+                (root / name).touch()
+            (root / "workspace_20200102_120000.tar.gz").mkdir()
+            (root / "workspace_20200103_120000.tar.gz").symlink_to(expired)
+            old = time.time() - 20 * 86400
+            for path in root.rglob("*"):
+                os.utime(path, (old, old), follow_symlinks=False)
+            (root / "workspace_20200104_120000.tar.gz").touch()
+
+            # Replay the recorded predicate without its destructive action.
+            args = calls[-1]
+            self.assertEqual(args[-1], "-delete")
+            self.assertNotIn("-delete", args[:-1])
+            selected = subprocess.check_output(
+                ["find", ".", *args[2:-1], "-print"], cwd=root, text=True, timeout=5
+            )
+            self.assertEqual(selected.splitlines(), [f"./{expired}"])
 
     def test_create_failure_stops_before_verification(self) -> None:
         for name in JOBS:

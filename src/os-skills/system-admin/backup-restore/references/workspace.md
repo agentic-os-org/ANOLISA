@@ -337,6 +337,8 @@ du -sh /backups/workspace_*.tar.gz | sort -h
 
 ## 自动化备份脚本
 
+新归档通过校验并发布后，脚本只清理目标目录第一层中符合 `workspace_YYYYMMDD_HHMMSS.tar.gz` 格式且满足 `-mtime +14` 的普通文件。需要长期保留的归档请放到单独的子目录。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
@@ -354,7 +356,12 @@ verify_archive() {
 }
 
 rotate_backups() {
-    find "$DEST" -name "workspace_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
+    local day clock
+    day='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+    clock='[0-9][0-9][0-9][0-9][0-9][0-9]'
+    LC_ALL=C find "$DEST" -maxdepth 1 -type f \
+        -name "workspace_${day}_${clock}.tar.gz" \
+        -mtime +"${KEEP_DAYS}" -delete \
         || fail "$?" "清理旧备份失败（$DEST）"
 }
 
