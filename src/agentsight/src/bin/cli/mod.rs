@@ -85,50 +85,49 @@ pub fn load_server_config_strict(
     config_path: &str,
 ) -> anyhow::Result<agentsight::config::AgentsightConfig> {
     use agentsight::config::{
-        AgentsightConfig, CURRENT_SCHEMA_VERSION, ensure_default_agents_config,
-        extract_schema_version_str, strip_leading_bom, validate_config_document_shape,
+        AgentsightConfig, ValidatedConfigDocument, ensure_default_agents_config,
+        upgrade_legacy_agents_config, validate_and_prepare_config_document,
     };
 
     let path = std::path::Path::new(config_path);
     let mut config = AgentsightConfig::new().set_config_path(path.to_path_buf());
 
-    if !path.exists() {
-        ensure_default_agents_config(path).map_err(|e| {
-            anyhow::anyhow!("Configuration error: failed to initialize {config_path:?}: {e}")
-        })?;
-        config.load_from_file(path).map_err(|e| {
-            anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
-        })?;
-        return Ok(config);
-    }
-
-    validate_config_document_shape(path)?;
-
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Configuration error: failed to read {config_path:?}: {e}"))?;
-    let normalized = strip_leading_bom(&raw);
-
-    if serde_json::from_str::<serde_json::Value>(normalized).is_err() {
-        if let Err(e) = config.load_from_file(path) {
-            log::warn!("Failed to load config from {config_path:?}: {e}, using defaults");
+    match validate_and_prepare_config_document(path)? {
+        ValidatedConfigDocument::Missing => {
+            ensure_default_agents_config(path).map_err(|e| {
+                anyhow::anyhow!("Configuration error: failed to initialize {config_path:?}: {e}")
+            })?;
+            config.load_from_file(path).map_err(|e| {
+                anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
+            })?;
+            Ok(config)
         }
-        return Ok(config);
+        ValidatedConfigDocument::MalformedSyntax => {
+            if let Err(e) = config.load_from_file(path) {
+                log::warn!("Failed to load config from {config_path:?}: {e}, using defaults");
+            }
+            Ok(config)
+        }
+        ValidatedConfigDocument::CurrentVersion { normalized } => {
+            config.load_from_json(&normalized).map_err(|e| {
+                anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
+            })?;
+            Ok(config)
+        }
+        ValidatedConfigDocument::UpgradeReady {
+            original_raw,
+            on_disk_version,
+            merged,
+        } => {
+            upgrade_legacy_agents_config(path, &original_raw, &merged, on_disk_version).map_err(
+                |e| anyhow::anyhow!("Configuration error: failed to upgrade {config_path:?}: {e}"),
+            )?;
+            config.load_from_json(&merged).map_err(|e| {
+                anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
+            })?;
+            Ok(config)
+        }
     }
-
-    if extract_schema_version_str(normalized) >= Some(CURRENT_SCHEMA_VERSION) {
-        config.load_from_json(normalized).map_err(|e| {
-            anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
-        })?;
-        return Ok(config);
-    }
-
-    ensure_default_agents_config(path).map_err(|e| {
-        anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
-    })?;
-    config.load_from_file(path).map_err(|e| {
-        anyhow::anyhow!("Configuration error: {config_path:?} rejected by schema: {e}")
-    })?;
-    Ok(config)
 }
 
 /// Parse period string into TimePeriod
@@ -192,6 +191,15 @@ mod tests {
                 "bad_storage.json",
                 r#"{"schema_version": 7, "storage": {"max_total_size_mb": 8}}"#,
             ),
+            (
+                "legacy_missing_version_bad_storage.json",
+                r#"{"storage": {"max_total_size_mb": 8}}"#,
+            ),
+            (
+                "legacy_v6_bad_storage.json",
+                r#"{"schema_version": 6, "storage": {"max_total_size_mb": 8}}"#,
+            ),
+            ("invalid_version_type.json", r#"{"schema_version": "bad"}"#),
         ] {
             let path = dir.join(name);
             std::fs::write(&path, body).unwrap();
@@ -199,6 +207,11 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.contains("Configuration error"), "{name}: {msg}");
             assert!(msg.contains("rejected by schema"), "{name}: {msg}");
+            assert_eq!(
+                msg.matches(name).count(),
+                1,
+                "{name}: path must appear once in error message, got: {msg}"
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
             let backup_prefix = format!("{name}.bak.");
             let backups = std::fs::read_dir(&dir)
@@ -208,6 +221,26 @@ mod tests {
                 .count();
             assert_eq!(backups, 0, "{name} must not create backup");
         }
+
+        // Valid legacy config still upgrades and creates a backup as before.
+        let legacy_ok = dir.join("legacy_valid.json");
+        let legacy_body = r#"{"verbose": 1}"#;
+        std::fs::write(&legacy_ok, legacy_body).unwrap();
+        let cfg = load_server_config_strict(legacy_ok.to_str().unwrap()).unwrap();
+        assert!(cfg.verbose);
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&legacy_ok).unwrap()).unwrap();
+        assert_eq!(upgraded["schema_version"], serde_json::json!(7));
+        let legacy_backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("legacy_valid.json.bak.")
+            })
+            .count();
+        assert_eq!(legacy_backups, 1);
 
         // Malformed JSON syntax still degrades to defaults without error.
         let malformed_path = dir.join("malformed.json");

@@ -940,6 +940,15 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let merged = merge_legacy_config_value(&user)?;
+    upgrade_legacy_agents_config(path, &content, &merged, on_disk_version)?;
+    Ok(())
+}
+
+/// Shallow-merge a legacy JSON object config onto the embedded defaults,
+/// bumping `schema_version` to [`CURRENT_SCHEMA_VERSION`] in memory without
+/// touching the filesystem.
+pub fn merge_legacy_config_value(user: &serde_json::Value) -> anyhow::Result<String> {
     // Overlay user top-level keys on the defaults so existing customizations
     // survive while newly introduced sections are added.
     let mut base: serde_json::Value = serde_json::from_str(DEFAULT_AGENTS_JSON)
@@ -958,9 +967,17 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
         );
     }
 
-    let merged =
-        serde_json::to_string_pretty(&base).context("Failed to serialize merged agents config")?;
+    serde_json::to_string_pretty(&base).context("Failed to serialize merged agents config")
+}
 
+/// Back up the original config bytes and atomically write the pre-validated
+/// merged config document to `path`.
+pub fn upgrade_legacy_agents_config(
+    path: &Path,
+    original_content: &str,
+    merged: &str,
+    on_disk_version: Option<u32>,
+) -> anyhow::Result<()> {
     let backup = {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -968,11 +985,11 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
             .unwrap_or(0);
         path.with_extension(format!("json.bak.{ts}"))
     };
-    std::fs::write(&backup, content)
+    std::fs::write(&backup, original_content)
         .with_context(|| format!("Failed to back up {path:?} to {backup:?}"))?;
     std::fs::set_permissions(&backup, std::fs::metadata(path)?.permissions())
         .with_context(|| format!("Failed to preserve backup permissions at {backup:?}"))?;
-    write_config_atomically(path, &merged)
+    write_config_atomically(path, merged)
         .with_context(|| format!("Failed to write merged config to {path:?}"))?;
     log::info!(
         "Config schema_version {on_disk_version:?} < {CURRENT_SCHEMA_VERSION}, merged user config with defaults at {path:?} (backup at {backup:?})"
@@ -1018,6 +1035,81 @@ pub fn validate_config_document_shape(path: &Path) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Single-read outcome of strict config file inspection and pre-upgrade validation.
+pub enum ValidatedConfigDocument {
+    /// The config file does not exist yet and should be initialized with defaults.
+    Missing,
+    /// The file could not be parsed as JSON syntax; callers keep degraded fallback.
+    MalformedSyntax,
+    /// Valid current-version JSON object, already schema-validated in memory.
+    CurrentVersion {
+        /// Normalized JSON text ready to load.
+        normalized: String,
+    },
+    /// Valid legacy JSON object (`schema_version` missing or `< CURRENT_SCHEMA_VERSION`)
+    /// whose raw content and merged upgrade document both passed schema validation.
+    UpgradeReady {
+        /// Original on-disk bytes to copy into `.bak.<ts>`.
+        original_raw: String,
+        /// Original `schema_version` if present.
+        on_disk_version: Option<u32>,
+        /// Pre-validated merged JSON document to write and load.
+        merged: String,
+    },
+}
+
+/// Reads an existing config file once, validates document shape and full schema
+/// (including the merged document for legacy configs with missing or older
+/// `schema_version`) before any backup or file write can happen.
+pub fn validate_and_prepare_config_document(
+    path: &Path,
+) -> anyhow::Result<ValidatedConfigDocument> {
+    if !path.exists() {
+        return Ok(ValidatedConfigDocument::Missing);
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Configuration error: failed to read {:?}: {e}", path))?;
+    let normalized = strip_leading_bom(&raw).to_owned();
+    let user: serde_json::Value = match serde_json::from_str(&normalized) {
+        Ok(value) => value,
+        Err(_) => return Ok(ValidatedConfigDocument::MalformedSyntax),
+    };
+    if !user.is_object() {
+        anyhow::bail!(
+            "Configuration error: {} rejected by schema (expected a JSON object, found {})",
+            path.display(),
+            json_value_kind(&user)
+        );
+    }
+
+    let mut probe = AgentsightConfig::new();
+    let on_disk_version = extract_schema_version(&normalized);
+
+    if on_disk_version >= Some(CURRENT_SCHEMA_VERSION) {
+        probe.load_from_json(&normalized).map_err(|e| {
+            anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path)
+        })?;
+        return Ok(ValidatedConfigDocument::CurrentVersion { normalized });
+    }
+
+    // Validate the raw user object first (catches invalid schema_version types
+    // and invalid user fields such as storage.max_total_size_mb = 8) and then
+    // validate the in-memory merged upgrade document before any backup or write.
+    probe
+        .load_from_json(&normalized)
+        .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
+    let merged = merge_legacy_config_value(&user)
+        .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
+    AgentsightConfig::new()
+        .load_from_json(&merged)
+        .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
+    Ok(ValidatedConfigDocument::UpgradeReady {
+        original_raw: raw,
+        on_disk_version,
+        merged,
+    })
 }
 
 /// Extract `schema_version` from a JSON config string.

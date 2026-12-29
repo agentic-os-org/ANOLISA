@@ -499,10 +499,18 @@ fn serve_rejects_non_object_json_config_without_rewriting_or_creating_token() {
         ("str_array", r#"["x"]"#),
         ("number", "42"),
         ("string", r#""hello""#),
+        (
+            "legacy_missing_ver_bad_storage",
+            r#"{"storage": {"max_total_size_mb": 8}}"#,
+        ),
+        (
+            "legacy_v6_bad_storage",
+            r#"{"schema_version": 6, "storage": {"max_total_size_mb": 8}}"#,
+        ),
     ] {
         let dir = fixture_dir(&format!("serve_reject_non_object_{label}"));
         let config = dir.join("config.json");
-        std::fs::write(&config, body).expect("write non-object config");
+        std::fs::write(&config, body).expect("write invalid config");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
         let port = listener.local_addr().unwrap().port().to_string();
         drop(listener);
@@ -537,6 +545,11 @@ fn serve_rejects_non_object_json_config_without_rewriting_or_creating_token() {
         assert!(
             stderr.contains("rejected by schema"),
             "{label}: stderr missing schema rejection: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("config.json").count(),
+            1,
+            "{label}: path must not be duplicated in stderr: {stderr}"
         );
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
