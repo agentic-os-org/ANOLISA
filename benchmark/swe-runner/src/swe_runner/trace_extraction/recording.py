@@ -173,7 +173,12 @@ class OpenClawJsonlTraceRecorder:
                 )
                 if reconstructed is None:
                     raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
-                reconstructed["issue_id"] = trace_data.get("issue_id")
+                if session_instances:
+                    session_id = reconstructed.get("session_id")
+                    if isinstance(session_id, str) and session_id in session_instances:
+                        bound_instance = session_instances[session_id]
+                        if isinstance(bound_instance, str) and bound_instance.strip():
+                            reconstructed["issue_id"] = bound_instance
                 trace_data = reconstructed
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id.strip():
