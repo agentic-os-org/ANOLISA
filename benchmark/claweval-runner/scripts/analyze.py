@@ -544,6 +544,14 @@ def _minimum_passes(
     return total
 
 
+def _missing_trial_bounds(
+    missing: int, k: int, extra_errored: int
+) -> list[tuple[int, int]]:
+    """Bound archived tasks, reserving one non-passing attempt per errored task."""
+    extra_errored = max(0, min(missing, extra_errored))
+    return [(0, k - 1)] * extra_errored + [(0, k)] * (missing - extra_errored)
+
+
 def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
     """Return the checked summary bytes and the verified wall time, if known."""
     try:
@@ -571,6 +579,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     errors = sum(any(t.get("error") for t in group) for group in groups)
     missing = len(data) - len(groups)
     check("errored", errors, errors + missing)
+    reported_errored = summary.get("errored")
 
     verified_time = None
     k = summary.get("trials_per_task")
@@ -588,14 +597,24 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                 low, high = _task_pass_bounds(task, check_estimates=check_estimates)
                 minimum.append(low)
                 maximum.append(high)
+        extra_errored = (
+            reported_errored - errors if type(reported_errored) is int else 0
+        )
+        missing_bounds = _missing_trial_bounds(missing, k, extra_errored)
+        missing_maximum = sum(high for _, high in missing_bounds)
         pass_at_key = f"pass_at_{k}"
         pass_hat_key = f"pass_hat_{k}"
         check(
             pass_at_key,
             sum(n > 0 for n in minimum),
-            sum(n > 0 for n in maximum) + missing,
+            sum(n > 0 for n in maximum)
+            + sum(high > 0 for _, high in missing_bounds),
         )
-        check(pass_hat_key, minimum.count(k), maximum.count(k) + missing)
+        check(
+            pass_hat_key,
+            minimum.count(k),
+            maximum.count(k) + sum(high == k for _, high in missing_bounds),
+        )
         implied_min = implied_max = None
         any_passed = summary.get(pass_at_key)
         all_passed = summary.get(pass_hat_key)
@@ -611,7 +630,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                     f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
                 )
         if any_passed is not None or all_passed is not None:
-            bounds = list(zip(minimum, maximum, strict=True)) + [(0, k)] * missing
+            bounds = list(zip(minimum, maximum, strict=True)) + missing_bounds
             implied_min = _minimum_passes(bounds, k, any_passed, all_passed)
             # Maximize passes by minimizing failures. A task with at least
             # one failure is precisely a task that did not pass every trial.
@@ -623,7 +642,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             )
         if len(data):
             _check_runner_means(
-                summary, groups, sum(minimum), sum(maximum) + missing * k,
+                summary, groups, sum(minimum), sum(maximum) + missing_maximum,
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
             )
         elif check_estimates or summary.get("task_mean_sum") == "fsum":
