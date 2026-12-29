@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"
 try:
     from session_order import (
         InvalidBranch,
+        SessionBoundary,
         _event_time,
         _session_timestamp,
         active_entries,
@@ -168,17 +169,14 @@ def session_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
 
     def records() -> Iterator[dict]:
         nonlocal readable
-        headers = 0
+        boundary = SessionBoundary()
         for rec in _iter_jsonl_records(path):
             if rec is None:
                 readable = False
                 continue
-            # A second session can look like a branch rewrite after projection.
-            if rec.get("type") == "session":
-                headers += 1
-                if headers == 2:
-                    print(f"{path}: second session header", file=sys.stderr)
-                    readable = False
+            if problem := boundary.observe(rec):
+                print(f"{path}: {problem}", file=sys.stderr)
+                readable = False
             yield rec
 
     def usage(rec: dict) -> dict | None:

@@ -646,6 +646,7 @@ def test_cli_rejects_joined_sessions_even_when_active_usage_matches(tmp_path: Pa
     old = dict(turn, id="old")
     for stem, records in (
         ("joined", [header, old, dict(header, id="B"), turn]),
+        ("late", [old, header, turn]),
         ("repeated", [header, header, turn]),
         ("single", [header, old, turn]),
         ("legacy", [turn]),
@@ -665,11 +666,12 @@ def test_cli_rejects_joined_sessions_even_when_active_usage_matches(tmp_path: Pa
         check=True,
     )
     assert "  matched: 2\n" in result.stdout
-    assert "  insufficient_evidence: 2\n" in result.stdout
+    assert "  insufficient_evidence: 3\n" in result.stdout
     assert "joined.session.jsonl: second session header" in result.stderr
+    assert "late.session.jsonl: message before session header" in result.stderr
     with output.open(encoding="utf-8", newline="") as source:
         rows = {row["trial"]: row for row in csv.DictReader(source)}
-    for stem in ("joined", "repeated"):
+    for stem in ("joined", "repeated", "late"):
         assert rows[stem]["status"] == "insufficient_evidence"
         assert (rows[stem]["session_input"], rows[stem]["session_output"]) == ("3", "2")
     assert rows["single"]["status"] == rows["legacy"]["status"] == "ok"

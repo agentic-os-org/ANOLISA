@@ -74,6 +74,7 @@ if __package__:
     from .session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
+        SessionBoundary,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -92,6 +93,7 @@ else:  # Also support running session_trace_converter.py directly.
     from session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
+        SessionBoundary,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -1129,7 +1131,7 @@ def convert_session_to_trace(
 
     # Read session events
     session_events = []
-    seen_header = False
+    boundary = SessionBoundary()
     with open(session_file, encoding="utf-8-sig") as f:
         for line_number, line in enumerate(f, start=1):
             line = line.strip()
@@ -1144,10 +1146,8 @@ def convert_session_to_trace(
                         ) from None
                     continue
                 # Tool dispatches and the final answer must come from one session.
-                if event.get("type") == "session":
-                    if seen_header:
-                        raise ValueError(f"Second session header at line {line_number}")
-                    seen_header = True
+                if problem := boundary.observe(event):
+                    raise ValueError(f"{problem.capitalize()} at line {line_number}")
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
                 if isinstance(message, dict):

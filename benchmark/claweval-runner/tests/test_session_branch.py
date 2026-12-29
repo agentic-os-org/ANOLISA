@@ -67,6 +67,36 @@ def test_live_dialogue_discards_a_reply_before_a_second_session(
     assert agent._build_conversation_for_user_agent(path) == []
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_live_reply_cannot_precede_the_first_header(tmp_path: Path, linked: bool) -> None:
+    session = tmp_path / "session.jsonl"
+    reply = message("a", None, "assistant", "previous reply")
+    if not linked:
+        del reply["parentId"]
+    header = {"type": "session", "id": "new"}
+    path = str(session)
+    session.write_text(json.dumps(reply), encoding="utf-8")
+    assert _parse_assistant_response(path) == "previous reply"
+    session.write_text("\n".join(map(json.dumps, [reply, header])), encoding="utf-8")
+    assert _parse_assistant_response(path) == ""
+    assert agent._get_last_assistant_has_tool_calls(path) is None
+    assert agent._build_conversation_for_user_agent(path) == []
+
+
+def test_late_header_preserves_previous_trace(tmp_path: Path) -> None:
+    session, trace = tmp_path / "session.jsonl", tmp_path / "trace.jsonl"
+    header = {"type": "session", "id": "new"}
+    reply = {"type": "message", "message": {"role": "assistant", "content": "old"}}
+    metadata = {**reply, "type": "custom"}
+    session.write_text("\n".join(map(json.dumps, [metadata, header, reply])), encoding="utf-8")
+    convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace))
+    saved = trace.read_bytes()
+    session.write_text("\n".join(map(json.dumps, [reply, header])), encoding="utf-8")
+    with pytest.raises(ValueError, match="session header at line 2"):
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace))
+    assert trace.read_bytes() == saved
+
+
 def test_rewritten_suffix_counts_once_across_readers(tmp_path: Path) -> None:
     session, trace = tmp_path / "session.jsonl", tmp_path / "trace.jsonl"
     usage = {"input": 10, "output": 2, "totalTokens": 12}
