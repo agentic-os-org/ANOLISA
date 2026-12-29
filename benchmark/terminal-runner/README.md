@@ -227,6 +227,10 @@ If the agent mentions a previous refusal and then confirms completion on the
 same line, the later marker counts. For example, `I could not report TASK_COMPLETE
 earlier. Tests passed. TASK_COMPLETE` ends the trial after a command has run.
 
+A line break within a refusal such as `I cannot report TASK_COMPLETE yet`
+does not end the trial. This applies to a wrap before or after `report`
+within one paragraph. A separate paragraph can still confirm completion.
+
 The external agent ignores `TASK_COMPLETE` and fenced shell examples inside
 HTML comments. A comment can start after visible text on the same line and
 continues until `-->` or the end of the reply. Inside a shell fence, `<!--`

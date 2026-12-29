@@ -112,10 +112,17 @@ _LOG_PREFIX = "OpenClaw"
 _STDLIB_POPEN = subprocess.Popen
 _JSON_CONTAINER_RE = re.compile(r"[\[{]")
 
-_NEGATED_TASK_COMPLETE_RE = re.compile(
+_NEGATION = (
     r"\b(?:not|never|cannot|avoid|without|before|until|instead\s+of|no\s+longer|"
     r"(?:do|does|did|ca|wo|should|would|could|must|is|are|has|have)n['\u2019]t)\b"
-    r"[^.\n!?;]*\bTASK_COMPLETE\b",
+)
+_NEGATED_TASK_COMPLETE_RE = re.compile(
+    _NEGATION + r"[^.\n!?;]*\bTASK_COMPLETE\b", re.IGNORECASE
+)
+_COMPLETION_REFUSAL_RE = re.compile(
+    rf"{_NEGATION}\s+(?:(?:to|yet)\s+)?"
+    r"(?:claim|confirm|declare|emit|output|report|say|signal)\s+"
+    r"\*{0,3}TASK_COMPLETE\b",
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
@@ -439,7 +446,13 @@ def _has_affirmative_task_complete(text: str) -> bool:
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             prose = _STRIKETHROUGH_RE.sub(" ", prose)
-            for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
+            prose = _FALSE_TASK_COMPLETE_RE.sub(" ", prose)
+            # Rejoin wrapped phrases like "cannot\nreport\nTASK_COMPLETE".
+            # Joining every line could negate an independent final marker.
+            prose = _COMPLETION_REFUSAL_RE.sub(
+                lambda match: match[0].replace("\n", " "), prose
+            )
+            for line in prose.splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
                 # A negated mention rules out completion up to that point.
