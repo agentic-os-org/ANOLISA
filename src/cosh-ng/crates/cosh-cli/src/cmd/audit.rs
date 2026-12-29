@@ -957,4 +957,42 @@ mod tests {
             assert!(matches!(build_action(&args), BuiltAction::Malformed(_)));
         }
     }
+
+    #[test]
+    fn structured_shell_arg_value_matches_raw_action_string_decision() {
+        for (loaded, expected_outcome) in [
+            (audit::builtin::balanced(), Outcome::RequireApproval),
+            (audit::builtin::strict(), Outcome::Deny),
+        ] {
+            for (flag, path, expected_rule) in [
+                ("-f", "/etc/passwd", "shell-sensitive-system-files"),
+                ("--file", "//etc/./shadow", "shell-sensitive-system-files"),
+                ("-f", "~/.ssh/id_rsa", "shell-sensitive-ssh-tilde"),
+                ("-f", "/proc/self/environ", "shell-sensitive-proc-self"),
+            ] {
+                let structured = match build_action(&CheckArgs {
+                    subsystem: Some("shell".to_string()),
+                    operation: Some("grep".to_string()),
+                    target: None,
+                    arg_key: vec![flag.to_string()],
+                    arg_value: vec![path.to_string()],
+                    action_string: None,
+                }) {
+                    BuiltAction::Structured(action) => action,
+                    _ => panic!("expected structured action"),
+                };
+                let raw = parse_action_string(&format!("grep {flag} {path}")).unwrap();
+
+                let structured_decision = audit::evaluate(&structured, &loaded);
+                let raw_decision = audit::evaluate(&raw, &loaded);
+                assert_eq!(structured_decision.outcome, expected_outcome);
+                assert_eq!(
+                    structured_decision.matched_rule.as_deref(),
+                    Some(expected_rule)
+                );
+                assert_eq!(structured_decision.outcome, raw_decision.outcome);
+                assert_eq!(structured_decision.matched_rule, raw_decision.matched_rule);
+            }
+        }
+    }
 }
