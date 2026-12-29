@@ -415,7 +415,9 @@ def _grader_digest(directory: Path, source: bytes) -> str:
     peers = _peer_grader_ids(source)
     if not peers:
         return own
-    parts = [own]
+    # Older workers hashed these siblings but could execute a different
+    # installed copy. Their retained grades cannot attest which one ran.
+    parts = ["selected-peer-root-v1", own]
     for peer_id in peers:
         try:
             safe_peer = validate_task_id(peer_id)
