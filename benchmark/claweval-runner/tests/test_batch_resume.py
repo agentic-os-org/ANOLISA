@@ -1682,10 +1682,14 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert sweep_threads() == original_sweeps
 
 
-@pytest.mark.parametrize("change", ["tool", "comment", "removed"])
+@pytest.mark.parametrize("change", ["tool", "comment", "removed", "oracle"])
 def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change):
     tasks = tmp_path / "tasks"
     manifest = _make_task_dir(tasks, "T001", "T001") / "task.yaml"
+    oracle = manifest.parent / "fixtures" / "oracle.json"
+    if change == "oracle":
+        oracle.parent.mkdir()
+        oracle.write_bytes(b'{"canonical_answer":"one"}')
     original = manifest.read_text(encoding="utf-8") + "tools: [{name: read}]\n"
     manifest.write_text(original, encoding="utf-8")
     out = tmp_path / "traces"
@@ -1711,6 +1715,8 @@ def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change
             assert queued.wait(timeout=10)
             if change == "removed":
                 manifest.unlink()
+            elif change == "oracle":
+                oracle.write_bytes(b'{"canonical_answer":"two"}')
             else:
                 text = (
                     original.replace("name: read", "name: list")
@@ -1749,6 +1755,8 @@ def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change
     assert Path(second["session_archive_file"]).is_file()
     assert graded == ["T001"]
 
+    if change == "oracle":
+        oracle.write_bytes(b'{"canonical_answer":"one"}')
     manifest.write_text(original, encoding="utf-8")
     assert run(resume=True)["pass_at_1"] == 1.0
     assert calls == [("T001", 1), ("T001", 2), ("T001", 2)]

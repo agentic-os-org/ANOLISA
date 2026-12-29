@@ -186,6 +186,51 @@ def test_legacy_grade_cannot_acquire_a_new_reference(batch, results_only, passed
     assert snapshot(traces) == before
 
 
+def _image_key(task: Path) -> Path:
+    (task / "grader.py").write_text(
+        "from claw_eval.graders.image_qa_oracle import ImageQAOracleMixin\n",
+        encoding="utf-8",
+    )
+    key = task / "fixtures" / "oracle.json"
+    key.parent.mkdir()
+    key.write_bytes(b'{"canonical_answer":"one"}')
+    return key
+
+
+@pytest.mark.parametrize("change", ["edit", "removed", "legacy", "results"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_image_oracle_belongs_to_the_selected_trial(
+    batch: tuple, change: str, passed: bool
+) -> None:
+    task, traces, work, gateway, outcomes, run = batch
+    key = _image_key(task)
+    outcomes["T001", 1] = {"passed": passed, "task_score": float(passed)}
+    run()
+    moved = task.rename(task.with_name("relocated"))
+    key = moved / "fixtures" / key.name
+    (key.parent / "unrelated.txt").write_bytes(b"ignored")
+    run(resume=True)
+    checkpoint = traces / "batch_checkpoint.json"
+    if change == "results":
+        checkpoint.unlink()
+    elif change == "legacy":
+        saved = json.loads(checkpoint.read_bytes())
+        saved["task_grader_files_sha256"]["T001"] = []
+        checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    elif change == "removed":
+        key.unlink()
+    else:
+        key.write_bytes(b'{"canonical_answer":"two"}')
+
+    gateway.clear()
+    before = snapshot(traces)
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=True)
+    assert snapshot(traces) == before
+    assert work == [("T001", 1)]
+    assert not gateway
+
+
 def declare_reference(task, field="local_grader_files"):
     with (task / "task.yaml").open("a", encoding="utf-8") as stream:
         stream.write(f"{field}: [reference.bin]\n")

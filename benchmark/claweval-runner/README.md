@@ -645,6 +645,11 @@ results lack those digests, start a new batch for tasks with grader files
 and retained grades, including failing grades. Tasks without grader files
 and retries that discard all errors and retain no grades can still resume.
 
+Image QA graders also read `fixtures/oracle.json` beside the selected
+task definition. If present, this answer key is checked on resume and
+when a grading worker takes a queued trial. Start a new batch after
+changing the key or when older grades lack its digest.
+
 During batch snapshot collection, the runner checks the actual bytes it
 attaches from `local_grader_files`. If a reference changes, disappears or
 appears during capture, that trial records an execution error and keeps

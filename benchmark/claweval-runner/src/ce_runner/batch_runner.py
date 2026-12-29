@@ -261,9 +261,6 @@ def _grader_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     for files in (local, sandbox):
         if not isinstance(files, list) or not all(isinstance(n, str) for n in files):
             raise ValueError(f"{task_yaml}: expected lists of grader file paths")
-    if not local and not sandbox:
-        return []
-
     root = Path(task_yaml).parent.resolve()
     digests: list[str | None] = []
     for name in local:
@@ -281,6 +278,15 @@ def _grader_file_digests(task: dict, task_yaml: str) -> list[str | None]:
                 raise ValueError(f"{task_yaml}: invalid sandbox grader file: {name!r}")
             with path.open("rb") as source:
                 digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+    # ImageQAOracleMixin reads this key next to task.yaml even when the
+    # task declares no grader files. Keep declared snapshot positions intact.
+    oracle = "fixtures/oracle.json"
+    directory = Path(task_yaml).resolve().parent
+    if (directory / oracle).is_file():
+        data = _read_local_grader_file(directory, oracle)
+        if data is None:
+            raise ValueError(f"{task_yaml}: image answer key disappeared")
+        digests.append(hashlib.sha256(data).hexdigest())
     return digests
 
 
@@ -666,6 +672,15 @@ def _run_batch(
                 f"Task definition changed for {expected} after selection. "
                 f"Restore {path} before resuming or start a new batch."
             )
+        # The grading queue can outlive the trial's sandbox. Check live
+        # answer keys again when the worker takes the job.
+        if _grader_file_digests(task, path) != task_meta[expected].get(
+            "task_grader_files_sha256", []
+        ):
+            raise ValueError(
+                f"Grader files changed for {expected} after selection. "
+                "Restore the original files or start a new batch."
+            )
         return task
 
     def checked_task(path: str) -> dict:
@@ -676,13 +691,6 @@ def _run_batch(
         ):
             raise ValueError(
                 f"Service inputs changed for {expected} after selection. "
-                "Restore the original files or start a new batch."
-            )
-        if _grader_file_digests(task, path) != task_meta[expected].get(
-            "task_grader_files_sha256", []
-        ):
-            raise ValueError(
-                f"Grader files changed for {expected} after selection. "
                 "Restore the original files or start a new batch."
             )
         if _prompt_file_digests(task, path) != task_meta[expected].get(
