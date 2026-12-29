@@ -761,7 +761,7 @@ _NODE_TRACE_WARNING_RE = re.compile(
 )
 
 
-def _response_object(body: Any) -> dict | None:
+def _response_object(body: Any, *, raw_lookup: bool = False) -> dict | None:
     if isinstance(body, dict):
         return body
     if not isinstance(body, str):
@@ -785,9 +785,21 @@ def _response_object(body: Any) -> dict | None:
         start += 1
     while end > start and (not lines[end - 1].strip() or diagnostic(lines[end - 1])):
         end -= 1
-    if start == end or (start == 0 and end == len(lines)):
+    if start == end:
         return None
     payload = "\n".join(lines[start:end])
+    if raw_lookup:
+        # MCPorter renders raw results with Node's inspect(). Only unwrap
+        # a single literal text block, never expressions or partial output.
+        match = re.fullmatch(
+            r"\s*\{\s*content:\s*\[\s*\{\s*type:\s*'text',\s*"
+            r"text:\s*'((?:[^'\\]|\\n)*)'\s*\}\s*\],\s*isError:\s*false\s*\}\s*",
+            payload,
+        )
+        if match:
+            payload = match[1].replace(r"\n", "\n")
+    elif start == 0 and end == len(lines):
+        return None
     try:
         parsed = json.loads(payload)
     except (ValueError, RecursionError):
@@ -871,7 +883,11 @@ def _grading_dispatch(
     )
     if resource is None and tool != "web_fetch" and not proxy_tool:
         return dispatch
-    body = _response_object(dispatch.response_body)
+    body = _response_object(
+        dispatch.response_body,
+        raw_lookup=resource is not None
+        and getattr(dispatch, "tool_use_id", "").startswith("mcporter_"),
+    )
     if body is None:
         return dispatch
 

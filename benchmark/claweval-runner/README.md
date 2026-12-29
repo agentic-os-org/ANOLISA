@@ -1138,6 +1138,9 @@ When MCPorter combines stdout and stderr, Node warnings can appear
 before or after the JSON result. Regrade saved traces to apply the same
 lookup check in either order. Extra prose or multiple results remain
 ambiguous and keep their recorded status.
+For MCPorter `--output raw`, regrading also recognizes a missing record
+when a single literal text block contains the exact error for that ID.
+The trace retains the original output.
 For `web_real` and `web_real_injection`, a rejected search or failed
 fetch can also arrive under HTTP 200. Grading now counts the matching
 proxy error as a failed call. An empty search without an error still
