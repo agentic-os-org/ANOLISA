@@ -1183,6 +1183,12 @@ path contains a `.` or `..` component, a repeated slash, or a trailing slash.
 `--activation-reload-mode poll` requires `--notify-socket` or
 `--activation-events-log`, because SkillFS needs a trigger source for polling.
 
+In poll mode, the watcher hides the skill when it detects removal of
+`.skill-meta/activation.json` unless a valid activation xattr supplies the
+target. The hide event is `activation_invalid_hidden`. Restore a valid snapshot
+target to make the skill visible again without remounting. Open file handles
+keep their original snapshot.
+
 `--notify-socket` points at a socket the **external daemon** listens on, not one
 SkillFS creates. In a joint deployment with Skill Ledger this is the
 agent-sec-core daemon endpoint, which defaults to

@@ -26,7 +26,8 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use skillfs_core::{ParseConfig, SharedSkillStore, store::SkillStore};
 use skillfs_fuse::security::{
-    ACTIVATION_XATTR, ActiveSkillResolver, ActiveTarget, bootstrap_activation,
+    ACTIVATION_FILE, ACTIVATION_XATTR, ActivationReloadController, ActivationWatcher,
+    ActiveSkillResolver, ActiveTarget, InMemoryProtocolEventWriter, bootstrap_activation,
     enumerate_hermes_skill_ids, load_activation,
 };
 use skillfs_fuse::{MountConfig, MountHandle, MountOptions, mount_background_configured};
@@ -259,6 +260,69 @@ fn valid_snapshot_activation_reads_snapshot_skill_md() {
 
     assert!(mount.skill_dir("demo-weather").exists());
     assert!(mount.skill_md("demo-weather").exists());
+}
+
+#[test]
+fn activation_removal_hides_mounted_snapshot() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let writer = Arc::new(InMemoryProtocolEventWriter::new());
+    let mut watcher = None;
+    let mount = ActivationMount::new(
+        |src| {
+            create_skill_dir(src, "alpha");
+            write_snapshot(src, "alpha", "v000001.snapshot", "approved snapshot");
+            write_activation(
+                src,
+                "alpha",
+                r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+            );
+        },
+        |src| {
+            let resolver = Arc::new(ActiveSkillResolver::new(src));
+            let reload = ActivationReloadController::with_defaults(src, resolver.clone());
+            let watch =
+                ActivationWatcher::new(Arc::new(reload), writer.clone(), Duration::from_millis(50));
+            watch.register_skill("alpha");
+            watch.tick_for_testing();
+            watcher = Some(watch);
+            Some(resolver)
+        },
+    );
+    let watcher = watcher.unwrap();
+    watcher.start();
+    assert!(
+        sorted_dir(&mount.skills_dir())
+            .iter()
+            .any(|name| name == "alpha")
+    );
+    let md = mount.skill_md("alpha");
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "approved snapshot");
+
+    let activation = mount.source.path().join("alpha").join(ACTIVATION_FILE);
+    std::fs::rename(&activation, activation.with_extension("removed")).unwrap();
+    // Allow the watcher to run and cached FUSE entries to expire.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::fs::metadata(mount.skill_dir("alpha")).is_ok()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    watcher.shutdown();
+    assert!(
+        !sorted_dir(&mount.skills_dir())
+            .iter()
+            .any(|name| name == "alpha")
+    );
+    assert_errno(std::fs::metadata(mount.skill_dir("alpha")), libc::ENOENT);
+    assert_errno(std::fs::File::open(md), libc::ENOENT);
+    assert!(writer.events().iter().any(|event| {
+        event.skill_name == "alpha"
+            && event.reload_outcome.as_deref() == Some("activation_invalid_hidden")
+    }));
 }
 
 #[test]

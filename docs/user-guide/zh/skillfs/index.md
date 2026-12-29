@@ -1032,6 +1032,10 @@ Agent 或 installer 通过 SkillFS 写入
 `--activation-reload-mode poll` 需要 `--notify-socket` 或
 `--activation-events-log`，因为 SkillFS 需要触发源来启动 polling。
 
+在 poll 模式下，监视器检测到 `.skill-meta/activation.json` 被移除时，如果没有有效的
+activation 扩展属性提供目标，SkillFS 会隐藏该技能并发出 `activation_invalid_hidden`
+事件。恢复有效的快照目标后，技能会重新可见，无需重新挂载。已打开的文件句柄仍指向原快照。
+
 `--notify-socket` 指向的是**外部 daemon 监听的** socket，而不是 SkillFS 自己创建的
 socket。与 Skill Ledger 联合部署时，它就是 agent-sec-core daemon 的 endpoint，默认为
 `$XDG_RUNTIME_DIR/agent-sec-core/daemon.sock`，可用 `AGENT_SEC_DAEMON_SOCKET` 覆盖。
