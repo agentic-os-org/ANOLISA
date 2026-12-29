@@ -195,6 +195,10 @@ def _service_file_digests(task: dict, task_yaml: str) -> list[str | None]:
             value = str(env[key])
             if not value.startswith("tasks/"):
                 continue
+            # The pinned caption service opens just this child of the
+            # configured directory. It returns empty text if it is missing.
+            if key == "CAPTION_FIXTURES":
+                value = value.rstrip("/") + "/caption.txt"
             target = _resolve_task_env_path(
                 str(root.parent.parent),
                 value,
