@@ -95,6 +95,27 @@ class CheckerTests(unittest.TestCase):
                 if status:
                     self.assertIn("heartbeat.enabled", result.stdout)
 
+    def test_cli_preserves_status_with_non_ascii_paths_on_ascii_stdout(self) -> None:
+        name = "心跳.md"
+        _write(self.workspace / name, "- check mail\n")
+        env = dict(
+            os.environ, PYTHONIOENCODING="ascii:strict", QWENPAW_HEARTBEAT_FILE=name
+        )
+        for enabled, status, message in (
+            (True, 0, "Heartbeat is enabled"),
+            (False, 1, "heartbeat.enabled"),
+        ):
+            with self.subTest(enabled=enabled):
+                self.set_heartbeat({"enabled": enabled, "every": "1h"})
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    env=env, capture_output=True, encoding="ascii", timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn(r"\u5fc3\u8df3.md", result.stdout)
+                self.assertIn(message, result.stdout)
+
     def test_cli_does_not_fall_back_from_missing_runtime_directory(self):
         default = self.root / ".qwenpaw/workspaces/default"
         _write(default / "HEARTBEAT.md", "- check mail\n")
