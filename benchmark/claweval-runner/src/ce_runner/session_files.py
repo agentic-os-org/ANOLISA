@@ -121,7 +121,7 @@ def _index_entries(directory: Path) -> list[tuple[str, int | float, object]]:
 
 
 def _indexed_session_id(
-    directory: Path,
+    current: dict[str, tuple[int | float, object]],
     before: dict[str, tuple[int | float, object]] | None = None,
     key_prefix: str = "",
     *,
@@ -129,7 +129,7 @@ def _indexed_session_id(
 ) -> tuple[bool, str]:
     """Return freshness and the unique newest matching ID, if any."""
     entries = []
-    for key, (ts, sid) in _index_state(directory).items():
+    for key, (ts, sid) in current.items():
         if ts <= after_ts:
             continue
         if before is not None and before.get(key) == (ts, sid):
@@ -264,14 +264,15 @@ class SessionSnapshot:
     def latest_after(self, key_prefix: str, after_ts: float) -> str:
         """Poll only indexed transcripts newer than the request watermark."""
         _, expected = _indexed_session_id(
-            self.directory, key_prefix=key_prefix, after_ts=after_ts
+            _index_state(self.directory), key_prefix=key_prefix, after_ts=after_ts
         )
         return self.by_id(expected) if expected else ""
 
     def latest(self, key_prefix: str = "") -> str:
         """Fall back to a changed transcript when the gateway assigns a new ID."""
+        current = _index_state(self.directory)
         has_fresh, expected = _indexed_session_id(
-            self.directory, self._index_before, key_prefix
+            current, self._index_before, key_prefix
         )
         if has_fresh and not expected:
             return ""
@@ -284,16 +285,20 @@ class SessionSnapshot:
             matched = self.by_id(expected)
             if matched:
                 return matched
-            # Preserve a pre-existing headerless transcript that was appended
-            # to, but never adopt a newly created sibling for a fresh ID.
-            legacy = [
-                (mtime, str(path))
-                for path, mtime, recorded in changed
-                if not recorded and path in self._before
-            ]
-            if len(changed) == 1 and len(legacy) == 1:
-                return legacy[0][1]
-            return ""
+            # An append can still identify a legacy custom transcript, but
+            # the gateway may have rotated the index during this request.
+            if len(changed) != 1:
+                return ""
+            path, _, recorded = changed[0]
+            if recorded or not self._before or path not in self._before:
+                return ""
+            if path.stem != expected and any(
+                sid == path.stem
+                for index in (self._index_before, current)
+                for _, sid in index.values()
+            ):
+                return ""
+            return str(path)
         if len({recorded for _, _, recorded in changed if recorded}) > 1:
             return ""
         recorded = [

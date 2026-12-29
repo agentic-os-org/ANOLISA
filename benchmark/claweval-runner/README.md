@@ -310,6 +310,11 @@ index update to resolve the tie. If it persists, the trial reports
 `session_file_missing` and skips grading. Multiple keys naming the same
 session are allowed.
 
+If only a headerless transcript was appended to, the runner checks the
+index from both before and after the request. A file named for another
+indexed session cannot supply the answer for a new ID. A single legacy
+append with no conflicting entry can still be used.
+
 For CLI turns, a transcript header with a different session ID rules out
 that file. A custom filename is supported when one changed transcript
 has the expected ID. If the CLI returns no ID or the transcript has no
