@@ -351,6 +351,42 @@ def test_http_first_turn_keeps_requested_prefix_for_fresh_index(first_turn):
     assert agent.last_agent_error() == "session_file_missing"
 
 @pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+@pytest.mark.parametrize("index_at", ["before", "after", "both", "neither"])
+@pytest.mark.parametrize("target", ["missing", "unchanged", "written"])
+def test_http_first_turn_checks_appended_legacy_file(first_turn, index_at, target):
+    sessions, run = first_turn
+    index = sessions / "sessions.json"
+    prefix = "agent:worker:openai:"
+    old = {prefix + "old": {"sessionId": "sibling", "updatedAt": 41}}
+    if index_at in ("before", "both"):
+        index.write_text(json.dumps(old), encoding="utf-8")
+    sibling = sessions / "sibling.jsonl"
+    sibling.write_text("previous\n", encoding="utf-8")
+    direct = sessions / "target.jsonl"
+    if target == "unchanged":
+        direct.write_text("old answer\n", encoding="utf-8")
+
+    def write():
+        entries = {prefix + "turn": {"sessionId": "target", "updatedAt": 42}}
+        if index_at in ("after", "both"):
+            entries.update(old)
+        index.write_text(json.dumps(entries), encoding="utf-8")
+        with sibling.open("a", encoding="utf-8") as stream:
+            stream.write("late answer\n")
+        if target == "written":
+            direct.write_text("current answer\n", encoding="utf-8")
+
+    result = run(write, "")
+    if target == "written":
+        assert result == str(direct)
+    elif index_at == "neither":
+        assert result == str(sibling)
+    else:
+        assert result == ""
+        assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
 def test_http_first_turn_rejects_new_headerless_sibling_for_fresh_id(first_turn):
     sessions, run = first_turn
 
