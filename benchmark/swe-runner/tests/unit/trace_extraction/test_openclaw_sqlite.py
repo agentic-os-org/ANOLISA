@@ -151,6 +151,71 @@ def test_bom_prefixed_usage_matches_across_sqlite_storage_classes(
     assert usage.aggregate_agrees is True
 
 
+@pytest.mark.parametrize(
+    ("kind", "session_id", "seq"),
+    [("custom", "session-1", 2), ("custom", "other", 2), ("custom", "session-1", 1), (None, "session-1", 2)],
+)
+def test_quoted_assistant_usage_is_not_a_turn(tmp_path: Path, kind: str | None, session_id: str, seq: int) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    reply = json.loads(_turn_event(input_tokens=10, output_tokens=2, cache_read=3))
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events (session_id, seq, event_json) VALUES (?, ?, ?)",
+            (session_id, seq, json.dumps({"type": kind, **reply})),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.billing_totals == counters
+    assert usage.aggregate_agrees is True
+
+
+def test_message_and_untyped_turn_with_same_usage_both_count(tmp_path: Path) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=None)
+    reply = json.loads(_turn_event(input_tokens=10, output_tokens=2, cache_read=3))
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events (session_id, seq, event_json) VALUES (?, ?, ?)",
+            ("session-1", 2, json.dumps({"type": "message", **reply})),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 2
+    assert usage.billing_totals == {"input": 20, "output": 4, "cacheRead": 6}
+
+
+def test_ambiguous_transcript_type_cannot_select_a_turn(tmp_path: Path) -> None:
+    store = _write_store(tmp_path / "agent.sqlite", turns=[], aggregate=None)
+    reply = _turn_event(input_tokens=10, output_tokens=2, cache_read=3)
+    event = '{"type":"custom","type":"message",' + reply[1:]
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("INSERT INTO transcript_events VALUES (?, ?, ?, ?)", ("session-1", 1, event, None))
+
+    with pytest.raises(SqliteUsageError, match="duplicate billing field 'type'"):
+        read_store_usage(store)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        '{"type":"custom","type":"message"}',
+        '{"type":"custom","type":"message","message":{"role":"toolResult"}}',
+        '{"type":"custom","message":{"role":"assistant","usage":{},"usage":{}}}',
+    ],
+)
+def test_irrelevant_transcript_fields_do_not_invalidate_usage(tmp_path: Path, event: str) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("INSERT INTO transcript_events VALUES (?, ?, ?, ?)", ("session-1", 2, event, None))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.aggregate_agrees is True
+
+
 def test_duplicate_tool_fields_do_not_invalidate_usage(tmp_path: Path) -> None:
     counters = {"input": 12, "output": 3, "cacheRead": 0}
     store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
