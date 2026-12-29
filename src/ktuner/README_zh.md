@@ -17,6 +17,9 @@ ktuner check --conservative    # 仅高置信度
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
+# 离线比较两份已保存的 check 报告，无需 root
+ktuner diff before.json after.json
+
 # 预览改动但不应用（无需 root）
 ktuner tune --dry-run
 ktuner fix vm.swappiness --dry-run
@@ -58,6 +61,8 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 | 0      | 成功（check：系统已最优；tune/fix/rollback：已应用） |
 | 1      | check：存在调优建议（非错误，表示系统可改善）；tune：存在建议但当前环境均不可应用（status "blocked"，如容器内只读 /proc/sys）；rollback：恢复未完成 |
 | 2      | 错误（详情见 stderr JSON） |
+
+`diff` 在建议相同时返回 `0`，有差异时返回 `1`，输入错误时返回 `2`。
 
 `rollback` 在所有记录值恢复完成时返回 `0`（空记录为成功的无操作），
 任一值恢复失败、路径缺失或清理未能完成（持久化配置文件或回滚记录本身未能删除）时返回 `1`，
@@ -197,6 +202,14 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 ```json
 {"counts": {"cpu": 0, "high_confidence": 0, "io": 0, "memory": 0, "network": 0, "performance": 0, "security": 0, "writable": 0}, "environment": "物理机/虚拟机", "predicted_score": 30, "recommendations": [], "score": 30, "services": [], "system": {"cpu_cores": 12, "cpu_cores_host": 12, "cpu_model": "AMD Ryzen 9 7945HX with Radeon Graphics", "disks": [{"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdd", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}, {"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdb", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}], "kernel": "6.6.87.2-microsoft-standard-WSL2", "memory_gb": 11, "memory_gb_host": 11, "network": [{"name": "eth0", "speed_mbps": 10000}], "numa_nodes": 1, "os_distro": "Ubuntu 24.04.3 LTS"}, "total_checked": 208, "unmatched_only": ["no_such_ktuner_param"], "workload": "mixed"}
 ```
+
+### diff 输出
+
+`ktuner diff before.json after.json` 按参数原名比较两份 `check` 报告中的建议。
+`added` 和 `removed` 分别保留新增和消失的建议内容，`changed` 为每个变化的参数
+提供 `before` 和 `after`。三个对象均为空时返回 `0`，有差异时返回 `1`，
+读文件或解析失败时返回 `2`。请使用相同的筛选条件。
+[查看报告采集步骤与比较字段](../../docs/user-guide/zh/ktuner/index.md)。
 
 ### why 输出
 

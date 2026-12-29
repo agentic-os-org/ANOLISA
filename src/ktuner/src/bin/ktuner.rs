@@ -5,6 +5,9 @@ use ktuner_engine::{
 };
 use serde_json::json;
 
+#[path = "ktuner/diff.rs"]
+mod diff;
+
 #[derive(Parser)]
 #[command(name = "ktuner", version, about = "Deterministic kernel-tuning engine")]
 struct Cli {
@@ -27,6 +30,11 @@ enum Commands {
         /// Report only this parameter; may be repeated
         #[arg(long)]
         only: Vec<String>,
+    },
+    /// Compare recommendations in two saved check reports without probing this host
+    Diff {
+        before: std::path::PathBuf,
+        after: std::path::PathBuf,
     },
     /// Apply tuning recommendations
     Tune {
@@ -117,6 +125,12 @@ fn main() {
             exclude,
             only,
         } => cmd_check(cats, conservative, exclude, only),
+        Commands::Diff { before, after } => {
+            diff::compare(&before, &after).and_then(|(output, code)| {
+                print_json(&output)?;
+                Ok(code)
+            })
+        }
         Commands::Tune {
             dry_run,
             conservative,

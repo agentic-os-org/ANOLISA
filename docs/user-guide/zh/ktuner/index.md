@@ -107,7 +107,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 原值读不到的只写参数报告 `previous: null`，因为这次写入无法记账。
 
 所有输出为 stdout 上的 JSON，错误为 stderr 上的 JSON。退出码：`0` 成功、
-`1` check 发现可改进项或 rollback 仍有值未恢复、`2` 命令错误。
+`1` check 发现可改进项、diff 发现差异或 rollback 仍有值未恢复、`2` 命令错误。
 回滚遇到写入失败或路径缺失时返回 `1`（包括部分恢复），仍在 stdout 输出 JSON 计数，
 并保留记录以便重试。本体还会点名恢复了什么——`restored_params` 列出实际落地的账本 key，
 它不等于调用方点名的集合：互斥孪生会随清零它的条目一起恢复，`--exclude` / `--category`
@@ -223,6 +223,7 @@ KTuner 跳过这项比较。
 
 | 命令 | Root | 作用 |
 |------|------|------|
+| `diff` | 否 | 仅读取指定的两份报告 |
 | `check`、`why` | 否 | 只读诊断；绝不写内核 |
 | `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
@@ -233,6 +234,35 @@ KTuner 跳过这项比较。
 - **并发操作**：tune、fix、库导入和 rollback 通过同一把锁串行执行原值读取、写入、账本更新和持久化。过期诊断值不会被用作新的回滚原值；无法读取账本时阻止新写入。此保证不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：已应用的改动会被记录；部分回滚失败时绝不丢弃其余参数的原始值。
 - **无自主 root**：应用或回滚变更需要 root。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+
+---
+
+## 离线比较两份报告
+
+在维护前后分别运行一次 `check`，保持主机、ktuner 版本和筛选条件一致。
+每次都保留标准输出。发现建议时 `check` 会返回 `1`，报告仍然可用。
+
+```bash
+ktuner check > before.json
+# 完成维护后再执行下一条命令
+ktuner check > after.json
+ktuner diff before.json after.json
+```
+
+可以把两份文件复制到另一台装有此命令的 Linux 主机上比较。
+`diff` 无需 root，不执行诊断，也不读取回滚记录。它按 `param` 原名匹配，
+保留大小写和标点。输出始终包含三个按参数名排序的 JSON 对象。
+
+- `added` 只在后一份报告出现，值为新的建议。
+- `removed` 只在前一份报告出现，值为原来的建议。筛选条件变化也会让建议消失，不能据此断定问题已修复。
+- `changed` 在两份报告中都出现，用 `before` 和 `after` 展示发生变化的建议。
+
+每份建议比较 `current`、`recommended`、`writable`、可选的 `skip_reason`、
+`confidence`、`category` 和 `subcategory`。评分、主机信息、说明文字与行顺序不影响结果。
+
+三个对象都为空时返回 `0`，有任何差异时返回 `1`。请使用完整的 `check` 输出。
+文件不可读、缺少必需的报告或建议字段、参数名为空或同一份报告中参数重名时，
+命令返回 `2`，仅在标准错误中输出 JSON 错误。
 
 ---
 

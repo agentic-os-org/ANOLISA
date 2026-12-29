@@ -17,6 +17,9 @@ ktuner check --conservative    # high-confidence only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
+# Compare two saved check reports offline without root
+ktuner diff before.json after.json
+
 # Preview changes without applying (no root required)
 ktuner tune --dry-run
 ktuner fix vm.swappiness --dry-run
@@ -58,6 +61,8 @@ Object keys are emitted in alphabetical order. Read fields by name rather than r
 | 0    | Success (check: system already optimal; tune/fix/rollback: applied OK) |
 | 1    | check: has recommendations (not an error, system can be improved); tune: recommendations exist but none are applicable here (status "blocked", e.g. read-only /proc/sys in a container); rollback: restoration incomplete |
 | 2    | Error (details in stderr JSON) |
+
+For `diff`, `0` means no recommendation changes, `1` means changes and `2` means an input error.
 
 `rollback` returns `0` when all recorded values are restored (an empty ledger
 is a successful no-op), `1` when any value failed, its path was missing, or a
@@ -211,6 +216,14 @@ An inert name is echoed instead of failing the run:
 ```json
 {"counts": {"cpu": 0, "high_confidence": 0, "io": 0, "memory": 0, "network": 0, "performance": 0, "security": 0, "writable": 0}, "environment": "物理机/虚拟机", "predicted_score": 30, "recommendations": [], "score": 30, "services": [], "system": {"cpu_cores": 12, "cpu_cores_host": 12, "cpu_model": "AMD Ryzen 9 7945HX with Radeon Graphics", "disks": [{"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdd", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}, {"available_schedulers": ["none", "mq-deadline", "kyber"], "hidden": false, "holders": [], "name": "sdb", "nr_requests": 950, "read_ahead_kb": 128, "rq_affinity": 1, "scheduler": "none", "type": "HDD"}], "kernel": "6.6.87.2-microsoft-standard-WSL2", "memory_gb": 11, "memory_gb_host": 11, "network": [{"name": "eth0", "speed_mbps": 10000}], "numa_nodes": 1, "os_distro": "Ubuntu 24.04.3 LTS"}, "total_checked": 208, "unmatched_only": ["no_such_ktuner_param"], "workload": "mixed"}
 ```
+
+### diff output
+
+`ktuner diff before.json after.json` compares recommendations by exact parameter
+name. The `added` and `removed` objects contain the respective advice. Each
+entry in `changed` has `before` and `after` values. The command exits `0` if all
+three objects are empty, `1` if any contains changes and `2` on input errors. Use the
+same filters for both runs. See the [comparison guide](../../docs/user-guide/en/ktuner/index.md).
 
 ### why output
 

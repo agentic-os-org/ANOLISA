@@ -116,7 +116,7 @@ nothing answers an empty list, and a write-only tunable reports a null
 `previous` because its write cannot be recorded.
 
 All output is JSON on stdout; errors are JSON on stderr. Exit codes: `0` success,
-`1` check found recommendations or rollback left values unrestored, `2` command error.
+`1` check found recommendations, diff found changes or rollback left values unrestored, `2` command error.
 Rollback returns `1` for failed writes or missing paths, including partial restoration;
 its JSON counts remain on stdout and the ledger is kept for retry. The body also names
 what it restored — `restored_params` lists the ledger keys that landed, which is not
@@ -261,6 +261,7 @@ These are link speeds. KTuner does not measure throughput.
 
 | Command | Root | Effect |
 |---------|------|--------|
+| `diff` | No | Reads only the two named reports |
 | `check`, `why` | No | Read-only diagnosis; never writes the kernel |
 | `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
 | `tune`, `fix`, `rollback` | Yes (`sudo`) | Writes `/proc/sys`; refuses to run if not root. `rollback --list` is read-only but shares the root gate (the ledger is 0600 under a 0700 root-owned dir) |
@@ -271,6 +272,42 @@ Safety guarantees:
 - **Concurrent operations**: tune, fix, library imports, and rollback serialize original-value reads, writes, ledger updates, and persistence using one lock. A stale diagnosis is never used as a new rollback original; an unreadable ledger blocks new writes. External sysctl writers and crash recovery are outside this guarantee.
 - **Rollback safety**: applied changes are recorded; a partial rollback failure never discards the remaining original values.
 - **No autonomous root**: applying or rolling back changes requires root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
+
+---
+
+## Compare two reports offline
+
+Run `check` before and after maintenance on the same host with the same
+ktuner version and filters. Save stdout from each run. A `check` exit code
+of `1` means the report contains recommendations and is usable.
+
+```bash
+ktuner check > before.json
+# Perform maintenance before the next command
+ktuner check > after.json
+ktuner diff before.json after.json
+```
+
+You can copy both files to another Linux host with this command installed.
+`diff` needs no root access, runs no diagnosis and reads no rollback ledger.
+It matches the exact `param` names, preserving case and punctuation. The
+output always contains three JSON objects sorted by parameter name.
+
+- `added` holds the new advice for names present only in the second report.
+- `removed` holds the old advice for names present only in the first report.
+  Changing a filter can also remove a row, so disappearance alone cannot
+  establish that a setting was fixed.
+- `changed` gives the `before` and `after` advice for names present in both
+  reports whose advice changed.
+
+The comparison uses `current`, `recommended`, `writable`, optional `skip_reason`,
+`confidence`, `category` and `subcategory`. Scores, host details, explanation
+text and row order do not affect the result.
+
+The command exits `0` when all three objects are empty and `1` on any change.
+Use complete `check` output. An unreadable file, missing required report or
+advice field, empty parameter name or repeated name within a report gives
+exit `2` and a JSON error on stderr with no stdout.
 
 ---
 
