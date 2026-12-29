@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+from stat import S_ISREG
 
 from .model import ReportError, Row, count, digest, number, read_json
 from .terms import L3_NATIVE, L3_OVERLAY
@@ -307,7 +308,21 @@ def l3_origin(raw, index):
 def l3(path):
     path = Path(path)
     lifecycle_path = path.with_name("lifecycle.json")
-    has_companion = lifecycle_path.is_file()
+    try:
+        # lstat distinguishes a missing entry from a dangling symbolic link.
+        lifecycle_path.lstat()
+    except FileNotFoundError:
+        has_companion = False
+    except OSError as error:
+        raise ReportError("L3 生命周期文件不可读取") from error
+    else:
+        has_companion = True
+        try:
+            regular_file = S_ISREG(lifecycle_path.stat().st_mode)
+        except OSError as error:
+            raise ReportError("L3 生命周期文件不可读取") from error
+        if not regular_file:
+            raise ReportError("L3 生命周期文件必须是可读的常规文件")
     lifecycle = read_json(lifecycle_path) if has_companion else {}
     expected_sha256 = None
     if isinstance(lifecycle, dict) and "report_sha256" in lifecycle:

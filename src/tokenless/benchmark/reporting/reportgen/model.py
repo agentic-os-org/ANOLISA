@@ -28,7 +28,7 @@ def read_json(path, *, expected_sha256=None):
         # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error
     if expected_sha256 is not None and expected_sha256 != digest(text):
-        raise ReportError("输入文件与声明的 report_sha256 不一致")
+        raise ReportError("输入文件与声明的 report_sha256 不一致；请保留原始换行、缩进与小写摘要")
     return value
 
 

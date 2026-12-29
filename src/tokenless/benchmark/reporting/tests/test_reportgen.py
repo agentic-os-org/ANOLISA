@@ -170,7 +170,22 @@ def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
 
 
 @pytest.mark.parametrize(
-    "companion_status", ["matched", "older", "unmarked", "null", "legacy", "missing"]
+    "companion_status",
+    [
+        "matched",
+        "older",
+        "unmarked",
+        "null",
+        "legacy",
+        "missing",
+        "directory",
+        "dangling",
+        "fifo",
+        "symlink",
+        "bom",
+        "legacy-directory",
+        "unreadable",
+    ],
 )
 def test_l3_reports_bind_their_lifecycle_companion(tmp_path, companion_status):
     report_path = data(tmp_path)["l3"]
@@ -191,7 +206,7 @@ def test_l3_reports_bind_their_lifecycle_companion(tmp_path, companion_status):
     }
     primary = json.loads(report_path.read_text(encoding="utf-8"))
     primary["summary"] = {"tokenless_mode": "no-recovery"}
-    if companion_status != "legacy":
+    if companion_status not in {"legacy", "legacy-directory"}:
         primary["lifecycle_binding"] = "report-sha256"
     save(report_path, primary)
     save(companion_path, original)
@@ -205,9 +220,37 @@ def test_l3_reports_bind_their_lifecycle_companion(tmp_path, companion_status):
         primary["scenarios"][0]["tokens_before"] += 50
         save(report_path, primary)
         save(companion_path, original)
-    elif companion_status == "matched":
+    elif companion_status in {"directory", "dangling", "fifo", "legacy-directory"}:
+        companion_path.unlink()
+        if companion_status in {"directory", "legacy-directory"}:
+            companion_path.mkdir()
+        elif companion_status == "dangling":
+            companion_path.symlink_to(tmp_path / "missing.json")
+        else:
+            import os
+
+            if not hasattr(os, "mkfifo"):
+                pytest.skip("FIFO not supported")
+            os.mkfifo(companion_path)
+    elif companion_status in {"matched", "symlink", "bom"}:
         original["report_sha256"] = digest(report_path.read_bytes().decode("utf-8"))
         save(companion_path, original)
+        if companion_status == "symlink":
+            copy = companion_path.with_name("valid.json")
+            companion_path.rename(copy)
+            companion_path.symlink_to(copy)
+        elif companion_status == "bom":
+            report_path.write_bytes(BOM_UTF8 + report_path.read_bytes())
+    elif companion_status == "unreadable":
+        original["report_sha256"] = digest(report_path.read_bytes().decode("utf-8"))
+        save(companion_path, original)
+        companion_path.chmod(0)
+        try:
+            companion_path.read_bytes()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("permission mode does not prevent reading on this host")
     elif companion_status == "null":
         original["report_sha256"] = None
         save(companion_path, original)
@@ -220,8 +263,14 @@ def test_l3_reports_bind_their_lifecycle_companion(tmp_path, companion_status):
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
-    if companion_status in {"older", "unmarked", "null"}:
+    if companion_status in {"directory", "dangling", "fifo", "legacy-directory", "unreadable"}:
+        assert result.returncode == 2
+        assert "L3" in result.stderr
+        assert str(tmp_path) not in result.stderr
+        assert not output.exists()
+    elif companion_status in {"older", "unmarked", "null"}:
         assert result.returncode == 2
         assert "report_sha256" in result.stderr
         assert str(tmp_path) not in result.stderr
