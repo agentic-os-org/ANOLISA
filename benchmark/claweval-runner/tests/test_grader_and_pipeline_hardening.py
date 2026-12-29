@@ -257,6 +257,42 @@ def test_calendar_date_rejection_is_not_availability(
         assert module._grading_dispatch(other) is other
 
 
+def test_raw_mcporter_lookup_uses_only_the_matching_text(
+    grader_env: SimpleNamespace,
+) -> None:
+    raw = (
+        "{\n  content: [\n    {\n      type: 'text',\n"
+        r"""      text: '{\n  "error": "Note mem_miss not found"\n}'"""
+        "\n    }\n  ],\n  isError: false\n}\n"
+    )
+
+    def call(body: str, uid: str = "mcporter_1") -> SimpleNamespace:
+        return SimpleNamespace(
+            tool_name="notes_get",
+            tool_use_id=uid,
+            request_body={"note_id": "mem_miss"},
+            response_status=200,
+            response_body=body,
+        )
+
+    grade = grader_env.module._grading_dispatch
+    for body in (raw, raw + "(node:123) ExperimentalWarning: SQLite\n"):
+        lookup = call(body)
+        assert grade(lookup).response_status == 404
+        assert lookup.response_body == body and lookup.response_status == 200
+
+    for other in (
+        call(raw, "native"),
+        call(raw.replace("mem_miss", "mem_001")),
+        call(raw.replace('"error":', '"note_id":')),
+        call(raw.replace("  ],", "  , { type: 'text', text: 'ok' } ],")),
+        call(raw + raw),
+        call(raw.replace("isError: false", "isError: true")),
+        call(raw.replace("text: '", "text: 'prefix' + '")),
+    ):
+        assert grade(other) is other
+
+
 @pytest.mark.parametrize("position", ["before", "after", "both"])
 def test_missing_record_with_node_warnings_gets_no_read_credit(
     grader_env: SimpleNamespace,
