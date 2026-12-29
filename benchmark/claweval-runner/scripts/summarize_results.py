@@ -54,6 +54,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    reported_pass_percentage,
     trial_totals,
     unique_batch_fields,
     validate_pass_flags,
@@ -317,12 +318,10 @@ def main():
         passed_tasks = count_passed_tasks(data)
         total_trials = sum(len(t.get("trials", [])) for t in data)
         passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
-        # 空/零试次批次不得在输出后以 ZeroDivisionError 崩溃——守卫与
-        # batch_runner 的既有写法一致
-        task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
-        trial_pct = passed_trials / total_trials * 100 if total_trials else 0.0
-        output += f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
-        output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
+        task_pct = reported_pass_percentage(passed_tasks, total_tasks)
+        trial_pct = reported_pass_percentage(passed_trials, total_trials)
+        output += f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct}%)\n"
+        output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct}%)\n"
 
     if args.output is not None:
         newline = "" if args.format == "csv" else None
