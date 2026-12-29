@@ -133,24 +133,33 @@ class Orchestrator:
             stop_requested = threading.Event()
             result_lock = threading.Lock()
 
-            def _process(instance: SWEInstance) -> InstanceResult | None:
-                if stop_requested.is_set():
-                    return None
-                logger.info(
-                    "BATCH_WORKER_PICK instance=%s workers=%s thread=%s",
-                    instance.instance_id,
-                    workers,
-                    threading.current_thread().name,
-                )
+            # Keep one future per worker. Large batches already retain all
+            # selected cases and their results for the final report.
+            remaining = iter(instances)
+            pick_lock = threading.Lock()
+
+            def _worker() -> None:
                 try:
-                    result = self.run_single(instance, output_dir)
-                    # A saved result is resumable even if progress reporting fails
-                    # or the main thread stops consuming futures during shutdown.
-                    if self._on_result is not None:
+                    while not stop_requested.is_set():
+                        with pick_lock:
+                            instance = next(remaining, None)
+                        if instance is None or stop_requested.is_set():
+                            return
+                        logger.info("BATCH_SUBMIT instance=%s workers=%s", instance.instance_id, workers)
+                        logger.info(
+                            "BATCH_WORKER_PICK instance=%s workers=%s thread=%s",
+                            instance.instance_id,
+                            workers,
+                            threading.current_thread().name,
+                        )
+                        result = self.run_single(instance, output_dir)
+                        # A saved result is resumable even if reporting progress
+                        # fails or another worker has started shutting down.
                         with result_lock:
-                            self._on_result(result)
-                    progress.record_completion(result, workers=workers)
-                    return result
+                            if self._on_result is not None:
+                                self._on_result(result)
+                            results.append(result)
+                        progress.record_completion(result, workers=workers)
                 except BaseException:
                     stop_requested.set()
                     raise
@@ -159,19 +168,12 @@ class Orchestrator:
             aborted = False
             try:
                 futures = []
-                for instance in instances:
+                for _ in range(min(workers, len(instances))):
                     if stop_requested.is_set():
                         break
-                    logger.info(
-                        "BATCH_SUBMIT instance=%s workers=%s",
-                        instance.instance_id,
-                        workers,
-                    )
-                    futures.append(executor.submit(_process, instance))
+                    futures.append(executor.submit(_worker))
                 for future in as_completed(futures):
-                    result = future.result()
-                    if result is not None:
-                        results.append(result)
+                    future.result()
             except BaseException:
                 aborted = True
                 stop_requested.set()

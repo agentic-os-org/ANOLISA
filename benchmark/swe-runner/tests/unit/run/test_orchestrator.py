@@ -612,6 +612,58 @@ def _ok_result(instance: SWEInstance) -> InstanceResult:
     return InstanceResult(instance=instance, prediction=None, agent_result=agent_result, success=True)
 
 
+def test_batch_scheduling_is_bounded_and_keeps_free_workers_busy(tmp_path: Path) -> None:
+    cases = [make_instance(f"inst-{i}") for i in range(37)]
+    last_finished = threading.Event()
+    completed: list[str] = []
+
+    def record(result: InstanceResult) -> None:
+        completed.append(result.instance.instance_id)
+        if result.instance is cases[-1]:
+            last_finished.set()
+
+    def run_one(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        # With a slow first case, the other worker must be able to drain the rest.
+        if instance is cases[0]:
+            assert last_finished.wait(timeout=5)
+        return _ok_result(instance)
+
+    settings = Settings(agent=AgentConfig(name="fake", workers=2))
+    runner = Orchestrator(FakeAdapter(), settings, on_result=record)
+    with (
+        ThreadPoolExecutor(max_workers=2) as pool,
+        patch("swe_runner.run.execution.orchestrator.ThreadPoolExecutor", return_value=pool),
+        patch.object(pool, "submit", wraps=pool.submit) as submit,
+        patch.object(runner, "run_single", side_effect=run_one),
+    ):
+        results = runner.run_batch(cases, tmp_path)
+
+    assert submit.call_count == 2
+    expected = sorted(case.instance_id for case in cases)
+    assert sorted(completed) == expected
+    assert sorted(result.instance.instance_id for result in results) == expected
+
+
+def test_batch_stops_picking_cases_on_late_callback_failure(tmp_path: Path) -> None:
+    completed: list[str] = []
+
+    def record(result: InstanceResult) -> None:
+        completed.append(result.instance.instance_id)
+        if len(completed) == 4:
+            raise RuntimeError("report failed")
+
+    cases = [make_instance(f"inst-{i}") for i in range(8)]
+    runner = Orchestrator(FakeAdapter(), on_result=record)
+    with (
+        patch.object(runner, "run_single", side_effect=lambda case, _: _ok_result(case)) as run,
+        pytest.raises(RuntimeError, match="report failed"),
+    ):
+        runner.run_batch(cases, tmp_path)
+
+    assert completed == ["inst-0", "inst-1", "inst-2", "inst-3"]
+    assert run.call_count == 4
+
+
 def _tracking_executor(shutdown_calls: list[tuple[bool, bool]], release: threading.Event) -> type[ThreadPoolExecutor]:
     class TrackingExecutor(ThreadPoolExecutor):
         def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
