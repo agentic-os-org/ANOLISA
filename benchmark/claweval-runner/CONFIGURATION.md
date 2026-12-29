@@ -34,3 +34,16 @@ uv run pytest --noconftest -q \
   tests/test_configure_openclaw_numbers.py \
   tests/test_configure_scripts_failures.py
 ```
+
+## Duplicate YAML keys in credential checkers
+
+`scripts/check_api_key.py` and `scripts/check_judge_multimodal.py` reject
+repeated mapping keys when reading a ClawEval YAML config. Previously PyYAML
+silently kept the last `model:` or `judge:` section; now both tools report a
+clean `duplicate key` error without a traceback. Valid configs and merge-key
+overrides continue to load normally.
+
+```bash
+cd benchmark/claweval-runner
+uv run pytest --noconftest -q tests/test_credential_checkers_duplicate_yaml.py
+```
