@@ -166,7 +166,11 @@ def stage_all(work_dir: Path | str) -> None:
         # Retry only when we find one, without parsing localized Git errors.
         if exc.returncode != 128:
             raise
-        exclusions = _unborn_repo_exclusions(resolved_work_dir, env)
+        try:
+            exclusions = _unborn_repo_exclusions(resolved_work_dir, env)
+        except GitCommandError:
+            # The probe is best-effort. Keep the original staging error.
+            exclusions = []
         if not exclusions:
             raise
         run_git(["add", "-A", "--", ":/", *exclusions], work_dir=resolved_work_dir, env=env, check=True)
