@@ -400,6 +400,35 @@ def test_compound_exec_keeps_display_text(tmp_path):
     assert tool["response_body"] == "found"
 
 
+@pytest.mark.parametrize(
+    "command, details",
+    [
+        ("mcporter call lookup", None),
+        ("mcporter call lookup | cat", {"status": "completed", "exitCode": 0}),
+    ],
+)
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ('{\n  "clawEvalStatus": 404\n}', 404),
+        ('{"clawEvalStatus":503}', 503),
+        ('{"clawEvalStatus":200}', 200),
+        ('{"clawEvalStatus":"404"}', 200),
+        ('{"clawEvalStatus":404,"record":"ok"}', 200),
+        ('{"clawEvalStatus":200,"clawEvalStatus":404}', 200),
+        ('{"data":{"clawEvalStatus":404}}', 200),
+        ('{"clawEvalStatus":404}\n{}', 200),
+    ],
+)
+def test_bridge_status_without_a_tool_exit(
+    tmp_path: Path, command: str, details: dict | None, output: str, expected: int
+) -> None:
+    raw, tool = _dispatches(tmp_path, command, details=details, text=output)
+    assert raw["response_body"] == tool["response_body"] == output
+    assert raw["response_status"] == 200
+    assert tool["response_status"] == expected
+
+
 def _dispatches(
     tmp_path: Path, command: str, *, details=None, text="found"
 ) -> list[dict]:
