@@ -3554,3 +3554,157 @@ fn test_checkpoint_create_nonexistent_workspace_returns_not_found() {
     assert_eq!(json["error"]["code"], "CheckpointNotFound");
     assert_eq!(json["error"]["recoverable"], false);
 }
+
+#[test]
+fn test_audit_policy_env_missing_fails_closed_across_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let missing_policy = dir.path().join("does-not-exist-audit.toml");
+
+    let cases: &[&[&str]] = &[
+        &["audit", "policy", "show"],
+        &["audit", "check", "--action-string", "cat /etc/hosts"],
+        &["audit", "check", "--action-string", "cat \"unterminated"],
+        &["audit", "policy", "explain", "cat /etc/hosts"],
+        &["audit", "policy", "explain", "cat \"unterminated"],
+    ];
+
+    for args in cases {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .env("COSH_AUDIT_POLICY", &missing_policy)
+            .args(*args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args {args:?} should fail closed on missing COSH_AUDIT_POLICY"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["ok"], false, "args {args:?} returned: {json}");
+        assert_eq!(
+            json["error"]["code"], "AuditPolicyError",
+            "args {args:?} returned unexpected error code: {json}"
+        );
+        let msg = json["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("COSH_AUDIT_POLICY"),
+            "args {args:?} error message should reference COSH_AUDIT_POLICY: {msg}"
+        );
+    }
+}
+
+#[test]
+fn test_audit_policy_env_invalid_toml_fails_closed_across_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let invalid_policy = dir.path().join("invalid-audit.toml");
+    std::fs::write(&invalid_policy, "default = [unclosed\n").unwrap();
+
+    let cases: &[&[&str]] = &[
+        &["audit", "policy", "show"],
+        &["audit", "check", "--action-string", "cat /etc/hosts"],
+        &["audit", "policy", "explain", "cat /etc/hosts"],
+    ];
+
+    for args in cases {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .env("COSH_AUDIT_POLICY", &invalid_policy)
+            .args(*args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args {args:?} should fail closed on invalid COSH_AUDIT_POLICY"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["ok"], false, "args {args:?} returned: {json}");
+        assert_eq!(
+            json["error"]["code"], "AuditPolicyError",
+            "args {args:?} returned unexpected error code: {json}"
+        );
+        let msg = json["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("COSH_AUDIT_POLICY"),
+            "args {args:?} error message should reference COSH_AUDIT_POLICY: {msg}"
+        );
+    }
+}
+
+#[test]
+fn test_audit_policy_env_whitespace_only_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    for args in [
+        &["audit", "policy", "show"][..],
+        &["audit", "check", "--action-string", "cat /etc/hosts"][..],
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .env("COSH_AUDIT_POLICY", "   ")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "AuditPolicyError");
+    }
+}
+
+#[test]
+fn test_audit_policy_env_empty_string_uses_default_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    let output = cosh_bin_with_audit_sandbox(&log)
+        .env("COSH_AUDIT_POLICY", "")
+        .args(["audit", "policy", "show"])
+        .output()
+        .unwrap();
+    let json = assert_audit_success(&output);
+    assert_eq!(json["data"]["source"], "builtin:balanced");
+}
+
+#[test]
+fn test_audit_policy_env_valid_override_is_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let custom_policy = dir.path().join("custom-deny.toml");
+    std::fs::write(&custom_policy, "version = \"v1\"\ndefault = \"Deny\"\n").unwrap();
+
+    let show_out = cosh_bin_with_audit_sandbox(&log)
+        .env("COSH_AUDIT_POLICY", &custom_policy)
+        .args(["audit", "policy", "show"])
+        .output()
+        .unwrap();
+    let show_json = assert_audit_success(&show_out);
+    assert_eq!(show_json["data"]["policy"]["default"], "Deny");
+    assert!(
+        show_json["data"]["policy_version"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("user@"),
+        "expected user@ policy version, got: {show_json}"
+    );
+
+    let check_out = cosh_bin_with_audit_sandbox(&log)
+        .env("COSH_AUDIT_POLICY", &custom_policy)
+        .args(["audit", "check", "--action-string", "cat /etc/hosts"])
+        .output()
+        .unwrap();
+    let check_json = assert_audit_success(&check_out);
+    assert_eq!(check_json["data"]["outcome"], "Deny");
+
+    let explain_out = cosh_bin_with_audit_sandbox(&log)
+        .env("COSH_AUDIT_POLICY", &custom_policy)
+        .args(["audit", "policy", "explain", "cat /etc/hosts"])
+        .output()
+        .unwrap();
+    let explain_json = assert_audit_success(&explain_out);
+    assert_eq!(explain_json["data"]["decision"]["outcome"], "Deny");
+}

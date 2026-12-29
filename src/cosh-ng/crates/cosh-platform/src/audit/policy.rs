@@ -126,11 +126,63 @@ impl LoadedPolicy {
         Self::from_file_bytes(path, &bytes).map(Some)
     }
 
+    /// Resolve and load the active policy, failing closed if an explicit
+    /// `$COSH_AUDIT_POLICY` override is set but missing, blank, unreadable,
+    /// or invalid.
+    ///
+    /// When `$COSH_AUDIT_POLICY` is unset or empty, falls back through the
+    /// standard user/system/builtin search order just like [`Self::load`].
+    pub fn load_strict_override() -> Result<(LoadedPolicy, Option<String>), CoshError> {
+        if let Some(raw) = std::env::var_os("COSH_AUDIT_POLICY").filter(|v| !v.is_empty()) {
+            let value = raw.into_string().map_err(|_| {
+                CoshError::new(
+                    ErrorCode::AuditPolicyError,
+                    "explicit $COSH_AUDIT_POLICY path is not valid UTF-8",
+                    "audit",
+                )
+                .with_hint("fix or unset $COSH_AUDIT_POLICY")
+            })?;
+            if value.trim().is_empty() {
+                return Err(CoshError::new(
+                    ErrorCode::AuditPolicyError,
+                    "explicit $COSH_AUDIT_POLICY path is empty",
+                    "audit",
+                )
+                .with_hint("set $COSH_AUDIT_POLICY to a valid policy file or unset it"));
+            }
+            let loaded = Self::from_user_file(Path::new(&value)).map_err(|mut err| {
+                err.message = format!("COSH_AUDIT_POLICY: {}", err.message);
+                err
+            })?;
+            return Ok((loaded, None));
+        }
+        Ok(Self::load_without_env_override())
+    }
+
     /// Resolve and load the active policy. Returns the loaded policy plus
     /// an optional warning string (e.g. when a configured user file failed
     /// to load and we fell back to the built-in `balanced` preset).
     pub fn load() -> (LoadedPolicy, Option<String>) {
         for path in candidate_policy_paths() {
+            if path.exists() {
+                match LoadedPolicy::from_user_file(&path) {
+                    Ok(loaded) => return (loaded, None),
+                    Err(e) => {
+                        let warn = format!(
+                            "policy file {} failed to load ({}); falling back to builtin balanced",
+                            path.display(),
+                            e.message
+                        );
+                        return (builtin::balanced(), Some(warn));
+                    }
+                }
+            }
+        }
+        (builtin::balanced(), None)
+    }
+
+    fn load_without_env_override() -> (LoadedPolicy, Option<String>) {
+        for path in default_policy_paths() {
             if path.exists() {
                 match LoadedPolicy::from_user_file(&path) {
                     Ok(loaded) => return (loaded, None),
@@ -280,6 +332,12 @@ fn candidate_policy_paths() -> Vec<PathBuf> {
             out.push(PathBuf::from(p));
         }
     }
+    out.extend(default_policy_paths());
+    out
+}
+
+fn default_policy_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         out.push(user_policy_path_for_home(Path::new(&home)));
     }

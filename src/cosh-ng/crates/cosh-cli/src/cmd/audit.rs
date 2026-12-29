@@ -303,14 +303,25 @@ fn build_action(args: &CheckArgs) -> BuiltAction {
     })
 }
 
+fn load_cli_policy(distro: &Distro, start: Instant) -> Result<(LoadedPolicy, Option<String>), i32> {
+    LoadedPolicy::load_strict_override()
+        .map_err(|e| print_failure(e, build_meta("audit", distro, start, false)))
+}
+
 fn run_check(args: CheckArgs, distro: &Distro, start: Instant) -> i32 {
     match build_action(&args) {
         BuiltAction::Structured(action) => {
-            let (loaded, load_warning) = LoadedPolicy::load();
+            let (loaded, load_warning) = match load_cli_policy(distro, start) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             run_check_evaluate(action, &loaded, load_warning, distro, start)
         }
         BuiltAction::ParseDeny { error, raw } => {
-            let (loaded, load_warning) = LoadedPolicy::load();
+            let (loaded, load_warning) = match load_cli_policy(distro, start) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             let (action, decision) = parse_failure_denial(raw, error, &loaded);
             match audit::record_decision(action, &decision, LogSource::Cli) {
                 Ok(()) => print_success(
@@ -699,7 +710,10 @@ fn run_policy(action: PolicyCommands, distro: &Distro, start: Instant) -> i32 {
 }
 
 fn run_policy_show(distro: &Distro, start: Instant) -> i32 {
-    let (loaded, load_warning) = LoadedPolicy::load();
+    let (loaded, load_warning) = match load_cli_policy(distro, start) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let result = PolicyShowResult {
         source: loaded.source.label(),
         policy_version: loaded.policy_version.clone(),
@@ -765,7 +779,10 @@ fn run_policy_explain(action_str: String, distro: &Distro, start: Instant) -> i3
     let action = match parse_action_string(&action_str) {
         Ok(a) => a,
         Err(error) => {
-            let (loaded, load_warning) = LoadedPolicy::load();
+            let (loaded, load_warning) = match load_cli_policy(distro, start) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             let (action, decision) = parse_failure_denial(action_str, error, &loaded);
             return print_success(
                 PolicyExplainResult { action, decision },
@@ -773,7 +790,10 @@ fn run_policy_explain(action_str: String, distro: &Distro, start: Instant) -> i3
             );
         }
     };
-    let (loaded, load_warning) = LoadedPolicy::load();
+    let (loaded, load_warning) = match load_cli_policy(distro, start) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let decision = audit::evaluate(&action, &loaded);
     print_success(
         PolicyExplainResult { action, decision },
