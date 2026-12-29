@@ -1781,9 +1781,11 @@ session, trace or session map, even through a hard link or symlink, the
 command exits with an error and preserves the input.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
-readiness fails or is interrupted, before any handle reaches the caller.
-Shutdown also attempts removal after a failed stop. Cleanup warnings expose
-unreleased resources, and the original startup failure remains visible.
+readiness fails or is interrupted, before any handle reaches the caller, and
+always close the per-trial Docker client session on creation failure, post-start
+failure, and shutdown (even if stop or removal fails). Shutdown also attempts
+removal after a failed stop. Cleanup warnings expose unreleased resources and
+client-close errors without crashing teardown or masking the primary failure.
 
 ### Select tasks for trial reports
 
