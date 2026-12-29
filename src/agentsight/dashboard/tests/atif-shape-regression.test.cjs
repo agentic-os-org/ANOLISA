@@ -424,6 +424,19 @@ test('external subagent ref with explicit trajectory_id resolves via findNodeByR
   );
 });
 
+test('sibling suffixes preserve the first free path across literal and generated names', () => {
+  const sessions = ['run', 'run#3', 'run', 'run', 'run#2', 'run#6', 'run', 'run', 'run#2'];
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: sessions.map(session_id => document({ session_id })),
+  }));
+  assert.deepEqual(tree.children.map(child => child.path[0]), [
+    'run', 'run#3', 'run#2', 'run#4', 'run#2#2', 'run#6', 'run#5', 'run#7', 'run#2#3',
+  ]);
+  for (const child of tree.children) {
+    assert.equal(findNodeByPath(tree, decodeNodePath(child.key)), child);
+  }
+});
+
 test('sibling embedded subagents sharing a run session_id keep distinct keys, edges, and paths', () => {
   const tree = buildTrajectoryTree(document({
     trajectory_id: 'parent',
