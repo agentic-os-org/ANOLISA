@@ -36,9 +36,12 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
-from .worker_paths import has_control_chars, validate_dir_path
+from .worker_paths import (
+    has_control_chars,
+    resolve_openclaw_config_target,
+    validate_dir_path,
+)
 
 # Matches a per-plugin failure line from ``openclaw plugins doctor``, e.g.
 #   - lmstudio [load]: No "exports" main defined in .../package.json
@@ -69,28 +72,50 @@ def _clean_cli_output(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _openclaw_doctor_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config."""
+    resolved = resolve_openclaw_config_target(config_path, label="config_path")
+    abs_cfg = os.path.abspath(resolved)
+    env = os.environ.copy()
+    env.pop("OPENCLAW_HOME", None)
+    env.pop("OPENCLAW_PROFILE", None)
+    env["OPENCLAW_CONFIG"] = abs_cfg
+    env["OPENCLAW_CONFIG_PATH"] = abs_cfg
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_cfg)
+    return env
+
+
 def check_openclaw_plugins(
     env: Mapping[str, str] | None = None,
+    config_path: str | Path | None = None,
 ) -> list[str]:
     """Run ``openclaw plugins doctor`` and report plugin load failures.
 
-    When *env* is provided, pass a copy as the subprocess environment so
-    ``openclaw plugins doctor`` inspects the intended OpenClaw profile.
+    When *env* is provided, pass a copy as the subprocess environment.
+    Otherwise, pin ``OPENCLAW_CONFIG``, ``OPENCLAW_CONFIG_PATH``, and
+    ``OPENCLAW_STATE_DIR`` to the resolved *config_path* (or ``OPENCLAW_CONFIG``
+    / ``~/.openclaw/openclaw.json``) and strip inherited ``OPENCLAW_HOME`` and
+    ``OPENCLAW_PROFILE`` so ``openclaw plugins doctor`` inspects the intended
+    OpenClaw profile.
     Returns a list of human-readable error strings (empty when healthy).
     """
-    run_kwargs: dict[str, Any] = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": _DOCTOR_TIMEOUT,
-    }
     if env is not None:
-        run_kwargs["env"] = dict(env)
+        doctor_env = dict(env)
+    else:
+        try:
+            doctor_env = _openclaw_doctor_env(config_path)
+        except ValueError as exc:
+            return [f"invalid OpenClaw config path: {exc}"]
+
     try:
         proc = subprocess.run(
             ["openclaw", "plugins", "doctor"],
-            **run_kwargs,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_DOCTOR_TIMEOUT,
+            env=doctor_env,
         )
     except FileNotFoundError:
         return ["'openclaw' command not found (is openclaw installed?)"]
@@ -146,14 +171,21 @@ def check_docker() -> list[str]:
     return []
 
 
-def run_preflight_checks() -> tuple[bool, list[str]]:
+def run_preflight_checks(
+    config_path: str | Path | None = None,
+) -> tuple[bool, list[str]]:
     """Run all pre-flight environment checks.
 
+    When *config_path* is provided, forward it to ``check_openclaw_plugins()``
+    so plugin diagnostics target that OpenClaw profile.
     Returns ``(ok, errors)`` where ``ok`` is True when the environment is
     healthy and ``errors`` is the aggregated list of problems found.
     """
     errors: list[str] = []
-    errors.extend(check_openclaw_plugins())
+    if config_path is None:
+        errors.extend(check_openclaw_plugins())
+    else:
+        errors.extend(check_openclaw_plugins(config_path=config_path))
     errors.extend(check_docker())
     return (not errors, errors)
 

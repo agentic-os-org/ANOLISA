@@ -93,7 +93,13 @@ config path to `stop_gateway()`) and `ce_runner.agent` (`_agent_cli()`,
 including its `E2BIG` fallback paths) pin `OPENCLAW_CONFIG`,
 `OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the absolute resolved
 config path and parent state directory while clearing inherited `OPENCLAW_HOME`
-without mutating the parent process environment. When resolving runtime OpenClaw
+without mutating the parent process environment. Likewise, `ce_runner.preflight`
+(`check_openclaw_plugins()` and `run_preflight_checks()`, both accepting an
+optional `config_path`) pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and
+`OPENCLAW_STATE_DIR` to the absolute resolved config path and parent state
+directory while clearing inherited `OPENCLAW_HOME` and `OPENCLAW_PROFILE` when
+`env` is not explicitly supplied, and reports an invalid config path without
+spawning `openclaw`. When resolving runtime OpenClaw
 config, session, or shared CLI paths in `ce_runner._common`, `ce_runner.infra`,
 and `ce_runner.skill_generator`, explicit blank paths, Unicode `Cc` control
 characters (including tabs, newlines, and `U+0085`, checked before blank

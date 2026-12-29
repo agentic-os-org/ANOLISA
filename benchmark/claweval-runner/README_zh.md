@@ -79,7 +79,12 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `stop_gateway()`）以及 `ce_runner.agent`（`_agent_cli()`，含 `E2BIG` 回退路径）
 也会将 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH` 和 `OPENCLAW_STATE_DIR` 固定为
 解析后的绝对配置文件路径及其父状态目录，并清除继承的 `OPENCLAW_HOME`（不修改父进程
-环境），避免自定义配置运行误连或写入其他 OpenClaw 状态目录。`ce_runner._common`、`ce_runner.infra` 与
+环境），避免自定义配置运行误连或写入其他 OpenClaw 状态目录。同样，`ce_runner.preflight`
+（`check_openclaw_plugins()` 与 `run_preflight_checks()`，均支持可选
+`config_path`）在未显式传入 `env` 时，也会将 `OPENCLAW_CONFIG`、
+`OPENCLAW_CONFIG_PATH` 和 `OPENCLAW_STATE_DIR` 固定为解析后的绝对配置文件路径及
+其父状态目录，并清除继承的 `OPENCLAW_HOME` 与 `OPENCLAW_PROFILE`；遇到非法配置路径
+时会直接返回错误而不启动 `openclaw`。`ce_runner._common`、`ce_runner.infra` 与
 `ce_runner.skill_generator` 解析运行时 OpenClaw 配置、会话目录及共享 CLI 路径时，
 会在探测网关、启动子进程、创建目录或写入配置/备份前，拒绝空白显式路径、Unicode `Cc`
 控制字符（含制表符、换行符和 `U+0085`，且先于空白回退校验）、尾随平台路径分隔符、目录、
