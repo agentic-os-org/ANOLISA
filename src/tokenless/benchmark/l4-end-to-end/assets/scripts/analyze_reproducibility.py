@@ -143,7 +143,7 @@ def read_cell(runs, hdir, repeat, arm):
         res = json.load(open(f))
         iid = res["instance_id"]
         tok = inst.get(iid)
-        if iid in excluded or not tok or tok.get("aggregate_agrees") is False:
+        if iid in excluded or not tok:
             continue
         out[iid] = {
             "prompt_tokens": tok.get("prompt_tokens"),

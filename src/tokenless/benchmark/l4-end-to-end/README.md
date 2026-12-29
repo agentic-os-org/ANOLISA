@@ -508,16 +508,20 @@ commands; they do not connect to a host, invoke Docker or call a model.
 
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
-Both paired ratios and repeat comparisons honor the exclusions in
-`totals.instances_with_disagreeing_aggregate` even if the instance rows omit
-`aggregate_agrees`. An exclusion on either arm removes that pair. Reports
+Arm totals, paired ratios and repeat comparisons exclude an instance if its
+row records `aggregate_agrees: false` or its ID appears in
+`totals.instances_with_disagreeing_aggregate`. An instance flagged by both
+sources counts once. An exclusion on either arm removes that pair. Reports
 may omit the list, but an explicit list must contain only nonempty instance
+IDs. The `instances` field must be an object when present. Recomputing
+disputed totals requires this object even if the list names only absent
 IDs. Correct malformed entries before rerunning the analysis.
 In `totals_by_arm`, the token counts, request counts and cache shares pool
 every host cell that produced a `report.json` (regardless of
 `guard_clean_map`) over its retained billing instances.
-`excluded_billing_instances` counts instances omitted for contradictory
-evidence, and `host_cells_without_report` lists guard-refused host cells whose
+`excluded_billing_instances` counts only rows omitted for contradictory
+evidence. IDs missing from the report's `instances` object do not add to
+this count. `host_cells_without_report` lists guard-refused host cells whose
 `report.json` is absent (with token and request totals reported as `null` when
 no host cell for that arm produced a `report.json`). If any contributing host
 cell lacks a valid non-negative integer for a cache-composition metric
