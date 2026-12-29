@@ -123,6 +123,8 @@ def _task_records(stream: TextIO) -> Iterator[dict[str, Any]]:
                 try:
                     item, pos = decoder.raw_decode(buffer, pos)
                     break
+                except RecursionError as error:
+                    raise ValueError("JSON nesting is too deep") from error
                 except json.JSONDecodeError:
                     # A task can span many chunks. Grow geometrically so a
                     # long trial history is not reparsed for every block.
