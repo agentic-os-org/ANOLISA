@@ -522,6 +522,26 @@ def _tool_result_status(
     return status
 
 
+def _record_poll_output(launch: dict, body: str, notice: str) -> None:
+    """Keep a single complete receipt. Unread chunks may omit intervening text."""
+    chunk = body.removesuffix(notice)
+    if not chunk.strip() or chunk == "(no new output)":
+        return
+    parsed = None
+    if body.endswith(notice) and chunk.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(chunk)
+        except (ValueError, RecursionError):
+            pass
+    if isinstance(parsed, dict) and derive_response_status(parsed, False) == 422:
+        launch["poll_validation_error"] = True
+    # A second nonempty chunk makes even a complete object ambiguous.
+    if "poll_receipt" not in launch and isinstance(parsed, dict):
+        launch["poll_receipt"] = chunk
+    else:
+        launch["poll_receipt"] = None
+
+
 def _link_process_polls(
     calls_by_message: dict[int, list[tuple[str, dict]]], *, undated_dialogue: bool
 ) -> None:
@@ -567,11 +587,8 @@ def _link_process_polls(
                     if state == "running"
                     else "\n\nProcess exited with code 0."
                 )
-                body = call["result"]
-                if call["response_status"] == 422 or (
-                    body.endswith(notice)
-                    and derive_response_status(body.removesuffix(notice), False) == 422
-                ):
+                _record_poll_output(launch, call["result"], notice)
+                if call["response_status"] == 422:
                     launch["poll_validation_error"] = True
             if state == "running":
                 # OpenClaw polls return unread output. A diagnostic may
@@ -1298,11 +1315,15 @@ def convert_session_to_trace(
                 output = details.get("aggregated")
                 if (
                     status == 200
-                    and tc_info.get("poll_validation_error")
+                    and details.get("status") == "completed"
+                    and details.get("exitCode") == 0
                     and not (isinstance(output, str) and output.strip())
                     and not _mcporter_error(result_body)
                 ):
-                    status = 422
+                    if tc_info.get("poll_validation_error"):
+                        status = 422
+                    else:
+                        output = tc_info.get("poll_receipt")
             elif (
                 details.get("status") == "completed"
                 and type(details.get("exitCode")) is int

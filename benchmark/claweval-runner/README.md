@@ -1233,11 +1233,14 @@ does the whole dialogue when a user or assistant timestamp is missing.
 
 For a completed background call, the virtual tool record uses the terminal
 poll's nonempty `details.aggregated` output when available. This preserves
-page status codes even if a previous poll consumed the output. Older
-sessions without that field still use the poll text. If a matching poll
-contains a complete FastAPI validation error before the process notice,
-the virtual call reports 422 even when the final poll has no new output.
-Reconvert old sessions before grading.
+page status codes even if a previous poll consumed the output.
+
+For older sessions without an aggregate, reconvert before grading. If
+exactly one matching poll returned a complete JSON object before its
+process notice, the virtual call uses that object. A missing note then
+counts as a failed lookup even when the final poll has no new output.
+Split or mixed output keeps the final display. A complete FastAPI
+validation error still reports 422. The original polls are unchanged.
 
 A backslash followed by a newline can continue one MCPorter command across
 lines. Conversion joins these lines outside single quotes, including inside
