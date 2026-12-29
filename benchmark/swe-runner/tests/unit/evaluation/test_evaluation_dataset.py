@@ -811,3 +811,24 @@ def test_array_validates_tail_before_binding_run(tmp_path: Path, tail: str) -> N
     with pytest.raises(PredictionInputError):
         service._check_local_dataset(tmp_path / "grading.json", "check", str(source), "test", {"selected"})
     assert not list(tmp_path.rglob("local-dataset.sha256"))
+
+
+@pytest.mark.parametrize("value", ["null", "false", "42", "-1.25e+3", '"task"', "[]", '[{"id":1}]'])
+def test_json_non_object_row_has_dataset_diagnostic(tmp_path: Path, value: str) -> None:
+    source = tmp_path / "tasks.json"
+    # Include a number whose exponent continues in the next input block.
+    prefix = '[{"instance_id":"first"},'
+    for start in ["[", prefix.ljust(65532)]:
+        source.write_text(start + value + "]", encoding="utf-8")
+        with pytest.raises(PredictionInputError, match="Cannot read instance IDs") as error:
+            list(service._local_instance_ids(source))
+        assert "JSONL" not in str(error.value)
+
+
+@pytest.mark.parametrize("data", ["[nul]", "[nullx]", "[1e]", "[", '[{"instance_id":"i"},]'])
+def test_json_invalid_row_keeps_parse_diagnostic(tmp_path: Path, data: str) -> None:
+    source = tmp_path / "tasks.json"
+    source.write_text(data, encoding="utf-8")
+    with pytest.raises(PredictionInputError, match="Cannot parse the local dataset") as error:
+        list(service._local_instance_ids(source))
+    assert isinstance(error.value.__cause__, json.JSONDecodeError)
