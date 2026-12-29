@@ -552,6 +552,36 @@ def _save_split(path: Path, keys: list[str], revision: str) -> None:
     Dataset(pa.Table.from_pylist(rows), fingerprint="fixture").save_to_disk(str(path), num_shards=2)
 
 
+@pytest.mark.parametrize("member", ["test.parquet", "test/state.json", "test/dataset_info.json", "shard"])
+@pytest.mark.parametrize("destination", ["model.eval.json", "predictions.normalized.json"])
+def test_evaluation_outputs_cannot_replace_split_files(tmp_path: Path, member: str, destination: str) -> None:
+    root = tmp_path / "tasks"
+    root.mkdir()
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    target = output / destination
+    if member == "test.parquet":
+        selected = root / member
+        pq.write_table(pa.table({"instance_id": ["case-1"]}), selected)
+    else:
+        _save_split(root / "test", ["other", "case-1"], "first")
+        selected = sorted((root / "test").glob("*.arrow"))[-1] if member == "shard" else root / member
+    original = selected.read_bytes()
+    if destination == "predictions.normalized.json":
+        selected.rename(target)
+        selected.symlink_to(target)
+    else:
+        target.hardlink_to(selected)
+
+    with patch("swebench.run_evaluation") as backend:
+        with pytest.raises(PredictionInputError, match="--output"):
+            run_evaluation(_predictions(tmp_path), output, subset=str(root))
+        backend.assert_not_called()
+    assert selected.read_bytes() == original
+    assert not (output / ".report-owners").exists()
+    assert not list(output.rglob("local-dataset.sha256"))
+
+
 def test_saved_split_checks_shards_before_reusing_a_verdict(tmp_path: Path) -> None:
     pytest.importorskip("swebench", minversion="5.0.0")
     from swebench.harness.utils import load_swebench_dataset

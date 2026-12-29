@@ -722,7 +722,9 @@ continue while you inspect the old snapshot.
 Keep the local grading file separate from `evaluate/predictions.normalized.json`.
 If both paths name the same file, even through a symbolic or hard link,
 choose a different `--output` directory. Evaluation stops before binding
-the run or publishing predictions.
+the run or publishing predictions. For a directory, keep the selected Parquet
+file, saved split metadata and backing Arrow files separate from both the
+latest predictions and the final report. Only the selected split is checked.
 
 Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
 `run.json`, the runner checks the resolved dataset and split before publishing
