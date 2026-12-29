@@ -113,10 +113,13 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
 只读取配置，接受这样的文件。脚本检查残留 mock 服务进程时会读取不截断的
-`ps -ww -eo pid,ppid,args` 命令行，匹配路径与模块形式的 `mock_services` 工作进程
-（含 `_service_exec.py` 和 `env` 包装），同时避开 PID 1、自身祖先进程链、
-`mcp_mock_services` 桥接进程以及 `grep`、`rg`、编辑器、`git`、`pytest`/`unittest`
-等无关宿主机工具。
+`ps -ww -eo pid,ppid,args` 命令行，解析 `uvicorn`、`gunicorn`、
+`python -m uvicorn`/`gunicorn`、POSIX shell（`-o`/`+o`）与 Python
+（`--check-hash-based-pycs`）等带值选项以仅匹配真正的 `mock_services` 调用目标
+（含 `_service_exec.py` 和 `env` 包装），不会误杀仅在 `--log-config`、`--chdir`、
+`--access-logfile`、`--env-file` 等选项值中提及 `mock_services` 的无关服务，同时
+避开 PID 1、自身祖先进程链、`mcp_mock_services` 桥接进程以及 `grep`、`rg`、编辑
+器、`git`、`pytest`/`unittest` 等无关宿主机工具。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
 `--config` / `-c`、Unicode `Cc` 控制字符（先于空白校验与 `$OPENCLAW_CONFIG` 回退）、尾随平台路径分隔符、目录型

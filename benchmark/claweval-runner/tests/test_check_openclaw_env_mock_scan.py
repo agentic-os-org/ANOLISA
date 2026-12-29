@@ -254,3 +254,153 @@ def test_scan_spares_processes_that_only_mention_mock_services_as_arguments(
         found, err = check_env_mod._scan_mock_processes()
     assert err is None
     assert [pid for pid, _ in found] == [2304]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # Option-bearing uvicorn/gunicorn true positives
+        ("uvicorn --host 0.0.0.0 --port 9100 mock_services.gmail:app", True),
+        ("uvicorn --port 9150 --log-level warning mock_services.calendar.server:app", True),
+        ("uvicorn --host=0.0.0.0 --port=9100 mock_services.gmail:app", True),
+        ("uvicorn --reload --port 9100 mock_services.gmail:app", True),
+        ("uvicorn -- mock_services.gmail:app", True),
+        ("uvicorn --host 0.0.0.0 -- mock_services.gmail:app", True),
+        ("gunicorn -w 2 -b 127.0.0.1:9100 mock_services.gmail:app", True),
+        ("gunicorn -w2 -b127.0.0.1:9100 --config /etc/g.py mock_services.gmail:app", True),
+        ("gunicorn -Dw 2 -b 127.0.0.1:9100 mock_services.gmail:app", True),
+        ("gunicorn --bind=127.0.0.1:9100 -- mock_services.gmail:app", True),
+        # python -m uvicorn / gunicorn (direct, env-wrapped, _service_exec, clustered flags)
+        ("python3 -m uvicorn mock_services.gmail.server:app --port 9100", True),
+        ("python3 -m uvicorn --host 127.0.0.1 --port 9100 mock_services.gmail.server:app", True),
+        ("python3 -um uvicorn --port 9100 mock_services.gmail.server:app", True),
+        ("python3 -m uvicorn.main --port 9100 mock_services.gmail.server:app", True),
+        (
+            "python3 src/ce_runner/_service_exec.py python3 -m uvicorn --port 9100 "
+            "mock_services.gmail.server:app",
+            True,
+        ),
+        ("python3 -m gunicorn -w 2 -b 127.0.0.1:9100 mock_services.gmail.server:app", True),
+        (
+            "python3 -m gunicorn.app.wsgiapp -w 2 -b 127.0.0.1:9100 "
+            "mock_services.gmail.server:app",
+            True,
+        ),
+        ("env PORT=9150 python3 -m uvicorn --port 9150 mock_services.slack.server:app", True),
+        # Shell and Python value-taking flags
+        ("sh -o errexit mock_services/run.sh", True),
+        ("sh -euo pipefail mock_services/run.sh", True),
+        ("bash +o noglob -- mock_services/run.sh", True),
+        ("bash -O extglob mock_services/run.sh", True),
+        ("sh mock_services/run.sh -c /etc/app.conf", True),
+        ("python3 --check-hash-based-pycs always mock_services/gmail/server.py", True),
+        ("python3 --check-hash-based-pycs=always mock_services/gmail/server.py", True),
+        ("python3 -Wignore::ResourceWarning mock_services/gmail/server.py", True),
+        # False-positive safety: option values mentioning mock_services must NEVER match
+        ("uvicorn --log-config /tmp/mock_services.ini other_app:app", False),
+        ("uvicorn --log-config=/tmp/mock_services.ini other_app:app", False),
+        ("uvicorn --app-dir /tmp/mock_services other_app:app", False),
+        ("uvicorn --log-config /tmp/mock_services.ini", False),
+        ("gunicorn --chdir /tmp/mock_services other_app:app", False),
+        ("gunicorn --access-logfile /var/log/mock_services.log other_app:app", False),
+        ("gunicorn -c /tmp/mock_services/gunicorn.conf.py other_app:app", False),
+        ("gunicorn -c/tmp/mock_services/gunicorn.conf.py other_app:app", False),
+        ("gunicorn -b unix:/tmp/mock_services.sock other_app:app", False),
+        ("gunicorn -n mock_services.proxy other_app:app", False),
+        ("python3 -m uvicorn --env-file mock_services/.env other_app:app", False),
+        ("python3 -m gunicorn --chdir /tmp/mock_services other_app:app", False),
+        (
+            "python3 src/ce_runner/_service_exec.py python3 -m uvicorn "
+            "--log-config /tmp/mock_services.ini other_app:app",
+            False,
+        ),
+        ("sh -o errexit -c 'python mock_services/gmail/server.py'", False),
+        ("bash -lc 'echo /opt/mock_services/a.py'", False),
+        ("bash --rcfile /tmp/mock_services/bashrc other_app.sh", False),
+        ("sh -s mock_services/run.sh", False),
+        ("python3 --check-hash-based-pycs always -c 'mock_services'", False),
+        ("python3 --check-hash-based-pycs mock_services/gmail/server.py", False),
+        ("python3 -W mock_services/a.py other_app.py", False),
+        # Bounded depth for repeated _service_exec.py nesting
+        (
+            "python3 _service_exec.py python3 _service_exec.py python3 _service_exec.py "
+            "python3 -m uvicorn --port 9100 mock_services.gmail:app",
+            False,
+        ),
+    ],
+)
+def test_mock_service_classifier_parses_asgi_wsgi_python_module_and_shell_flags(
+    check_env_mod: ModuleType, args: str, expected: bool
+) -> None:
+    assert check_env_mod._is_mock_service_args(args) is expected
+
+
+def test_extract_asgi_wsgi_target_direct_edge_cases(check_env_mod: ModuleType) -> None:
+    extract = check_env_mod._extract_asgi_wsgi_target
+    assert extract("uvicorn", ["--host", "0.0.0.0", "--port", "9100", "mock_services.gmail:app"]) == (
+        "mock_services.gmail:app"
+    )
+    assert extract("uvicorn", ["--log-config", "/tmp/mock_services.ini", "other_app:app"]) == (
+        "other_app:app"
+    )
+    assert extract("uvicorn", ["--log-config", "/tmp/mock_services.ini"]) is None
+    assert extract("uvicorn", ["--"]) is None
+    assert extract("uvicorn", ["--", "mock_services.gmail:app"]) == "mock_services.gmail:app"
+    assert extract("gunicorn", ["-w2", "-b127.0.0.1:9100", "--config", "/etc/g.py", "mock_services.gmail:app"]) == (
+        "mock_services.gmail:app"
+    )
+    assert extract("gunicorn", ["-Dc/tmp/mock_services.py", "other_app:app"]) == "other_app:app"
+    assert extract("gunicorn", ["-Dw", "2", "mock_services.gmail:app"]) == "mock_services.gmail:app"
+
+
+def test_fix_processes_handles_option_bearing_workers_and_spares_unrelated_apps(
+    check_env_mod: ModuleType,
+) -> None:
+    unrelated_rows = [
+        " 1101     1 uvicorn --log-config /tmp/mock_services.ini other_app:app",
+        " 1102     1 gunicorn --chdir /tmp/mock_services other_app:app",
+        " 1103     1 gunicorn --access-logfile /var/log/mock_services.log other_app:app",
+        " 1104     1 python3 -m uvicorn --env-file mock_services/.env other_app:app",
+        " 1105     1 sh -o errexit -c 'python mock_services/gmail/server.py'",
+        " 1106     1 python3 --check-hash-based-pycs always -c 'mock_services'",
+    ]
+    worker_rows = [
+        " 1201     1 uvicorn --host 0.0.0.0 --port 9100 mock_services.gmail:app",
+        " 1202     1 gunicorn -w 2 -b 127.0.0.1:9100 mock_services.gmail:app",
+        " 1203     1 python3 -m uvicorn --host 127.0.0.1 --port 9101 mock_services.slack.server:app",
+        " 1204     1 python3 src/ce_runner/_service_exec.py python3 -m uvicorn --port 9102 mock_services.gmail.server:app",
+        " 1205     1 sh -o errexit mock_services/run.sh",
+        " 1206     1 python3 --check-hash-based-pycs always mock_services/gmail/server.py",
+    ]
+    snapshots = [
+        _ps_result("  PID  PPID COMMAND", [*unrelated_rows, *worker_rows]),
+        _ps_result("  PID  PPID COMMAND", [*unrelated_rows, worker_rows[1]]),
+        _ps_result("  PID  PPID COMMAND", unrelated_rows),
+    ]
+    kill_calls: list[tuple[int, int]] = []
+    with (
+        patch.object(check_env_mod.subprocess, "run", side_effect=snapshots),
+        patch.object(check_env_mod.os, "getpid", return_value=99999),
+        patch.object(check_env_mod.os, "kill", side_effect=lambda p, s: kill_calls.append((p, s))),
+        patch.object(check_env_mod.time, "sleep"),
+    ):
+        actions = check_env_mod._fix_processes()
+
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    assert kill_calls == [
+        (1201, signal.SIGTERM),
+        (1202, signal.SIGTERM),
+        (1203, signal.SIGTERM),
+        (1204, signal.SIGTERM),
+        (1205, signal.SIGTERM),
+        (1206, signal.SIGTERM),
+        (1202, sigkill),
+    ]
+    spared = {1101, 1102, 1103, 1104, 1105, 1106}
+    assert all(pid not in spared for pid, _ in kill_calls)
+    assert any("terminated pid=1201:" in a for a in actions)
+    assert any("killed pid=1202:" in a for a in actions)
+    assert any("terminated pid=1203:" in a for a in actions)
+    assert any("terminated pid=1204:" in a for a in actions)
+    assert any("terminated pid=1205:" in a for a in actions)
+    assert any("terminated pid=1206:" in a for a in actions)
