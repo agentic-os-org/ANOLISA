@@ -54,6 +54,41 @@ def test_duplicate_ids_are_rejected_before_agent_preparation(
     agent.post_batch.assert_not_called()
 
 
+@pytest.mark.parametrize("other", ["team//case", "team/./case", "team/case.json/part"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["resume", "redo", "retry"])
+def test_batch_rejects_conflicting_result_paths(
+    tmp_path: Path, sample_instance: SWEInstance, other: str, reverse: bool, mode: str
+) -> None:
+    ids = ["team/case", other]
+    if reverse:
+        ids.reverse()
+    agent = Mock(name="agent")
+    agent.name = "fake"
+    batch = [sample_instance.model_copy(update={"instance_id": i}) for i in ids]
+    runner = Orchestrator(agent, redo=mode == "redo", retry_failed=mode == "retry")
+    with (
+        patch("swe_runner.run.execution.orchestrator.RunOutputStore.check_resume", return_value=set(ids)) as resume,
+        patch.object(runner, "run_single") as worker,
+        pytest.raises(DuplicateInstanceError, match="result path") as error,
+    ):
+        runner.run_batch(batch, tmp_path)
+    assert all(i in str(error.value) for i in ids)
+    resume.assert_not_called()
+    agent.prepare_batch.assert_not_called()
+    worker.assert_not_called()
+
+
+def test_batch_allows_distinct_namespaced_results(tmp_path: Path, sample_instance: SWEInstance) -> None:
+    ids = ["team/case", "other/case", "team/case/child", "team/case.jsonl/child"]
+    batch = [sample_instance.model_copy(update={"instance_id": i}) for i in ids]
+    agent = Mock()
+    agent.name = "fake"
+    with patch("swe_runner.run.execution.orchestrator.RunOutputStore.check_resume", return_value=set(ids)) as resume:
+        assert Orchestrator(agent).run_batch(batch, tmp_path) == []
+    resume.assert_called_once()
+
+
 def test_duplicate_batch_cli_error_reports_instance_ids(tmp_path: Path) -> None:
     with patch(
         "swe_runner.cli_commands.RunSession.execute",
