@@ -2000,12 +2000,15 @@ fn eval_nf_conntrack_max(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> u
     if !info.has_conntrack() {
         return 1;
     }
-    let path = if info.param_exists("/proc/sys/net/netfilter/nf_conntrack_max") {
-        "/proc/sys/net/netfilter/nf_conntrack_max"
+    let (path, param) = if info.param_exists("/proc/sys/net/netfilter/nf_conntrack_max") {
+        (
+            "/proc/sys/net/netfilter/nf_conntrack_max",
+            "net.netfilter.nf_conntrack_max",
+        )
     } else {
-        "/proc/sys/net/nf_conntrack_max"
+        ("/proc/sys/net/nf_conntrack_max", "net.nf_conntrack_max")
     };
-    eval_nf_conntrack_max_at(info, recs, path)
+    eval_nf_conntrack_max_at(info, recs, path, param)
 }
 
 /// Path-injectable form of [`eval_nf_conntrack_max`] (the `eval_*_at` idiom)
@@ -2021,6 +2024,7 @@ fn eval_nf_conntrack_max_at(
     info: &SystemInfo,
     recs: &mut Vec<Recommendation>,
     path: &str,
+    param: &str,
 ) -> usize {
     let Some(current) = read_switch(path) else {
         return 1;
@@ -2034,7 +2038,7 @@ fn eval_nf_conntrack_max_at(
     };
     if current < recommended {
         recs.push(Recommendation {
-            param: "net.netfilter.nf_conntrack_max".to_string(),
+            param: param.to_string(),
             current_value: current.to_string(),
             recommended_value: recommended.to_string(),
             reason: format!(
@@ -16435,7 +16439,12 @@ mod tests {
         info.memory_total_gb = 16;
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_nf_conntrack_max_at(&info, &mut recs, path.to_str().unwrap());
+            eval_nf_conntrack_max_at(
+                &info,
+                &mut recs,
+                path.to_str().unwrap(),
+                "net.netfilter.nf_conntrack_max",
+            );
             recs
         };
 
@@ -16450,6 +16459,30 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn nf_conntrack_max_legacy_path_reports_legacy_param() {
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_conntrack_legacy_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("nf_conntrack_max");
+        std::fs::write(&legacy, b"65536\n").unwrap();
+        let mut info = make_test_info();
+        info.memory_total_gb = 16;
+        let mut recs = Vec::new();
+        eval_nf_conntrack_max_at(
+            &info,
+            &mut recs,
+            legacy.to_str().unwrap(),
+            "net.nf_conntrack_max",
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].param, "net.nf_conntrack_max");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -28987,7 +29020,12 @@ mod tests {
         let host32 = host(32_542_992);
         assert_eq!(host32.memory_total_gb, 31);
         let mut recs = Vec::new();
-        eval_nf_conntrack_max_at(&host32, &mut recs, conntrack.to_str().unwrap());
+        eval_nf_conntrack_max_at(
+            &host32,
+            &mut recs,
+            conntrack.to_str().unwrap(),
+            "net.netfilter.nf_conntrack_max",
+        );
         let rec = recs
             .iter()
             .find(|r| r.param == "net.netfilter.nf_conntrack_max")
