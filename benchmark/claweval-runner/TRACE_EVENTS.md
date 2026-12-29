@@ -49,4 +49,5 @@ Both readers therefore accept the same BOM-prefixed records.
 | `trace_id` mismatch or `grading_attempt_id` mismatch | All-zero scores, `grading_result_seen=False`; `phase_grade()` reports `grader_result_unavailable` (grader exit 0) or `grader_rc_<rc>`. |
 | Grader exited with a conflict code (`EX_TEMPFAIL`, 75) | All-zero scores with `error: grader_rc_75`. |
 | Grader failed (`rc != 0`) and the trace file identity is unchanged | A leftover grade in that same file is ignored; only a rewritten file (new `st_dev`/`st_ino`) can supply a grade. |
+| Grader timed out (`subprocess.TimeoutExpired`) | Keeps `grader_<stem>.err.log` with a timeout diagnostic line; returns all-zero scores with `passed: False` and `error: grader_timeout_after_<N>s`, preserving `trace_end` token counts only when the original trace file identity is unchanged (ignoring any pre-grade `grading_result`). |
 | Trace replaced mid-grade (`st_dev`/`st_ino` changed) | The new file is read against the expected trace id and grading attempt id. |
