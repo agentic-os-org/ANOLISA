@@ -35,7 +35,10 @@ default_gateway() {
     local gateway rc
     # Drain the route dump so an early awk exit cannot give ip a SIGPIPE.
     # Bash may clear errexit inside command substitutions.
-    gateway="$(ip route show default | awk '/^default via / && !found {print $3; found=1}')" || {
+    gateway="$(ip route show default | awk '
+        !found && /^default via / { print $3; found=1 }
+        !found && /^default nhid [0-9]+ via / { print $5; found=1 }
+    ')" || {
         rc=$?
         printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
         return "$rc"

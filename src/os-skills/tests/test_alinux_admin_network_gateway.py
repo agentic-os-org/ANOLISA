@@ -128,6 +128,31 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertIn("Default gateway: 192.168.1.1", result.stdout)
             self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
 
+    def test_nexthop_id_preserves_gateway_order(self) -> None:
+        primary = "default nhid 14 via 192.0.2.1 dev eth0 proto static metric 20"
+        backup = "default via 192.0.2.2 dev eth1 metric 50"
+        for routes, expected in (
+            ([primary], "192.0.2.1"),
+            ([primary, backup], "192.0.2.1"),
+            ([backup, primary], "192.0.2.2"),
+        ):
+            with self.subTest(routes=routes), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(lines, [f"ping -c 4 {expected}"])
+
+    def test_nexthop_id_requires_a_direct_ipv4_gateway(self) -> None:
+        for route in (
+            "default nhid 14 dev eth0",
+            "default nhid 14 nexthop via 192.0.2.1 dev eth0",
+            "default nhid invalid via 192.0.2.1 dev eth0",
+            "default nhid 14 via 192.0.2.256 dev eth0",
+        ):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, [route])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(lines, [])
+
     def test_previous_documented_command_expands_all_gateways(self) -> None:
         routes = ["default via 192.168.1.1 dev eth0", "default via 10.0.0.1 dev eth1"]
         old_command = "ping -c 4 $(ip route | awk '/default/ {print $3}')"
