@@ -111,6 +111,23 @@ def test_unreadable_result_does_not_reinstate_an_old_success(tmp_path: Path, bac
             store.check_resume("openclaw")
 
 
+@pytest.mark.parametrize("case, recorded", [("case", "case "), ("team/case", "other")])
+def test_bad_result_id_blocks_only_the_matching_legacy_copy(tmp_path: Path, case: str, recorded: str) -> None:
+    store = RunOutputStore(tmp_path)
+    current = store.results_dir / f"{case}.json"
+    current.parent.mkdir(parents=True)
+    for name, saved in [("old.json", case), ("copy.json", "unrelated")]:
+        (store.results_dir / name).write_text(json.dumps({"instance_id": saved, "success": True}), encoding="utf-8")
+    current.write_text(json.dumps({"instance_id": recorded, "success": True, "agent_name": "cosh"}), encoding="utf-8")
+
+    assert store.load_attempted_instance_ids() == {"unrelated"}
+    assert store.check_resume("cosh") == {"unrelated"}
+    assert store.check_resume("cosh", successful_only=True) == {"unrelated"}
+    if current.parent == store.results_dir:
+        with pytest.raises(RunResumeError, match="records agent"):
+            store.check_resume("openclaw")
+
+
 def test_load_attempted_instance_ids_ignores_invalid_result_files(tmp_path: Path) -> None:
     results_dir = tmp_path / "results"
     results_dir.mkdir()
