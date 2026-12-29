@@ -206,6 +206,18 @@ if [[ -z "$HERMES_HOME" ]]; then
     echo "Error: HERMES_HOME must not be empty" >&2
     exit 1
 fi
+# A quoted "~" or "~/..." is not expanded by the shell; resolve it against
+# HOME before falling back to the working directory for relative paths.
+if [[ "$INSTALL_DIR" == "~" ]]; then
+    INSTALL_DIR="$HOME"
+elif [[ "$INSTALL_DIR" == "~/"* ]]; then
+    INSTALL_DIR="${HOME%/}/${INSTALL_DIR:2}"
+fi
+if [[ "$HERMES_HOME" == "~" ]]; then
+    HERMES_HOME="$HOME"
+elif [[ "$HERMES_HOME" == "~/"* ]]; then
+    HERMES_HOME="${HOME%/}/${HERMES_HOME:2}"
+fi
 if [[ "$INSTALL_DIR" != /* ]]; then
     INSTALL_DIR="$PWD/$INSTALL_DIR"
 fi
