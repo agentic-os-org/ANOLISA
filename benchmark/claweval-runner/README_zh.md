@@ -1403,6 +1403,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 例如，整个批次只有两次试验，一次失败、一次未知，
 即使汇总省略了其他通过计数，通过率也只能是 `0` 或 `0.5`。
 
+汇总含有 `trials_per_task` 时，已填写的求和标记（`trial_score_sum` 或
+`task_mean_sum`）必须为 `"fsum"`。即使汇总省略了 `avg_score`，其他值也会导致导出停止。
+
 如果汇总含有 `trials_per_task` 和运行器的求和标记（`trial_score_sum` 或
 `task_mean_sum`），即使缺少通过标记或 `mean_pass_at_1`，脚本也会核对
 `avg_score`。每个任务都保留试验记录且所有未报错试验都有分数时，脚本会

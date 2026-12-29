@@ -1804,6 +1804,10 @@ counts for tasks without trial rows. For one errored task with two trials,
 `mean_pass_at_1` cannot exceed `0.5` and `pass_hat_2` cannot be `1`, even if
 `pass_at_2` can still be `1` through the task's other attempt.
 
+When `trials_per_task` is present, each supplied summation marker
+(`trial_score_sum` or `task_mean_sum`) must be `"fsum"`. Any other value
+stops export even if the batch summary omits `avg_score`.
+
 With `trials_per_task` and a runner summation marker (`trial_score_sum`
 or `task_mean_sum`), the script checks `avg_score` even if pass flags or
 `mean_pass_at_1` are missing. It averages the task means when every task
