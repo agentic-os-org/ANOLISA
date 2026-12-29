@@ -211,6 +211,23 @@ def _verify_report_model(predictions: dict[str, dict]) -> None:
             )
 
 
+def _verify_dataset_destination(output_dir: Path, dataset: Path) -> None:
+    """SWE-bench reopens the dataset after we publish the latest predictions."""
+    if not dataset.is_absolute():
+        return  # Hub ID
+    latest = output_dir / "predictions.normalized.json"
+    try:
+        shared = latest.samefile(dataset)
+    except FileNotFoundError:
+        return  # A fresh output has no latest copy yet.
+    except OSError as exc:
+        raise PredictionInputError("Cannot compare the local dataset with predictions.normalized.json.") from exc
+    if shared:
+        raise PredictionInputError(
+            "The dataset shares predictions.normalized.json. Use a different --output directory."
+        )
+
+
 def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -> None:
     """Check the summary SWE-bench opens for writing after grading."""
     remedy = "Use a different --run-id or --output directory."
@@ -769,6 +786,7 @@ def run_evaluation(
     model = next(iter(predictions.values()))["model_name_or_path"]
     report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
     _verify_report_destination(report, preds_path, Path(source))
+    _verify_dataset_destination(output_dir, Path(source))
     # Reject collisions before binding a local dataset, but only reserve a
     # new name after validating the dataset and any completed patches.
     _check_report_owner(report, model, run_id, reserve=False)
