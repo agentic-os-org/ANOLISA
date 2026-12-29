@@ -402,27 +402,31 @@ class RunOutputStore:
     def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
         for result_file in _result_files(self.results_dir):
             try:
-                data = json.loads(result_file.read_text(encoding="utf-8-sig"))
-                if not isinstance(data, dict):
-                    continue
-                instance_id = data.get("instance_id")
-                if not isinstance(instance_id, str) or not instance_id:
-                    continue
-                # Namespaced IDs are written under their own subdirectories.
-                # Only count nested files at the exact path the writer uses.
-                if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
-                    continue
-                if agent_name is not None:
-                    _check_agent(data.get("agent_name"), agent_name, result_file)
-                if successful_only and data.get("success") is not True:
-                    continue
-                yield instance_id, data
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-                # UnicodeDecodeError keeps the read strict: a results/*.json
-                # file that is not valid UTF-8 is skipped (and left byte-for-
-                # byte unchanged) like any other unreadable file, instead of
-                # aborting the whole batch resume.
+                text = result_file.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
                 logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                continue
+            try:
+                data = json.loads(text)
+            except (ValueError, RecursionError):
+                # Decoder limits can raise plain ValueError or RecursionError.
+                # Keep agent validation outside this guard: RunResumeError is a ValueError.
+                logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                continue
+            if not isinstance(data, dict):
+                continue
+            instance_id = data.get("instance_id")
+            if not isinstance(instance_id, str) or not instance_id:
+                continue
+            # Namespaced IDs are written under their own subdirectories.
+            # Only count nested files at the exact path the writer uses.
+            if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+                continue
+            if agent_name is not None:
+                _check_agent(data.get("agent_name"), agent_name, result_file)
+            if successful_only and data.get("success") is not True:
+                continue
+            yield instance_id, data
 
     def save_instance_result(self, result: InstanceResult) -> None:
         """Persist one instance result and its prediction when present."""
