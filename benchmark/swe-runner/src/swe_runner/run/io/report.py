@@ -37,6 +37,7 @@ class RunReport(BaseModel):
     metadata_path: Path | None = None
     started_at_ns: int = 0
     ended_at_ns: int = 0
+    skipped_existing: int = 0
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -60,6 +61,7 @@ class RunReport(BaseModel):
         started_at_ns: int,
         ended_at_ns: int,
         metadata_path: Path | str | None = None,
+        skipped_existing: int = 0,
     ) -> RunReport:
         """Build a RunReport by aggregating a list of InstanceResults."""
         resolved_metadata_path = cls._validate_metadata_path(metadata_path)
@@ -81,4 +83,5 @@ class RunReport(BaseModel):
             metadata_path=resolved_metadata_path,
             started_at_ns=started_at_ns,
             ended_at_ns=ended_at_ns,
+            skipped_existing=skipped_existing,
         )

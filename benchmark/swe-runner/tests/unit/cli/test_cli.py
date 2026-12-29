@@ -28,6 +28,7 @@ from typer.testing import CliRunner
 
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.cli import app
+from swe_runner.common.models import AgentResult, InstanceResult, SWEInstance
 from swe_runner.run.io.report import RunReport
 
 runner = CliRunner()
@@ -1028,6 +1029,84 @@ def test_run_exits_zero_with_message_when_nothing_to_process(tmp_path):
     assert result.exit_code == 0
     assert "No instances to process" in result.output
 
+
+@pytest.mark.parametrize(
+    ("selected", "flags", "executed", "summary", "skip_line"),
+    [
+        pytest.param([], [], [], "No instances to process.", None, id="empty"),
+        pytest.param(["saved", "failed"], [], [], "All 2 instance(s) were already attempted", None, id="fully-resumed"),
+        pytest.param(
+            ["saved"], ["--retry-failed"], [], "All 1 instance(s) have already succeeded", None, id="fully-retried"
+        ),
+        pytest.param(
+            ["saved", "new"],
+            [],
+            ["new"],
+            "Done: 1/1 succeeded",
+            "Skipped: 1 instance(s) already attempted",
+            id="partial",
+        ),
+        pytest.param(
+            ["saved", "failed"],
+            ["--retry-failed"],
+            ["failed"],
+            "Done: 1/1 succeeded",
+            "Skipped: 1 instance(s) already succeeded",
+            id="retry-failed",
+        ),
+        pytest.param(["saved"], ["--redo"], ["saved"], "Done: 1/1 succeeded", None, id="redo"),
+    ],
+)
+def test_run_distinguishes_resume_skips_from_empty_selection(
+    tmp_path: Path, selected: list[str], flags: list[str], executed: list[str], summary: str, skip_line: str | None
+) -> None:
+    results = tmp_path / "run" / "results"
+    results.mkdir(parents=True)
+    for key, success in [("saved", True), ("failed", False)]:
+        (results / f"{key}.json").write_text(json.dumps({"instance_id": key, "success": success}), encoding="utf-8")
+    cases = [
+        SWEInstance(
+            instance_id=key,
+            repo="example/repo",
+            version="1",
+            base_commit="abc123",
+            problem_statement="",
+            patch="",
+            test_patch="",
+        )
+        for key in selected
+    ]
+    attempts: list[str] = []
+
+    def run_case(instance: SWEInstance, _output_dir: Path) -> InstanceResult:
+        attempts.append(instance.instance_id)
+        return InstanceResult(
+            instance=instance,
+            prediction=None,
+            agent_result=AgentResult(raw_output="ok", patch="diff", success=True, duration_seconds=1.0),
+            success=True,
+        )
+
+    with (
+        patch("swe_runner.run.session.check_agent_environment"),
+        patch("swe_runner.run.session.get_agent") as get_agent,
+        patch("swe_runner.run.session.load_dataset", return_value=cases),
+        patch("swe_runner.run.session.Orchestrator.run_single", side_effect=run_case),
+    ):
+        get_agent.return_value.name = "cosh"
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--output", str(tmp_path), *flags])
+
+    assert result.exit_code == 0, result.output
+    assert attempts == executed
+    assert summary in result.output
+    if skip_line is None:
+        assert "Skipped:" not in result.output
+    else:
+        assert skip_line in result.output
+    if selected and not executed:
+        assert "--redo" in result.output
+        assert "No instances to process" not in result.output
+        assert not (tmp_path / "run" / "run_metadata.json").exists()
 
 
 def _write_token_store(profiles_root: Path, instance_id: str, *, aggregate_input: int) -> None:

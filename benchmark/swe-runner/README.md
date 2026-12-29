@@ -497,6 +497,11 @@ agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
 that patch. `--retry-failed` and `--redo` are mutually exclusive.
 
+The run summary reports how many selected instances resume skipped. If it
+skipped all of them, `swe-runner run` reports the count and suggests `--redo`
+instead of reporting an empty selection. For a partial resume, `Done:` counts
+only this run's attempts and `Skipped:` gives the separate count.
+
 If the runner cannot list the results directory or one of its subdirectories,
 resume stops before preparing the agent. Restore access and retry rather than
 rerunning a saved success. A missing results directory is normal on the first

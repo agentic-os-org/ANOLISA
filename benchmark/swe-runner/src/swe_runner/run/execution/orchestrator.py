@@ -49,6 +49,7 @@ class Orchestrator:
         retry_failed: bool = False,
         progress_factory: Callable[[int], BatchProgressReporter] = RichBatchProgress,
         on_result: Callable[[InstanceResult], None] | None = None,
+        on_resume_skip: Callable[[int], None] | None = None,
     ) -> None:
         if redo and retry_failed:
             raise ValueError("redo and retry_failed are mutually exclusive")
@@ -58,6 +59,7 @@ class Orchestrator:
         self._retry_failed = retry_failed
         self._progress_factory = progress_factory
         self._on_result = on_result
+        self._on_resume_skip = on_resume_skip
 
     def run_single(self, instance: SWEInstance, output_dir: Path | str) -> InstanceResult:
         """Run one instance through docker, agent, patch extraction, and output."""
@@ -80,12 +82,13 @@ class Orchestrator:
             self._agent.name, successful_only=self._retry_failed, candidates=() if self._redo else instances
         )
         if attempted and not self._redo:
-            skipped = [i for i in instances if i.instance_id in attempted]
-            instances = [i for i in instances if i.instance_id not in attempted]
+            pending = [i for i in instances if i.instance_id not in attempted]
+            skipped = len(instances) - len(pending)
+            instances = pending
             if skipped:
-                logger.info(
-                    "SKIP_ATTEMPTED instance=global skipped=%s retry_failed=%s", len(skipped), self._retry_failed
-                )
+                logger.info("SKIP_ATTEMPTED instance=global skipped=%s retry_failed=%s", skipped, self._retry_failed)
+                if self._on_resume_skip is not None:
+                    self._on_resume_skip(skipped)
 
         if not instances:
             return []

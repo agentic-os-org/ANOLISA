@@ -176,11 +176,21 @@ def run(
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
 
+    skip_reason = "already succeeded" if retry_failed else "already attempted"
     if report.total == 0:
-        console.print("[yellow]No instances to process.[/yellow]")
+        if report.skipped_existing:
+            verb = "have" if retry_failed else "were"
+            console.print(f"All {report.skipped_existing} instance(s) {verb} {skip_reason} in a previous run.")
+            console.print("Run again with --redo to re-run them.")
+        else:
+            console.print("[yellow]No instances to process.[/yellow]")
         raise typer.Exit(code=0)
 
     console.print(f"\n[green]Done:[/green] {report.succeeded}/{report.total} succeeded")
+    if report.skipped_existing:
+        console.print(
+            f"[yellow]Skipped:[/yellow] {report.skipped_existing} instance(s) {skip_reason} in a previous run"
+        )
     console.print(f"[green]Run metadata:[/green] {report.metadata_path}")
 
     # A batch where every instance failed (agent crashes, timeouts, prepare or

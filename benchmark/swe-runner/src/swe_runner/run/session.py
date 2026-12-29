@@ -113,8 +113,19 @@ class RunSession:
             return RunReport(succeeded=0, failed=0, total=0, instance_ids=[], metadata_path=None)
 
         completed: list[InstanceResult] = []
+        skipped_existing = 0
+
+        def record_resume_skips(count: int) -> None:
+            nonlocal skipped_existing
+            skipped_existing = count
+
         orchestrator = Orchestrator(
-            agent_instance, effective_settings, redo=self._redo, retry_failed=self._retry_failed, on_result=completed.append
+            agent_instance,
+            effective_settings,
+            redo=self._redo,
+            retry_failed=self._retry_failed,
+            on_result=completed.append,
+            on_resume_skip=record_resume_skips,
         )
         started_at_ns = time.time_ns()
         try:
@@ -129,7 +140,7 @@ class RunSession:
                     logger.exception("SESSION_PARTIAL_METADATA_FAILED output_dir=%s", output_dir)
             raise
 
-        report = self._save_report(results, started_at_ns, output_dir=output_dir)
+        report = self._save_report(results, started_at_ns, output_dir=output_dir, skipped_existing=skipped_existing)
         logger.info(
             "SESSION_END agent=%s succeeded=%s failed=%s total=%s",
             agent_name,
@@ -145,10 +156,13 @@ class RunSession:
         started_at_ns: int,
         *,
         output_dir: Path | None = None,
+        skipped_existing: int = 0,
     ) -> RunReport:
         from swe_runner.run.io.report import RunReport
 
-        report = RunReport.from_results(results, started_at_ns=started_at_ns, ended_at_ns=time.time_ns())
+        report = RunReport.from_results(
+            results, started_at_ns=started_at_ns, ended_at_ns=time.time_ns(), skipped_existing=skipped_existing
+        )
         if not results:
             # A fully resumed batch made no attempts and must not extend the run window.
             return report
