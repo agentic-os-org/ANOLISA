@@ -42,24 +42,63 @@ from ._common import (MAX_ENV_TIMEOUT_S, OPENCLAW_CONFIG, SESSIONS_DIR,
                        parse_positive_float_env)
 from .session_files import SessionSnapshot, read_session_id
 from . import session_order
+from .worker_paths import validate_file_path
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+_INITIAL_SESSIONS_DIR = SESSIONS_DIR
+_INITIAL_AGENT_SESSIONS_DIR = _agent_sessions_dir
 
 
-def _resolve_agent_openclaw_config() -> str:
+def _has_module_config_override() -> bool:
+    return (
+        OPENCLAW_CONFIG is not None
+        and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG
+        and bool(str(os.fspath(OPENCLAW_CONFIG)).strip())
+    )
+
+
+def _resolve_agent_openclaw_config(config_path: str | Path | None = None) -> str:
     """Resolve the active OpenClaw config path for gateway and CLI calls."""
-    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+    if config_path is not None:
+        return str(validate_file_path(config_path, label="config_path"))
+    if _has_module_config_override():
         override = str(os.fspath(OPENCLAW_CONFIG)).strip()
-        if override:
-            return os.path.expanduser(override)
+        return os.path.expanduser(override)
     return _resolve_openclaw_config_path()
 
 
-def _agent_cli_env() -> dict[str, str]:
+def _resolve_agent_sessions_dir(
+    agent_id: str | None,
+    config_path: str | Path | None = None,
+) -> str:
+    """Resolve the OpenClaw sessions directory for *agent_id* and *config_path*."""
+    if config_path is not None:
+        state_dir = Path(
+            os.path.abspath(_resolve_agent_openclaw_config(config_path))
+        ).parent
+        return str(state_dir / "agents" / (agent_id or "main").lower() / "sessions")
+    if agent_id:
+        if _agent_sessions_dir is not _INITIAL_AGENT_SESSIONS_DIR:
+            return _agent_sessions_dir(agent_id)
+        if _has_module_config_override():
+            state_dir = Path(
+                os.path.abspath(_resolve_agent_openclaw_config())
+            ).parent
+            return str(state_dir / "agents" / agent_id.lower() / "sessions")
+        return _agent_sessions_dir(agent_id)
+    if SESSIONS_DIR != _INITIAL_SESSIONS_DIR:
+        return SESSIONS_DIR
+    if _has_module_config_override():
+        state_dir = Path(
+            os.path.abspath(_resolve_agent_openclaw_config())
+        ).parent
+        return str(state_dir / "agents" / "main" / "sessions")
+    return SESSIONS_DIR
+
+
+def _agent_cli_env(config_path: str | Path | None = None) -> dict[str, str]:
     """Return a child environment pinned to the resolved OpenClaw config."""
-    abs_config = os.path.abspath(
-        os.path.expanduser(_resolve_agent_openclaw_config())
-    )
+    abs_config = os.path.abspath(_resolve_agent_openclaw_config(config_path))
     env = os.environ.copy()
     env.pop("OPENCLAW_HOME", None)
     env["OPENCLAW_CONFIG"] = abs_config
@@ -150,11 +189,14 @@ def _completion_error(response: httpx.Response) -> str:
     return "http_stream_incomplete"
 
 
-def _gateway_credentials() -> tuple[int, str]:
+def _gateway_credentials(
+    config_path: str | Path | None = None,
+) -> tuple[int, str]:
     from .infra import _config_object, _gateway_settings
 
+    resolved_config = _resolve_agent_openclaw_config(config_path)
     try:
-        with open(_resolve_agent_openclaw_config(), encoding="utf-8-sig") as f:
+        with open(resolved_config, encoding="utf-8-sig") as f:
             config = json.load(f)
     except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"cannot read OpenClaw config ({type(exc).__name__})") from exc
@@ -190,7 +232,8 @@ def _run_first_turn_via_api(text: str,
                              image_attachments: list,
                              text_attachments: list,
                              timeout: int, agent_id: str | None,
-                             task_dir: str) -> str:
+                             task_dir: str,
+                             config_path: str | Path | None = None) -> str:
     """Run first agent turn via HTTP API for multimodal tasks with image attachments.
 
     Uses POST /v1/chat/completions (OpenAI-compatible) to send images as
@@ -209,7 +252,11 @@ def _run_first_turn_via_api(text: str,
     Returns the session file path or empty string on failure.
     """
     try:
-        gateway_port, auth_token = _gateway_credentials()
+        gateway_port, auth_token = (
+            _gateway_credentials(config_path)
+            if config_path is not None
+            else _gateway_credentials()
+        )
     except ValueError as exc:
         reason = f"http_config_error: {exc}"
         _set_agent_error(reason)
@@ -258,7 +305,7 @@ def _run_first_turn_via_api(text: str,
         })
 
     model = f"openclaw/{agent_id}" if agent_id else "openclaw/main"
-    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    sessions_dir = _resolve_agent_sessions_dir(agent_id, config_path=config_path)
     # openclaw normalises agent IDs to lowercase in sessions.json keys
     agent_prefix = (agent_id or "main").lower()
     key_prefix = f"agent:{agent_prefix}:openai:"
@@ -833,6 +880,7 @@ def _agent_cli(
     agent_id: str | None,
     result_path: str,
     err_log: str,
+    config_path: str | Path | None = None,
 ) -> Iterator[subprocess.Popen | None]:
     """Keep the prompt file alive until the caller has reaped the CLI."""
     flags = ["--thinking", "high", "--timeout", str(timeout), "--json"]
@@ -840,7 +888,7 @@ def _agent_cli(
         flags.extend(["--agent", agent_id])
     target = ["agent", "--session-id", session_id]
     cmd = ["openclaw", *target, "--message", message, *flags]
-    env = _agent_cli_env()
+    env = _agent_cli_env(config_path) if config_path is not None else _agent_cli_env()
     with open(result_path, "w") as out, open(err_log, "w") as err:
         try:
             proc = subprocess.Popen(
@@ -877,7 +925,8 @@ def _agent_cli(
 
 
 def run_agent(session_id: str, task_yaml: str, timeout: int,
-              agent_id: str | None = None) -> str:
+              agent_id: str | None = None,
+              config_path: str | Path | None = None) -> str:
     """Run openclaw agent and return session file path (or empty on failure).
 
     When the task prompt includes attachments (images), the first turn is sent
@@ -913,6 +962,11 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     if image_attachments:
         # Mixed or image-only: still go via multimodal HTTP API.
+        if config_path is not None:
+            return _run_first_turn_via_api(
+                text, image_attachments, text_attachments, timeout, agent_id,
+                task_dir, config_path=config_path,
+            )
         return _run_first_turn_via_api(text, image_attachments,
                                        text_attachments, timeout, agent_id,
                                        task_dir)
@@ -937,11 +991,19 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
     proc_timeout = timeout + 60
 
-    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    sessions_dir = _resolve_agent_sessions_dir(agent_id, config_path=config_path)
     before = SessionSnapshot(Path(sessions_dir))
-    with _agent_cli(
-        session_id, message, timeout, agent_id, result_path, err_log
-    ) as proc:
+    cli_ctx = (
+        _agent_cli(
+            session_id, message, timeout, agent_id, result_path, err_log,
+            config_path=config_path,
+        )
+        if config_path is not None
+        else _agent_cli(
+            session_id, message, timeout, agent_id, result_path, err_log
+        )
+    )
+    with cli_ctx as proc:
         if proc is None:
             return ""
         timed_out = _wait_agent_cli(proc, proc_timeout, "Agent process")
@@ -1207,7 +1269,9 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
 
 
 def _run_agent_continue(session_id: str, message: str, timeout: int,
-                        agent_id: str | None = None, *, transcript_id: str | None = None) -> str:
+                        agent_id: str | None = None, *,
+                        transcript_id: str | None = None,
+                        config_path: str | Path | None = None) -> str:
     """Continue an existing openclaw agent session with a new message.
 
     Returns session file path or empty string on failure.
@@ -1222,11 +1286,19 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     _clear_agent_error()
     # A previous round already created the target. The gateway may also
     # return a different ID, so take the snapshot before each continuation.
-    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    sessions_dir = _resolve_agent_sessions_dir(agent_id, config_path=config_path)
     before = SessionSnapshot(Path(sessions_dir))
-    with _agent_cli(
-        target_id, message, timeout, agent_id, result_path, err_log
-    ) as proc:
+    cli_ctx = (
+        _agent_cli(
+            target_id, message, timeout, agent_id, result_path, err_log,
+            config_path=config_path,
+        )
+        if config_path is not None
+        else _agent_cli(
+            target_id, message, timeout, agent_id, result_path, err_log
+        )
+    )
+    with cli_ctx as proc:
         if proc is None:
             return ""
         timed_out = _wait_agent_cli(proc, proc_timeout, "Agent continue process")
@@ -1304,7 +1376,8 @@ class DialogueProgress:
 def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
                                ua_config: dict,
                                agent_id: str | None = None, *,
-                               progress: DialogueProgress | None = None) -> str:
+                               progress: DialogueProgress | None = None,
+                               config_path: str | Path | None = None) -> str:
     """Run openclaw agent with multi-round UserAgent dialogue support.
 
     For C tasks (user_agent enabled), implements:
@@ -1322,7 +1395,13 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
 
     # Step 1: Initial run
     log(f"  [user-agent] Starting multi-round dialogue (max_rounds={max_rounds})")
-    session_file = run_agent(session_id, task_yaml, timeout, agent_id=agent_id)
+    if config_path is not None:
+        session_file = run_agent(
+            session_id, task_yaml, timeout, agent_id=agent_id,
+            config_path=config_path,
+        )
+    else:
+        session_file = run_agent(session_id, task_yaml, timeout, agent_id=agent_id)
     if not session_file:
         return ""
 
@@ -1391,13 +1470,23 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         # Continue agent session with UserAgent's reply
         ua_message = f"[user_agent]\n{ua_reply}"
         path = Path(session_file)
-        session_file = _run_agent_continue(
-            session_id,
-            ua_message,
-            timeout,
-            agent_id=agent_id,
-            transcript_id=read_session_id(path) or path.stem,
-        )
+        if config_path is not None:
+            session_file = _run_agent_continue(
+                session_id,
+                ua_message,
+                timeout,
+                agent_id=agent_id,
+                transcript_id=read_session_id(path) or path.stem,
+                config_path=config_path,
+            )
+        else:
+            session_file = _run_agent_continue(
+                session_id,
+                ua_message,
+                timeout,
+                agent_id=agent_id,
+                transcript_id=read_session_id(path) or path.stem,
+            )
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break

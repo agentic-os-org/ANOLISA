@@ -242,6 +242,12 @@ OpenClaw 2026.4.22。对后者，Node 在进程启动后将文件内容读入命
 发送最终 `SIGKILL` 清理残留后台子孙进程后再回收命令行进程，绝不在所有权结束后发送
 任何信号。
 
+当 `ce_runner.sandbox.execute_task_sandbox()` 使用显式 `config_path` 执行任务时，
+会将解析后的生效配置路径透传给 `ce_runner.agent`（`run_agent()` 与
+`run_agent_with_user_agent()`，含多模态首轮 HTTP 请求与 UserAgent 续轮调用），
+确保 CLI 环境变量固定、网关端口/令牌读取及 `agents/<id>/sessions` 会话目录查找
+均绑定到该隔离 OpenClaw 配置，而不会落回 `~/.openclaw`。
+
 首轮评测只使用本次请求期间新建或更新的会话记录。如果命令行或图片网关没有
 写入记录，运行器会报告 `session_file_missing` 并跳过评分，避免沿用上次的答案。
 
