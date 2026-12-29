@@ -369,9 +369,11 @@ Unicode `Cc` 控制字符、断链、非常规文件与 `ELOOP` 符号链接循�
 为常规文件而不静默回退到当前目录，并在创建轨迹目录前校验 `OPENCLAW_CONFIG`。
 
 运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
-`1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
-`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）在未设置或为空白时
-静默使用默认值；非数字、非正数、非有限值或超出范围的值会记录警告并回退到默认值。
+`1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）、
+`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）和
+`CE_RUNNER_GRADE_TIMEOUT`（默认 `600`，有限正数秒，上限 `1000000`，用于约束
+`phase_grade()` 评分器子进程超时，与 `phase_convert()` 的 `120` 秒超时对应）在未设置
+或为空白时静默使用默认值；非数字、非正数、非有限值或超出范围的值会记录警告并回退到默认值。
 
 ## 输出
 
@@ -688,6 +690,13 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 如果转换完成后评分器无法启动，仍可用 `--retry-failed` 重试该试次。只要能确认
 原 trace 的身份，运行器就会在 `session_map.json` 中保留 trace 路径，并在
 `batch_results.json` 中保留 token 数，不会将之前的评分计入本次结果。
+
+同样地，`phase_grade()` 对评分器子进程实施超时控制（默认 `600` 秒，可通过
+`CE_RUNNER_GRADE_TIMEOUT` 环境变量或 `timeout` 参数覆盖，与 `phase_convert()` 的
+`120` 秒超时对应）。若评分器子进程超时，运行器会保留 `grader_<stem>.err.log` 并
+追加超时诊断行，返回全零分数、`passed: false` 与 `error: grader_timeout_after_<N>s`，
+避免批次检查点无限挂起且允许通过 `--retry-failed` 重试；若原始 trace 文件未被替换，
+仍会保留 `trace_end` 中的 token 计数且不会沿用旧评分。
 
 当 `grading_result` 事件中的 `task_score` 为非有限值或溢出整数时，运行器会
 丢弃本次评分并将该试次结果标记为不可用（`grader_result_unavailable`），同时

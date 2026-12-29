@@ -482,10 +482,12 @@ directory, and validate `OPENCLAW_CONFIG` before creating a trace directory.
 
 Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
 finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default
-`5`, integer `>= 0`), and `CE_RUNNER_SWEEP_INTERVAL` (default `60`, finite
-positive seconds up to `1000000`) use their defaults when unset or blank;
-non-numeric, non-positive, non-finite, or out-of-range values log a warning and
-fall back to the default.
+`5`, integer `>= 0`), `CE_RUNNER_SWEEP_INTERVAL` (default `60`, finite
+positive seconds up to `1000000`), and `CE_RUNNER_GRADE_TIMEOUT` (default
+`600`, finite positive seconds up to `1000000`, bounding `phase_grade()`
+alongside the `120`s `phase_convert()` timeout) use their defaults when unset
+or blank; non-numeric, non-positive, non-finite, or out-of-range values log a
+warning and fall back to the default.
 
 ## Output
 
@@ -904,6 +906,15 @@ If the grader cannot start after conversion, the trial remains eligible
 for `--retry-failed`. When the original trace is still identifiable, the
 runner keeps the trace link in `session_map.json` and the token counts in
 `batch_results.json` without crediting a previous grade.
+
+Similarly, `phase_grade()` enforces a subprocess timeout (default `600`s,
+overridable via `CE_RUNNER_GRADE_TIMEOUT` or the `timeout` parameter; alongside
+the `120`s timeout in `phase_convert()`). When a grader subprocess times out,
+the runner keeps `grader_<stem>.err.log` with a timeout diagnostic line,
+records `error: grader_timeout_after_<N>s` with zero scores and `passed: false`
+so batch checkpointing never blocks indefinitely and the trial remains eligible
+for `--retry-failed`, and preserves converted `trace_end` token counts without
+crediting any pre-grade score when the original trace file is still unchanged.
 
 When a `grading_result` event records a non-finite or overflowing `task_score`,
 the runner discards that grade and marks the trial result unavailable

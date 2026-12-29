@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -298,6 +300,69 @@ def _read_grading_scores(
     return scores, grading_result_seen
 
 
+_GRADE_TIMEOUT = 600
+_GRADE_TIMEOUT_ENV = "CE_RUNNER_GRADE_TIMEOUT"
+_MAX_GRADE_TIMEOUT = min(1_000_000.0, float(threading.TIMEOUT_MAX))
+
+
+def _format_timeout_seconds(value: float) -> str:
+    """Format a validated positive timeout concisely without scientific notation."""
+    as_float = float(value)
+    if as_float.is_integer():
+        return str(int(as_float))
+    return str(as_float)
+
+
+def _resolve_grade_timeout(timeout: float | None) -> float:
+    """Resolve and validate the grader subprocess timeout in seconds.
+
+    Explicit *timeout* takes precedence and must be a finite number in
+    ``(0, _MAX_GRADE_TIMEOUT]``. When *timeout* is ``None``, reads
+    ``CE_RUNNER_GRADE_TIMEOUT`` (default ``_GRADE_TIMEOUT``), warning and
+    falling back to ``_GRADE_TIMEOUT`` on invalid values.
+    """
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {_MAX_GRADE_TIMEOUT:g}, "
+                f"got {timeout!r}"
+            )
+        try:
+            value = float(timeout)
+        except OverflowError as exc:
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {_MAX_GRADE_TIMEOUT:g}, "
+                f"got {timeout!r}"
+            ) from exc
+        if not math.isfinite(value) or value <= 0 or value > _MAX_GRADE_TIMEOUT:
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {_MAX_GRADE_TIMEOUT:g}, "
+                f"got {timeout!r}"
+            )
+        return value
+
+    default = float(_GRADE_TIMEOUT)
+    raw = os.environ.get(_GRADE_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except (ValueError, OverflowError):
+        log(
+            f"[WARNING] Invalid {_GRADE_TIMEOUT_ENV}={raw!r}; "
+            f"falling back to default {_format_timeout_seconds(default)}"
+        )
+        return default
+    if not math.isfinite(value) or value <= 0 or value > _MAX_GRADE_TIMEOUT:
+        log(
+            f"[WARNING] Invalid {_GRADE_TIMEOUT_ENV}={raw!r} "
+            f"(must be a finite number > 0 and <= {_MAX_GRADE_TIMEOUT:g}); "
+            f"falling back to default {_format_timeout_seconds(default)}"
+        )
+        return default
+    return value
+
+
 def phase_grade(
     trace_file: str,
     task_yaml: str,
@@ -306,6 +371,7 @@ def phase_grade(
     *,
     task_snapshot: str | None = None,
     expected_grader_sha256: str | None = None,
+    timeout: float | None = None,
 ) -> dict:
     """Grade the converted trace. Returns scores from the trace's grading_result event.
 
@@ -315,6 +381,13 @@ def phase_grade(
     instead of being silently swallowed by ``capture_output=True``. The log
     file is removed when the subprocess succeeds with empty stderr to avoid
     cluttering the trace directory.
+
+    *timeout* (default ``CE_RUNNER_GRADE_TIMEOUT`` or ``_GRADE_TIMEOUT``, 600s)
+    bounds the grader subprocess wall time. On timeout, the error log is kept
+    with a timeout diagnostic line, converted trace token usage is recovered
+    only if the original trace file is unchanged (ignoring any pre-grade
+    ``grading_result``), and a failed result dict with
+    ``error="grader_timeout_after_<N>s"`` is returned.
     """
     resolved_trace = str(validate_grader_file_path(trace_file, label="trace_file", must_exist=False))
     resolved_task_yaml = str(validate_grader_file_path(task_yaml, label="task_yaml", must_exist=False))
@@ -326,6 +399,7 @@ def phase_grade(
         str(validate_grader_file_path(task_snapshot, label="task_snapshot", must_exist=False))
         if task_snapshot is not None else None
     )
+    grade_timeout = _resolve_grade_timeout(timeout)
 
     cfg = judge_config if isinstance(judge_config, dict) else {}
     judge_model = str(cfg.get("model") or cfg.get("model_id") or "")
@@ -359,8 +433,45 @@ def phase_grade(
     try:
         with open(err_log, "wb") as ef:
             rc = subprocess.run(
-                cmd, check=False, stdout=subprocess.DEVNULL, stderr=ef, env=grader_env
+                cmd,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                env=grader_env,
+                timeout=grade_timeout,
             ).returncode
+    except subprocess.TimeoutExpired:
+        timeout_label = _format_timeout_seconds(grade_timeout)
+        timeout_msg = f"grader subprocess timed out after {timeout_label}s"
+        log(f"  [ERROR] {timeout_msg}; see {err_log}")
+        try:
+            needs_newline = False
+            if os.path.exists(err_log) and os.path.getsize(err_log) > 0:
+                with open(err_log, "rb") as ef:
+                    ef.seek(-1, os.SEEK_END)
+                    needs_newline = ef.read(1) != b"\n"
+            with open(err_log, "ab") as ef:
+                if needs_newline:
+                    ef.write(b"\n")
+                ef.write(f"[ERROR] {timeout_msg}\n".encode("utf-8"))
+        except OSError:
+            pass
+        if (
+            trace_before is not None
+            and _grading_source(resolved_trace) == (trace_before, trace_id)
+        ):
+            scores, _ = _read_grading_scores(
+                resolved_trace,
+                expected_trace_id=trace_id,
+                expected_attempt_id=attempt_id,
+                ignore_grade_from=trace_before,
+            )
+            if _grading_source(resolved_trace) != (trace_before, trace_id):
+                scores, _ = _read_grading_scores(None)
+        else:
+            scores, _ = _read_grading_scores(None)
+        scores["error"] = f"grader_timeout_after_{timeout_label}s"
+        return scores
     except OSError as exc:
         # No grade is attributable to this launch. Only the original
         # converted trace can supply usage and a link for the failed trial.
