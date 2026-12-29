@@ -158,25 +158,65 @@ def test_task_only_archive_keeps_outcomes_in_summary(entrypoint: ModuleType) -> 
     assert all(not row["Trial"] and not row["Trial ID"] and not row["Passed"] for row in rows)
 
 
-@pytest.mark.parametrize("prefix", ["C:\\run\\", "\\\\server\\share\\run\\", "/run/", "//work/"])
-def test_archive_paths_retain_failure_evidence(entrypoint: ModuleType, prefix: str) -> None:
+@pytest.mark.parametrize(
+    "prefix", ["C:\\run\\", "\\\\server\\share\\run\\", "/run/", "//work/"]
+)
+@pytest.mark.parametrize("trace_kind", ["native", "batch", "empty-native", "null-native"])
+def test_archive_paths_retain_failure_evidence(
+    entrypoint: ModuleType, prefix: str, trace_kind: str
+) -> None:
     name = "T001_abc123.jsonl"
-    trial = {"trace": prefix + name, "passed": False}
+    if trace_kind == "native":
+        trial = {
+            "trace": prefix + name,
+            "trace_file": "T001_other.jsonl",
+            "passed": False,
+        }
+    else:
+        trial = {"trace_file": prefix + name, "passed": False}
+        if trace_kind != "batch":
+            trial["trace"] = "" if trace_kind == "empty-native" else None
     data = [{"task_id": "T001", "trials": [trial]}]
     reports = {
         name: {
             "status": "fail",
-            "failure_classification": {"category": "tool_error", "key_reason_zh": "timeout"},
+            "failure_classification": {
+                "category": "tool_error",
+                "key_reason_zh": "timeout",
+            },
         }
     }
     builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
-    row = builder(data, reports)[1]
-    assert row[4] == "abc123"
-    assert row[-1] == "tool_error | timeout"
+    table = builder(data, reports)
+    assert table[1][4] == "abc123"
+    assert table[1][-1] == "tool_error | timeout"
+    (csv_row,) = csv.DictReader(entrypoint.render_csv(table).splitlines())
+    assert csv_row["Trial ID"] == "abc123"
+    assert csv_row["Failure Reason"] == "tool_error | timeout"
     if hasattr(entrypoint, "build_structured_data"):
         result = entrypoint.build_structured_data(data, reports, "archived")
         assert result["failure_distribution"] == {"tool_error": 1}
-        assert result["tasks"][0]["trials"][0]["failure_reason"] == "timeout"
+        trial_report = result["tasks"][0]["trials"][0]
+        assert trial_report["trial_id"] == "abc123"
+        assert trial_report["failure_reason"] == "timeout"
+
+
+@pytest.mark.parametrize("trace", [False, 0, [], {}])
+def test_malformed_native_trace_does_not_fall_back(
+    entrypoint: ModuleType, trace: Any
+) -> None:
+    data = [
+        {
+            "task_id": "T001",
+            "trials": [{"trace": trace, "trace_file": "T001_abc123.jsonl"}],
+        }
+    ]
+    builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    with pytest.raises(TypeError):
+        builder(data)
+    if hasattr(entrypoint, "build_structured_data"):
+        with pytest.raises(TypeError):
+            entrypoint.build_structured_data(data, {}, "archived")
 
 
 @pytest.mark.parametrize("with_reports", [False, True])
@@ -877,6 +917,31 @@ def test_bad_trace_rejected_before_export(entrypoint, tmp_path, monkeypatch, inv
     _expect_rejected_archive(
         entrypoint, trace, tmp_path, monkeypatch, batch, r"task\[0\]\.trials\[1\]\.trace"
     )
+
+
+@pytest.mark.parametrize("invalid", [False, 0, [], {"file": "T002_a.jsonl"}])
+def test_bad_fallback_trace_file_rejected_before_export(
+    entrypoint, tmp_path, monkeypatch, invalid
+):
+    trace = tmp_path / "batch"
+    trace.mkdir()
+    batch = [{"task_id": "T001", "trials": [{"trace": None, "trace_file": invalid}]}]
+    _expect_rejected_archive(
+        entrypoint, trace, tmp_path, monkeypatch, batch, r"task\[0\]\.trials\[0\]\.trace_file"
+    )
+
+
+def test_unselected_trace_file_value_is_ignored(entrypoint: ModuleType) -> None:
+    data = [
+        {
+            "task_id": "T001",
+            "trials": [{"trace": "T001_abc123.jsonl", "trace_file": 7, "passed": True}],
+        }
+    ]
+    entrypoint.validate_pass_flags(data)
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = build(data)
+    assert rows[1][rows[0].index("Trial ID")] == "abc123"
 
 
 def test_null_trace_keeps_trial_like_missing_trace(entrypoint: ModuleType) -> None:
