@@ -56,7 +56,13 @@ impl ServeCommand {
         {
             use agentsight::server::run_server;
 
-            let mut server_config = super::load_server_config(&self.config);
+            let mut server_config = match super::load_server_config_strict(&self.config) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            };
             let db_path = self
                 .db
                 .as_ref()
@@ -123,16 +129,22 @@ impl ServeCommand {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let mut config = self
-                .config
-                .as_deref()
-                .map(super::load_server_config)
-                .unwrap_or_default();
-            if self.config.is_none() {
-                config.storage.base_path = dirs::data_local_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join("agentsight");
-            }
+            let mut config = match self.config.as_deref() {
+                Some(config_path) => match super::load_server_config_strict(config_path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                },
+                None => {
+                    let mut default_config = agentsight::config::AgentsightConfig::new();
+                    default_config.storage.base_path = dirs::data_local_dir()
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                        .join("agentsight");
+                    default_config
+                }
+            };
             let judge_enabled = config.features.reuse_llm_judge_enabled;
             let config_path = config.config_path.clone();
             let storage_config = config.storage;
