@@ -213,8 +213,13 @@ def test_profile_manager_rejects_broken_symlink_base_config(
     manager = OpenClawCaseProfileManager(
         output_dir=tmp_path / "runs", base_config_path=base_config_path, profile_link_root=tmp_path / "links"
     )
-    with pytest.raises(AgentEnvironmentError, match="broken symlink"):
+    with pytest.raises(RuntimeError, match="broken symlink"):
+        manager.resolve_base_config_path()
+    with pytest.raises(AgentEnvironmentError, match="broken symlink") as error:
         manager.prepare(f"case-broken-{source_mode}")
+    assert str(broken_link) in str(error.value)
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert not list((tmp_path / "runs").glob(".profile-*"))
     assert not (tmp_path / "runs" / "openclaw-profiles" / f"case-broken-{source_mode}").exists()
 
 

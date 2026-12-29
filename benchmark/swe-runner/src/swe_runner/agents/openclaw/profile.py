@@ -396,7 +396,11 @@ class OpenClawCaseProfileManager:
                         logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
 
     def _copy_base_config(self, target_config_path: Path) -> None:
-        source_config_path = self.resolve_base_config_path()
+        try:
+            source_config_path = self.resolve_base_config_path()
+        except RuntimeError as exc:
+            # Resolution can reject a broken link before the file checks below.
+            raise AgentEnvironmentError(str(exc)) from exc
         if source_config_path.exists():
             if not source_config_path.is_file():
                 raise AgentEnvironmentError(f"OpenClaw base config is not a file: {source_config_path}")
