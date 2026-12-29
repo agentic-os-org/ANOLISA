@@ -206,6 +206,9 @@ harbor run \
 执行过命令后，如果 Agent 在同一行先解释此前无法确认完成，再明确给出完成标记，试验会结束。
 例如 `I could not report TASK_COMPLETE earlier. Tests passed. TASK_COMPLETE`。
 
+对于 `I cannot report TASK_COMPLETE yet` 这样的否定表述，在同一段内
+的 `report` 前后换行不会让试验提前结束。后续段落仍可明确确认完成。
+
 外部 Agent 会忽略 HTML 注释中的 `TASK_COMPLETE` 和 shell 示例代码块。
 注释可以紧跟在同一行的正文后面，直到遇到 `-->` 或回复结束。
 在 shell 代码块内，`<!--` 和 `-->` 会作为命令内容保留，包括 here-document 中的标记。
