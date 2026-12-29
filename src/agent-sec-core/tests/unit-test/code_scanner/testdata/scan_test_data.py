@@ -1587,10 +1587,15 @@ PY_UNSAFE_DESERIALIZATION_CASES = [
     # === TP: shelve ===
     ("shelve.open('data.db')", "python", "py-unsafe-deserialization", 1),
     # === TP: yaml.load lexical edge cases ===
-    ("yaml.load(\"Loader=fake\")", "python", "py-unsafe-deserialization", 1),
-    ("yaml.load(x, comment=\"Loader=fake\")", "python", "py-unsafe-deserialization", 1),
-    ("yaml.load(\"a)b\")", "python", "py-unsafe-deserialization", 1),
-    ("yaml.load(x, other(Loader=yaml.SafeLoader))", "python", "py-unsafe-deserialization", 1),
+    ('yaml.load("Loader=fake")', "python", "py-unsafe-deserialization", 1),
+    ('yaml.load(x, comment="Loader=fake")', "python", "py-unsafe-deserialization", 1),
+    ('yaml.load("a)b")', "python", "py-unsafe-deserialization", 1),
+    (
+        "yaml.load(x, other(Loader=yaml.SafeLoader))",
+        "python",
+        "py-unsafe-deserialization",
+        1,
+    ),
     # === True Negatives ===
     (
         "yaml.load(f, Loader=yaml.SafeLoader)",

@@ -1089,14 +1089,14 @@ fn filter_python_unsafe_deserialization_matches(code: &str, matches: Vec<String>
     let mut out = Vec::with_capacity(matches.len());
     let mut search_from = 0usize;
     for matched in matches {
-        if matched.starts_with("yaml.load") {
-            if let Some(rel) = code.get(search_from..).and_then(|tail| tail.find(&matched)) {
-                let start = search_from + rel;
-                let end = start + matched.len();
-                search_from = end;
-                if is_suppressed_yaml_load_match(code, start, &matched) {
-                    continue;
-                }
+        if matched.starts_with("yaml.load")
+            && let Some(rel) = code.get(search_from..).and_then(|tail| tail.find(&matched))
+        {
+            let start = search_from + rel;
+            let end = start + matched.len();
+            search_from = end;
+            if is_suppressed_yaml_load_match(code, start, &matched) {
+                continue;
             }
         }
         out.push(matched);
@@ -1150,7 +1150,7 @@ fn python_string_delim(bytes: &[u8], i: usize) -> Option<(usize, &[u8])> {
         let delim = if j + 2 < bytes.len() && bytes[j + 1] == q && bytes[j + 2] == q {
             &bytes[j..j + 3]
         } else {
-            &bytes[j..j + 1]
+            &bytes[j..=j]
         };
         return Some((j, delim));
     }

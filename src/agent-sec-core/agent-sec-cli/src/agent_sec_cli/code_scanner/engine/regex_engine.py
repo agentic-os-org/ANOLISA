@@ -247,7 +247,10 @@ def run_regex_rules(
             except re.error:
                 raise ErrRegexCompile(rule.rule_id)
             matches = list(pattern.finditer(code))
-            if language == Language.PYTHON and rule.rule_id == "py-unsafe-deserialization":
+            if (
+                language == Language.PYTHON
+                and rule.rule_id == "py-unsafe-deserialization"
+            ):
                 matches = [
                     m
                     for m in matches
