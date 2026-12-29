@@ -55,6 +55,26 @@ operation = "git"
 arg = [{ key = { one_of = ["--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
 
 [[rules]]
+name = "shell-deny-git-grep-pager-short"
+outcome = "Deny"
+reason = "git grep -O runs an external program"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "grep"
+arg = [{ key = { glob = "-*O*" } }]
+
+[[rules]]
+name = "shell-deny-git-grep-pager-long"
+outcome = "Deny"
+reason = "git grep --open-files-in-pager runs an external program"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "grep"
+arg = [{ key = { glob = "--op*" } }]
+
+[[rules]]
 name = "shell-deny-git-dangerous-flags-eq"
 outcome = "Deny"
 reason = "Git config/exec/dir option can execute arbitrary programs"
