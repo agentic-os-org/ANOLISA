@@ -1781,10 +1781,12 @@ rejects a conflicting value before export.
 
 In these runner archives, a timeout followed by a successful retry still
 counts toward the batch's `errored` total. The task's own `error` must
-be clear because at least one attempt ran without an error. If the task
-and all trials retain their `error` fields, the analyzer checks this
-distinction before replacing reports. A task error requires an error
-on every attempt.
+be clear because at least one attempt ran without an error. If a trial
+records `"error": null` or an empty string, the analyzer rejects a
+task error before replacing reports, even when another trial omits
+`error`. A missing field leaves that attempt unknown. If the task
+explicitly reports no error, the analyzer rejects that value only
+when every trial records an error.
 
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
