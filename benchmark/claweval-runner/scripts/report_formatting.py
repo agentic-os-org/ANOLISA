@@ -350,6 +350,44 @@ def pass_count_bounds(
     return minimum, maximum
 
 
+def validate_batch_average(
+    summary: dict[str, Any], groups: list[list[dict[str, Any]]], attempts: int
+) -> bool:
+    """Check the runner average. Return False if the scores are incomplete."""
+    value = summary["avg_score"]
+    if (
+        type(value) not in (int, float)
+        or not -sys.float_info.max <= value <= sys.float_info.max
+    ):
+        raise ValueError("avg_score must be a finite number")
+    # Unmarked archives used built-in sum within each task. Choose one
+    # rule up front so a stale retry cannot match an alternate average.
+    trial_sum = math.fsum if "trial_score_sum" in summary else sum
+    # Pass counters can determine the exact pass rate without revealing
+    # a missing task's unrounded score. Never average just the retained tasks.
+    if sum(len(group) for group in groups) != attempts:
+        return False
+    task_means = []
+    for group in groups:
+        scores = [trial.get("task_score") for trial in group if not trial.get("error")]
+        if any(type(score) not in (int, float) for score in scores):
+            return False
+        if scores:
+            task_means.append(trial_sum(scores) / len(scores))
+    if "task_mean_sum" in summary:
+        score_sum = math.fsum(task_means)
+    else:
+        # Older runners used sequential addition even with trial_score_sum.
+        # Built-in sum can change the last digit on Python 3.12 and later.
+        score_sum = 0.0
+        for mean in task_means:
+            score_sum += mean
+    expected = round(score_sum / len(task_means), 4) if task_means else 0.0
+    if value != expected:
+        raise ValueError("avg_score disagrees with batch_results.json")
+    return True
+
+
 def validate_pass_rate(
     rate: object, attempts: int, min_passes: int, max_passes: int
 ) -> None:
