@@ -55,6 +55,15 @@ static __always_inline void session_error(void)
     __u64 *errors = bpf_map_lookup_elem(&session_errors, &zero);
     if (errors) __sync_fetch_and_add(errors, 1);
 }
+static __always_inline struct cgroup *session_memory_group(struct css_set *set)
+{
+    __u32 memory = bpf_core_enum_value(enum cgroup_subsys_id, memory_cgrp_id);
+    struct cgroup_subsys_state *css = NULL;
+    if (!set || memory >= CGROUP_SUBSYS_COUNT ||
+        bpf_probe_read_kernel(&css, sizeof(css), &set->subsys[memory]) || !css)
+        return NULL;
+    return BPF_CORE_READ(css, cgroup);
+}
 static __always_inline __u32 session_root_match(struct task_struct *task, __u32 index)
 {
     struct session_root *root = bpf_map_lookup_elem(&session_roots, &index);
@@ -63,12 +72,7 @@ static __always_inline __u32 session_root_match(struct task_struct *task, __u32 
     if (!set) return 0;
     struct cgroup *cg = NULL;
     if (root->hierarchy) cg = BPF_CORE_READ(set, dfl_cgrp);
-    else {
-        __u32 memory = bpf_core_enum_value(enum cgroup_subsys_id, memory_cgrp_id);
-        struct cgroup_subsys_state *css = NULL;
-        if (memory >= CGROUP_SUBSYS_COUNT || bpf_probe_read_kernel(&css, sizeof(css), &set->subsys[memory]) || !css) return 0;
-        cg = BPF_CORE_READ(css, cgroup);
-    }
+    else cg = session_memory_group(set);
     int level = cg ? BPF_CORE_READ(cg, level) : -1;
     if (level < 0 || (__u32)level < root->level) return 0;
     __u64 ancestor = 0;

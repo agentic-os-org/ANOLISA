@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+// Mirrors struct carrier_query in cgroup_session_guard.bpf.c.
+pub(super) const QUERY_SIZE: usize = 56;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Acknowledgement {
@@ -214,12 +217,24 @@ impl NativeSessionKernel {
     }
 
     fn peer_number(&self, channel: &CgroupObjectChannel) -> Result<u32, RemoteError> {
+        let answer = self.peer_query(channel, false)?;
+        Ok(u32::from_ne_bytes(
+            answer[20..24].try_into().map_err(kernel_error)?,
+        ))
+    }
+
+    pub(super) fn peer_query(
+        &self,
+        channel: &CgroupObjectChannel,
+        discover: bool,
+    ) -> Result<Vec<u8>, RemoteError> {
         let ns = fs::metadata("/proc/thread-self/ns/pid").map_err(kernel_error)?;
         let mut query = ns.dev().to_ne_bytes().to_vec();
         query.extend(ns.ino().to_ne_bytes());
         // SAFETY: gettid only reads the holder's current thread ID.
         query.extend((unsafe { libc::syscall(libc::SYS_gettid) } as u32).to_ne_bytes());
-        query.extend(0_u32.to_ne_bytes());
+        query.resize(QUERY_SIZE, 0);
+        query[40] = u8::from(discover);
         let map = self.map("carrier_peer")?;
         let key = 0_u32.to_ne_bytes();
         map.update(&key, &query, MapFlags::ANY)
@@ -237,8 +252,6 @@ impl NativeSessionKernel {
                     "BPF LSM socket_getsockopt callback did not run",
                 )
             })?;
-        Ok(u32::from_ne_bytes(
-            answer[20..24].try_into().map_err(kernel_error)?,
-        ))
+        Ok(answer)
     }
 }

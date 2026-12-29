@@ -117,7 +117,7 @@ impl NativeSessionKernel {
         let mut maps = HashMap::new();
         for (name, key, value) in [
             ("carriers", 4, 4),
-            ("carrier_peer", 4, 24),
+            ("carrier_peer", 4, carrier::QUERY_SIZE as u32),
             ("session_roots", 4, 16),
             ("runtime_instances", 16, 24),
             ("observed_instances", 4, 8),

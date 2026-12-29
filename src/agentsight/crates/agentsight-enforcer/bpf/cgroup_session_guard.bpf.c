@@ -4,7 +4,12 @@
 
 // Only a synchronous SO_PEERCRED query by the holder may resolve an accepted
 // socket. The peer PID number visible to the holder can be zero across PID namespaces.
-struct carrier_query { __u64 ns_dev, ns_ino; __u32 tid, instance; };
+struct carrier_query {
+    __u64 ns_dev, ns_ino;
+    __u32 tid, instance;
+    __u64 start, memory_id;
+    __u32 tgid, local_pid, pidns, level;
+};
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct carrier_query); } carrier_peer SEC(".maps");
 
 SEC("lsm/socket_getsockopt")
@@ -29,6 +34,31 @@ int BPF_PROG(session_peer, struct socket *sock, int level, int optname, int ret)
     if (BPF_CORE_READ(leader, thread_pid) != pid || BPF_CORE_READ(leader, group_leader) != leader)
         return ret;
     struct instance_key key = { .start = BPF_CORE_READ(leader, start_boottime), .tgid = BPF_CORE_READ(leader, tgid) };
+    // Discovery is requested only for automatic binding. Read the exact
+    // memory root and innermost PID from the same live socket peer.
+    if (query->tgid) {
+        query->tgid = 0;
+        __u32 depth = BPF_CORE_READ(pid, level);
+        struct upid number = {};
+        if (depth >= 32 || bpf_probe_read_kernel(&number, sizeof(number), &pid->numbers[depth]) || !number.ns)
+            return ret;
+        struct cgroup *cg = session_memory_group(BPF_CORE_READ(leader, cgroups));
+        int index = cg ? BPF_CORE_READ(cg, level) : -1;
+        __u64 id = 0;
+        __u32 base = __builtin_preserve_field_info(cg->ancestor_ids, 0);
+        if (index < 0 || index >= 4096 ||
+            bpf_probe_read_kernel(&id, sizeof(id), (char *)cg + base + (__u64)index * 8))
+            return ret;
+        if (BPF_CORE_READ(leader, thread_pid) != pid || BPF_CORE_READ(leader, signal, live.counter) <= 0)
+            return ret;
+        query->start = key.start;
+        query->memory_id = id;
+        query->local_pid = number.nr;
+        query->pidns = BPF_CORE_READ(number.ns, ns.inum);
+        query->level = depth;
+        query->tgid = key.tgid;
+        return ret;
+    }
     struct instance_value *instance = bpf_map_lookup_elem(&runtime_instances, &key);
     if (!instance || !local_task_pid(leader, instance) || instance->domain != session_domain(leader))
         return ret;
