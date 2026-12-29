@@ -53,6 +53,18 @@ pub(crate) enum SkillLedgerCommand {
         force: bool,
         #[arg(long)]
         scanners: Option<String>,
+        /// Compatibility with the decision-command contract; output is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a decision through the daemon using the existing provider v1 contract.
+    Resolve {
+        skill_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Local contract proposal only; never send this output to the legacy v1 consumer.
+        #[arg(long)]
+        external_protocol_proposal: bool,
     },
     /// Import external findings into the signed Ledger.
     Certify {
@@ -135,6 +147,7 @@ impl SkillLedgerCommand {
                 selection,
                 force,
                 scanners,
+                ..
             } => selection.scan_params(*force, scanners.as_deref())?,
             Self::Analyze { skill_dir, format } => {
                 if !format.eq_ignore_ascii_case("json") {
@@ -185,6 +198,9 @@ impl SkillLedgerCommand {
                 }
                 json!({"command":"decide","skillDir":absolute(skill_dir)?,"action":action,"version":version,"reason":reason,"clear":clear})
             }
+            Self::Resolve { skill_dir, .. } => {
+                json!({"command":"show","skillDir":absolute(skill_dir)?})
+            }
             Self::Show { skill_dir, policy } => {
                 check_policy(policy.as_deref())?;
                 json!({"command":"show","skillDir":absolute(skill_dir)?})
@@ -194,18 +210,7 @@ impl SkillLedgerCommand {
                 version,
                 output,
                 policy,
-            } => {
-                check_policy(policy.as_deref())?;
-                let output = absolute(output)?;
-                // The caller, not the root daemon, creates output parents under its own permissions.
-                if !output.exists() {
-                    fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(&output)?;
-                }
-                json!({"command":"export","skillDir":absolute(skill_dir)?,"version":version,"output":output})
-            }
+            } => export_params(skill_dir, version, output, policy.as_deref())?,
             Self::Activate { skill_dir } => {
                 json!({"command":"activate","skillDir":absolute(skill_dir)?})
             }
@@ -225,6 +230,18 @@ impl SkillLedgerCommand {
     }
 
     pub(crate) fn after_success(&self, request: &DaemonRequest, output: &mut Value) {
+        if let Self::Resolve {
+            external_protocol_proposal,
+            ..
+        } = self
+        {
+            *output = if *external_protocol_proposal {
+                proposal_decision(output)
+            } else {
+                provider_decision(output)
+            };
+            return;
+        }
         if let Self::Certify {
             findings: Some(path),
             delete_findings: true,
@@ -255,6 +272,82 @@ impl SkillLedgerCommand {
             }
         }
     }
+}
+
+fn export_params(
+    skill: &Path,
+    version: &str,
+    output: &Path,
+    policy: Option<&str>,
+) -> Result<Value, InputError> {
+    check_policy(policy)?;
+    let output = absolute(output)?;
+    // The caller, not the root daemon, creates output parents under its own permissions.
+    if !output.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&output)?;
+    }
+    Ok(json!({"command":"export","skillDir":absolute(skill)?,"version":version,"output":output}))
+}
+
+fn proposal_decision(shown: &Value) -> Value {
+    let selected = &shown["externalActivation"]["decision"];
+    let target = selected["target"]
+        .as_str()
+        .filter(|target| {
+            target
+                .strip_prefix(".skill-meta/versions/")
+                .and_then(|v| v.strip_suffix(".snapshot"))
+                .is_some_and(|v| {
+                    v.len() == 7 && v.starts_with('v') && v[1..].bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .filter(|_| {
+            shown["canonicalSkillDir"]
+                .as_str()
+                .is_some_and(|p| p.starts_with('/'))
+                && selected["canonicalSkillDir"] == shown["canonicalSkillDir"]
+                && selected["targetKind"] == "relative_to_state_dir"
+                && selected["decision"] == "fallback"
+        });
+    json!({"protocol":"sec-core.external-activation.proposal.v1","canonicalSkillDir":shown["canonicalSkillDir"],
+        "decision":if target.is_some() {"fallback"} else {"hidden"},"target":target,
+        "targetKind":if target.is_some() {json!("relative_to_state_dir")} else {Value::Null},
+        "refreshPending":selected["refreshPending"].as_bool().unwrap_or(true)})
+}
+
+fn provider_decision(shown: &Value) -> Value {
+    let external = shown["externalActivation"].is_object();
+    let status = shown["latestStatus"]
+        .as_str()
+        .filter(|status| {
+            [
+                "none", "pass", "warn", "deny", "drifted", "tampered", "error",
+            ]
+            .contains(status)
+        })
+        .unwrap_or("error");
+    let target = shown["target"]
+        .as_str()
+        .filter(|target| {
+            let Some(version) = target
+                .strip_prefix(".skill-meta/versions/")
+                .and_then(|t| t.strip_suffix(".snapshot"))
+            else {
+                return false;
+            };
+            version.len() == 7
+                && version.starts_with('v')
+                && version[1..].bytes().all(|c| c.is_ascii_digit())
+        })
+        .filter(|_| !external);
+    json!({"schemaVersion":1,"skillName":shown["skillName"],"canonicalSkillDir":shown["canonicalSkillDir"],
+        "declaredName":null,"status":status,"decision":if target.is_some() {"fallback"} else {"hidden"},
+        "reason":if external {json!("External snapshots require the negotiated SkillFS provider extension (#13001); v1 stays hidden")} else {shown["reasonCode"].clone()},
+        "currentVersion":shown["latestVersionId"],"trustedVersion":shown["activeVersionId"],"target":target,
+        "targetKind":if target.is_some() {json!("relative_to_skill_dir")} else {Value::Null}})
 }
 
 impl Selection {
@@ -392,6 +485,72 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn decision_command_uses_show_and_never_emits_external_targets_as_v1_fallbacks() {
+        let cli =
+            Cli::parse_from(["agent-sec-cli", "skillsec", "resolve", "/skill", "--json"]).unwrap();
+        let request = cli.request().unwrap();
+        assert_eq!(
+            request.params,
+            json!({"command":"show","skillDir":"/skill","timeoutMs":60000})
+        );
+        let shown = json!({"skillName":"skill","canonicalSkillDir":"/skill","latestStatus":"pass","latestVersionId":"v000001","activeVersionId":"v000001","target":".skill-meta/versions/v000001.snapshot"});
+        let mut ordinary = shown.clone();
+        cli.after_success(&request, &mut ordinary);
+        assert_eq!(ordinary["decision"], "fallback");
+        assert_eq!(ordinary["targetKind"], "relative_to_skill_dir");
+        let mut external = shown;
+        external["externalActivation"] = json!({"stateDirectory":"/state/identity"});
+        cli.after_success(&request, &mut external);
+        assert_eq!(external["schemaVersion"], 1);
+        assert_eq!(external["decision"], "hidden");
+        assert_eq!(external["target"], serde_json::Value::Null);
+        assert_eq!(external["targetKind"], serde_json::Value::Null);
+        assert!(
+            Cli::parse_from(["agent-sec-cli", "skillsec", "scan", "/skill", "--json"])
+                .unwrap()
+                .request()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn proposal_provider_binds_identity_and_keeps_legacy_hidden() {
+        let mut shown = json!({"canonicalSkillDir":"/plugins/a/demo","externalActivation":{"decision":{
+            "canonicalSkillDir":"/plugins/a/demo","decision":"fallback","targetKind":"relative_to_state_dir",
+            "target":".skill-meta/versions/v000001.snapshot","refreshPending":true}}});
+        assert_eq!(super::proposal_decision(&shown)["decision"], "fallback");
+        assert_eq!(super::provider_decision(&shown)["decision"], "hidden");
+        for target in [
+            "/absolute",
+            "../other",
+            ".skill-meta/versions/__pending_decision__.snapshot",
+        ] {
+            shown["externalActivation"]["decision"]["target"] = json!(target);
+            assert_eq!(super::proposal_decision(&shown)["decision"], "hidden");
+        }
+        shown["externalActivation"]["decision"]["target"] =
+            json!(".skill-meta/versions/v000001.snapshot");
+        shown["externalActivation"]["decision"]["canonicalSkillDir"] = json!("/plugins/b/demo");
+        assert_eq!(super::proposal_decision(&shown)["decision"], "hidden");
+    }
+
+    #[test]
+    fn provider_projection_rejects_unsafe_and_pending_targets() {
+        for target in [
+            "/absolute",
+            "../other",
+            ".skill-meta/versions/../../other",
+            ".skill-meta/versions/__pending_decision__.snapshot",
+        ] {
+            let result = super::provider_decision(
+                &json!({"skillName":"demo","latestStatus":"tampered","target":target}),
+            );
+            assert_eq!(result["decision"], "hidden");
+            assert_eq!(result["target"], serde_json::Value::Null);
+        }
+    }
 
     #[test]
     fn findings_preserve_filesystem_errors_and_bounded_regular_file_reads() {

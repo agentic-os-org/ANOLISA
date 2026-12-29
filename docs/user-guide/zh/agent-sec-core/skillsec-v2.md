@@ -239,6 +239,38 @@ root 仍可写的 `0555` 目录正常扫描。显式扫描、用户目录写入�
 不导入 V1 历史、加密密钥或 keyring。新 manifest 绑定 Skill 的规范绝对路径身份。
 移动到另一个身份后，需要重新建立信任；不同位置的同名 Skill 具有独立身份。
 
+### 开发构建：只读包激活（#13000）
+
+本地 #13000 实现新增显式启用的 daemon 配置，仅接受精确物理 Skill 目录。
+这不是已发布的 SkillFS 插件激活模式。先在全部来源与挂载目录之外创建由服务账户拥有、
+group/other 不可写的状态根，再将此对象加入实际使用的 root-owned 配置：
+
+```json
+{
+  "externalActivation": {
+    "stateRoot": "/var/lib/agent-sec/external-skills",
+    "skillDirs": ["/srv/plugins/reports/skills/demo"]
+  }
+}
+```
+
+启动 daemon 前先创建状态根。上述精确来源加入有效授权及启动发现范围；来源须相互独立，
+不能与配置的 SkillFS canonical/live roots 重叠。修改后重启，daemon 固定来源 dev/inode，
+拒绝目录替换。现有 `skillsec scan`、`certify`、`decide --action allow|block|rollback`、
+`show` 和 `activate` 对这些来源使用外置状态。回滚要求 `--version vNNNNNN`，只选择
+签名快照，不向包恢复文件；忽略并保留包内元数据和 xattr，普通来源行为保持原样。
+
+`show` 增加 `externalActivation`，包含状态目录与验证后的选择。
+`activate` 重试发布，并调用集成边界刷新。当前 SkillFS 控制契约尚无约定的外置 reload
+操作，因此默认适配返回 `refreshPending: true` 及指出 #13001 的 `refreshError`，
+不会确认尚未安装的映射。启动扫描和发布也保留 pending，不发送不受支持的控制方法。
+
+`agent-sec-cli skillsec resolve <dir> --json` 经现有 Show RPC 只读查询。
+普通来源返回 provider schema 1 的可信 `relative_to_skill_dir` fallback，否则隐藏。
+外置快照在此 v1 适配中仍隐藏，因为消费者尚不接受 `relative_to_state_dir`。
+可选预扫描步骤 `scan <dir> --json` 也可调用。这不启用 SkillFS 插件挂载，也不证明双视图
+一致；源码验收参见[实现边界](../../../../src/agent-sec-core/docs/design/EXTERNAL_SKILL_ACTIVATION_zh.md)。
+
 ## 核心流程
 
 以下命令由管理该 Skill 的普通用户执行。`init --no-baseline` 仅初始化共享密钥。
@@ -385,3 +417,5 @@ V2 初始化一把系统签名密钥并持续复用。不支持密钥轮转：`r
 回退 V1 时先停止 V2，恢复对应的 V1 文件、密钥、配置和元数据，再启动 V1/SkillFS。
 不要让 V1 读取 V2 manifest，也不要混用旧元数据与已修改的源内容。
 仅保留二进制不等于可恢复状态，同时启动两个 daemon 也不是升级方式。
+
+本开发构建还提供隔离的本地发送端/提供端协议提案用于契约测试，不启用 SkillFS 插件激活。参见[协议提案](../../../../src/agent-sec-core/docs/design/EXTERNAL_SKILL_ACTIVATION_zh.md)。普通部署应省略 `externalRefreshProposalSocket` 和 `--external-protocol-proposal`。

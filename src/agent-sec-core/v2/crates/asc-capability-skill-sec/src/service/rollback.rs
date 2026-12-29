@@ -3,7 +3,7 @@
 use super::activation::decision_payload;
 use super::{
     SkillRoot, SkillSecService, canonicalize_entries, check_locked, merge, prepare, refresh_locked,
-    required_ledger, validate_skill,
+    validate_skill,
 };
 use crate::ledger::{
     Ledger,
@@ -50,10 +50,13 @@ impl SkillSecService {
         reason: Option<&str>,
         deadline: Instant,
     ) -> Result<Value, SkillSecError> {
+        if root.external_state.is_some() {
+            return self.select_external_version(root, selector, reason, deadline);
+        }
         self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             let id = rollback_target(&ledger, directory, key, root, selector, deadline)?;
             let selected = ledger.version(&id, key, &root.identity, deadline)?;
             let content = ledger.snapshot(&selected, deadline)?;
@@ -179,6 +182,9 @@ impl SkillSecService {
         key: &SigningIdentity,
         deadline: Instant,
     ) -> Result<bool, SkillSecError> {
+        if root.external_state.is_some() {
+            return Ok(false);
+        }
         // No intent: backups are retained. Absence of an intent alone is not
         // proof that a backup is disposable — a successful rollback also
         // removes its intent, and its retained backup is exactly the
@@ -207,7 +213,7 @@ impl SkillSecService {
             self.remove_intent(root, deadline)?;
             return Ok(true);
         }
-        let ledger = required_ledger(directory)?;
+        let ledger = root.required_ledger(directory)?;
         if committed(&intent, &ledger, key, root, deadline) {
             let manifest = ledger.version(&intent.version_id, key, &root.identity, deadline)?;
             ledger
@@ -266,7 +272,7 @@ impl SkillSecService {
         deadline: Instant,
     ) -> Result<Value, SkillSecError> {
         self.with_locked_directory(root, deadline, |directory| {
-            let backups = match Ledger::open(directory, false)? {
+            let backups = match root.open_ledger(directory, false)? {
                 Some(ledger) => match ledger.meta.child("backups", false) {
                     Ok(backups) => Some(backups),
                     Err(error) if missing(&error) => None,
@@ -578,6 +584,7 @@ fn restore_links(
 mod tests {
     use super::*;
     use crate::KeyStore;
+    use crate::service::required_ledger;
     use crate::service::tests::{deadline, fixture};
     use std::fs;
     use std::os::unix::fs::symlink;

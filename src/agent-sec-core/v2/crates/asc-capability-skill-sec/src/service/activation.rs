@@ -1,9 +1,6 @@
 //! Decision and activation entrypoints retain the Service's single write boundary.
 
-use super::{
-    SkillRoot, SkillSecService, check_locked, ledger_has_history, merge, required_ledger,
-    validate_skill,
-};
+use super::{SkillRoot, SkillSecService, check_locked, ledger_has_history, merge, validate_skill};
 use crate::UserDecision;
 use crate::activation::{decision_value, publish, summary};
 use crate::ledger::{Ledger, content::Content, storage::Directory};
@@ -36,7 +33,7 @@ impl SkillSecService {
         self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             let mut manifest = ledger
                 .latest(key, &root.identity, true, deadline)?
                 .ok_or_else(|| {
@@ -75,7 +72,7 @@ impl SkillSecService {
         self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             let mut manifest = ledger
                 .latest(key, &root.identity, true, deadline)?
                 .ok_or_else(|| {
@@ -103,7 +100,7 @@ impl SkillSecService {
         self.with_locked_root(root, deadline, |directory, key| {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             Ok(refresh_locked(&ledger, directory, key, root, deadline))
         })
     }
@@ -114,7 +111,7 @@ impl SkillSecService {
     /// Reports unavailable keys, invalid source paths and deadlines.
     pub fn show(&self, root: &SkillRoot, deadline: Instant) -> Result<Value, SkillSecError> {
         self.with_skill(root, deadline, |directory, key| {
-            let ledger = Ledger::open(directory, false)?;
+            let ledger = root.open_ledger(directory, false)?;
             let configured = self.config()?.allows(&root.identity);
             let mapped_history = !root.host_backed
                 && ledger
@@ -176,7 +173,7 @@ impl SkillSecService {
         self.with_locked_root(root, deadline, |directory, key| {
             let recovered = self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
-            let ledger = required_ledger(directory)?;
+            let ledger = root.required_ledger(directory)?;
             let repaired = ledger.repair_latest(key, &root.identity, deadline)?;
             cleanup_temporaries(&ledger, deadline)?;
             let activation = refresh_locked(&ledger, directory, key, root, deadline);
@@ -186,7 +183,7 @@ impl SkillSecService {
     }
 }
 
-pub(super) fn refresh_locked(
+pub(crate) fn refresh_locked(
     ledger: &Ledger,
     directory: &Directory,
     key: &SigningIdentity,
@@ -196,14 +193,23 @@ pub(super) fn refresh_locked(
     let selected = check_locked(directory, key, root, deadline)
         .and_then(|status| summary(Some(ledger), key, root, &status, deadline));
     match selected {
-        Ok(selected) => publish(ledger, directory, root, &selected, deadline),
+        Ok(mut selected) => {
+            if root.external_state.is_some()
+                && ledger.latest(key, &root.identity, true, deadline).is_err()
+            {
+                selected["target"] = Value::Null;
+                selected["activeVersionId"] = Value::Null;
+                selected["exposureState"] = json!("hidden");
+            }
+            publish(ledger, directory, root, &selected, deadline)
+        }
         Err(error) => json!({"canonicalSkillDir":root.identity,"skillName":root.identity.name(),
             "activationPending":true,"contractWritten":false,"activationError":error.to_string(),
             "activationXattr":{"name":crate::activation::ACTIVATION_XATTR,"written":false,"skipped":true}}),
     }
 }
 
-pub(super) fn decision_payload(
+pub(crate) fn decision_payload(
     manifest: &Manifest,
     activation: &Value,
     current_status: bool,

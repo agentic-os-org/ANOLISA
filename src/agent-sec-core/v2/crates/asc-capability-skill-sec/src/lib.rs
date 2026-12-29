@@ -8,6 +8,7 @@ pub mod activation;
 pub mod config;
 mod discovery;
 pub mod executor;
+pub mod external;
 mod filesystem;
 pub mod integrity;
 mod ledger;

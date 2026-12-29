@@ -1122,3 +1122,19 @@ AW 两步 Shell 审批需要配套的 sec-core Provider、CLI 和 daemon。daemo
 
 这些 fixture 不替代 RPM/systemd、多架构或完整 DPROC 安装验收。可执行命令由
 `.github/workflows/ci.yaml` 维护。
+
+
+### [TARGET V2][LOCAL IMPLEMENTATION] DPROC-SG-010 外置激活的进程入口
+
+`externalActivation: {stateRoot, skillDirs}` 是 root-owned SkillSec 配置的显式 opt-in。
+来源是 1–1024 个精确、相互独立的物理目录；不可与 SkillFS 绑定根重叠。daemon 启动时
+验证外置根所有权、权限与来源隔离，并固定来源 dev/inode；来源加入有效 managed scope，
+保留普通目录所有权隔离及锁后复核，不从 RPC 接受 stateRoot 或物理映射。配置缺席保留原路径；
+严格旧 schema 拒绝新字段，不应携带该配置降级运行旧二进制。状态根由运维预先创建，
+工作负载访问隔离与 SkillFS reader 权限仍由部署负责。
+
+实际 CLI → UDS RPC → executor → 外置能力路径由
+`tests/v2/external_activation_entry.py` 在隔离 Linux root 环境与真实只读 bind mount 上验收。
+该测试同时调用未修改基线二进制，区分显式合成包更新阶段与后续保持包不变的激活阶段。
+目前没有约定 SkillFS 外置 reload/provider 扩展，默认刷新保留 pending 并报告 Unsupported；
+不能把 sec-core 发布完成或服务进程健康解释为双视图映射已安装。
