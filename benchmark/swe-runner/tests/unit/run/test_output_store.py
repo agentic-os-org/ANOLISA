@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import stat
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +31,7 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
-from swe_runner.run.io.output_store import RunOutputStore, _write_json_atomic
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, _write_json_atomic
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
@@ -99,6 +100,42 @@ def test_load_attempted_instance_ids_ignores_invalid_result_files(tmp_path: Path
     (results_dir / "invalid.json").write_text("{not-json", encoding="utf-8")
 
     assert RunOutputStore(tmp_path).load_attempted_instance_ids() == {"inst-1"}
+
+
+def test_resume_skips_result_over_integer_limit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    limit = sys.get_int_max_str_digits()
+    if not 0 < limit <= 100_000:
+        pytest.skip("requires a bounded integer conversion limit")
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "good.json").write_text('{"instance_id":"good","success":true}', encoding="utf-8")
+    damaged = b'{"instance_id":"bad","success":true,"extra":' + b"9" * (limit + 1) + b"}"
+    bad = results / "bad.json"
+    bad.write_bytes(damaged)
+
+    assert RunOutputStore(tmp_path).load_attempted_instance_ids(successful_only=True) == {"good"}
+    assert f"OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file={bad}" in caplog.text
+    assert bad.read_bytes() == damaged
+
+
+def test_resume_skips_decoder_recursion_only(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "bad.json").write_text("{}", encoding="utf-8")
+    store = RunOutputStore(tmp_path)
+    with patch("swe_runner.run.io.output_store.json.loads", side_effect=RecursionError):
+        assert store.load_attempted_instance_ids() == set()
+    with patch.object(Path, "read_text", side_effect=RecursionError), pytest.raises(RecursionError):
+        store.load_attempted_instance_ids()
+
+
+def test_resume_still_rejects_a_different_agent(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "old.json").write_text('{"instance_id":"old","agent_name":"other"}', encoding="utf-8")
+
+    with pytest.raises(RunResumeError, match="records agent"):
+        RunOutputStore(tmp_path).load_attempted_instance_ids(agent_name="cosh")
 
 
 def test_load_attempted_instance_ids_skips_undecodable_result_files(tmp_path: Path) -> None:
