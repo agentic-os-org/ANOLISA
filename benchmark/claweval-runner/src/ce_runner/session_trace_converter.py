@@ -1239,6 +1239,8 @@ def convert_session_to_trace(
                             f"Invalid session JSON object at line {line_number}"
                         ) from None
                     continue
+                if not isinstance(event, dict):
+                    continue
                 # Tool dispatches and the final answer must come from one session.
                 if problem := boundary.observe(event):
                     raise ValueError(f"{problem.capitalize()} at line {line_number}")
