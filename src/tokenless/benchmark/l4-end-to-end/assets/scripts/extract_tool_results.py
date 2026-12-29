@@ -180,11 +180,18 @@ def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
 ) -> list[dict]:
     connection = sqlite3.connect(_readonly_uri(db), uri=True)
+    # Match CompressionMode::from_db: a missing or NULL mode means active.
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(stats)")}
+    mode_filter = (
+        "AND COALESCE(mode, 'active') NOT IN ('dry-run', 'dryrun') "
+        if "mode" in columns
+        else ""
+    )
     rows = connection.execute(
         "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
         "applied_operations, before_tokens, after_tokens FROM stats "
         "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
-        "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
+        f"AND COALESCE(timestamp_ns, 0) >= ? {mode_filter}ORDER BY id",
         (since_ns,),
     ).fetchall()
     out = []

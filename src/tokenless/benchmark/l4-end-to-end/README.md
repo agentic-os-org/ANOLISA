@@ -180,8 +180,10 @@ identical for C–F; it only enlarges the line each proxy already logs per reque
 a cost A and B do not carry, so per-request latency is not compared across that
 boundary. Each row is one changed tool result — `{instance, arm, call_id,
 tool_name, original, compressed}` — the input of the LLM semantic evaluation.
-Tokenless capture includes both `compress-response` and `compress-toon`. When
-recovery payloads cannot be exported, `retrieval` is null and
+Tokenless capture includes both `compress-response` and `compress-toon`.
+The `--stats-db` extractor excludes predictions (`dry-run` or legacy `dryrun`)
+before counting and sampling changes. A missing or null mode counts as active.
+When recovery payloads cannot be exported, `retrieval` is null and
 `recovery_observation` is `unobservable`, not an observed empty recovery store.
 Tokenless retrieval-event rows, where available, are recorded separately as
 `recovery_events`; they are not substitutes for the original payload. Headroom's
