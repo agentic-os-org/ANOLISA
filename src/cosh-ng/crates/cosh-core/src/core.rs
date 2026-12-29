@@ -1083,6 +1083,7 @@ impl CoshCore {
                         if tool_calls.len() <= idx {
                             tool_calls.resize_with(idx + 1, PendingToolCall::default);
                         }
+                        let name = self.tools.resolve_declared_name(name);
                         tool_calls[idx].id = id.clone();
                         tool_calls[idx].name = name.clone();
                         tool_calls[idx].block_index = block_index;
@@ -1437,7 +1438,8 @@ impl CoshCore {
                     id: tc.id.clone(),
                     call_type: "function".to_string(),
                     function: crate::provider::ToolCallFunction {
-                        name: tc.name.clone(),
+                        // Replayed to the provider, so it needs the declared form.
+                        name: crate::tool::provider_tool_name(&tc.name),
                         arguments: replayable_arguments(&tc.arguments),
                     },
                 })

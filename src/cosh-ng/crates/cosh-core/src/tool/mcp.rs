@@ -32,7 +32,7 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub(super) const HTTP_MCP_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION;
 const MCP_COMPATIBLE_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_TOOL_NAME_LEN: usize = 64;
+pub(super) const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_MCP_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_LIST_PAGES: usize = 100;
@@ -702,7 +702,7 @@ fn exposed_tool_name(server_name: &str, tool_name: &str) -> String {
     name
 }
 
-fn sanitize_identifier(value: &str) -> String {
+pub(super) fn sanitize_identifier(value: &str) -> String {
     value
         .chars()
         .map(|c| match c {
