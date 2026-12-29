@@ -1042,13 +1042,25 @@ def _check_branch_audit(
             )
 
 
+def _trace_image_block(block: dict) -> dict:
+    return {
+        "type": "image",
+        "data": block.get("data", ""),
+        "mime_type": block.get("mime_type") or block.get("mimeType", "image/jpeg"),
+        "source_path": block.get("source_path"),
+    }
+
+
 def _prompt_media_loads(first: dict) -> Iterator[dict]:
     """Mirror the native runner's loaded images before the initial prompt."""
     message = first.get("message", {})
     if message.get("role") != "user":
         return
     blocks = message["content"]
-    if blocks and blocks[0].get("text", "").startswith("[user_agent]\n"):
+    if blocks and (
+        blocks[0].get("type") == "tool_result"
+        or blocks[0].get("text", "").startswith("[user_agent]\n")
+    ):
         return
     for block in blocks:
         if block["type"] != "image":
@@ -1362,12 +1374,7 @@ def convert_session_to_trace(
                         "text": strip_timestamp_prefix(block["text"]),
                     })
                 elif btype == "image":
-                    ce_content.append({
-                        "type": "image",
-                        "data": block.get("data", ""),
-                        "mime_type": block.get("mime_type") or block.get("mimeType", "image/jpeg"),
-                        "source_path": block.get("source_path"),
-                    })
+                    ce_content.append(_trace_image_block(block))
 
             # An offline transcript retains replies, but the [DONE] signal
             # never reaches OpenClaw. Only a live runner can attest completion.
@@ -1529,6 +1536,12 @@ def convert_session_to_trace(
                 "content": result_content,
                 "is_error": is_error,
             }]
+            # Keep the result block text-only and first so this stays a tool turn.
+            ce_content.extend(
+                _trace_image_block(block)
+                for block in content
+                if block.get("type") == "image"
+            )
 
             body_events.append({
                 "type": "message",

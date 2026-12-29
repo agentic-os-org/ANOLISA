@@ -654,6 +654,10 @@ its result identify a different task's MCP server, conversion stops before
 replacing the trace. Check the session and task pair before retrying.
 Older sessions without matching MCP metadata cannot be checked this way.
 
+If a converted trace is missing screenshots or images returned by tools,
+reconvert the original session. Images recorded in tool results are kept
+as image blocks next to the text result, not counted as prompt attachments.
+
 Convert one session at a time. A second `"type": "session"` header stops
 conversion at that line and leaves the previous trace intact, even if both
 headers use the same ID. Split combined archives into separate files
