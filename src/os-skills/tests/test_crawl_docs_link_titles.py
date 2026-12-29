@@ -70,6 +70,63 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
                     self.assertEqual(view.p.find_all("a")[-1].get_text(), "Other")
                     self.assertIsNone(view.find("img"))
 
+    def test_brackets_in_video_labels_keep_the_target_and_poster(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        for label in ("Step [ optional", "Step ] complete", r"Open \[ here"):
+            for poster in (False, True):
+                with self.subTest(label=label, poster=poster):
+                    attrs = ' poster="/cover.png"' if poster else ""
+                    body = (
+                        f'<p><video{attrs}><source src="/v.mp4">'
+                        f"<span>{label}</span></video></p>"
+                    )
+                    view = BeautifulSoup(
+                        MarkdownIt().render(self._markdown(body)), "html.parser"
+                    )
+                    self.assertIsNotNone(view.a)
+                    self.assertEqual(view.a["href"], "https://help.aliyun.com/v.mp4")
+                    if poster:
+                        self.assertEqual(
+                            view.a.img["src"], "https://help.aliyun.com/cover.png"
+                        )
+                        self.assertEqual(view.a.img["alt"], label)
+                    else:
+                        self.assertEqual(view.a.get_text(), label)
+
+    def test_addresses_inside_labels_do_not_create_nested_links(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        for address in ("https://example.org/start", "docs@example.org"):
+            for tag, attr in (("a", "href"), ("video", "src")):
+                with self.subTest(address=address, tag=tag):
+                    body = f'<p><{tag} {attr}="/more">&lt;{address}&gt;</{tag}></p>'
+                    view = BeautifulSoup(
+                        MarkdownIt().render(self._markdown(body)), "html.parser"
+                    )
+                    self.assertEqual(
+                        [a["href"] for a in view.find_all("a")],
+                        ["https://help.aliyun.com/more"],
+                    )
+                    self.assertEqual(view.a.get_text(), f"<{address}>")
+
+    def test_label_escaping_leaves_code_and_standalone_autolinks_alone(self) -> None:
+        body = (
+            '<p><video src="/v.mp4"><code>arr[0]</code></video></p>'
+            "<p>&lt;https://example.org/docs&gt;</p>"
+        )
+        content = self._markdown(body)
+        self.assertIn("[`arr[0]`](https://help.aliyun.com/v.mp4)", content)
+        self.assertIn("<https://example.org/docs>", content)
+
     def test_exclamation_before_video_links(self) -> None:
         try:
             from bs4 import BeautifulSoup

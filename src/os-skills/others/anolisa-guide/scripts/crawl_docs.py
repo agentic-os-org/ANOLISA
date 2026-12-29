@@ -937,6 +937,8 @@ def _convert_guide(html: str) -> str:
         is not None
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    # Ignore angle brackets in attributes such as wrapped link targets.
+    has_label_angles = "<a " in html and re.search(r">[^<>]*&lt;", html)
     has_link_punctuation = "!" in html and ("<a " in html or "<video" in html)
     has_emphasis_in_alt = "<img" in html and re.search(
         r"""<img\b[^>]*\balt=(?:"[^"]*[*_]|'[^']*[*_]|[^\s"'>]*[*_])""", html
@@ -958,7 +960,7 @@ def _convert_guide(html: str) -> str:
         and not ("<p" in html and re.search(r">\s*[~=]", html))
         and "<code" not in html
         and "<kbd" not in html and "<samp" not in html and not heading_images
-        and not has_labels and not has_link_punctuation
+        and not has_labels and not has_label_angles and not has_link_punctuation
         and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
         and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
@@ -1056,12 +1058,13 @@ def _convert_guide(html: str) -> str:
             # before adding our own entities for literal placeholders.
             text = _escape_literal_references(text)
             escape = super().escape
-            if "a" in parent_tags:
-                # Link-like text here is part of the label. Only code is verbatim.
+            if "a" in parent_tags or "video" in parent_tags:
+                # Video fallback text becomes a link or poster label too.
+                # Keep literal addresses from becoming nested autolinks.
                 return _transform_inline_prose(
                     text,
                     lambda part: escape(
-                        _escape_label(escape_placeholders(part)), parent_tags
+                        _escape_label(part.replace("<", "&lt;")), parent_tags
                     ),
                     protect_targets=False,
                 )
