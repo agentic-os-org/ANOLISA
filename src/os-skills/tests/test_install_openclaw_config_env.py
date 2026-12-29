@@ -128,7 +128,18 @@ if isinstance(data, dict):
 log = os.environ.get("OPENCLAW_STUB_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"argv": sys.argv[1:], "config": cfg, "primary": primary}) + "\n")
+        fh.write(
+            json.dumps(
+                {
+                    "argv": sys.argv[1:],
+                    "config": cfg,
+                    "primary": primary,
+                    "gateway_port": os.environ.get("OPENCLAW_GATEWAY_PORT"),
+                    "has_gateway_url": "OPENCLAW_GATEWAY_URL" in os.environ,
+                }
+            )
+            + "\n"
+        )
 print("ok")
 """
 
@@ -400,6 +411,94 @@ class ConfigEnvTestCase(unittest.TestCase):
             "gateway restart",
         ):
             self.assertIn(needle, " | ".join(commands))
+
+    def test_start_gateway_strips_inherited_url_and_pins_port_without_mutating_parent(self):
+        args = make_args(
+            "--config",
+            str(self.selected),
+            "--gateway-port",
+            "19137",
+            doctor_fix=True,
+        )
+        stale = {
+            "OPENCLAW_GATEWAY_PORT": "19138",
+            "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+        }
+        recorder = ChildCallRecorder()
+        with patch.dict(os.environ, stale), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(
+            installer, "clear_openclaw_gateway_port", lambda *_: None
+        ), patch.object(installer, "wait_gateway_ready", lambda *_: True), patch.object(
+            installer, "ensure_gateway_write_scope", lambda *_: None
+        ):
+            installer.start_gateway(args)
+            for key, value in stale.items():
+                self.assertEqual(os.environ[key], value)
+
+        expected = (
+            "doctor --fix",
+            "gateway stop",
+            "gateway install --port 19137",
+            "gateway restart",
+        )
+        self.assertEqual(len(recorder.calls), len(expected))
+        for command in expected:
+            with self.subTest(command=command):
+                env = recorder.env_of(command)
+                self.assertNotIn("OPENCLAW_GATEWAY_URL", env)
+                self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), "19137")
+                self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+
+    def test_start_gateway_pins_default_port_when_gateway_env_vars_are_absent(self):
+        args = make_args("--config", str(self.selected), doctor_fix=True)
+        recorder = ChildCallRecorder()
+        clean_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("OPENCLAW_GATEWAY_URL", "OPENCLAW_GATEWAY_PORT")
+        }
+        with patch.dict(os.environ, clean_env, clear=True), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(
+            installer, "clear_openclaw_gateway_port", lambda *_: None
+        ), patch.object(installer, "wait_gateway_ready", lambda *_: True), patch.object(
+            installer, "ensure_gateway_write_scope", lambda *_: None
+        ):
+            installer.start_gateway(args)
+            self.assertNotIn("OPENCLAW_GATEWAY_URL", os.environ)
+            self.assertNotIn("OPENCLAW_GATEWAY_PORT", os.environ)
+
+        for command in (
+            "doctor --fix",
+            "gateway stop",
+            "gateway install --port 18789",
+            "gateway restart",
+        ):
+            with self.subTest(command=command):
+                env = recorder.env_of(command)
+                self.assertNotIn("OPENCLAW_GATEWAY_URL", env)
+                self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), str(args.gateway_port))
+                self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+
+    def test_gateway_check_env_copies_openclaw_env_without_mutating_returned_dict(self):
+        args = make_args("--config", str(self.selected), "--gateway-port", "19137")
+        mocked = {
+            CONFIG_ENV_VAR: str(self.selected),
+            "OPENCLAW_GATEWAY_URL": "wss://remote.example:19999",
+            "OPENCLAW_GATEWAY_PORT": "19998",
+            "PATH": "/usr/bin",
+        }
+        original = dict(mocked)
+        with patch.object(installer, "openclaw_env", return_value=mocked):
+            env = installer.gateway_check_env(args)
+
+        self.assertIsNot(env, mocked)
+        self.assertEqual(mocked, original)
+        self.assertNotIn("OPENCLAW_GATEWAY_URL", env)
+        self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), "19137")
+        self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+        self.assertEqual(env["PATH"], "/usr/bin")
 
     def test_write_scope_smoke_test_receives_the_selected_config(self):
         args = make_args("--config", str(self.selected))
@@ -698,6 +797,74 @@ class ConfigEnvTestCase(unittest.TestCase):
             self.assertEqual(record["config"], str(selected), record["argv"])
             self.assertEqual(record["primary"], written_primary, record["argv"])
         self.assertEqual(primary_model(stale_default), "fixture-old/old-model")
+
+    def test_start_gateway_children_really_see_pinned_port_and_no_inherited_url(self):
+        """Executable reproduction: stub `openclaw` records real gateway child env."""
+        home = self.tmpdir / "home-gw-env"
+        home.mkdir()
+        bin_dir = self.tmpdir / "bin-gw-env"
+        bin_dir.mkdir()
+        stub = bin_dir / "openclaw"
+        stub.write_text(OPENCLAW_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+
+        selected = self.tmpdir / "selected-gw-env.json"
+        child_log = self.tmpdir / "children-gw-env.jsonl"
+        stale = {
+            "OPENCLAW_GATEWAY_PORT": "19138",
+            "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+        }
+        argv = [
+            "install_openclaw.py",
+            "--config",
+            str(selected),
+            "--gateway-port",
+            "19137",
+            "--doctor-fix",
+            "--api-key",
+            "test-placeholder-key",
+            "--skip-preflight",
+            "--skip-install-openclaw",
+            "--gateway-ready-timeout",
+            "0",
+        ]
+        with patch.object(sys, "argv", argv), patch.dict(
+            os.environ,
+            {
+                "HOME": str(home),
+                "PATH": os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]),
+                "OPENCLAW_STUB_LOG": str(child_log),
+                **stale,
+            },
+        ), patch.object(installer, "dependency_precheck", lambda *_: None), patch.object(
+            installer, "clear_openclaw_gateway_port", lambda *_: None
+        ), patch.object(installer, "print_gateway_logs", lambda *_: None), patch.object(
+            installer, "wait_gateway_ready", lambda *_: True
+        ):
+            installer.main()
+            for key, value in stale.items():
+                self.assertEqual(os.environ[key], value)
+
+        records = [
+            json.loads(line)
+            for line in child_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        joined = " | ".join(" ".join(r["argv"]) for r in records)
+        for needle in (
+            "doctor --fix",
+            "gateway stop",
+            "gateway install --port 19137",
+            "gateway restart",
+            "agent --message",
+        ):
+            self.assertIn(needle, joined)
+
+        for record in records:
+            with self.subTest(argv=record["argv"]):
+                self.assertFalse(record["has_gateway_url"])
+                self.assertEqual(record["gateway_port"], "19137")
+                self.assertEqual(record["config"], str(selected))
 
     def test_full_flow_writes_stripped_api_key_from_fallback_env(self):
         selected = self.tmpdir / "trimmed-openclaw.json"

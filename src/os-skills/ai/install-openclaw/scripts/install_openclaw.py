@@ -2696,8 +2696,8 @@ def print_gateway_logs(args):
 
 
 def gateway_check_env(args):
-    """Check the same local gateway as the service install and TCP probe."""
-    env = openclaw_env(args)
+    """Target the selected local gateway port for lifecycle and check commands."""
+    env = dict(openclaw_env(args))
     # An explicit URL takes precedence over the port. Let OpenClaw build
     # the loopback URL so it still honors TLS in the selected config.
     env.pop("OPENCLAW_GATEWAY_URL", None)
@@ -3124,7 +3124,7 @@ def _run_gateway_step(cmd, env, args):
 
 
 def start_gateway(args):
-    env = openclaw_env(args)
+    env = gateway_check_env(args)
     if args.doctor_fix:
         _run_gateway_step(["openclaw", "doctor", "--fix"], env, args)
     _run_gateway_step(["openclaw", "gateway", "stop"], env, args)
