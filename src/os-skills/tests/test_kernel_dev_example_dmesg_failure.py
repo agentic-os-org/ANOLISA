@@ -104,6 +104,44 @@ class KernelDevExampleDmesgFailureTests(unittest.TestCase):
         self.assertIn("Usage: dmesg_filter.sh", proc.stderr)
 
     @unittest.skipIf(MAKE is None, "make not available")
+    def test_make_status_rejects_invalid_module_name_before_dmesg(self) -> None:
+        for module in ("foo.bar", "foo["):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bindir = root / "bin"
+                bindir.mkdir()
+                marker = root / "dmesg.called"
+                _write_exec(bindir / "lsmod", "#!/bin/sh\necho 'hello_module 16384 0'\n")
+                _write_exec(
+                    bindir / "dmesg",
+                    '#!/bin/sh\ntouch "$MARKER"\necho "fooXbar: unrelated dot match"\n',
+                )
+                env = {
+                    **os.environ,
+                    "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+                    "LC_ALL": "C",
+                    "MARKER": str(marker),
+                }
+                proc = subprocess.run(
+                    [
+                        MAKE,
+                        "-C",
+                        str(EXAMPLES_DIR / "hello_module"),
+                        f"KERNEL_DIR={root / 'kbuild'}",
+                        "status",
+                        f"MODULE_NAME={module}",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                output = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertIn("Invalid module name", proc.stderr)
+                self.assertFalse(marker.exists(), "dmesg must not run for invalid module")
+
+    @unittest.skipIf(MAKE is None, "make not available")
     def test_make_status_and_log_fail_when_dmesg_fails(self) -> None:
         for module in MODULES:
             for target, empty_message in (
