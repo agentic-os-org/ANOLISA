@@ -149,7 +149,8 @@ if command -v gcc &>/dev/null; then
         printf '  %b %s\n' "${GREEN}✓${NC}" "$GCC_VERSION"
     fi
 else
-    echo -e "  ${RED}✗${NC} gcc not found"
+    GCC_ERROR="gcc not found"
+    echo -e "  ${RED}✗${NC} $GCC_ERROR"
 fi
 echo ""
 

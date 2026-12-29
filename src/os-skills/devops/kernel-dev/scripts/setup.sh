@@ -46,6 +46,20 @@ ARCH=$(uname -m)
 source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
 KERNEL_VER=$(require_kernel_release)
 
+# Validate the kernel build directory before prompting or installing packages.
+BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+    case "$BUILD_DIR" in
+        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
+        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+    esac
+fi
+if contains_control_char "$BUILD_DIR"; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC" >&2
+    exit 1
+fi
+
 echo "========================================"
 echo "  Kernel Development Environment Setup"
 echo "========================================"
@@ -142,18 +156,6 @@ echo ""
 
 # Verify installation
 print_step "Step 5: Verification"
-BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
-    BUILD_DIR="$KERNEL_BUILD_DIR"
-    case "$BUILD_DIR" in
-        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
-        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
-    esac
-fi
-if contains_control_char "$BUILD_DIR"; then
-    printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC" >&2
-    exit 1
-fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
    && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")

@@ -31,8 +31,14 @@ dmesg_failure() {
 }
 
 dmesg_filter() {
-    local module=$1 normalized=${1//-/_}
-    awk -v mod="$module" -v norm="$normalized" 'BEGIN{m=tolower(mod); n=tolower(norm); alt=(n == m ? m : "(" m "|" n ")")} {l=tolower($0); if (l ~ ("(^|[^a-z0-9_-])" alt "([^a-z0-9_-]|$)")) print}'
+    LC_ALL=C awk -v mod="$1" '
+        BEGIN {
+            mod = tolower(mod)
+            gsub(/[-_]/, "[-_]", mod)
+            pattern = "(^|[^a-z0-9_-])" mod "([^a-z0-9_-]|$)"
+        }
+        tolower($0) ~ pattern
+    '
 }
 
 show_dmesg() {
@@ -48,7 +54,7 @@ show_dmesg() {
         if [ -n "$filtered" ]; then
             printf '%s\n' "$filtered"
         else
-            echo "$empty_message"
+            printf '%s\n' "$empty_message"
         fi
     else
         rc=$?
