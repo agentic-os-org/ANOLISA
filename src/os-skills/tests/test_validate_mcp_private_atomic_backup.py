@@ -196,14 +196,15 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
                 ["mcp.json", "mcp.json.bak"],
             )
 
-    def test_absent_backup_replace_failure_leaves_no_staging_files(self) -> None:
+    def test_absent_backup_publish_failure_leaves_no_staging_files(self) -> None:
         module = _load_module()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = root / "mcp.json"
             config.write_bytes(MALFORMED_SECRET_CONFIG)
             stderr = io.StringIO()
-            with mock.patch.object(module.os, "replace", side_effect=OSError("disk full")), \
+            publish = "rename" if os.name == "nt" else "link"
+            with mock.patch.object(module.os, publish, side_effect=OSError("disk full")), \
                     redirect_stdout(io.StringIO()), redirect_stderr(stderr):
                 with self.assertRaises(SystemExit) as raised:
                     module.merge(VALID_MERGE_PAYLOAD, str(config))

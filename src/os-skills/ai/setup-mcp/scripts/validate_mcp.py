@@ -102,8 +102,33 @@ def _validate_unicode(document):
                 raise _SurrogateError("unpaired Unicode surrogate") from None
 
 
-def _backup_privately(src_path, dst_path):
-    """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
+def _publish_new_backup(staging, path):
+    """Return the staging name still needing cleanup, if any."""
+    if os.name == "nt":
+        os.rename(staging, path)
+        return None
+    os.link(staging, path)
+    return staging
+
+
+def _matches_backup(path, original, published):
+    """Use the original config as the reference until its final rename."""
+    try:
+        if not stat.S_ISREG(published.st_mode) or not os.path.samestat(os.lstat(path), published):
+            return False
+        if not stat.S_ISREG(os.stat(original).st_mode):
+            return False
+        with open(path, "rb") as backup, open(original, "rb") as source:
+            for block in iter(lambda: source.read(64 * 1024), b""):
+                if backup.read(len(block)) != block:
+                    return False
+            return not backup.read(1) and os.path.samestat(os.lstat(path), published)
+    except OSError:
+        return False
+
+
+def _backup_privately(src_path, dst_path, previous_symlink):
+    """Stage a private copy, without replacing a newly occupied backup slot."""
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
     os.makedirs(dst_dir, exist_ok=True)
     staging = None
@@ -120,8 +145,14 @@ def _backup_privately(src_path, dst_path):
                 shutil.copyfileobj(src, dst)
                 dst.flush()
                 os.fsync(dst.fileno())
-        os.replace(staging, dst_path)
-        staging = None
+                staged = os.fstat(dst.fileno())
+        if previous_symlink is None:
+            staging = _publish_new_backup(staging, dst_path)
+        else:
+            if os.readlink(dst_path) != previous_symlink:
+                raise OSError("backup symlink changed during copy")
+            os.replace(staging, dst_path)
+            staging = None
     finally:
         if fd is not None:
             try:
@@ -133,6 +164,8 @@ def _backup_privately(src_path, dst_path):
                 os.remove(staging)
             except OSError:
                 pass
+    # A Windows rename can change the file ID on exFAT.
+    return os.lstat(dst_path) if os.name == "nt" else staged
 
 
 def _inspect_backup_slot(config_path: str, backup_path: str) -> tuple:
@@ -164,7 +197,7 @@ def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
     return absent
 
 
-def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
+def _restore_backup_symlink(backup_path: str, link_target: str, published) -> None:
     """Best-effort restore of a pre-existing .bak symlink after a failed publish."""
     dst_dir = os.path.dirname(os.path.abspath(backup_path)) or "."
     try:
@@ -173,7 +206,8 @@ def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
         ) as tmp_dir:
             staged_link = os.path.join(tmp_dir, "link")
             os.symlink(link_target, staged_link)
-            os.replace(staged_link, backup_path)
+            if os.path.samestat(os.lstat(backup_path), published):
+                os.replace(staged_link, backup_path)
             return
     except OSError:
         pass
@@ -184,25 +218,25 @@ def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
             dir=dst_dir, prefix=".", suffix=".bak"
         )
         os.close(fd)
+        if not os.path.samestat(os.lstat(backup_path), published):
+            os.remove(saved_backup)
+            return
         os.replace(backup_path, saved_backup)
         moved_backup = True
         os.symlink(link_target, backup_path)
     except OSError:
         if moved_backup:
             try:
-                os.replace(saved_backup, backup_path)
+                saved_backup = _publish_new_backup(saved_backup, backup_path)
+            except FileExistsError:
+                pass  # Leave the other writer's file in place.
             except OSError:
-                pass
-        elif saved_backup is not None:
-            try:
-                os.remove(saved_backup)
-            except OSError:
-                pass
-        return
-    try:
-        os.remove(saved_backup)
-    except OSError:
-        pass
+                return
+    if saved_backup is not None:
+        try:
+            os.remove(saved_backup)
+        except OSError:
+            pass
 
 
 def _try_merge_lock(target: str) -> int:
@@ -520,14 +554,12 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             os.fsync(f.fileno())
         if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
-        backup_created = False
+        published = None
         previous_backup_symlink = None
         if backup_path is not None:
-            backup_created, previous_backup_symlink = _inspect_backup_slot(
-                config_path, backup_path
-            )
+            _, previous_backup_symlink = _inspect_backup_slot(config_path, backup_path)
             try:
-                _backup_privately(config_path, backup_path)
+                published = _backup_privately(config_path, backup_path, previous_backup_symlink)
             except OSError as backup_error:
                 print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
                 sys.exit(1)
@@ -536,16 +568,19 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             # Use the same rollback as a failed rename before changing the target.
             if previous_backup_symlink is not None and not os.path.samefile(config_path, target):
                 raise OSError("replacing the backup changed the config path")
+            if published is not None and not _matches_backup(backup_path, target, published):
+                raise OSError("backup changed or differs from the original config")
             os.replace(staging, target)
             staging = None
         except OSError:
-            if backup_created:
-                try:
-                    os.remove(backup_path)
-                except OSError:
-                    pass
-            elif previous_backup_symlink is not None:
-                _restore_backup_symlink(backup_path, previous_backup_symlink)
+            if published is not None and _matches_backup(backup_path, target, published):
+                if previous_backup_symlink is not None:
+                    _restore_backup_symlink(backup_path, previous_backup_symlink, published)
+                else:
+                    try:
+                        os.remove(backup_path)
+                    except OSError:
+                        pass
             raise
         if backup_path is not None:
             print(f"WARNING: Original kept at {backup_path}", file=sys.stderr)
