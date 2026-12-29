@@ -75,6 +75,46 @@ class TestTruncatedPredictionsFile:
         assert [path.name for path in store.output_dir.iterdir()] == ["preds.json"]
 
 
+def test_array_predictions_survive_append_replacement_and_removal(store):
+    store.output_dir.mkdir()
+    first = {**_prediction("A").model_dump(), "details": {"label": "原始记录"}}
+    second = _prediction("B").model_dump()
+    store.predictions_path.write_text(json.dumps([first, second]), encoding="utf-8-sig")
+    original = store.predictions_path.read_bytes()
+    assert store.check_resume("test") == set()
+    assert store.predictions_path.read_bytes() == original
+
+    store.write_prediction(_prediction("C"))
+    assert store._load_predictions() == {"A": first, "B": second, "C": _prediction("C").model_dump()}
+    store.write_prediction(_prediction("B", "replacement"))
+    store._remove_prediction("C")
+    assert store._load_predictions() == {"A": first, "B": _prediction("B", "replacement").model_dump()}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        '[{"instance_id":"A"},{"instance_id":"A"}]',
+        '[{"instance_id":"A","instance_id":"B"}]',
+        '[{"instance_id":"A"},null]',
+        '[{"instance_id":"A"},{"model_patch":"orphan"}]',
+        '[{"instance_id":"A"},{"instance_id":"  "}]',
+        '{"A":{"instance_id":"B","model_patch":"other"}}',
+    ],
+)
+def test_unidentified_or_conflicting_patches_stop_all_writes(store, document):
+    store.output_dir.mkdir()
+    original = document.encode("utf-8")
+    store.predictions_path.write_bytes(original)
+    with pytest.raises(RunResumeError, match="preds.json"):
+        store.check_resume("test")
+    with pytest.raises(RunResumeError, match="preds.json"):
+        store.write_prediction(_prediction("C"))
+    with pytest.raises(RunResumeError, match="preds.json"):
+        store._remove_prediction("A")
+    assert store.predictions_path.read_bytes() == original
+
+
 def test_large_prediction_update_does_not_materialize_the_encoded_batch(store):
     # Escapes make the wire representation much larger than the decoded values.
     rows = {str(i): _prediction(str(i), "树" * 8192 + '\n  },\n  "').model_dump() for i in range(32)}

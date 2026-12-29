@@ -68,6 +68,7 @@ def test_resume_preserves_predictions_before_preparing_new_cases(tmp_path: Path,
             {"instance_id": "team/project/case-1", "agent_name": "cosh", "success": False},
         ),
         ("preds.json", {"old": {"model_name_or_path": "cosh"}}),
+        ("preds.json", [{"instance_id": "old", "model_name_or_path": "cosh", "model_patch": "diff"}]),
         ("run_metadata.json", {"agent_name": "cosh"}),
         ("run_metadata.json", {"agent_name": "openclaw", "agent_names": ["openclaw", "cosh"]}),
         ("input-manifests/old/input_manifest.json", {"agent_name": "cosh"}),
@@ -195,6 +196,7 @@ def test_cli_preserves_log_when_result_scan_fails(tmp_path: Path) -> None:
     [
         '{"case":{"model_name_or_path":"openclaw"},"case":{"model_name_or_path":"cosh"}}',
         '{"case":{"model_name_or_path":"openclaw","model_name_or_path":"cosh"}}',
+        '[{"instance_id":"case","model_patch":"one"},{"instance_id":"case","model_patch":"two"}]',
     ],
 )
 def test_cli_refuses_ambiguous_predictions_before_starting(tmp_path: Path, document: str) -> None:
