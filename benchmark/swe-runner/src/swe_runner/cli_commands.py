@@ -469,10 +469,12 @@ def analyze_traces_command(
     if dry_run:
         return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
 
-    _check_output_inputs(
-        analyze_output / log_filename(ANALYZE_TRACES_OUTPUT_SUBDIR),
-        ("--run-metadata", expanded_run_metadata),
-    )
+    log = analyze_output / log_filename(ANALYZE_TRACES_OUTPUT_SUBDIR)
+    _check_output_inputs(log, ("--run-metadata", expanded_run_metadata))
+    # Opening the log truncates it before either reader can inspect its input.
+    if log.exists():
+        for source in plan.input_files(effective_trace_root):
+            _check_output_inputs(log, (f"trace input {source}", source))
     if expanded_run_metadata is not None:
         try:
             if is_trace_csv_output(expanded_run_metadata, analyze_output):

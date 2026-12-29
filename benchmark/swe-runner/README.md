@@ -1142,6 +1142,12 @@ Keep `trace_details/` and `trace_metrics/` as regular directories. The exporter
 rejects symbolic links and junctions there to avoid replacing another report's
 CSVs. To relocate a report, link the whole analysis directory instead.
 
+Keep `swe-runner.analyze-traces.log` separate from imported trace JSON
+and OpenClaw session files. Before opening an existing log, the command
+checks for hard links and symbolic links to the files it will read,
+including sessions it must inspect to select the requested window.
+Choose a different `--output` if the command reports a conflict.
+
 Keep `--run-metadata` outside the summary and metrics CSV paths and
 `trace_details/*.csv`. A real export checks the resolved input before
 collection because it also removes detail CSVs for cases no longer selected.
