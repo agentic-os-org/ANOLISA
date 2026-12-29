@@ -785,6 +785,12 @@ Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
 estimate usage from requests, even if a read later fails. The script shipped
 with v0.6.1 only checks shell commands.
 
+The report lists JSON `by_session` entries by agent ID, then by session
+filename, both in ascending, case-sensitive order. The workspace summary
+uses the agent's workspace from `openclaw.json` when configured. Otherwise
+it shows the first known `cwd` in filename order. Each session keeps its
+own `cwd` when present.
+
 For JSON export with the script in this source tree, set `--output` to a
 separate report file. The script replaces an existing report but rejects
 `openclaw.json`, session logs and links to those inputs, including a hard

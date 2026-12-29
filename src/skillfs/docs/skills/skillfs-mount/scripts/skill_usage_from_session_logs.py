@@ -476,7 +476,9 @@ def analyze_all_sessions(
         print(f"Agents directory not found: {agents_dir}")
         return results
 
-    for agent_dir in agents_dir.iterdir():
+    # Discovery order sets both the JSON session order and the first known
+    # workspace shown for an unconfigured agent. Compare names case-sensitively.
+    for agent_dir in sorted(agents_dir.iterdir(), key=lambda path: path.name):
         if not agent_dir.is_dir():
             continue
 
@@ -486,7 +488,10 @@ def analyze_all_sessions(
         if not sessions_dir.is_dir():
             continue
 
-        session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
+        session_files = sorted(
+            (path for path in sessions_dir.glob("*.jsonl") if path.is_file()),
+            key=lambda path: path.name,
+        )
         if sources is not None:
             # Sessions without skill calls are absent from the report but still inputs.
             sources.paths.extend(session_files)
