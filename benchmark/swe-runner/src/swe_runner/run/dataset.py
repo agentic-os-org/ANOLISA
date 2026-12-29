@@ -20,6 +20,7 @@ import glob
 import logging
 import os
 import re
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import datasets as hf_datasets
@@ -124,61 +125,96 @@ def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
         config.split,
     )
     ds = _load_split(path, config.split)
-    instances = [SWEInstance.from_dataset_row(row) for row in ds]
-    logger.info("DATASET_LOAD_DONE instance=global raw_instances=%s path=%s", len(instances), path)
-    filtered = filter_instances(instances, config)
-    logger.info(
-        "DATASET_FILTER_DONE instance=global filtered_instances=%s raw_instances=%s",
-        len(filtered),
-        len(instances),
-    )
+    if _can_project_ids(ds):
+        total = len(ds)
+        instances = None
+    else:
+        instances = [SWEInstance.from_dataset_row(row) for row in ds]
+        total = len(instances)
+    logger.info("DATASET_LOAD_DONE instance=global raw_instances=%s path=%s", total, path)
+    if instances is None:
+        positions = _filter_positions(_dataset_ids(ds), total, config)
+        filtered = list(_selected_instances(ds, positions))
+    else:
+        filtered = filter_instances(instances, config)
+    logger.info("DATASET_FILTER_DONE instance=global filtered_instances=%s raw_instances=%s", len(filtered), total)
     return filtered
 
 
+def _can_project_ids(ds: hf_datasets.Dataset) -> bool:
+    """Only skip rows that already satisfy the instance's string field contract."""
+    if not isinstance(ds, hf_datasets.Dataset) or ds.format["type"] is not None:
+        return False
+    features = ds.features
+    if set(ds.format["columns"]) != set(features):
+        return False
+    for name, field in SWEInstance.model_fields.items():
+        if name not in features:
+            if field.is_required():
+                return False
+            continue
+        feature = features[name]
+        if not isinstance(feature, hf_datasets.Value) or feature.dtype not in {"string", "large_string", "null"}:
+            return False
+        if field.is_required() and ds.data.column(name).null_count:
+            return False
+    return True
+
+
+def _dataset_ids(ds: hf_datasets.Dataset) -> Iterator[str]:
+    # Read logical rows, including any existing selection or reordering.
+    for batch in ds.select_columns("instance_id").iter(batch_size=1024):
+        yield from batch["instance_id"]
+
+
+def _selected_instances(ds: hf_datasets.Dataset, positions: Sequence[int]) -> Iterator[SWEInstance]:
+    # Gather bounded batches of full rows. This also avoids building a
+    # second Arrow index for a selection that we only traverse once.
+    for start in range(0, len(positions), 128):
+        batch = ds[positions[start : start + 128]]
+        for i in range(len(batch["instance_id"])):
+            yield SWEInstance.from_dataset_row({name: values[i] for name, values in batch.items()})
+
+
 def filter_instances(instances: list[SWEInstance], config: DatasetConfig) -> list[SWEInstance]:
-    """Apply filters to a list of SWEInstance objects.
+    """Apply the same selection to an already materialized list."""
+    positions = _filter_positions((i.instance_id for i in instances), len(instances), config)
+    return [instances[i] for i in positions]
 
-    Filters are applied in order:
-    1. instance_ids — keep only matching IDs
-    2. filter_regex — keep only IDs matching the regex
-    3. slice_range — slice the result list
 
-    Args:
-        instances: Unfiltered list of instances.
-        config: Dataset configuration with filter settings.
-
-    Returns:
-        Filtered list of instances.
-    """
-    result = list(instances)
+def _filter_positions(ids: Iterable[str], total: int, config: DatasetConfig) -> Sequence[int]:
+    """Keep dataset order and duplicate IDs. Slice only after both ID filters."""
     logger.info(
         "FILTER_START instance=global total=%s instance_ids=%s filter_regex=%s slice_range=%s",
-        len(result),
+        total,
         len(config.instance_ids) if config.instance_ids else 0,
         config.filter_regex,
         config.slice_range,
     )
-
-    if config.instance_ids:
-        id_set = set(config.instance_ids)
-        result = [i for i in result if i.instance_id in id_set]
-        logger.info("FILTER_INSTANCE_IDS instance=global remaining=%s requested=%s", len(result), len(id_set))
-
-    if config.filter_regex:
-        pattern = re.compile(config.filter_regex)
-        result = [i for i in result if pattern.search(i.instance_id)]
-        logger.info("FILTER_REGEX instance=global remaining=%s pattern=%s", len(result), config.filter_regex)
+    positions: Sequence[int] = range(total)
+    if config.instance_ids or config.filter_regex:
+        requested = set(config.instance_ids) if config.instance_ids else None
+        pattern = re.compile(config.filter_regex) if config.filter_regex else None
+        matches = []
+        by_id = 0
+        for index, instance_id in enumerate(ids):
+            if requested is not None and instance_id not in requested:
+                continue
+            by_id += 1
+            if pattern is None or pattern.search(instance_id):
+                matches.append(index)
+        positions = matches
+        if requested is not None:
+            logger.info("FILTER_INSTANCE_IDS instance=global remaining=%s requested=%s", by_id, len(requested))
+        if pattern is not None:
+            logger.info("FILTER_REGEX instance=global remaining=%s pattern=%s", len(positions), config.filter_regex)
 
     slice_tuple = config.get_slice()
     if slice_tuple is not None:
         start, end = slice_tuple
-        open_ended = (
-            end == -1
-            and config.slice_range is not None
-            and config.slice_range.endswith(":")
-        )
-        result = result[start:] if open_ended else result[start:end]
-        logger.info("FILTER_SLICE instance=global remaining=%s start=%s end=%s", len(result), start, end)
+        open_ended = end == -1 and config.slice_range is not None and config.slice_range.endswith(":")
+        positions = positions[start:] if open_ended else positions[start:end]
+        logger.info("FILTER_SLICE instance=global remaining=%s start=%s end=%s", len(positions), start, end)
 
-    logger.info("FILTER_END instance=global remaining=%s", len(result))
-    return result
+    logger.info("FILTER_END instance=global remaining=%s", len(positions))
+    return positions

@@ -125,6 +125,55 @@ class TestLoadDataset:
         session.assert_not_called()
         setup.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("slice_range", "expected"),
+        [("1:-1", [0, 1]), ("-2:", [1, 0]), ("7:9", [])],
+    )
+    def test_materialize_only_selected_rows(self, slice_range: str, expected: list[int]) -> None:
+        # The split already has its own row mapping. Neither requested ID
+        # order nor physical Arrow row order determines the task order.
+        other = {**MOCK_DATASET_ROWS[0], "instance_id": "django__django-extra"}
+        split = datasets.Dataset.from_list([*MOCK_DATASET_ROWS, other]).select([2, 1, 3, 0, 2, 1, 0])
+        instances = _mock_instances()
+        config = DatasetConfig(
+            instance_ids=[instances[0].instance_id, instances[1].instance_id, instances[2].instance_id],
+            filter_regex="django",
+            slice_range=slice_range,
+        )
+        with (
+            patch("swe_runner.run.dataset._load_split", return_value=split),
+            patch.object(SWEInstance, "from_dataset_row", wraps=SWEInstance.from_dataset_row) as convert,
+        ):
+            assert load_dataset(config) == [instances[i] for i in expected]
+        assert convert.call_count == len(expected)
+
+    @pytest.mark.parametrize(("bounds", "expected"), [("1:2", [1]), ("3:", []), ("9:10", [])])
+    def test_slice_alone_needs_no_id_scan(self, bounds: str, expected: list[int]) -> None:
+        split = datasets.Dataset.from_list(MOCK_DATASET_ROWS)
+        instances = _mock_instances()
+        with (
+            patch("swe_runner.run.dataset._load_split", return_value=split),
+            patch.object(split, "select_columns", side_effect=AssertionError("unexpected column scan")),
+            patch.object(SWEInstance, "from_dataset_row", wraps=SWEInstance.from_dataset_row) as convert,
+        ):
+            assert load_dataset(DatasetConfig(slice_range=bounds)) == [instances[i] for i in expected]
+        assert convert.call_count == len(expected)
+
+    def test_order_across_id_and_payload_batches(self) -> None:
+        rows = [{**MOCK_DATASET_ROWS[0], "instance_id": f"task-{n}"} for n in range(1030)]
+        split = datasets.Dataset.from_list(rows)
+        with patch("swe_runner.run.dataset._load_split", return_value=split):
+            result = load_dataset(DatasetConfig(filter_regex="[02468]$", slice_range="-131:"))
+        assert [task.instance_id for task in result] == [row["instance_id"] for row in rows[::2][-131:]]
+
+    def test_unselected_null_still_requires_validation(self) -> None:
+        split = datasets.Dataset.from_list([MOCK_DATASET_ROWS[0], {**MOCK_DATASET_ROWS[1], "patch": None}])
+        with (
+            patch("swe_runner.run.dataset._load_split", return_value=split),
+            pytest.raises(ValidationError, match="patch"),
+        ):
+            load_dataset(DatasetConfig(slice_range=":1"))
+
     def test_saved_split_uses_literal_name_and_filters(self, tmp_path: Path) -> None:
         root = tmp_path / "local"
         datasets.DatasetDict(

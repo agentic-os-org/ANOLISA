@@ -213,6 +213,11 @@ Filters are applied in this order:
 2. `--filter`
 3. `--slice`
 
+For standard text columns, the runner scans only the instance IDs to
+choose rows, then reads the selected tasks in batches in dataset order.
+A slice alone needs no ID scan. Splits with missing, null or non-text
+required values still go through full row validation before filtering.
+
 The CLI checks the syntax of the Python regular expression in `--filter`
 before checking the agent environment or loading the dataset.
 
