@@ -555,20 +555,37 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
     operator inside a quoted string (echo "<<'EOF'") is data, not a
     heredoc: matching it would swallow the following commands as body.
     """
-    for m in _HEREDOC_OP_RE.finditer(line):
-        quote: str | None = None
-        escaped = False
-        for char in line[: m.start()]:
-            if escaped:
-                escaped = False
-            elif char == "\\" and quote != "'":
-                escaped = True
-            elif char in ("'", '"'):
-                if quote is None:
-                    quote = char
-                elif quote == char:
-                    quote = None
-        if quote is None and not escaped:
+    if "<<" not in line:
+        return None
+
+    quote: str | None = None
+    escaped = False
+    arithmetic: list[bool] = []
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char in ("'", '"'):
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+        elif quote is not None:
+            continue
+        elif char == "(":
+            # Inside ((...)) and $((...)), << shifts bits. Grouping keeps
+            # that context, but a nested $(...) runs a shell command.
+            nested = bool(arithmetic and arithmetic[-1])
+            if index and line[index - 1] == "$":
+                nested = False
+            arithmetic.append(line.startswith("((", index) or nested)
+        elif char == ")" and arithmetic:
+            arithmetic.pop()
+        elif char == "<" and not (arithmetic and arithmetic[-1]):
+            m = _HEREDOC_OP_RE.match(line, index)
+            if not m:
+                continue
             marker = m.group(2) or m.group(3) or m.group(4)
             return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
     return None

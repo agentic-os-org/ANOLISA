@@ -190,6 +190,37 @@ def test_escaped_heredoc_operator_does_not_swallow_later_steps(tmp_path):
     assert "`echo step3`" in skill
 
 
+def test_arithmetic_shifts_keep_subsequent_solution_steps(tmp_path: Path) -> None:
+    for expression in (
+        "size=$((1 << bits))",
+        "(( size = (base + 1) << bits ))",
+        "size=$(((1 << bits) + (2 << extra)))",
+    ):
+        skill = _skill(f"bits=8\n{expression}\nprintf '%s' \"$size\"\n", tmp_path)
+        assert (
+            f"1. `bits=8`\n2. `{expression}`\n3. `printf '%s' \"$size\"`"
+        ) in skill
+
+
+def test_shift_before_real_heredoc_keeps_body_and_followup(tmp_path: Path) -> None:
+    command = "head -n $((1 << bits))"
+    skill = _skill(f"{command} <<'DATA'\none\ntwo\nDATA\nprintf done\n", tmp_path)
+    assert (
+        f"1. Provide heredoc input to `{command}`:\none\ntwo\n2. `printf done`"
+    ) in skill
+
+
+def test_shell_commands_inside_parentheses_keep_real_heredocs(tmp_path: Path) -> None:
+    for command, end in (
+        ("printf '((%s' hi && cat", ""),
+        ("data=$(cat", ")"),
+        ("( cat", ")"),
+        ("size=$((1 + $(cat", ")))"),
+    ):
+        skill = _skill(f"{command} <<DATA\n2\nDATA\n{end}\n", tmp_path)
+        assert f"Provide heredoc input to `{command}`:\n2\n" in skill
+
+
 def test_redirected_heredoc_keeps_the_receiving_command(tmp_path: Path) -> None:
     for header, command in (
         ("sort -u <<'DATA' > names.txt", "sort -u > names.txt"),
