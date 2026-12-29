@@ -448,6 +448,45 @@ def test_analysis_rebuilds_ambiguous_cached_report(tmp_path, monkeypatch):
     assert path.read_text(encoding="utf-8") == valid
 
 
+@pytest.mark.parametrize("target", ["T001", "T002"])
+def test_analysis_rebuilds_deeply_nested_report(tmp_path, monkeypatch, capsys, target):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    calls = []
+
+    def classify(*args):
+        calls.append(1)
+        return {"category": "tool_error", "key_reason_zh": "timeout"}
+
+    monkeypatch.setattr(analyze, "llm_classify_failure", classify)
+    for task in ("T001", "T002"):
+        grade = {"type": "grading_result", "passed": task == "T001", "scores": {}}
+        (tmp_path / f"{task}_a.jsonl").write_text(json.dumps(grade), encoding="utf-8")
+    reports = tmp_path / "reports"
+    args = (tmp_path, tmp_path, reports, "", "", "offline")
+    analyze.generate_reports(*args)
+    path = reports / f"{target}_a.json"
+    original = path.read_bytes()
+    calls.clear()
+
+    # Simulate a decoder limit on one file without assuming a stack depth.
+    marker = '{"metadata": []}'
+    path.write_text(marker, encoding="utf-8")
+    loads = json.loads
+
+    def decode(text, **kwargs):
+        if text == marker:
+            raise RecursionError("too deeply nested")
+        return loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    assert analyze.generate_reports(*args) == 2
+    assert f"Skipping {path}: too deeply nested" in capsys.readouterr().err
+    assert path.read_bytes() == original
+    assert calls == ([1] if target == "T002" else [])
+
+
 def test_analysis_matches_standalone_scores_for_archived_grades(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
     import analyze
