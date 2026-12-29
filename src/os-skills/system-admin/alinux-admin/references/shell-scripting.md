@@ -41,7 +41,9 @@ TMPDIR_WORK=$(mktemp -d)
 
 ## 参数解析
 
-带默认值和验证的参数解析模板：
+把选项放在唯一的部署目标前，例如 `./deploy.sh -e staging -d app.example`。
+`getopts` 遇到目标就会停止解析，也可能把紧跟在 `-e` 后的 `-d` 当作环境名。
+为避免误执行部署，下面的模板拒绝多余参数，环境名和目标都不能为空或以 `-` 开头。
 
 ```bash
 usage() {
@@ -56,7 +58,10 @@ DRY_RUN=false
 
 while getopts ":e:dh" opt; do
     case $opt in
-        e) ENV="$OPTARG" ;;
+        e)
+            [[ -n "$OPTARG" && "$OPTARG" != -* ]] || { echo "错误: -e 需要环境名" >&2; usage; }
+            ENV="$OPTARG"
+            ;;
         d) DRY_RUN=true ;;
         h) usage ;;
         :) echo "选项 -$OPTARG 需要参数。" >&2; usage ;;
@@ -65,7 +70,10 @@ while getopts ":e:dh" opt; do
 done
 shift $((OPTIND - 1))
 
-[[ $# -lt 1 ]] && { echo "错误: 需要目标" >&2; usage; }
+if [[ $# -ne 1 || -z "$1" || "$1" == -* ]]; then
+    echo "错误: 请将选项放在唯一的部署目标前" >&2
+    usage
+fi
 TARGET="$1"
 ```
 
@@ -130,7 +138,10 @@ DRY_RUN=false
 
 while getopts ":e:dh" opt; do
     case $opt in
-        e) ENV="$OPTARG" ;;
+        e)
+            [[ -n "$OPTARG" && "$OPTARG" != -* ]] || { echo "错误: -e 需要环境名" >&2; usage; }
+            ENV="$OPTARG"
+            ;;
         d) DRY_RUN=true ;;
         h) usage ;;
         :) echo "选项 -$OPTARG 需要参数。" >&2; usage ;;
@@ -139,7 +150,10 @@ while getopts ":e:dh" opt; do
 done
 shift $((OPTIND - 1))
 
-[[ $# -lt 1 ]] && { echo "错误: 需要目标" >&2; usage; }
+if [[ $# -ne 1 || -z "$1" || "$1" == -* ]]; then
+    echo "错误: 请将选项放在唯一的部署目标前" >&2
+    usage
+fi
 TARGET="$1"
 
 # 创建临时目录
