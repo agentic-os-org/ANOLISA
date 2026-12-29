@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -276,7 +277,8 @@ class OpenClawCaseProfileManager:
 
     def resolve_base_config_path(self) -> Path:
         """Resolve and validate the host base OpenClaw config path."""
-        return resolve_openclaw_config_path(self._base_config_path)
+        path, _ = self._base_config_source()
+        return path
 
     def prepare(
         self,
@@ -395,29 +397,35 @@ class OpenClawCaseProfileManager:
                     with contextlib.suppress(BaseException):
                         logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
 
+    def _base_config_source(self) -> tuple[Path, bool]:
+        """Check the source before workspace reset and again when staging the profile."""
+        path = resolve_openclaw_config_path(self._base_config_path)
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError as exc:
+            if path.is_symlink():
+                raise AgentEnvironmentError(f"OpenClaw base config is a broken symlink: {path}") from exc
+            # Only an absent default may use {}. Explicit configs carry the
+            # provider and plugin wiring requested for this run.
+            if self._base_config_path is not None or resolve_openclaw_config_path_from_env() is not None:
+                raise AgentEnvironmentError(f"OpenClaw base config not found: {path}") from exc
+            return path, False
+        except OSError as exc:
+            raise AgentEnvironmentError(f"Cannot inspect OpenClaw base config {path}: {exc}") from exc
+
+        if not stat.S_ISREG(mode):
+            raise AgentEnvironmentError(f"OpenClaw base config is not a file: {path}")
+        return path, True
+
     def _copy_base_config(self, target_config_path: Path) -> None:
         try:
-            source_config_path = self.resolve_base_config_path()
+            source_config_path, available = self._base_config_source()
         except RuntimeError as exc:
             # Resolution can reject a broken link before the file checks below.
             raise AgentEnvironmentError(str(exc)) from exc
-        if source_config_path.exists():
-            if not source_config_path.is_file():
-                raise AgentEnvironmentError(f"OpenClaw base config is not a file: {source_config_path}")
+        if available:
             shutil.copy2(source_config_path, target_config_path)
             return
-
-        if source_config_path.is_symlink():
-            raise AgentEnvironmentError(f"OpenClaw base config is a broken symlink: {source_config_path}")
-
-        # An explicitly requested base config (--base-config or OPENCLAW_CONFIG_PATH)
-        # carries the run's provider and plugin wiring, so falling back to an empty
-        # config would silently measure a different setup than the caller asked for.
-        env_config_path = resolve_openclaw_config_path_from_env() if self._base_config_path is None else None
-        if self._base_config_path is not None or (
-            env_config_path is not None and source_config_path == env_config_path
-        ):
-            raise AgentEnvironmentError(f"OpenClaw base config not found: {source_config_path}")
 
         target_config_path.write_text(json.dumps({}, indent=2), encoding="utf-8")
         logger.warning("OPENCLAW_BASE_CONFIG_MISSING path=%s using_empty_config=true", source_config_path)

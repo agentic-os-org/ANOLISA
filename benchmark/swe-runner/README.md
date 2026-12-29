@@ -669,6 +669,11 @@ Base OpenClaw config resolution order:
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`, `$OPENCLAW_HOME/openclaw.json`, or `~/.openclaw/openclaw.json`
 
+OpenClaw checks the base config before pulling the image or clearing the
+previous workspace. A missing explicit config, a broken link, or a path
+that is not a regular file stops preparation. A missing default config
+still starts the profile with `{}`.
+
 While those host environment variables select the base config template and host
 plugin discovery roots, every per-instance `openclaw` CLI subprocess
 (`sandbox recreate`, `sandbox explain`, and `agent --local`) runs with an
