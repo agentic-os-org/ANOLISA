@@ -28,9 +28,16 @@ def decode_response(raw: bytes) -> str:
         raise ValueError("response is not valid UTF-8") from exc
 
 
-def read_response(stream) -> str:
-    buffer = getattr(stream, "buffer", None)
-    raw = buffer.read() if buffer is not None else stream.read()
+def read_response(stream=None) -> str:
+    if stream is None:
+        stream = sys.stdin
+    try:
+        if stream is None:
+            raise OSError("stdin is unavailable")
+        buffer = getattr(stream, "buffer", None)
+        raw = buffer.read() if buffer is not None else stream.read()
+    except (OSError, ValueError):
+        raise ValueError("Cannot read an unambiguous CreateSnapshot response") from None
     if isinstance(raw, bytes):
         return decode_response(raw)
     return raw.lstrip("\ufeff")
@@ -46,10 +53,11 @@ def parse_response(text: str):
 
 def extract_snapshot_id(response) -> str:
     snapshot_id = response.get("SnapshotId") if isinstance(response, dict) else None
-    if not isinstance(snapshot_id, str) or SNAPSHOT_ID_PATTERN.fullmatch(
-        snapshot_id
-    ) is None:
-        raise ValueError("missing or invalid SnapshotId")
+    if (
+        not isinstance(snapshot_id, str)
+        or SNAPSHOT_ID_PATTERN.fullmatch(snapshot_id) is None
+    ):
+        raise ValueError("Missing or invalid SnapshotId in CreateSnapshot response")
     return snapshot_id
 
 
