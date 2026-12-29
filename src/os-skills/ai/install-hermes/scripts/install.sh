@@ -2483,9 +2483,22 @@ find_tokenless_adapter_dir() {
         "/usr/share/anolisa/adapters/tokenless"
         "$HOME/.local/share/anolisa/adapters/tokenless"
     )
-    # Source tree layout relative to this script
-    local script_dir
-    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    # Source tree layout relative to this script, following symlink chains.
+    local script_dir source="${BASH_SOURCE[0]:-$0}" original="${BASH_SOURCE[0]:-$0}" dir target hops=0 read_source
+    while [ -L "$source" ]; do
+        [ "$hops" -lt 40 ] || break
+        dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" || break
+        read_source="$source"
+        [[ "$read_source" == -* ]] && read_source="./$read_source"
+        target="$(readlink "$read_source" 2>/dev/null)" || break
+        case "$target" in
+            /*) source="$target" ;;
+            *) source="$dir/$target" ;;
+        esac
+        hops=$((hops + 1))
+    done
+    script_dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" ||
+        script_dir="$(CDPATH= cd -P -- "$(dirname -- "$original")" && pwd)"
     candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
 
     for candidate in "${candidates[@]}"; do
