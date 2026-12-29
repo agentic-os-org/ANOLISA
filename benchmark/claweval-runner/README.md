@@ -1374,6 +1374,11 @@ Positional values fill unassigned fields in schema order. Values after
 not all strings, only named inputs are retained. Reconvert older sessions
 before grading so service errors can be matched to the original request.
 
+Shell redirects such as `2>/dev/null` and `2>&1` do not supply tool
+arguments. In `lookup 2 >out`, the space makes `2` a positional value.
+Reconvert affected sessions before regrading. The original `exec` command
+stays in the trace.
+
 Global options such as `--config` can appear before or after `call`.
 For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record
