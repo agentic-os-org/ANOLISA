@@ -26,6 +26,32 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
             check=False,
         )
 
+    def test_duplicate_json_keys_reject_whole_document(self) -> None:
+        cases = (
+            '{"SnapshotId":"s-real","SnapshotId":"s-shadow"}',
+            r'{"SnapshotId":"s-real","\u0053napshotId":"s-shadow"}',
+            '{"SnapshotId":"s-1","Meta":{"a":1,"a":2}}',
+            '{"SnapshotId":"s-1","Items":[{"a":1,"a":2}]}',
+            '{"SnapshotId":"s-1","Unused":{"a":1,"a":2}}',
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                result = self._run(payload, ".SnapshotId")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("json_get: invalid JSON: duplicate JSON key", result.stderr)
+                self.assertNotIn('"SnapshotId"', result.stderr)
+                self.assertNotIn('"a"', result.stderr)
+
+        nested = self._run('{"Disks":{"Disk":"d-1","Disk":"d-2"}}', "Disks.Disk")
+        self.assertEqual(nested.returncode, 1)
+        self.assertEqual(nested.stdout, "")
+        self.assertIn("json_get: invalid JSON: duplicate JSON key", nested.stderr)
+
+        siblings = self._run('{"Disks":{"Disk":"d-1"},"Other":{"Disk":"d-2"}}', "Disks.Disk")
+        self.assertEqual(siblings.returncode, 0)
+        self.assertEqual(siblings.stdout, "d-1\n")
+
     def test_reads_string_and_nested_fields(self) -> None:
         payload = json.dumps({"SnapshotId": "s-123", "Disks": {"Disk": [{"DiskId": "d-1"}]}})
         self.assertEqual(self._run(payload, ".SnapshotId").stdout.strip(), "s-123")

@@ -11,6 +11,13 @@ def reject_constant(token: str):
     raise ValueError(f"non-standard number {token}")
 
 
+def unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+
 def configure_streams():
     """Force UTF-8 on inherited stdio so the caller's locale cannot corrupt JSON."""
     for stream, errors in (
@@ -59,7 +66,11 @@ def reject_invalid_unicode(value):
 
 def load_json(stream):
     try:
-        data = json.load(stream, parse_constant=reject_constant)
+        data = json.load(
+            stream,
+            object_pairs_hook=unique_fields,
+            parse_constant=reject_constant,
+        )
         reject_invalid_unicode(data)
         return data
     except (ValueError, RecursionError) as exc:
