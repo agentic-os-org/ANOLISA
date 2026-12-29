@@ -247,6 +247,7 @@ def main():
     temperatures = set()
     for arm in arms:
         series, present = [], {}
+        owners = {}
         for host, hdir in hosts_map.items():
             cells = {}
             for r in repeats:
@@ -273,6 +274,13 @@ def main():
                 if len(obs) >= 2:
                     series.append(obs)
                     temperatures.update(v["temperature"] for v in obs)
+                    # Each series contributes one instance, regardless of its length.
+                    if iid in owners:
+                        raise SystemExit(
+                            f"overlapping task {iid!r} in arm {arm} repeat series: "
+                            f"{owners[iid]} and {hdir}"
+                        )
+                    owners[iid] = hdir
         coverage[arm] = present
         per_arm[arm] = summarise(series) if series else {"instances_compared": 0}
 

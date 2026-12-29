@@ -121,6 +121,13 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+Keep each task on one host across arms and repeats. If two shards supply
+the same task to one paired pool or two comparable series for the same
+arm, the analyzer names both directories and stops before replacing the
+report. Check the shard lists and collect the intended runs again. An
+unpaired result or a single observed repeat does not count as a second
+comparison.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.

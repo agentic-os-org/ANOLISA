@@ -1082,6 +1082,10 @@ profile，`token-report` 会在替换报告前停止。请检查 `run_metadata.j
 
 ## 输出目录
 
+为 [Tokenless L4](../../src/tokenless/benchmark/l4-end-to-end/README.md) 收集结果时，
+请将同一实例的各组实验和重复运行放在同一台主机上。若两台主机都把该实例计入
+同一项比较，它的统计权重就会翻倍。
+
 默认输出根目录是 `./output`。每个命令会写入自己的子目录：
 
 ```text

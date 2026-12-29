@@ -1318,6 +1318,10 @@ literal spaces in paths are preserved.
 
 ## Output Layout
 
+When collecting results for [Tokenless L4](../../src/tokenless/benchmark/l4-end-to-end/README.md),
+keep each instance on one host across arms and repeats. Two hosts contributing
+the same instance to a comparison would give it twice the weight.
+
 The default output root is `./output`. Each command writes to its own subdir:
 
 ```text
