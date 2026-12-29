@@ -47,3 +47,16 @@ overrides continue to load normally.
 cd benchmark/claweval-runner
 uv run pytest --noconftest -q tests/test_credential_checkers_duplicate_yaml.py
 ```
+
+## Non-UTF-8 consoles in task helpers
+
+`scripts/run_task_compare.py` and `scripts/prompt_task.py` configure stdout and
+stderr with `errors="replace"`, so emoji status markers or model replies never
+abort on ASCII/GBK consoles. When the output encoding cannot represent the
+status emoji, `run_task_compare.py` falls back to `OK` / `FAIL` in tables and
+summaries instead of printing identical replacement characters.
+
+```bash
+cd benchmark/claweval-runner
+uv run pytest --noconftest -q tests/test_task_scripts_ascii_stdio.py
+```
