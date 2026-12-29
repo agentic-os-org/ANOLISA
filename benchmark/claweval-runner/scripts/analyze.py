@@ -327,9 +327,10 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         elif not passed:
             report["failure_reason"] = reasons
             report.update(failure_metadata)
-            if trace_end:
-                report["total_turns"] = trace_end.get("total_turns")
-                report["wall_time_s"] = trace_end.get("wall_time_s")
+            if isinstance(trace_end, dict) and trace_end:
+                for key in ("total_turns", "wall_time_s"):
+                    value = trace_end.get(key)
+                    report[key] = value if _finite_number(value) else None
             if migrated_classification is None:
                 migrated_classification = llm_classify_failure(
                     task_info, grading, trace_end,
