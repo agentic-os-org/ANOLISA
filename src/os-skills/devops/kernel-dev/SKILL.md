@@ -684,7 +684,7 @@ git commit -m "Initial kernel module"
 
 - [Alinux4 软件仓库](references/alinux4-repo.md) — 仓库地址、YUM 配置、常用内核包
 - [内核开发资源](references/kernel-resources.md) — 内核源码、官方文档、驱动开发指南等
-- [参考文档校验](references/docs-validation.md) — `scripts/validate-docs.py` 的检查项与符号链接拒绝规则
+- [参考文档校验](references/docs-validation.md) — `scripts/validate-docs.py` 的检查项与符号链接/目录联接拒绝规则
 
 ---
 
