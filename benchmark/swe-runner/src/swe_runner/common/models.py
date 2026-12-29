@@ -310,6 +310,27 @@ class AgentConfig(BaseModel):
         return _validate_path_field(value, allow_none=True, reject_dir_syntax=True)
 
 
+_SLICE_BOUND_RE = re.compile(r"[+-]?[0-9]+")
+
+
+def parse_slice_range(value: str) -> tuple[int, int]:
+    """Parse a ``start:end`` slice string into a ``(start, end)`` tuple.
+
+    An empty start means 0 and an empty end means -1 (open ended). Malformed
+    values raise ``ValueError`` naming ``slice_range``.
+    """
+    parts = value.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"slice_range must use the start:end form, got {value!r}")
+    start_str, end_str = parts
+    for bound in (start_str, end_str):
+        if bound and not _SLICE_BOUND_RE.fullmatch(bound):
+            raise ValueError(f"slice_range bounds must be integers, got {value!r}")
+    start = int(start_str) if start_str else 0
+    end = int(end_str) if end_str else -1
+    return (start, end)
+
+
 class DatasetConfig(BaseModel):
     """Dataset loading configuration."""
 
@@ -332,6 +353,13 @@ class DatasetConfig(BaseModel):
     def expand_subset_home(cls, value: str) -> str:
         return expand_dataset_subset_home(value)
 
+    @field_validator("slice_range")
+    @classmethod
+    def validate_slice_range(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_slice_range(value)
+        return value
+
     def get_slice(self) -> tuple[int, int] | None:
         """Parse slice_range string to (start, end) tuple.
 
@@ -347,15 +375,7 @@ class DatasetConfig(BaseModel):
         if self.slice_range is None:
             return None
 
-        parts = self.slice_range.split(":")
-        if len(parts) != 2:
-            return None
-
-        start_str, end_str = parts
-        start = int(start_str) if start_str else 0
-        end = int(end_str) if end_str else -1
-
-        return (start, end)
+        return parse_slice_range(self.slice_range)
 
 
 class OutputConfig(BaseModel):
