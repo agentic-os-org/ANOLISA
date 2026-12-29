@@ -349,9 +349,12 @@ QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
 QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
 QP_MODEL_NAME="$MODEL_NAME" \
 python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
+import errno
 import json
 import math
 import os
+import shutil
+import stat
 import sys
 import tempfile
 from decimal import Decimal, InvalidOperation
@@ -438,6 +441,51 @@ def render_template(template: Path, assignments: dict) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
+def save_previous(dest, backups):
+    """Keep a private, same-filesystem recovery path until the last rename."""
+    try:
+        mode = dest.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise OSError("cannot save a non-regular configuration")
+    folder = tempfile.mkdtemp(prefix=f".{dest.name}.", dir=dest.parent)
+    previous = Path(folder) / "previous"
+    backups[dest] = previous
+    if stat.S_ISLNK(mode):
+        previous.symlink_to(os.readlink(dest))
+    else:
+        try:
+            os.link(dest, previous)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS):
+                raise
+            shutil.copy2(dest, previous, follow_symlinks=False)
+
+
+def roll_back(published, backups):
+    for dest, identity, payload in reversed(published):
+        previous = backups.get(dest)
+        try:
+            current = dest.lstat()
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(current, identity):
+                raise OSError("configuration was replaced after publication")
+            if current.st_size != identity.st_size or dest.read_bytes() != payload.encode("utf-8"):
+                raise OSError("configuration was edited after publication")
+            # A concurrent rename leaves the open file intact but changes the name.
+            if not os.path.samestat(dest.lstat(), identity):
+                raise OSError("configuration was replaced during rollback")
+            if previous is None:
+                dest.unlink()
+            else:
+                os.replace(previous, dest)
+        except OSError as exc:
+            # Retain the old copy for recovery and keep restoring the other files.
+            backups.pop(dest, None)
+            recovery = f" (previous file: {previous})" if previous is not None else ""
+            print(f"Warning: cannot restore {dest}: {exc}{recovery}", file=sys.stderr)
+
+
 reference, workspace, providers = map(Path, sys.argv[1:])
 configs = (
     (
@@ -463,6 +511,8 @@ configs = (
 rendered_err_target = None
 rendered = []
 staged = {}
+backups = {}
+published = []
 try:
     for template, dest, assignments in configs:
         rendered_err_target = dest
@@ -488,14 +538,28 @@ try:
             out.flush()
             os.fsync(out.fileno())
 
-    # Each rename is atomic. A crash between renames can still leave a mixed set.
-    for _, dest, _ in configs:
+    # The last destination needs no snapshot: no later rename can fail.
+    for dest, _ in rendered[:-1]:
         rendered_err_target = dest
+        save_previous(dest, backups)
+
+    for dest, payload in rendered:
+        rendered_err_target = dest
+        identity = os.lstat(staged[dest])
         os.replace(staged[dest], dest)
         del staged[dest]
+        published.append((dest, identity, payload))
 except OSError as exc:
+    roll_back(published, backups)
     raise SystemExit(f"{rendered_err_target}: {exc}") from exc
 finally:
+    for previous in backups.values():
+        try:
+            if os.path.lexists(previous):
+                previous.unlink()
+            previous.parent.rmdir()
+        except OSError as cleanup_error:
+            print(f"Warning: cannot clean up {previous}: {cleanup_error}", file=sys.stderr)
     for tmp_name in staged.values():
         try:
             os.unlink(tmp_name)
