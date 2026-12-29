@@ -1294,6 +1294,10 @@ usage error; no matches use the existing empty-inventory message. Tag filtering
 uses the component's PyYAML dependency; default listing remains dependency-free
 and preserves its metadata/grouping/order.
 
+When running `scripts/run_integration_test.py` with pytest enabled, choose
+a `--report` file separate from `--config`. The script checks for a shared
+file, including symbolic and hard links, before trace cleanup.
+
 | Script | Description |
 |---|---|
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |

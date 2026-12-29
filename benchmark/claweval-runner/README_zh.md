@@ -1027,6 +1027,10 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 空选择值会产生用法错误；没有匹配项时使用既有的空清单提示。标签筛选使用组件
 已有的 PyYAML 依赖；默认列举仍不需要外部依赖，元数据、分组和顺序保持不变。
 
+使用 `scripts/run_integration_test.py` 运行 pytest 时，`--report` 和
+`--config` 需指向不同的文件。脚本会在清理轨迹前检查两者是否指向同一文件，
+包括通过符号链接或硬链接指向同一文件的情况。
+
 | 脚本 | 描述 |
 |---|---|
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |

@@ -541,6 +541,17 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
+    if report_file and resolved_config and not args.no_pytest:
+        # pytest writes relative paths from its subprocess working directory.
+        target = _REPO_ROOT / report_file
+        try:
+            if target.resolve() == Path(resolved_config) or target.samefile(resolved_config):
+                parser.error("--report would overwrite --config")
+        except FileNotFoundError:
+            pass  # A new report has no file identity yet.
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot compare --report with --config: {error}")
+
     total_start = time.time()
 
     # =====================================================================
