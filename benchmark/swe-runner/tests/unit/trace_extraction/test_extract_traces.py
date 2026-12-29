@@ -1390,3 +1390,36 @@ def test_command_lookups_are_not_tool_invocations(
         trace["git_diff_command_count"],
         trace["search_command_count"],
     ) == expected
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (".venv/bin/pytest -q", (1, 0, 0)),
+        ("/usr/bin/git -C src diff", (0, 1, 0)),
+        ("/bin/grep TODO README.md", (0, 0, 1)),
+        ("cat .venv/bin/pytest", (0, 0, 0)),
+        ("cat /usr/bin/git diff", (0, 0, 0)),
+        ("cat /bin/grep TODO", (0, 0, 0)),
+        ("python3 -m pytest", (1, 0, 0)),
+        ("/opt/venv/bin/python3 -u -m pytest", (1, 0, 0)),
+        ("env FOO=1 /usr/bin/git diff", (0, 1, 0)),
+        ("command -p pytest -q", (1, 0, 0)),
+    ],
+)
+def test_tool_executables_are_matched_only_at_command_position(
+    tmp_path: Path, command: str, expected: tuple[int, ...]
+) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "paths.jsonl"
+    call = {"type": "toolCall", "name": "exec", "arguments": {"command": command}}
+    message = {"role": "assistant", "content": [call], "usage": {"input": 2}}
+    path.write_text(json.dumps({"type": "message", "message": message}) + "\n", encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["exec_command_count"] == 1
+    assert (
+        trace["pytest_command_count"],
+        trace["git_diff_command_count"],
+        trace["search_command_count"],
+    ) == expected

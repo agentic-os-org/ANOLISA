@@ -654,6 +654,43 @@ def _matches_command(command: str, pattern: str) -> bool:
     return any(_matches_scope(scope, pattern, quoted) for scope in _command_scopes(command))
 
 
+def _normalize_command(masked: str) -> str:
+    try:
+        tokens = shlex.split(masked)
+    except ValueError:
+        tokens = masked.split()
+    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        tokens = tokens[1:]
+    if tokens and tokens[0].rsplit("/", 1)[-1] == "env":
+        tokens = tokens[1:]
+        while tokens:
+            token = tokens[0]
+            if token == "--":
+                tokens = tokens[1:]
+                break
+            if token.startswith("-"):
+                if token in {"-u", "-C", "-S"} and len(tokens) > 1:
+                    tokens = tokens[2:]
+                else:
+                    tokens = tokens[1:]
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+                tokens = tokens[1:]
+                continue
+            break
+    while tokens and tokens[0].rsplit("/", 1)[-1] == "command":
+        tokens = tokens[1:]
+        while tokens and tokens[0].startswith("-"):
+            if tokens[0] == "--":
+                tokens = tokens[1:]
+                break
+            tokens = tokens[1:]
+    if not tokens:
+        return ""
+    tokens[0] = tokens[0].rsplit("/", 1)[-1]
+    return " ".join(tokens)
+
+
 def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
@@ -678,7 +715,7 @@ def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
         masked = re.sub(quoted, "_", current, flags=re.DOTALL)
         if "'" in masked or '"' in masked:
             return bool(re.search(pattern, current))
-        return bool(re.search(pattern, masked))
+        return bool(re.search(pattern, _normalize_command(masked)))
 
     for part in re.split(rf"({quoted}|[;&|\n()])", command, flags=re.DOTALL):
         # An escaped newline outside quotes joins the next line without adding a space.
@@ -696,18 +733,21 @@ def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
 
 
 def _is_pytest_command(command: str) -> bool:
-    return _matches_command(command, r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)")
+    return _matches_command(
+        command,
+        r"^(?:python(?:\d+(?:\.\d+)?)?\s+(?:-\S+\s+)*-m\s+)?(?:pytest|py\.test)(?:\s|$)",
+    )
 
 
 def _is_git_diff_command(command: str) -> bool:
     # Consume the operand of each global option before looking for the
     # subcommand. A directory named "diff" is not itself a diff inspection.
     option = r"(?:-[Cc]\s*\S+|--(?:git-dir|work-tree|config-env)=\S+|--no-pager|--paginate|-[pP])"
-    return _matches_command(command, rf"(^|[\s;&|])git\s+(?:{option}\s+)*diff(\s|$)")
+    return _matches_command(command, rf"^git\s+(?:{option}\s+)*diff(?:\s|$)")
 
 
 def _is_search_command(command: str) -> bool:
-    return _matches_command(command, r"(^|[\s;&|])(?:rg|grep)(\s|$)")
+    return _matches_command(command, r"^(?:rg|grep)(?:\s|$)")
 
 
 def reconstruct_openclaw_jsonl_session(
