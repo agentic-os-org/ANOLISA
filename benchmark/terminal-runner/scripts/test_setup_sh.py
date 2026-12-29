@@ -87,6 +87,23 @@ class TerminalRunnerSetupScriptTests(unittest.TestCase):
                 self.assertIn(name, result.stderr)
                 self.assertFalse((SCRIPT.parent.parent / ".venv").exists())
 
+    def test_invalid_urls_and_conda_env_fail_before_any_side_effects(self) -> None:
+        cases = (
+            ("HARBOR_URL", "--upload-pack=touch /tmp/harbor-pwned"),
+            ("HARBOR_URL", "-oops"),
+            ("HARBOR_URL", "https://example.com/harbor.git extra"),
+            ("DATASET_URL", "--upload-pack=touch /tmp/dataset-pwned"),
+            ("DATASET_URL", "https://example.com/dataset.git\n"),
+            ("CONDA_ENV_NAME", "-y"),
+            ("CONDA_ENV_NAME", "terminal runner"),
+        )
+        for name, value in cases:
+            with self.subTest(name=name, value=value):
+                result = _run([], {name: value})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(name, result.stderr)
+                self.assertFalse((SCRIPT.parent.parent / ".venv").exists())
+
     def test_shell_syntax_is_valid(self) -> None:
         result = subprocess.run(
             ["bash", "-n", str(SCRIPT)],

@@ -90,6 +90,26 @@ validate_ref() {
     fi
 }
 
+# URLs and conda env names are passed to git clone and conda as separate
+# arguments, so a value that starts with a dash is parsed as an option:
+# HARBOR_URL="--upload-pack=..." makes git clone treat $ROOT_DIR/harbor as
+# the source repository instead of rejecting the URL.
+validate_argument() {
+    local name="$1" value="$2"
+    if [ -z "$value" ]; then
+        printf 'ERROR: %s must not be empty.\n' "$name" >&2
+        exit 2
+    fi
+    if [[ "$value" == -* ]]; then
+        printf "ERROR: %s must not start with a dash: '%s'.\n" "$name" "$value" >&2
+        exit 2
+    fi
+    if [[ "$value" =~ [[:space:][:cntrl:]] ]]; then
+        printf 'ERROR: %s must not contain whitespace or control characters.\n' "$name" >&2
+        exit 2
+    fi
+}
+
 parse_args "$@"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -103,6 +123,8 @@ DATASET_REF="${DATASET_REF:-main}"
 
 validate_ref HARBOR_REF "$HARBOR_REF"
 validate_ref DATASET_REF "$DATASET_REF"
+validate_argument HARBOR_URL "$HARBOR_URL"
+validate_argument DATASET_URL "$DATASET_URL"
 
 echo "==> terminal-runner setup"
 echo "    Harbor:   $HARBOR_URL  ($HARBOR_REF)"
@@ -125,6 +147,7 @@ _min_python_version() {
 }
 
 CONDA_ENV_NAME="${CONDA_ENV_NAME:-terminal-runner-py312}"
+validate_argument CONDA_ENV_NAME "$CONDA_ENV_NAME"
 
 if [ ! -d "$VENV_DIR" ]; then
     # Detect available python3
@@ -291,7 +314,7 @@ if [ -d "$ROOT_DIR/harbor" ]; then
     git -C "$ROOT_DIR/harbor" fetch --tags origin 2>/dev/null || true
 else
     echo "==> Cloning harbor from $HARBOR_URL ..."
-    git clone "$HARBOR_URL" "$ROOT_DIR/harbor"
+    git clone -- "$HARBOR_URL" "$ROOT_DIR/harbor"
 fi
 if ! checkout_ref "$ROOT_DIR/harbor" "$HARBOR_REF"; then
     echo "ERROR: could not select Harbor ref '$HARBOR_REF'; installation stopped." >&2
@@ -310,7 +333,7 @@ else
         exit 1
     fi
     echo "==> Cloning dataset from HuggingFace (requires git-lfs) ..."
-    git clone "$DATASET_URL" "$ROOT_DIR/dataset"
+    git clone -- "$DATASET_URL" "$ROOT_DIR/dataset"
 fi
 if ! checkout_ref "$ROOT_DIR/dataset" "$DATASET_REF"; then
     echo "ERROR: could not select Dataset ref '$DATASET_REF'; installation stopped." >&2
