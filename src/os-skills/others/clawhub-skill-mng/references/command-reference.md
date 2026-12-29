@@ -62,3 +62,4 @@ clawhub whoami
 ```
 
 A missing or empty value for `--dir`, `--registry`, `--workdir`, or `--site` is rejected with exit 2 before invoking `clawhub`.
+An empty command token (`./scripts/clawhub.sh --dir DIR ""` or `./scripts/clawhub.sh "" search`) prints the usage message and exits with 2; empty arguments after a command are still forwarded to `clawhub`.
