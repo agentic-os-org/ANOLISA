@@ -144,6 +144,22 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         )
         self.assertEqual(str(soup).count("<!-- keep -->"), 2)
 
+    def test_word_breaks_do_not_add_backticks_to_commands_or_keys(self) -> None:
+        saved = self._saved(
+            "<p>Run <code>system</code><wbr><code>ctl</code> now.</p>"
+            "<p>Use <code>--</code><wbr/><code>dry</code><wbr><code>-run</code>.</p>"
+            "<p>Press <kbd>Ctrl</kbd><wbr><kbd>K</kbd>.</p>"
+            "<p><samp>Ready?</samp><!-- note --><wbr><kbd>Y</kbd></p>"
+            "<p>Keep <code>one</code><wbr> <code>two</code> separate.</p>"
+            "<p><code>start</code><br><code>end</code></p>"
+        )
+        self.assertIn("Run `systemctl` now.", saved)
+        self.assertIn("Use `--dry-run`.", saved)
+        self.assertIn("Press `Ctrl` `K`.", saved)
+        self.assertIn("`Ready?` `Y`", saved)
+        self.assertIn("Keep `one` `two` separate.", saved)
+        self.assertIn("`start`  \n`end`", saved)
+
     def test_cached_keys_render_as_separate_spans(self) -> None:
         saved = self._saved(
             "<p>Press <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd>.</p>"
