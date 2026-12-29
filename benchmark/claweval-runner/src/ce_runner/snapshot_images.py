@@ -15,21 +15,25 @@
 """Reference PNGs injected into the sandbox for post-trial comparisons."""
 
 import base64
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 
 
 def sandbox_reference_paths(files: object) -> list[str]:
     """Match the pinned injector's destination, excluding helper scripts."""
     if not isinstance(files, (list, tuple)):
         return []
-    return [
-        f"/workspace/{name}"
-        for name in files
-        if isinstance(name, str)
-        and name.lower().endswith(".png")
-        and not PurePosixPath(name).is_absolute()
-        and ".." not in PurePosixPath(name).parts
-    ]
+    result: list[str] = []
+    for name in files:
+        if not isinstance(name, str) or not name.lower().endswith(".png"):
+            continue
+        if "\\" in name or "\x00" in name:
+            continue
+        if PurePosixPath(name).is_absolute() or PureWindowsPath(name).is_absolute() or PureWindowsPath(name).drive:
+            continue
+        if ".." in PurePosixPath(name).parts:
+            continue
+        result.append(f"/workspace/{name}")
+    return result
 
 
 def has_reference_image(record: object) -> bool:
