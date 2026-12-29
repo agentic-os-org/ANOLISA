@@ -288,8 +288,9 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
 
 
 def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: dict[str, int]) -> dict[str, int] | None:
-    """Return a conflicting measurement if present, otherwise the first corroborating one."""
+    """Validate in-scope aggregates and return the first disagreement, if any."""
     first = None
+    conflict = None
     # Older stores lack session IDs. Without a billed turn, keep checking
     # all aggregates so nonzero usage still contradicts an empty transcript.
     # SQLite column names ignore ASCII case. A zero-row query also lists
@@ -324,10 +325,11 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
             "total": _as_int(_event_field(usage, "total")),
         }
         if any(reported[key] != value for key, value in expected.items()):
-            return reported
-        if first is None:
+            if conflict is None:
+                conflict = reported
+        elif first is None:
             first = reported
-    return first
+    return conflict if conflict is not None else first
 
 
 def _decode_store_text(raw: bytes) -> str | None:
