@@ -36,6 +36,7 @@ import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -552,12 +553,29 @@ def run_cli(args):
     print_summary(model, judge, ua_model)
 
 
+def _redact_url(url: object) -> str:
+    """Strip embedded userinfo credentials from a URL before printing."""
+    if not isinstance(url, str):
+        return "<invalid-url>"
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if "@" not in parts.netloc:
+        return url
+    host = parts.netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
+
+
 def print_summary(model: dict, judge: dict, user_agent_model: dict):
     """Print a summary of the configured models."""
     print("\n" + "-" * 60)
-    print(f"  Model (agent):      {model['model_id']} @ {model['base_url']}")
-    print(f"  Judge (grader):     {judge['model_id']} @ {judge['base_url']}")
-    print(f"  User Agent:         {user_agent_model['model_id']} @ {user_agent_model['base_url']}")
+    print(f"  Model (agent):      {model['model_id']} @ {_redact_url(model['base_url'])}")
+    print(f"  Judge (grader):     {judge['model_id']} @ {_redact_url(judge['base_url'])}")
+    print(
+        f"  User Agent:         {user_agent_model['model_id']} "
+        f"@ {_redact_url(user_agent_model['base_url'])}"
+    )
     print("-" * 60)
 
 
