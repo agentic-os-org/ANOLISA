@@ -36,3 +36,9 @@ conda bash hook from an existing `conda` shell function, `conda` on `PATH` or
 install prefixes (`~/miniconda3`, `~/anaconda3`, `~/miniforge3`,
 `~/mambaforge`, `/opt/conda`, `/opt/miniconda3`, `/opt/anaconda3`,
 `/opt/miniforge3`, `/opt/mambaforge`).
+
+Both `conda activate` and `source .venv/bin/activate` run with `nounset`
+(`set -u`) temporarily relaxed and restored immediately afterward, while
+non-zero activation failures still abort setup. Existing `.venv` directories
+must contain both `pyvenv.cfg` and `bin/activate` (as well as a working `pip`)
+before setup activates `.venv` or modifies `harbor/` and `dataset/`.
