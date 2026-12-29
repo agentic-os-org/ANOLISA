@@ -250,7 +250,8 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
         if frame is not None:
             event_json = _unpack_turn(frame, size, store_path)
         event = _load_event_json(event_json)
-        if event is None:
+        # Metadata can quote a complete reply. Legacy turns omit the type.
+        if event is None or event.get("type", "message") not in ("message", _DUPLICATE):
             continue
         message = _event_field(event, "message")
         if not isinstance(message, dict) or _event_field(message, "role") != "assistant":
@@ -258,6 +259,8 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
         usage = _event_field(message, "usage")
         if not isinstance(usage, dict):
             continue
+        # Reject a duplicate type only when it could change the request count.
+        _event_field(event, "type")
         if not isinstance(raw_session_id, str) or not raw_session_id:
             raise SqliteUsageError(f"missing or invalid session_id in OpenClaw agent store {store_path}")
         if not turns:

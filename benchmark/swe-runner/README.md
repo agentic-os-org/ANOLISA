@@ -1186,6 +1186,11 @@ If the decoder is unavailable or the frame fails validation, the command
 stops before replacing the report. Retry with a supported interpreter or
 restore the original store. Plain JSON rows still work on Python 3.12+.
 
+For SQLite transcripts, `token-report` counts assistant usage only in
+`message` events and older entries without a `type` field. An event marked
+`custom` can quote a reply without adding a request. Two turns with the
+same usage still count separately.
+
 If a SQLite event repeats a field used to select a billed message or read
 its usage, `token-report` stops and identifies the store and field. The
 same check applies to the session aggregate. Repeated fields in unrelated
