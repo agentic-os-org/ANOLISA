@@ -2889,6 +2889,53 @@ fn lint_rollout_covers_npm_and_pnpm_linter_invocations() {
 }
 
 #[test]
+fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
+    let build_native = RtkRolloutConfig {
+        build_test: DomainRolloutMode::PosttoolNative,
+        lint: DomainRolloutMode::PretoolRtk,
+        ..RtkRolloutConfig::default()
+    };
+    for (command, expect_native) in [
+        ("npm test", true),
+        ("npm t", true),
+        ("npm tst", true),
+        ("pnpm t", true),
+        ("pnpm tst", true),
+        ("npm rum build", true),
+        ("npm urn build", true),
+        ("npm rum --silent test:unit", true),
+        ("npm urn build:prod", true),
+        ("pnpm rum test", true),
+        ("npm x --yes jest", true),
+        ("npm exec -y jest --runInBand", true),
+        ("npm exec -- jest", true),
+        ("pnpm dlx --prefer-offline jest", true),
+        ("npm rum lint", false),
+        ("npm urn lint:fix", false),
+        ("npm x --yes eslint src/", false),
+        ("npm x --yes node -v", false),
+        ("npm install", false),
+    ] {
+        let req = bash_request(command);
+        let pre = pre_tool_with_options_and_rewriter(
+            &req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &build_native,
+            &[],
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre.action == PreToolAction::Passthrough,
+            expect_native,
+            "build_test rollout: {command}"
+        );
+    }
+}
+
+#[test]
 fn exclude_commands_handles_utf8_names_powershell_casing_command_double_dash_and_quoted_fd() {
     let payload = serde_json::to_string_pretty(
         &(0..30)
