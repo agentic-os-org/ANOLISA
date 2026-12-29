@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import re
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -18,6 +20,42 @@ REQUIRED = {
 # satisfy the check even though the reference documents a different file. A
 # plain sentence-ending period still terminates the path.
 PATH_CHARACTERS = r"A-Za-z0-9_~/\-\\"
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
+        return False
+    if os.name == "nt":
+        try:
+            return getattr(os.lstat(path), "st_reparse_tag", 0) == _JUNCTION_REPARSE_TAG
+        except OSError:
+            return False
+    return False
+
+
+def _inspect_reference_dir(reference_dir: Path) -> tuple[list[Path], list[str]]:
+    """Return sorted Markdown entries and any directory-level errors."""
+    try:
+        if _is_link_or_junction(reference_dir):
+            return [], ["reference directory: symlink or junction not allowed"]
+        if not reference_dir.is_dir():
+            return [], ["reference directory: not a directory"]
+        files = sorted(p for p in reference_dir.iterdir() if p.match("*.md"))
+    except OSError as exc:
+        return [], [f"cannot list reference directory: {exc}"]
+    if not files:
+        return [], ["no reference markdown files found"]
+    return files, []
 
 
 def required_path_pattern(example: str) -> re.Pattern[str]:
@@ -31,8 +69,8 @@ def has_required_path(text: str, example: str) -> bool:
 
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
     try:
-        if path.is_symlink():
-            return [f"{path.name}: symlink not allowed"]
+        if _is_link_or_junction(path):
+            return [f"{path.name}: symlink or junction not allowed"]
         if not path.is_file():
             return [f"{path.name}: not a regular file"]
         text = path.read_text(encoding="utf-8")
@@ -50,15 +88,9 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
 
 
 def validate(reference_dir: Path = REFERENCE_DIR) -> list[str]:
-    try:
-        if reference_dir.is_symlink():
-            return ["reference directory: symlink not allowed"]
-        files = sorted(p for p in reference_dir.iterdir() if p.match("*.md"))
-    except OSError as exc:
-        return [f"cannot list reference directory: {exc}"]
-
-    if not files:
-        return ["no reference markdown files found"]
+    files, errors = _inspect_reference_dir(reference_dir)
+    if errors:
+        return errors
     missing = REQUIRED.keys() - {path.name for path in files}
     errors = [f"missing required file: {name}" for name in sorted(missing)]
     for path in files:

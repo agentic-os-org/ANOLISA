@@ -108,6 +108,33 @@ class TestCoshGuideDocs(unittest.TestCase):
             errors = self.validator.validate(linked)
             self.assertIn("reference directory: symlink", "\n".join(errors))
 
+    def test_rejects_junction_reference_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "features.md").write_text(
+                "~/.copilot-shell/locales/es.js", encoding="utf-8"
+            )
+            with patch.object(
+                self.validator,
+                "_is_link_or_junction",
+                side_effect=lambda path: path == refs,
+            ):
+                errors = self.validator.validate(refs)
+        self.assertIn("reference directory: symlink or junction", "\n".join(errors))
+
+    def test_rejects_junction_reference_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            target = refs / "features.md"
+            target.write_text("~/.copilot-shell/locales/es.js", encoding="utf-8")
+            with patch.object(
+                self.validator,
+                "_is_link_or_junction",
+                side_effect=lambda path: path == target,
+            ):
+                errors = self.validator.validate(refs)
+        self.assertIn("features.md: symlink or junction", "\n".join(errors))
+
     def test_main_returns_zero_for_repository_references(self) -> None:
         self.assertEqual(self.validator.main(), 0)
 
