@@ -157,9 +157,88 @@ class IdnaDisallowedHostCharacterTests(unittest.TestCase):
             "exa\u3002mple.com",
             "exa\U0001f600mple.com",
             "exa\u00e4mple.com",
+            "xn--bcher-kva.example",
+            "XN--BCHER-KVA.example",
+            "xn--strae-oqa.de",
+            "xn--ls8h.com",
+            "xn--fiqs8s",
         ):
             parts = SimpleNamespace(netloc=good, hostname=good)
             self.assertTrue(module._valid_remote_host(parts), good)
+
+    def test_idna_empty_and_malformed_punycode_hosts_are_rejected(self) -> None:
+        bad_addresses = (
+            "https://\u200b/mcp",
+            "https://\ufeff:8080/mcp",
+            "https://\u00ad/mcp",
+            "https://%e2%80%8b/mcp",
+            "https://xn--/mcp",
+            "https://xn--a/mcp",
+            "https://xn--ascii-only/mcp",
+            "https://xn--example.com/mcp",
+            "https://sub.xn--9999999999999999.example.com/mcp",
+            "https://x\u200bn--a/mcp",
+            "https://\uff58\uff4e--a/mcp",
+            "https://xn--a-qgn.example/mcp",
+            "https://xn--a-ecp.example/mcp",
+            "https://xn--mi7ccd.example/mcp",
+            "https://xn--ab-irw.example/mcp",
+        )
+        for address in bad_addresses:
+            with self.subTest(
+                address=address
+            ), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "settings.json"
+                path.write_text(
+                    json.dumps({"mcpServers": {"demo": {"httpUrl": address}}}),
+                    encoding="utf-8",
+                )
+                check = self.run_cli("--check", str(path))
+                self.assertEqual(check.returncode, 1, check.stdout)
+                self.assertIn(
+                    "ERROR: [demo] httpUrl must be an absolute HTTP(S) URL",
+                    check.stderr,
+                )
+                self.assertNotIn("Traceback", check.stderr)
+
+    def test_idna_ignored_chars_around_ipv4_match_whatwg_url_parsing(self) -> None:
+        bad_ipv4 = (
+            "https://256.0.0.1\u200b/mcp",
+            "https://192.168.1.300\ufeff/mcp",
+            "https://192.168.1.300\u00ad/mcp",
+            "https://256.0.0.1%e2%80%8b/mcp",
+        )
+        for address in bad_ipv4:
+            with self.subTest(
+                bad_ipv4=address
+            ), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "settings.json"
+                path.write_text(
+                    json.dumps({"mcpServers": {"demo": {"httpUrl": address}}}),
+                    encoding="utf-8",
+                )
+                check = self.run_cli("--check", str(path))
+                self.assertEqual(check.returncode, 1, check.stdout)
+                self.assertIn("invalid IPv4 address", check.stderr)
+
+        good_addresses = (
+            "https://\u200b127.0.0.1/mcp",
+            "https://127.\u200b0.0.1/mcp",
+            "https://127.0.0.\ufeff1/mcp",
+            "https://xn--bcher-kva.example/mcp",
+            "https://XN--BCHER-KVA.example/mcp",
+            "https://xn--strae-oqa.de/mcp",
+            "https://xn--ls8h.com/mcp",
+            "https://xn--fiqs8s/mcp",
+        )
+        servers = {
+            f"ok-{idx}": {"httpUrl": addr} for idx, addr in enumerate(good_addresses)
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+            check = self.run_cli("--check", str(path))
+            self.assertEqual(check.returncode, 0, check.stderr)
 
 
 if __name__ == "__main__":

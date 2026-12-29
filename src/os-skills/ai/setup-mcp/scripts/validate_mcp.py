@@ -720,11 +720,48 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
 _RUNTIME_VARIABLE = r"\$(?:[0-9A-Za-z_]+|\{[^}]+\})"
 _FORBIDDEN_DOMAIN_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
 _BRACKETED_HOSTPORT = re.compile(r"\[([^\[\]%]+)\](?::([0-9]*))?")
-_IDNA_IGNORED_FORMAT_CHARS = frozenset(
-    "\u00ad\u200b\u200c\u200d\u2060\u2064\ufeff\U0001bca0\U0001bca1\U0001bca2\U0001bca3"
+_IDNA_STRIPPED_FORMAT_CHARS = frozenset(
+    "\u00ad\u200b\u2060\u2064\ufeff\U0001bca0\U0001bca1\U0001bca2\U0001bca3"
 )
+_IDNA_IGNORED_FORMAT_CHARS = _IDNA_STRIPPED_FORMAT_CHARS | frozenset("\u200c\u200d")
 _IDNA_DISALLOWED_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cs", "Zl", "Zp", "Zs"))
 _IDNA_MAPPED_DOT_CHARS = frozenset("\u2024\u2025\u2026\ufe12\ufe19\ufe30\ufe52")
+
+
+def _strip_idna_ignored(host: str) -> str:
+    """Remove format characters that UTS #46 IDNA mapping unconditionally ignores."""
+    return "".join(char for char in host if char not in _IDNA_STRIPPED_FORMAT_CHARS)
+
+
+def _valid_punycode_label(label: str) -> bool:
+    """Return True when an ``xn--`` label decodes to a canonical UTS #46 U-label."""
+    body = label[4:]
+    if not body or not _is_ascii(body):
+        return False
+    try:
+        decoded = body.encode("ascii").decode("punycode")
+    except (UnicodeError, ValueError):
+        return False
+    if not decoded or _is_ascii(decoded):
+        return False
+    if decoded != decoded.lower():
+        return False
+    if unicodedata.normalize("NFKC", decoded) != decoded:
+        return False
+    if (
+        "." in decoded
+        or "\u3002" in decoded
+        or _FORBIDDEN_DOMAIN_CHAR.search(decoded)
+        or any(char.isspace() for char in decoded)
+        or any(char in _IDNA_STRIPPED_FORMAT_CHARS for char in decoded)
+        or _has_idna_disallowed_host_char(decoded)
+    ):
+        return False
+    try:
+        reencoded = decoded.encode("punycode").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False
+    return reencoded == body
 
 
 def _has_idna_disallowed_host_char(host: str) -> bool:
@@ -771,15 +808,26 @@ def _valid_remote_host(parts) -> bool:
         decoded_host = unquote(host, errors="strict")
     except UnicodeDecodeError:
         return False
+    if _has_idna_disallowed_host_char(decoded_host):
+        return False
+    stripped_host = _strip_idna_ignored(decoded_host)
+    if not stripped_host:
+        return False
     # WHATWG URL parsers IDNA-map the host before the forbidden host code
     # point check, so fullwidth forms such as U+FF3B "[" become forbidden
     # ASCII characters. NFKC folds those fullwidth variants the same way.
-    mapped_host = unicodedata.normalize("NFKC", decoded_host)
-    return (
-        not _FORBIDDEN_DOMAIN_CHAR.search(mapped_host)
-        and not any(char.isspace() for char in mapped_host)
-        and not _has_idna_disallowed_host_char(decoded_host)
-    )
+    mapped_host = unicodedata.normalize("NFKC", stripped_host)
+    if (
+        not mapped_host
+        or _FORBIDDEN_DOMAIN_CHAR.search(mapped_host)
+        or any(char.isspace() for char in mapped_host)
+    ):
+        return False
+    folded_host = mapped_host.lower().replace("\u3002", ".")
+    for label in folded_host.split("."):
+        if label.startswith("xn--") and not _valid_punycode_label(label):
+            return False
+    return True
 
 
 def _valid_remote_address(value: str) -> bool:
@@ -849,8 +897,9 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     # _valid_remote_host has already checked the percent escapes.
     host = unquote(host).lower()
     if not _is_ascii(host):
-        # Node's URL parser IDNA-maps the host before IPv4 parsing, so
-        # fullwidth or circled digits can still form an IPv4 address.
+        # Node's URL parser IDNA-maps the host before IPv4 parsing, dropping
+        # unconditionally ignored format chars and folding compatibility digits.
+        host = _strip_idna_ignored(host)
         host = unicodedata.normalize("NFKC", str(host)).lower()
         host = host.replace("\u3002", ".")
 
