@@ -26,6 +26,7 @@ from pathlib import Path
 import datasets as hf_datasets
 
 from swe_runner.common.dataset_registry import DATASET_MAPPING, resolve_dataset_source
+from swe_runner.common.dataset_splits import local_split_path
 from swe_runner.common.models import DatasetConfig, SWEInstance
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_filesystem_path
 
@@ -94,14 +95,11 @@ def _resolve_dataset_load_path(subset: str) -> str:
 
 def _load_split(path: str, split: str) -> hf_datasets.Dataset:
     source = Path(path)
-    # Match SWE-bench before Datasets can infer a different split name
-    # (e.g. validation for dev) or prefer an older Arrow copy.
-    if source.is_dir() and Path(split).name == split and split != "..":
-        parquet = source / f"{split}.parquet"
-        if parquet.is_file():
-            path = str(parquet)
-        elif (source / split / "dataset_info.json").is_file():
-            return hf_datasets.load_from_disk(str(source / split))
+    selected = local_split_path(source, split)
+    if selected is not None:
+        if selected.is_dir():
+            return hf_datasets.load_from_disk(str(selected))
+        path = str(selected)
 
     if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
         # The file supplies the requested split. Datasets expands glob patterns.
