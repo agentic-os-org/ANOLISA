@@ -674,6 +674,84 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(seen["post"].attribution.tool_use_id, "call-2")
 
+    async def test_deeply_nested_json_arguments_fail_open(self) -> None:
+        """Deeply nested JSON raising RecursionError must fail open in on_acting."""
+        deep_payload = "[" * 50_000 + "]" * 50_000
+        call = _Call(
+            id="call-deep", name="execute_shell_command", input=deep_payload
+        )
+        seen = {}
+
+        async def pre_tool(_request):
+            raise AssertionError("pre_tool must not run for deeply nested JSON")
+
+        async def post_tool(request):
+            seen["post"] = request
+            return _post_response("short")
+
+        self.sdk.pre_tool = pre_tool
+        self.sdk.post_tool = post_tool
+        forwarded = {}
+
+        async def next_handler(**kwargs):
+            forwarded.update(kwargs)
+            yield "stream-chunk"
+            yield _ToolResponse(content=[_TextBlock(text="big output")])
+
+        items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, next_handler)
+        )
+        self.assertEqual(items[0], "stream-chunk")
+        self.assertEqual(items[1].content, [_TextBlock(text="short")])
+        self.assertEqual(forwarded["tool_call"].input, deep_payload)
+        self.assertEqual(seen["post"].output_optimization, core.OutputOptimization.NONE)
+        self.assertIsNone(seen["post"].command)
+        self.assertEqual(seen["post"].capabilities.recovery, core.RecoveryMethod())
+
+    async def test_model_call_handles_cyclic_and_deeply_nested_messages(self) -> None:
+        """Cyclic or deeply nested messages fall back to best-effort string visible_context."""
+        cyclic: list = []
+        cyclic.append(cyclic)
+
+        deep: list = []
+        cursor = deep
+        for _ in range(5_000):
+            nxt: list = []
+            cursor.append(nxt)
+            cursor = nxt
+        cursor.append("leaf-token")
+
+        for label, messages, expected_substr in [
+            ("cyclic", [{"role": "user", "content": "keep-marker-abc"}, cyclic], "keep-marker-abc"),
+            ("deep", [{"role": "user", "content": "keep-marker-xyz"}, deep], "keep-marker-xyz"),
+        ]:
+            seen_context: list[str] = []
+
+            async def before_model(request):
+                seen_context.append(request.visible_context)
+                return core.BeforeModelResponse(
+                    tools=request.tools,
+                    visible_markers=frozenset(),
+                )
+
+            self.sdk.before_model = before_model
+
+            async def next_handler(**kwargs):
+                return f"ok:{label}:{len(kwargs['tools'])}"
+
+            result = await self.middleware.on_model_call(
+                self.agent,
+                {
+                    "messages": messages,
+                    "tools": [{"type": "function", "function": {"name": "api", "parameters": {}}}],
+                },
+                next_handler,
+            )
+            self.assertEqual(result, f"ok:{label}:2")
+            self.assertEqual(len(seen_context), 1)
+            self.assertIsInstance(seen_context[0], str)
+            self.assertIn(expected_substr, seen_context[0])
+
     async def test_block_and_suggest_is_rejected(self) -> None:
         async def pre_tool(_request):
             return core.PreToolResponse(

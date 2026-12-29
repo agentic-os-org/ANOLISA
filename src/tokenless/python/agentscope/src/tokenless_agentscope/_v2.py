@@ -46,6 +46,48 @@ logger = logging.getLogger(__name__)
 _STATE_KEY = "anolisa_tokenless"
 
 
+def _serialize_visible_context(messages: Any) -> str:
+    """Serialize model messages to text without failing on deep or cyclic structures."""
+    try:
+        return json.dumps(messages, ensure_ascii=False, default=str)
+    except (RecursionError, ValueError, TypeError):
+        pass
+    try:
+        return str(messages)
+    except RecursionError:
+        pass
+    parts: list[str] = []
+    seen: set[int] = set()
+    stack: list[Any] = [messages]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            parts.append(current)
+        elif isinstance(current, (int, float, bool)) or current is None:
+            parts.append(str(current))
+        elif isinstance(current, Mapping):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for key, value in reversed(list(current.items())):
+                stack.append(value)
+                stack.append(key)
+        elif isinstance(current, (list, tuple, set, frozenset)):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for item in reversed(list(current)):
+                stack.append(item)
+        else:
+            try:
+                parts.append(str(current))
+            except RecursionError:
+                continue
+    return " ".join(parts)
+
+
 def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:
     middle_context = getattr(state, "middle_context", None)
     if middle_context is not None:
@@ -236,9 +278,7 @@ class TokenlessMiddleware(MiddlewareBase):
         transformed = await self.sdk.before_model(
             BeforeModelRequest(
                 tools=tuple(tools),
-                visible_context=json.dumps(
-                    input_kwargs["messages"], ensure_ascii=False, default=str
-                ),
+                visible_context=_serialize_visible_context(input_kwargs["messages"]),
                 capabilities=BeforeModelCapabilities(
                     replace_tools=True,
                     recovery=RecoveryMethod.tool(self.retrieve_tool_name),
@@ -276,7 +316,7 @@ class TokenlessMiddleware(MiddlewareBase):
             arguments = json.loads(source.input)
             if not isinstance(arguments, dict):
                 raise TypeError("AgentScope tool input must decode to a JSON object")
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             # AgentScope repairs malformed tool arguments upstream, but the
             # raw string still reaches the middleware. Raising here kills
             # the whole agent reply; instead fail open: forward the call
