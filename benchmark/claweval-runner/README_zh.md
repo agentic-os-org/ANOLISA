@@ -147,6 +147,8 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 uv run python scripts/configure_model.py --non-interactive
 ```
 
+批量更新多个配置时，脚本会在写入前把靠前配置的原文件暂存在配置目录中。优先使用硬链接，不额外占用副本空间，因此即使磁盘或 `RLIMIT_FSIZE` 不允许重写旧文件，回退仍可通过重命名恢复；不支持硬链接的文件系统会退化为私有的 `.restore` 副本。后续保存失败时，脚本通过重命名恢复原件。如果连重命名也被阻止，错误信息会指出残留的 `.restore` 文件；请先从此路径恢复原件再重试，并按含密钥的配置文件妥善保管该副本。
+
 未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。加上 `--non-interactive` 时不会提示输入，密钥也可从 `MODEL_API_KEY` 读取。
 `--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
 

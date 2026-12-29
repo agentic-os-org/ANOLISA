@@ -33,6 +33,7 @@ Usage:
 import argparse
 import math
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -337,30 +338,68 @@ def update_config_file(path: Path | str, model: dict, judge: dict,
     save_yaml(expanded_path, data)
 
 
-def _restore_target(target: Path, existed: bool, content: bytes | None, mode: int | None) -> None:
-    """Restore one snapshot produced by update_config_files."""
-    if not existed:
-        with suppress(FileNotFoundError):
-            target.unlink()
-        return
-    assert content is not None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
+def _copy_original(target: Path, backup: Path) -> None:
+    """Fallback for filesystems without hard links; keep the copy private."""
+    with target.open("rb") as source:
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as staged:
+            shutil.copyfileobj(source, staged)
+            staged.flush()
+            os.fsync(staged.fileno())
+    with suppress(OSError):
+        os.chmod(backup, 0o600)
+
+
+def _stage_original(target: Path) -> tuple[Path, int] | None:
+    """Reserve a restorable snapshot beside the destination before any write.
+
+    A hard link is preferred so staging allocates no new file bytes and still
+    works under a file-size limit that rejects rewriting the original content.
+    """
+    try:
+        target_stat = target.stat()
+    except FileNotFoundError:
+        return None
+    mode = stat.S_IMODE(target_stat.st_mode)
+    fd, name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".restore", dir=target.parent
     )
+    os.close(fd)
+    backup = Path(name)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        if mode is not None:
-            with suppress(OSError):
-                os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
+        backup.unlink()
+        try:
+            os.link(target, backup)
+        except OSError:
+            _copy_original(target, backup)
+        return backup, mode
     except BaseException:
         with suppress(OSError):
-            os.unlink(tmp_path)
+            backup.unlink()
         raise
+
+
+def _restore_target(target: Path, snapshot: tuple[Path, int] | None) -> None:
+    """Restore one staged target; keep a private recovery copy if rename fails."""
+    if snapshot is None:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Could not remove new config {target}: {exc}", file=sys.stderr)
+        return
+
+    backup, mode = snapshot
+    try:
+        os.replace(backup, target)
+    except OSError as exc:
+        with suppress(OSError):
+            os.chmod(backup, 0o600)
+        print(f"Could not restore {target}: {exc}. Original saved at {backup}", file=sys.stderr)
+        return
+    try:
+        os.chmod(target, mode)
+    except OSError as exc:
+        print(f"Restored {target} but could not restore permissions: {exc}", file=sys.stderr)
 
 
 def update_config_files(paths: list[Path | str], model: dict, judge: dict,
@@ -376,7 +415,7 @@ def update_config_files(paths: list[Path | str], model: dict, judge: dict,
         # realpath() also accepts a symlink loop, which load_yaml() then reports.
         shared.setdefault(os.path.realpath(expanded_path), []).append(expanded_path)
 
-    prepared: list[tuple[Path, dict, Path, bool, bytes | None, int | None]] = []
+    prepared: list[tuple[Path, dict, Path]] = []
     for aliases in shared.values():
         expanded_path = aliases[0]
         data = _updated_config_data(
@@ -384,23 +423,30 @@ def update_config_files(paths: list[Path | str], model: dict, judge: dict,
             names=[alias.name for alias in aliases],
         )
         target = expanded_path.resolve() if expanded_path.is_symlink() else expanded_path
-        existed = target.exists()
-        content = target.read_bytes() if existed else None
-        mode = stat.S_IMODE(target.stat().st_mode) if existed else None
-        prepared.append((expanded_path, data, target, existed, content, mode))
+        prepared.append((expanded_path, data, target))
 
-    written: list[tuple[Path, bool, bytes | None, int | None]] = []
+    # Only files followed by another save can need rollback. Stage their
+    # originals up front, before any updated YAML is published.
+    snapshots: dict[Path, tuple[Path, int] | None] = {}
+    written: list[Path] = []
     try:
-        for expanded_path, data, target, existed, content, mode in prepared:
+        for _, _, target in prepared[:-1]:
+            snapshots[target] = _stage_original(target)
+        for expanded_path, data, target in prepared:
+            if target in snapshots:
+                written.append(target)
             save_yaml(expanded_path, data)
-            written.append((target, existed, content, mode))
     except BaseException:
-        for target, existed, content, mode in reversed(written):
-            try:
-                _restore_target(target, existed, content, mode)
-            except OSError:
-                pass
+        for target in reversed(written):
+            _restore_target(target, snapshots.pop(target))
         raise
+    finally:
+        for snapshot in snapshots.values():
+            if snapshot is not None:
+                try:
+                    snapshot[0].unlink()
+                except OSError as exc:
+                    print(f"Could not remove rollback copy {snapshot[0]}: {exc}", file=sys.stderr)
 
 
 def run_interactive(config_dir: Path | str, api_key: str = None):
