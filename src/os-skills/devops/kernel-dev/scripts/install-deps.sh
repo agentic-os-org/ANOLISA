@@ -28,8 +28,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+script_dir=$(dirname -- "${BASH_SOURCE[0]}")
 # shellcheck source-path=SCRIPTDIR source=packages.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+source "$script_dir/packages.sh"
 
 echo "========================================"
 echo "  Installing Kernel Development Dependencies"
@@ -172,7 +173,7 @@ if [ "$build_dir_ready" -ne 1 ]; then
     fi
     echo ""
     echo "Install the matching kernel packages (${KERNEL_PACKAGES[*]}),"
-    echo "then run './check-env.sh' to verify the environment."
+    printf 'then run %q to verify the environment.\n' "$script_dir/check-env.sh"
     exit 1
 fi
 echo "========================================"
@@ -180,4 +181,4 @@ echo "  Installation Complete!"
 echo "========================================"
 echo ""
 echo "You can now compile kernel modules."
-echo "Run './check-env.sh' to verify the environment."
+printf 'Run %q to verify the environment.\n' "$script_dir/check-env.sh"
