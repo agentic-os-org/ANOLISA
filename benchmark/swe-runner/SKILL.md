@@ -35,3 +35,13 @@ escaped as `\\`, `\xNN`, `\uNNNN`, or `\UXXXXXXXX` in the progress line and
 - A missing or unusable `cosh` executable raises `AgentNotFoundError`.
 - Diagnosis uses `os.path.isfile()` / `os.path.isdir()` and treats probe
   errors as absent, so `PermissionError` cannot replace the launch failure.
+
+# SWE-bench Runner Result Metadata at Report Time
+
+When extending `swe-runner run`, return nonblank string keys and values in
+both `CollectedMetadata` mappings. The runner skips invalid entries before
+merging each contribution. A blank override therefore leaves an earlier
+session ID intact. Valid values retain their original whitespace.
+
+See the [agent lifecycle contract](references/agent-lifecycle-contract.md)
+for merge order, retry behavior and examples of the two output formats.
