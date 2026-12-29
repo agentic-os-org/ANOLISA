@@ -183,15 +183,15 @@ class OpenClawJsonlTraceRecorder:
             )
             # A replacement file can still match the selection under a sibling's ID.
             session_id = summary.get("session_id")
-            if data is None or (session_instances and data.get("session_id") != session_id):
+            if data is None or data.get("session_id") != session_id:
                 raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
             if isinstance(session_id, str) and session_id in bound_files:
                 data["issue_id"] = summary["issue_id"]
             return data
 
-        # Keep only staged paths until even the last session has passed the
-        # binding check. A failed retry must not add executions to a later scan.
-        recorded: list[Path] = []
+        # A time-window scan can also lose a session on the second read.
+        # Publishing a prefix would leave duplicate traces for a later
+        # directory scan after the user retries.
         pending: list[tuple[Path, Path]] = []
         with ExitStack() as stack:
             for summary in traces:
@@ -199,13 +199,11 @@ class OpenClawJsonlTraceRecorder:
                 instance_id = data.get("issue_id")
                 if not isinstance(instance_id, str) or not instance_id.strip():
                     continue
-                if not bound_files:
-                    recorded.append(_write_trace_file(instance_id, resolved_trace_root, data))
-                    continue
+                if len(traces) == 1:
+                    return [_write_trace_file(instance_id, resolved_trace_root, data)]
                 issue_dir = resolved_trace_root / trace_directory_name(instance_id)
                 pending.append((issue_dir, _stage_trace(stack, issue_dir, data)))
-            recorded.extend(_publish_numbered_trace(directory, path) for directory, path in pending)
-        return recorded
+            return [_publish_numbered_trace(directory, path) for directory, path in pending]
 
 
 def record_openclaw_jsonl_traces_in_window(

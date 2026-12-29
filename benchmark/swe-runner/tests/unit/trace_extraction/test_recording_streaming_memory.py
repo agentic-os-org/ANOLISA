@@ -17,6 +17,7 @@
 import json
 import tracemalloc
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -117,6 +118,46 @@ def test_duplicate_session_binding_leaves_no_new_numbered_traces(tmp_path: Path)
         )
 
     assert not list(trace_root.rglob("trace*.json"))
+
+
+@pytest.mark.parametrize("change", ["other_session", "no_turns"])
+def test_window_retry_does_not_double_count_earlier_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from swe_runner.trace_extraction import recording
+
+    profiles = tmp_path / "profiles"
+    _write_session(profiles, "profile-a", "first", prompt="Issue ID: owner__repo-1")
+    last = _write_session(profiles, "profile-b", "last", prompt="Issue ID: owner__repo-2")
+    original = last.read_text(encoding="utf-8")
+    recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
+    root = tmp_path / "traces"
+    previous = root / "owner__repo-1" / "trace1.json"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("{}", encoding="utf-8")
+    read = recording.reconstruct_openclaw_jsonl_session
+
+    def refresh(path: Path, **kwargs: Any) -> dict[str, Any] | None:
+        if path == last:
+            replacement = original.replace('"last"', '"first"') if change == "other_session" else ""
+            path.write_text(replacement, encoding="utf-8")
+        return read(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recording, "reconstruct_openclaw_jsonl_session", refresh)
+        with pytest.raises(ExtractionError, match="changed while recording") as error:
+            recorder.record_window(start_ns=0, end_ns=10**20, trace_root=root)
+        assert str(last) in str(error.value)
+
+    assert list(root.rglob("trace*.json")) == [previous]
+    assert not list(root.rglob(".recording-*"))
+    last.write_text(original, encoding="utf-8")
+    files = recorder.record_window(start_ns=0, end_ns=10**20, trace_root=root)
+    assert [(p.parent.name, p.name) for p in files] == [
+        ("owner__repo-1", "trace2.json"),
+        ("owner__repo-2", "trace1.json"),
+    ]
+    assert previous.read_text(encoding="utf-8") == "{}"
 
 
 def test_transcript_changed_between_preflight_and_reconstruction_keeps_new_issue_id(
