@@ -735,7 +735,9 @@ swe-runner evaluate \
 如果存在 `<output>/evaluate/your-org/your-swe-dataset/`，评测框架可能会读到本地数据。
 此时评测会在发布预测前停止。要使用 Hub 数据集，请更换 `--output`。
 要使用本地数据，请用 `--subset` 明确指定目录。此检查也适用于展开后的别名，
-例如 `lite` 对应的 `SWE-bench/SWE-bench_Lite`。
+例如 `lite` 对应的 `SWE-bench/SWE-bench_Lite`。评测框架还会忽略大小写展开
+简写，检查范围也包括这些目录。例如 `SWEbench-Lite` 会查找上述同一目录，
+`swe_bench` 则会查找 `SWE-bench/SWE-bench`。
 
 `evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
