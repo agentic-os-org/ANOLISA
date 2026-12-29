@@ -35,7 +35,7 @@ from swe_runner.agents.registry import (
     requested_agent_run_options,
     validate_agent_run_options,
 )
-from swe_runner.common.dataset_registry import resolve_dataset_source
+from swe_runner.common.dataset_splits import local_dataset_files
 from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
@@ -184,7 +184,7 @@ def run_instances_command(
             _resolve_cli_path(instances_file, option="--instances-file") if instances_file is not None else None,
         ),
         _run_config_input(settings.agent),
-        ("--subset", _local_dataset(settings.dataset.subset)),
+        *_local_dataset_inputs(settings.dataset.subset, settings.dataset.split),
     )
     # Check before resume interprets an input as a previous run's output.
     log = settings.output.output_dir / log_filename(RUN_OUTPUT_SUBDIR)
@@ -339,9 +339,11 @@ def _run_config_input(agent: AgentConfig) -> tuple[str, Path | None]:
         raise CommandUsageError(f"Cannot resolve OpenClaw base config: {exc}") from exc
 
 
-def _local_dataset(subset: str) -> Path | None:
-    dataset = Path(resolve_dataset_source(subset, anchor_local=True))
-    return dataset if dataset.is_absolute() else None
+def _local_dataset_inputs(subset: str, split: str) -> list[tuple[str, Path]]:
+    try:
+        return [("--subset", path) for path in local_dataset_files(subset, split)]
+    except ValueError as exc:
+        raise CommandUsageError(str(exc)) from exc
 
 
 def _check_output_inputs(target: Path, *inputs: tuple[str, Path | None]) -> None:
@@ -396,7 +398,7 @@ def evaluate_patches_command(
     _check_output_inputs(
         evaluate_output / log_filename(EVALUATE_OUTPUT_SUBDIR),
         ("--predictions", resolved_predictions),
-        ("--subset", _local_dataset(config.subset)),
+        *_local_dataset_inputs(config.subset, config.split),
     )
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 

@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from datasets import Dataset
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -252,6 +253,75 @@ def test_analysis_preserves_metadata_that_aliases_log(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert "--run-metadata" in result.output and log.name in result.output
     assert json.loads(metadata.read_bytes()) == data
+
+
+@pytest.mark.parametrize("command", ["run", "evaluate"])
+@pytest.mark.parametrize("member", ["dev.parquet", "dev/state.json", "dev/dataset_info.json", "shard"])
+def test_log_cannot_truncate_a_selected_directory_split(tmp_path: Path, command: str, member: str) -> None:
+    root = tmp_path / "tasks"
+    root.mkdir()
+    rows = Dataset.from_dict({"instance_id": ["i1"]})
+    if member == "dev.parquet":
+        rows.to_parquet(root / member)
+    else:
+        rows.save_to_disk(root / "dev")
+    source = next((root / "dev").glob("*.arrow")) if member == "shard" else root / member
+    log = tmp_path / command / f"swe-runner.{command}.log"
+    log.parent.mkdir()
+    log.hardlink_to(source)
+    before = source.read_bytes()
+    preds = tmp_path / "input.json"
+    _write_preds(preds)
+    args = ["--agent", "openclaw"] if command == "run" else ["--predictions", str(preds)]
+    result = _invoke_guarded([command, *args, "--output", str(tmp_path), "--subset", str(root), "--split", "dev"])
+    assert result.exit_code == 1
+    assert "--subset" in result.output and log.name in result.output
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["preds.json", "run_metadata.json"])
+def test_run_checks_split_before_reading_previous_outputs(tmp_path: Path, name: str) -> None:
+    target = tmp_path / "run" / name
+    target.parent.mkdir()
+    Dataset.from_dict({"instance_id": ["i1"]}).to_parquet(target)
+    root = tmp_path / "tasks"
+    root.mkdir()
+    (root / "test.parquet").symlink_to(target)
+    result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path), "--subset", str(root)])
+    assert result.exit_code == 1
+    assert "--subset" in result.output and name in result.output
+
+
+def test_bad_split_manifest_keeps_the_previous_log(tmp_path: Path) -> None:
+    root = tmp_path / "tasks"
+    saved = root / "test"
+    saved.mkdir(parents=True)
+    (saved / "dataset_info.json").write_text("{}", encoding="utf-8")
+    (saved / "state.json").write_text('{"_data_files": [null]}', encoding="utf-8")
+    log = tmp_path / "run" / "swe-runner.run.log"
+    log.parent.mkdir()
+    log.write_bytes(b"previous")
+    result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path), "--subset", str(root)])
+    assert result.exit_code == 1
+    assert "--subset" in result.output and "state.json" in result.output
+    assert log.read_bytes() == b"previous"
+
+
+def test_log_check_follows_split_precedence(tmp_path: Path) -> None:
+    root = tmp_path / "tasks"
+    rows = Dataset.from_dict({"instance_id": ["i1"]})
+    rows.save_to_disk(root / "test")
+    rows.to_parquet(root / "test.parquet")
+    log = tmp_path / "evaluate" / "swe-runner.evaluate.log"
+    log.parent.mkdir()
+    log.hardlink_to(root / "test" / "state.json")
+    preds = tmp_path / "input.json"
+    _write_preds(preds)
+    with patch.object(cli_commands, "setup_logging"), patch.object(cli_commands, "run_patch_evaluation") as dispatch:
+        args = ["evaluate", "--output", str(tmp_path), "--subset", str(root), "--predictions", str(preds)]
+        result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    dispatch.assert_called_once()
 
 
 @pytest.mark.parametrize("target", ["direct", "predictions", "subset"])
