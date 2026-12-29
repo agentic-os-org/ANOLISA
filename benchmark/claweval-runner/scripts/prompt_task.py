@@ -66,6 +66,14 @@ DEFAULT_TIMEOUT = 300
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
 
+def _configure_stdio_safe() -> None:
+    """Keep non-UTF-8 consoles from aborting on emoji or model output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
     if config_path is not None:
@@ -243,6 +251,7 @@ def _send_prompt(
 
 
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Send a prompt to an agent in a task environment and print the response",
     )

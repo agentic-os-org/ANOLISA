@@ -50,6 +50,24 @@ CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
 TASKS_DIR = CLAW_EVAL_DIR / "tasks"
 
 
+def _configure_stdio_safe() -> None:
+    """Keep non-UTF-8 consoles from aborting on emoji or model output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
+def _status_marker(ok: bool) -> str:
+    marker = "✅" if ok else "❌"
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        marker.encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return "OK" if ok else "FAIL"
+    return marker
+
+
 def _platform_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
@@ -271,7 +289,7 @@ def run_native(task_dir: Path, config: str | None = None,
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
 
     if result.returncode != 0:
-        print(f"\n[native] ❌ Failed with exit code {result.returncode}")
+        print(f"\n[native] {_status_marker(False)} Failed with exit code {result.returncode}")
         return None
 
     return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
@@ -307,7 +325,7 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
 
     if result.returncode != 0:
-        print(f"\n[ce-runner] ❌ Failed with exit code {result.returncode}")
+        print(f"\n[ce-runner] {_status_marker(False)} Failed with exit code {result.returncode}")
         return None
 
     return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
@@ -472,7 +490,7 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
     if result.returncode != 0:
-        print(f"\n[native-batch] ❌ Failed with exit code {result.returncode}")
+        print(f"\n[native-batch] {_status_marker(False)} Failed with exit code {result.returncode}")
         if not task_ids:
             raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
@@ -552,7 +570,7 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
     if result.returncode != 0:
-        print(f"\n[ce-runner-batch] ❌ Failed with exit code {result.returncode}")
+        print(f"\n[ce-runner-batch] {_status_marker(False)} Failed with exit code {result.returncode}")
         if not task_ids:
             raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
@@ -561,6 +579,7 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
 
 
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Run tasks in both native and ce-runner modes for comparison",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -642,7 +661,7 @@ Batch mode:
     except ValueError as error:
         parser.error(str(error))
     if not task_dir:
-        print(f"❌ Task not found: {args.task}", file=sys.stderr)
+        print(f"{_status_marker(False)} Task not found: {args.task}", file=sys.stderr)
         if TASKS_DIR.is_dir():
             print("\nAvailable tasks (first 20):")
             shown = 0
@@ -688,9 +707,9 @@ Batch mode:
 
     for mode, trace_path in results.items():
         if trace_path:
-            print(f"  [{mode:10s}] ✅ {trace_path}")
+            print(f"  [{mode:10s}] {_status_marker(True)} {trace_path}")
         else:
-            print(f"  [{mode:10s}] ❌ No trace generated")
+            print(f"  [{mode:10s}] {_status_marker(False)} No trace generated")
 
     if results.get("native") and results.get("ce-runner"):
         print(f"\n  You can now compare traces:")
@@ -722,7 +741,7 @@ def _run_batch_mode(args) -> None:
     ])
 
     if not task_ids and not has_filter:
-        print("❌ Batch mode requires --tasks, --range, --tag, --prefix, --filter, or --tasks-file",
+        print(f"{_status_marker(False)} Batch mode requires --tasks, --range, --tag, --prefix, --filter, or --tasks-file",
               file=sys.stderr)
         sys.exit(1)
 
@@ -814,8 +833,8 @@ def _run_batch_mode(args) -> None:
     print(f"  {'─'*40} {'─'*10} {'─'*10}")
 
     for tid in sorted(results.keys()):
-        native_ok = "✅" if results[tid].get("native") else "❌"
-        ce_ok = "✅" if results[tid].get("ce-runner") else "❌"
+        native_ok = _status_marker(bool(results[tid].get("native")))
+        ce_ok = _status_marker(bool(results[tid].get("ce-runner")))
         print(f"  {tid:<40s} {native_ok:>10s} {ce_ok:>10s}")
 
     if any(v.get("native") and v.get("ce-runner") for v in results.values()):
