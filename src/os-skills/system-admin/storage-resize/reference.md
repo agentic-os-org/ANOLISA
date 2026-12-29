@@ -94,6 +94,8 @@ verify_resize() {
 
 ### 系统盘扩容脚本（增强版）
 
+如 [ResizeDisk](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-resizedisk) 响应缺少明确的请求 ID，脚本会在操作系统扩容前停止。请先核对原云盘的状态，避免重复提交请求。
+
 ```bash
 #!/bin/bash
 # expand_system_disk.sh
@@ -148,7 +150,30 @@ RESIZE_RESULT=$(aliyun ecs ResizeDisk \
   --RegionId "$REGION_ID" \
   --ClientToken $(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "resize-$(date +%s)"))
 
-REQUEST_ID=$(echo "$RESIZE_RESULT" | grep -o '"RequestId": "[^"]*"' | cut -d'"' -f4)
+REQUEST_ID=$(python3 -B -c '
+import json
+import sys
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+try:
+    data = json.load(sys.stdin, object_pairs_hook=unique_fields)
+except (ValueError, RecursionError):
+    sys.exit(1)
+request = data.get("RequestId") if isinstance(data, dict) else None
+if not isinstance(request, str) or not request:
+    sys.exit(1)
+if not request.isprintable() or any(c.isspace() for c in request):
+    sys.exit(1)
+print(request)
+' <<< "$RESIZE_RESULT") || {
+  echo "无法确认 ResizeDisk 请求 ID，请先核对云盘 $SYSTEM_DISK_ID 的扩容状态，避免重复提交" >&2
+  exit 1
+}
 echo "   RequestID: $REQUEST_ID"
 echo ""
 
