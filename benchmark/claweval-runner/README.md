@@ -1076,6 +1076,12 @@ resets or the HTTP response breaks after delivery, it only retries `Read`,
 `Write` and `BrowserScreenshot`, check the result before repeating the
 operation. The first request may have completed.
 
+When a native call and its result both name the same task-specific MCP
+server for a declared tool, conversion checks that server against the
+selected task even if the result has no MCP details. A mismatch stops
+conversion before replacing the trace. Check the session and task YAML,
+then reconvert before grading. Legacy ID-only replies still work.
+
 For task IDs containing `__` or ending in `_`, reconvert the original
 session before grading. Conversion now removes the full task server name
 so successful calls count and discarded writes are checked against the audit.
