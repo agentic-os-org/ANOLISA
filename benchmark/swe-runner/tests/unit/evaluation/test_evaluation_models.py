@@ -75,6 +75,35 @@ def test_evaluate_requires_a_model_for_each_usable_patch(tmp_path: Path, mocker:
     assert not (tmp_path / "output").exists()
 
 
+@pytest.mark.parametrize("field", ["model_patch", "instance_id", "model_name_or_path"])
+def test_evaluate_rejects_unpaired_surrogates_before_publication(
+    tmp_path: Path, mocker: MockerFixture, field: str
+) -> None:
+    source = tmp_path / "preds.jsonl"
+    source.write_text(json.dumps({**_PRED_I1, field: "bad\ud800"}), encoding="ascii")
+    output = tmp_path / "output"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    backend = mocker.patch("swebench.run_evaluation")
+
+    with pytest.raises(PredictionInputError, match=field + ".*UTF-8"):
+        run_evaluation(source, output)
+    backend.assert_not_called()
+    assert list(output.iterdir()) == [latest]
+    assert latest.read_bytes() == b"{}"
+
+
+def test_evaluate_preserves_paired_surrogates(tmp_path: Path, mocker: MockerFixture) -> None:
+    source = tmp_path / "preds.json"
+    row = dict(_PRED_I1, model_patch="+\U0001f680")
+    source.write_text(json.dumps([row]), encoding="ascii")
+    backend = mocker.patch("swebench.run_evaluation")
+    run_evaluation(source, tmp_path / "output")
+    snapshot = Path(backend.call_args.kwargs["predictions_path"])
+    assert json.loads(snapshot.read_bytes()) == {"i1": row}
+
+
 def test_evaluate_checks_models_only_for_submitted_patches(tmp_path: Path, mocker: MockerFixture) -> None:
     path = tmp_path / "input.json"
     skipped = dict(_PRED_I1, instance_id="skipped", model_name_or_path="openclaw", model_patch=" ")

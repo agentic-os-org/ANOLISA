@@ -196,14 +196,20 @@ def _normalize_predictions(rows: Iterator[tuple[str, object, str]]) -> dict[str,
     return normalized
 
 
-def _verify_report_model(predictions: dict[str, dict]) -> None:
-    """SWE-bench names the combined summary after the first submitted model."""
+def _verify_grading_inputs(predictions: dict[str, dict]) -> None:
+    """Check text used for grading files and the shared model summary."""
     first_id = next(iter(predictions))
     first_model = predictions[first_id].get("model_name_or_path")
     for iid, prediction in predictions.items():
         model = prediction.get("model_name_or_path")
         if not isinstance(model, str) or not model.strip():
             raise PredictionInputError(f"Expected a nonblank model_name_or_path for {iid!r}.")
+        # JSON escapes can decode to lone surrogates even in an ASCII input.
+        for field in ("instance_id", "model_name_or_path", "model_patch"):
+            try:
+                prediction[field].encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise PredictionInputError(f"Cannot encode {field} for {iid!r} as UTF-8.") from exc
         if model != first_model:
             raise PredictionInputError(
                 f"Predictions {first_id!r} and {iid!r} have different model_name_or_path values. "
@@ -703,7 +709,7 @@ def run_evaluation(
         raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
     if not predictions:
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
-    _verify_report_model(predictions)
+    _verify_grading_inputs(predictions)
     instance_ids = list(predictions)
     if config.workers > 1:
         # SWE-bench reuses sweb.eval.<lowercase ID>.<run ID> across
