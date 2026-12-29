@@ -1588,13 +1588,23 @@ class OpenClawExternalAgent(BaseAgent):
         if not isinstance(prompt, str):
             return None
         # Some CLI releases write the JSON reply to stderr, even on success.
-        literal = json.dumps(prompt, ensure_ascii=False)
-        escaped = json.dumps(prompt, ensure_ascii=True)
+        decoder = json.JSONDecoder(strict=False)
         for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
-            # An ASCII-only prompt cannot distinguish encoders. Reserve
-            # enough space for escapes until a literal Unicode echo appears.
-            encoded = escaped if escaped in data else literal
-            if '"finalPromptText"' in data and encoded in data:
+            # Match the field and its value together. Equivalent JSON
+            # strings can differ in escape spelling and encoded length.
+            for match in re.finditer(r'"finalPromptText"\s*:\s*(?=")', data):
+                try:
+                    value, end = decoder.raw_decode(data, match.end())
+                except json.JSONDecodeError:
+                    continue
+                if value != prompt:
+                    continue
+                encoded = data[match.end():end]
+                # ASCII alone cannot distinguish the two encoders. Reserve
+                # space for escapes until literal Unicode is observed.
+                escape_unicode = prompt.isascii() or encoded != json.dumps(
+                    prompt, ensure_ascii=False
+                )
                 cap = _parse_env_int(
                     f"OPENCLAW_MAX_{stream}_BYTES",
                     self._DEFAULT_MAX_STDOUT_BYTES,
@@ -1604,7 +1614,7 @@ class OpenClawExternalAgent(BaseAgent):
                 # A longer command batch and its metadata can grow together.
                 # Keep an eighth of the remaining space for that growth.
                 available = max(0, cap - overhead)
-                return available * 7 // 8, encoded == escaped
+                return available * 7 // 8, escape_unicode
         return None
 
     @classmethod
