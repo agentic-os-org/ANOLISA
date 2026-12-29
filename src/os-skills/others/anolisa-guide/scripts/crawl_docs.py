@@ -578,6 +578,10 @@ def _resolve_guide_url(base: str, target: str) -> str:
             # keeps a directory starting with // from becoming a host.
             target = "/." + directory + target
     resolved = urljoin(base, target)
+    # A bare hash still selects the top of a page. Older urljoin versions
+    # drop the delimiter along with the empty fragment.
+    if target.endswith("#") and "#" not in resolved:
+        resolved += "#"
     # A fragment inherits the base query. An explicit '?' clears it, even
     # when urljoin has copied a previous filter or dropped the delimiter.
     source = base if target.startswith("#") else target
