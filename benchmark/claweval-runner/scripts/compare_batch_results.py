@@ -277,7 +277,9 @@ def _write_rows(stream: IO[str], rows: Iterable[dict[str, str]]) -> None:
     writer.writerows(rows)
 
 
-def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
+def _preflight_output(
+    output: Path, sources: tuple[Path, Path]
+) -> tuple[Path, int | None]:
     """Validate destination path, ancestors, aliasing, and type before I/O."""
     try:
         resolved = resolve_file_path(
@@ -300,20 +302,27 @@ def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
     # Replacing a FIFO would disconnect its reader and leave an ordinary
     # CSV at the pipe path. File output requires a regular destination.
     try:
-        mode = resolved.stat().st_mode
+        destination = resolved.stat()
     except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(mode):
-            raise BatchComparisonError(f"Output is not a regular file: {output}")
-    return resolved
+        if resolved.is_symlink():
+            raise BatchComparisonError(f"Output is a dangling symlink: {output}")
+        return resolved, None
+    if not stat.S_ISREG(destination.st_mode):
+        raise BatchComparisonError(f"Output is not a regular file: {output}")
+    # Atomic replacement must update the file the caller sees, not detach
+    # the symlink or leave another name pointing to an obsolete comparison.
+    if destination.st_nlink > 1:
+        raise BatchComparisonError(f"Output has multiple hard links: {output}")
+    if not os.path.samestat(destination, resolved_target.stat()):
+        raise BatchComparisonError(f"Output resolves to a different file: {output}")
+    return resolved_target, destination.st_mode & 0o777
 
 
 def write_comparison(
     output: Path, sources: tuple[Path, Path], rows: Iterable[dict[str, str]]
 ) -> None:
     """Publish a complete UTF-8 comparison through an owned temporary file."""
-    output = _preflight_output(output, sources)
+    output, mode = _preflight_output(output, sources)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -328,6 +337,8 @@ def write_comparison(
         ) as stream:
             temporary = Path(stream.name)
             _write_rows(stream, rows)
+        if mode is not None:
+            temporary.chmod(mode)
         os.replace(temporary, output)
     finally:
         if temporary is not None:
