@@ -207,6 +207,34 @@ def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, su
     assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
 
 
+@pytest.mark.parametrize(
+    ("mode", "marked", "entries", "rate", "estimate", "all_pass", "error"),
+    [
+        ("ce-runner", True, [{"passed": True}, {"passed": False}], 0.5, 1, 0, "pass_hat_k"),
+        ("ce-runner", True, [{"passed": True}, {"passed": False}], 1, 0.25, 0, "pass_at_1"),
+        ("ce-runner", True, [{}, {}], 0.5, 1, 0, "pass_hat_k"),
+        ("ce-runner", True, [{}, {}], 0.5, 0.25, 1, "pass_hat_2"),
+        ("ce-runner", True, [{}, {}], 0.5, 0.25, 0, None),
+        ("ce-runner", True, [{"passed": True}, {"passed": False}], 0.5, 0.25, 0, None),
+        ("ce-runner", False, [{"passed": True}, {"passed": False}], 0.5, 1, 0, None),
+        ("native", True, [{"passed": True}, {"passed": False}], 0.5, 1, 0, None),
+    ],
+)
+def test_integration_checks_task_pass_estimates(
+    tmp_path, monkeypatch, capsys, mode, marked, entries, rate, estimate, all_pass, error
+):
+    def produce(command):
+        row = {"task_id": "T001", "trials": entries, "pass_at_1": rate, "pass_hat_k": estimate}
+        summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": all_pass}
+        if marked:
+            summary["trial_score_sum"] = "fsum"
+        _write_batch(tmp_path / "traces" / "run", [row], summary)
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce, trials=2) == int(error is not None)
+    if error:
+        assert error in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("value", [None, True, "1", 0.5, -1, 2])
 def test_summary_rejects_impossible_pass_counts(tmp_path, monkeypatch, value):
     def produce(command):
