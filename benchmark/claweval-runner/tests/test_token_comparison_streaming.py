@@ -890,6 +890,16 @@ def test_per_turn_leaves_unaligned_counts_blank(tmp_path: Path, missing: str) ->
     assert row["mismatched_turns"] == row["first_mismatch_turn"] == ""
 
 
+@pytest.mark.parametrize("prior", ["message", "tool_dispatch", "trace_end", "grading_result"])
+def test_late_header_preserves_counts_without_certifying_usage(tmp_path: Path, prior: str) -> None:
+    trace = tmp_path / "late.jsonl"
+    records = [{"type": prior}, {"type": "trace_start"}, _record("trace_totals")]
+    trace.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    result = MODULE.trace_totals(trace)
+    assert not result["has_usage_evidence"]
+    assert (result["input"], result["output"]) == (3, 2)
+
+
 @pytest.mark.parametrize("flags", [(), ("--per-turn",)])
 @pytest.mark.parametrize("header", [{"type": "trace_start"}, {"type": "trace_start", "trace_id": "A"}])
 def test_repeated_trace_start_keeps_counts_without_certifying_usage(

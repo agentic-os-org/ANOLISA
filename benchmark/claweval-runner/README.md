@@ -1535,6 +1535,10 @@ commands mark the trial as an error before cache reuse or classification,
 even if the headers are identical. Restore the original single-trial trace
 and regenerate the reports.
 
+If a trace has a header, it must precede execution, grading and end events.
+Otherwise reports reject the grade and the token audit retains the counts
+for diagnosis without certifying a match. Headerless archives remain valid.
+
 A trial can receive another grade after `trace_end`. If execution continues
 after that marker, both commands report an error instead of reusing the
 grade. Check the event order against the original archive before retrying.

@@ -39,7 +39,7 @@ from comparison_paths import (  # noqa: E402
     resolve_file_path,
     validate_parent_ancestors,
 )
-from trace_events import EXECUTION_EVENTS
+from trace_events import EXECUTION_EVENTS, TRIAL_EVIDENCE
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
 try:
@@ -283,6 +283,7 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
     trace_id: Any = missing
     trace_id_conflict = False
     starts = 0
+    evidence_seen = False
     ended = False
     for rec in _iter_jsonl_records(path):
         if rec is None:
@@ -300,12 +301,17 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                     trace_id_conflict = True
                     print(f"{path}: conflicting trace_id", file=sys.stderr)
         t = rec.get("type")
+        if t in TRIAL_EVIDENCE:
+            evidence_seen = True
         if ended and t in EXECUTION_EVENTS and readable:
             # Keep counting late turns so the CSV can explain the discrepancy.
             readable = False
             print(f"{path}: {t} after trace_end", file=sys.stderr)
         if t == "trace_start":
             starts += 1
+            if starts == 1 and evidence_seen:
+                readable = False
+                print(f"{path}: trial evidence before trace_start", file=sys.stderr)
             if starts == 2:
                 # Keep measuring for diagnostics without certifying a joined trace.
                 readable = False
