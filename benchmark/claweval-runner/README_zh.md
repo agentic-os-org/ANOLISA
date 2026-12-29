@@ -47,7 +47,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 | 5 | 通过 `uv pip` 安装 ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server 依赖 |
 | 6 | 运行 `scripts/configure_openclaw.py` 设置 openclaw 配置(含前后 gateway 健康检查) |
 | 7 | 确保 openclaw gateway 服务:缺失/禁用则 `install`,停止则 `start` |
-| 8 | 运行 `scripts/configure_model.py --api-key $MODEL_API_KEY`(透传可选的 `MODEL_BASE_URL`、`MODEL_ID`、`JUDGE_MODEL_ID`;`MODEL_API_KEY` 未设置或为空白时跳过) |
+| 8 | 运行 `scripts/configure_model.py --non-interactive`，密钥从环境变量 `MODEL_API_KEY` 读取(透传可选的 `MODEL_BASE_URL`、`MODEL_ID`、`JUDGE_MODEL_ID`;`MODEL_API_KEY` 未设置或为空白时跳过) |
 | 9 | 通过 npm 安装 `mcporter`(MCP 工具分发所需) |
 | 10 | 修补 `claw-eval/Dockerfile.agent` —— 备份为 `.bak` 并移除 TUNA 镜像行 |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
@@ -131,9 +131,10 @@ uv run python scripts/configure_model.py --api-key sk-xxx \
 
 # 或通过环境变量
 export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
+uv run python scripts/configure_model.py --non-interactive
 ```
 
-未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。
+未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。加上 `--non-interactive` 时不会提示输入，密钥也可从 `MODEL_API_KEY` 读取。
 `--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
 
 运行 `python scripts/setup_env.py --check` 时仍需保留 `claw-eval/config.yaml`。

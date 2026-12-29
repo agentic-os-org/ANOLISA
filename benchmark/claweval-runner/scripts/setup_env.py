@@ -828,7 +828,8 @@ def setup_model_config():
         log("WARNING: configure_model.py not found, skipping")
         return
 
-    cmd = [str(_venv_python()), str(configure_script), "--api-key", api_key]
+    # run() prints the command on failure. The script reads the key from MODEL_API_KEY.
+    cmd = [str(_venv_python()), str(configure_script), "--non-interactive"]
     if base_url := os.environ.get("MODEL_BASE_URL", "").strip():
         cmd += ["--base-url", base_url]
     if model_id := os.environ.get("MODEL_ID", "").strip():

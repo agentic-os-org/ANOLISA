@@ -47,7 +47,7 @@ These must be installed **before** running `setup_env.py`:
 | 5 | Install ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server reqs via `uv pip` |
 | 6 | Run `scripts/configure_openclaw.py` to set openclaw config (with pre/post gateway health check) |
 | 7 | Ensure openclaw gateway service: `install` if missing/disabled, `start` if stopped |
-| 8 | Run `scripts/configure_model.py --api-key $MODEL_API_KEY` (forwarding optional `MODEL_BASE_URL`, `MODEL_ID`, `JUDGE_MODEL_ID`; skipped if `MODEL_API_KEY` is unset/blank) |
+| 8 | Run `scripts/configure_model.py --non-interactive`, which reads `MODEL_API_KEY` from the environment (forwarding optional `MODEL_BASE_URL`, `MODEL_ID`, `JUDGE_MODEL_ID`; skipped if `MODEL_API_KEY` is unset/blank) |
 | 9 | Install `mcporter` via npm (required for MCP tool dispatch) |
 | 10 | Patch `claw-eval/Dockerfile.agent` — backup to `.bak` and remove TUNA mirror lines |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
@@ -184,9 +184,10 @@ uv run python scripts/configure_model.py --api-key sk-xxx \
 
 # Or via environment
 export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
+uv run python scripts/configure_model.py --non-interactive
 ```
 
-When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
+When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence. With `--non-interactive`, the script never prompts and also reads the key from `MODEL_API_KEY`.
 `--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
 When you run `python scripts/setup_env.py --check`, keep `claw-eval/config.yaml`
