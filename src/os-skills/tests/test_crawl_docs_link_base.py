@@ -114,6 +114,40 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
                     'src="https://example.org/docs/media/start.png"', rendered
                 )
 
+    def test_video_only_article_with_a_poster_keeps_the_link(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        video = '<video poster="p.png"><source src="v.mp4"></video>'
+        page = f'<div class="markdown-body">{video}</div>'
+        result = self.crawl_docs.extract_markdown(page, "/demo/start")
+        self.assertIsNotNone(result)
+        self.assertIn(f"[![]({SITE}/demo/p.png)]({SITE}/demo/v.mp4)", result["content"])
+
+    def test_video_links_survive_inline_conversion(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        video = '<video poster="p.png"><source src="v.mp4">Play</video>'
+        for wrapper, selector in (
+            ("<h2>Demo {}</h2>", "h2"),
+            ("<table><tr><th>{}</th></tr></table>", "th"),
+            ("<table><tr><th>Demo</th></tr><tr><td>{}</td></tr></table>", "td"),
+        ):
+            with self.subTest(selector=selector):
+                body = wrapper.format(video)
+                page = f'<div class="markdown-body">{body}</div>'
+                content = self.crawl_docs.extract_markdown(page, "/demo/start")["content"]
+                html = MarkdownIt().enable("table").render(content)
+                node = BeautifulSoup(html, "html.parser").select_one(selector)
+                self.assertIsNotNone(node.a)
+                self.assertEqual(node.a["href"], SITE + "/demo/v.mp4")
+                self.assertEqual(node.a.img["src"], SITE + "/demo/p.png")
+
     def test_direct_page_keeps_its_own_url_as_base(self) -> None:
         targets, _ = self._crawl({"/zh/docs/start": (SITE + "/zh/docs/start", BODY)})
         self.assertEqual(targets["/zh/docs/start"], _targets(SITE + "/zh/docs/start"))

@@ -739,7 +739,9 @@ def extract_markdown(html, url, final_url=None):
     # Separators and breaks can produce nonempty Markdown even when the
     # response contains no instructions. Keep an existing cache in that case.
     if not markdown_body.get_text(strip=True) and not any(
-        (image.get("src") or "").strip() for image in markdown_body.find_all("img")
+        (tag.get(attribute) or "").strip()
+        for element, attribute in (("img", "src"), ("video", "poster"))
+        for tag in markdown_body.find_all(element)
     ):
         print("  ❌ 提取的文档内容为空")
         return None
@@ -941,6 +943,7 @@ def _convert_guide(html: str) -> str:
     has_placeholders = re.search(rf"&lt;{markup}", html)
     if (
         "\\" not in html
+        and "<video" not in html
         and "<pre" not in html
         and not ("<p" in html and re.search(r">\s*[~=]", html))
         and "<code" not in html
@@ -1122,6 +1125,14 @@ def _convert_guide(html: str) -> str:
 
         convert_kbd = convert_code
         convert_samp = convert_code
+
+        def convert_video(self, el: Any, text: str, parent_tags: Any) -> str:
+            # Inline mode normally drops both the playable link and its poster.
+            if "_inline" in parent_tags and el.find_parent(
+                ["th", "td", "h1", "h2", "h3", "h4", "h5", "h6"]
+            ):
+                parent_tags = parent_tags - {"_inline"}
+            return super().convert_video(el, text, parent_tags)
 
         def convert_img(self, el: Any, text: str, parent_tags: Any) -> str:
             # Attribute text cannot contain authored HTML code or emphasis.
