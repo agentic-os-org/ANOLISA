@@ -576,7 +576,7 @@ Parse the output of `--format json` to get the original values.
 
 | Verdict | Meaning and next check |
 | --- | --- |
-| `match` | Both sides selected the same copy and agree on default listing. This says nothing about file contents or whether an agent loaded the skill; read the mounted `SKILL.md` to verify content. |
+| `match` | Both sides agree on selection and default listing. If neither side discovered the skill, check its exact directory name and the configured sources. If both selected a copy, read the mounted `SKILL.md` to verify content. Matching selections do not establish that the agent loaded the skill. |
 | `visibility_only` | Selected copy matches; only default listing visibility differs. Check the first source's `skillfs-views.toml` and default view. Views are read at mount startup, so a changed views file requires stopping and mounting again. |
 | `selection_changed` | Configured and worker selections differ, including a source order, package ID, or package version change. Check current `mount.toml` settings; if the current configuration is intended, stop the managed mount and mount again. |
 | `unknown` | The configuration report is incomplete or failed, the runtime report is `unavailable`, the entry is generated (`virtual`, such as `skill-discover`), or a report is incompatible or unreadable. No match or mismatch verdict is given. |

@@ -428,7 +428,12 @@ def _next_steps(
     default_matches: bool | None,
 ) -> list[str]:
     steps: list[str] = []
-    if verdict == "match":
+    if verdict == "match" and config_side["selected"] is None:
+        steps.append(
+            "Neither side discovered the skill. Check the exact skill directory "
+            "name and the configured sources."
+        )
+    elif verdict == "match":
         steps.append(
             "Selections and default listing agree. To check served content, "
             "read the mounted SKILL.md and compare it with the configured copy."
@@ -671,9 +676,12 @@ def render_text(result: dict[str, Any]) -> str:
             + ("same" if result["default_listing_matches"] else "differs")
         )
         if result["verdict"] == "match":
-            lines.append(
-                "  both sides selected the same copy and agree on default " "listing"
-            )
+            if result["configured"]["selected"] is None:
+                lines.append("  neither side selected a copy")
+            else:
+                lines.append(
+                    "  both sides selected the same copy and agree on default listing"
+                )
         elif result["verdict"] == "visibility_only":
             lines.append(
                 "  both sides selected the same copy; only default listing "

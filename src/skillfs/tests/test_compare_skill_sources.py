@@ -322,6 +322,8 @@ class TestMatchesAndChanges(CompareSkillSourcesTestCase):
         self.assertIn("default listing: same", out)
         self.assertIn("selected: /srv/skills/team/review/SKILL.md", out)
         self.assertIn("source: /srv/skills/team", out)
+        self.assertIn("both sides selected the same copy", out)
+        self.assertIn("read the mounted SKILL.md", out)
         self.assertIn("listed in default: true", out)
         self.assertIn(
             "A matching selection says nothing about file contents or whether "
@@ -516,6 +518,12 @@ class TestMatchesAndChanges(CompareSkillSourcesTestCase):
         text = self.run_helper().stdout
         self.assertIn("Verdict: match", text)
         self.assertIn("selected: none (not discovered)", text)
+        self.assertIn("neither side selected a copy", text)
+        self.assertNotIn("both sides selected the same copy", text)
+        self.assertNotIn("read the mounted SKILL.md", text)
+        steps = " ".join(data["next_steps"])
+        self.assertIn("Check the exact skill directory name", steps)
+        self.assertNotIn("read the mounted SKILL.md", steps)
 
     def test_config_absent_runtime_still_selected_is_selection_changed(self) -> None:
         self.set_responses(
