@@ -947,6 +947,84 @@ fn indented_persistence_boundaries_remain_exact() {
 /// Regression for continuation-split ANSI-C openers (`$\<LF>'...'` /
 /// `$\<CRLF>'...'`): an escaped quote inside the ANSI-C string must not
 /// desynchronize quote tracking and hide a following split command.
+/// Sensitive-directory targets must match the bare directory, a trailing
+/// slash, or descendants, while rejecting punctuation siblings. The four
+/// "earlier bare directory" inputs are the regression cases from the #5902
+/// review: the engine searches targets after the main match, so a widened
+/// target before the command must not hide the real sensitive argument.
+#[test]
+fn sensitive_directory_rules_cover_bare_paths_and_reject_siblings() {
+    for (code, expected_rule) in [
+        ("cd /etc/ssh", "shell-cd-sensitive-dir"),
+        ("cd /etc/ssh/", "shell-cd-sensitive-dir"),
+        ("cp -r /etc/ssh /tmp/backup", "shell-read-sensitive-file"),
+        (
+            "tar -czf /tmp/b.tgz /etc/kubernetes",
+            "shell-read-sensitive-file",
+        ),
+        ("chmod 600 /etc/ssh", "shell-tamper-sensitive-file"),
+        (
+            "F=/etc/ssh cat /etc/ssh/sshd_config",
+            "shell-read-sensitive-file",
+        ),
+        (
+            "F=/etc/ssh chmod 600 /etc/ssh/sshd_config",
+            "shell-tamper-sensitive-file",
+        ),
+        ("F=/etc/ssh cd /etc/ssh/", "shell-cd-sensitive-dir"),
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code}: {}", result.summary);
+        assert_eq!(result.verdict, Verdict::Warn, "{code}: verdict");
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == expected_rule),
+            "{code}: missing {expected_rule} in {:?}",
+            result.findings
+        );
+    }
+
+    for code in [
+        "cd /etc/ssh-backup",
+        "cd /boot.old",
+        "cd /etc/sshfs",
+        "cd /bootleg",
+        "cd /etc/systemd/systemd",
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code}: {}", result.summary);
+        assert_eq!(result.verdict, Verdict::Pass, "{code}: verdict");
+        assert!(
+            result.findings.iter().all(|finding| ![
+                "shell-cd-sensitive-dir",
+                "shell-read-sensitive-file",
+                "shell-tamper-sensitive-file",
+            ]
+            .contains(&finding.rule_id.as_str())),
+            "{code}: unexpected sensitive-directory finding: {:?}",
+            result.findings
+        );
+    }
+
+    for (code, expected) in [
+        ("open('/etc/ssh')", true),
+        ("open('/etc/ssh/id_rsa')\n", true),
+        ("print(\"/etc/ssh\", open(\"/etc/ssh/sshd_config\"))", true),
+        ("open('/etc/ssh-backup/key')", false),
+        ("open('/boot.old/grub.cfg')", false),
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code}: {}", result.summary);
+        let found = result
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "py-sensitive-file-access");
+        assert_eq!(found, expected, "{code}: {:?}", result.findings);
+    }
+}
+
 #[test]
 fn scan_detects_recursive_delete_after_split_ansi_c_opener() {
     for sample in [

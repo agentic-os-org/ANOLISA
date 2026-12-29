@@ -2,19 +2,19 @@ sensitive_file_paths:
   - /etc/shadow
   - /etc/gshadow
   - ~/\.ssh
-  - /etc/ssh/
+  - /etc/ssh(?![\w.-])
   - ~/\.gnupg
   - \.env\b
   - /etc/machine-id
   - /etc/passwd
   - /etc/sudoers
-  - /etc/pam\.d/
-  - /etc/security/
+  - /etc/pam\.d(?![\w.-])
+  - /etc/security(?![\w.-])
   - /etc/sysctl\.conf
-  - /etc/sysctl\.d/
-  - /boot/
-  - /usr/lib/systemd/
-  - /etc/systemd/system/
+  - /etc/sysctl\.d(?![\w.-])
+  - /boot(?![\w.-])
+  - /usr/lib/systemd(?![\w.-])
+  - /etc/systemd/system(?![\w.-])
   # Agent runtime credential and auth state files.
   - ~/\.codex/auth\.json\b
   - ~/\.hermes/auth\.json\b
