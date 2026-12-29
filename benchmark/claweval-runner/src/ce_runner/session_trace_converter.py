@@ -287,6 +287,10 @@ def load_task_yaml(path: str | os.PathLike[str]) -> dict:
             data = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ValueError(f"Failed to read --task-yaml {task_path}: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(
+            f"Failed to read --task-yaml {task_path}: YAML nesting is too deep"
+        ) from exc
     if not isinstance(data, dict):
         raise ValueError(f"Task YAML must be a mapping: {task_path}")
     return data

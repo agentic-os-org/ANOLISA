@@ -370,6 +370,10 @@ class MockServiceManager:
             raise ValueError(
                 f"Failed to read --task-yaml {self.task_yaml_path}: {exc}"
             ) from exc
+        except RecursionError as exc:
+            raise ValueError(
+                f"Failed to read --task-yaml {self.task_yaml_path}: YAML nesting is too deep"
+            ) from exc
         self.task = loaded if isinstance(loaded, dict) else {}
 
         self.services = _validate_services_list(self.task.get("services"))

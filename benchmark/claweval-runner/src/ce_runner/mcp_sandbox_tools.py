@@ -445,6 +445,10 @@ def _resolve_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
             task_data = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ValueError(f"Failed to read --task-yaml {validated}: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(
+            f"Failed to read --task-yaml {validated}: YAML nesting is too deep"
+        ) from exc
     if not isinstance(task_data, dict):
         raise ValueError(f"--task-yaml must contain a YAML mapping: {validated}")
     raw_id = task_data.get("task_id")
