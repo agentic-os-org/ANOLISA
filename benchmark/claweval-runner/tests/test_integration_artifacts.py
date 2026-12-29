@@ -274,6 +274,27 @@ def test_declared_batch_dimensions(tmp_path, monkeypatch, key, value):
     assert status == (0 if type(value) is int and value == 1 else 1)
 
 
+@pytest.mark.parametrize("count", [0, 1, 2, True, None, 1.0])
+@pytest.mark.parametrize("last", [{"passed": True}, {"error": "aborted"}])
+def test_integration_counts_errored_tasks(tmp_path, monkeypatch, count, last):
+    def produce(command):
+        entries = [{"error": "timeout", "passed": True}, last]
+        rows = [{"task_id": "T001", "trials": entries}]
+        summary = {"pass_hat_2": 0, "pass_at_2": int("error" not in last), "errored": count}
+        _write_batch(tmp_path / "traces" / "run", rows, summary)
+
+    status = _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2)
+    assert status == (0 if type(count) is int and count == 1 else 1)
+
+
+def test_integration_rejects_phantom_errors(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{"passed": False, "error": ""}]}]
+        _write_batch(tmp_path / "traces" / "run", rows, {"pass_hat_1": 0, "errored": 1})
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == 1
+
+
 def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "T001_extra")]
