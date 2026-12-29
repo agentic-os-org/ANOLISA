@@ -115,7 +115,8 @@ async fn ordinary_json(
                     | ErrorCode::CwdOccupied
                     | ErrorCode::CwdScanFailed
                     | ErrorCode::DiskSpaceInsufficient
-                    | ErrorCode::WriteLockConflict,
+                    | ErrorCode::WriteLockConflict
+                    | ErrorCode::PermissionDenied,
                 ) => "known_no_effect",
                 (Mode::Execute, _) => "unknown",
                 _ => "error",
