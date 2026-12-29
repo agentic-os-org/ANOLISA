@@ -1142,6 +1142,12 @@ Keep `trace_details/` and `trace_metrics/` as regular directories. The exporter
 rejects symbolic links and junctions there to avoid replacing another report's
 CSVs. To relocate a report, link the whole analysis directory instead.
 
+Keep `--run-metadata` outside the summary and metrics CSV paths and
+`trace_details/*.csv`. A real export checks the resolved input before
+collection because it also removes detail CSVs for cases no longer selected.
+If a generated filename also matches an unrelated file on the output
+volume, publication stops and restores the previous report.
+
 The exporter finishes writing all CSVs before replacing the previous report.
 Close any program locking a report file before rerunning. If publication fails,
 the exporter tries to restore the previous CSVs. If a file cannot be restored,

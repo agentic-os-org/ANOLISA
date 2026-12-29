@@ -45,6 +45,7 @@ from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
 from swe_runner.trace_extraction.analysis import validate_trim_ratio
+from swe_runner.trace_extraction.export import is_trace_csv_output
 from swe_runner.trace_extraction.openclaw_sqlite import validate_report_arm
 
 logger = logging.getLogger(__name__)
@@ -472,6 +473,12 @@ def analyze_traces_command(
         analyze_output / log_filename(ANALYZE_TRACES_OUTPUT_SUBDIR),
         ("--run-metadata", expanded_run_metadata),
     )
+    if expanded_run_metadata is not None:
+        try:
+            if is_trace_csv_output(expanded_run_metadata, analyze_output):
+                raise CommandUsageError("Trace CSV export would overwrite --run-metadata. Choose a different --output.")
+        except (OSError, RuntimeError) as exc:
+            raise CommandUsageError(f"Cannot check --run-metadata against {analyze_output}: {exc}") from exc
     setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     trace_files = plan.collect(effective_trace_root)
