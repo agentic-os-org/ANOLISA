@@ -672,6 +672,11 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 该条评分无效。两个 `passed` 字段无法互相覆盖。同一次评分请求中，后续独立且有效的
 评分事件仍可提供新成绩。
 
+运行器扫描 trace JSONL 以读取 `trace_end` token 计数与 `grading_result` 评分时，
+`_read_grading_scores()` 会跳过无法读取的单行（无效 UTF-8 字节、损坏 JSON 或
+非对象 JSON 值如 `null`、数组），而不是提前中止整份文件的扫描，从而确保后续
+终端用量与有效评分记录仍可读取（同时仍会继续校验后续替换评分与身份一致性）。
+
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
 `--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...`、Windows `~user` 与 POSIX

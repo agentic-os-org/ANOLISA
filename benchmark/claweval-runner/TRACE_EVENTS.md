@@ -28,12 +28,12 @@ Both readers therefore accept the same BOM-prefixed records.
   is not blank, so a leading BOM-only line gives `read_trace_header()` no trace
   identity (`_read_grading_scores()` skips it).
 - Blank lines are skipped.
-- `_read_grading_scores()` skips a line that is not valid JSON, or that decodes
-  to something other than a JSON object.
-- A line that is not valid UTF-8 ends the scan: `_read_grading_scores()` keeps
-  whatever it already read (including a grading result parsed earlier), and
-  `read_trace_header()` reports no trace identity. A malformed first non-blank
-  line likewise yields no trace identity.
+- `_read_grading_scores()` skips a line that is not valid UTF-8, is not valid
+  JSON, or decodes to something other than a JSON object, so later `trace_end`
+  and `grading_result` records remain reachable.
+- `read_trace_header()` requires the first non-blank line to be a valid UTF-8
+  `trace_start` JSON object; an invalid UTF-8 or otherwise malformed first
+  non-blank line yields no trace identity.
 - A header that is missing, malformed, or not `trace_start` leaves the trial
   unanchored: `_grading_source()` reports no `trace_id`, so
   `_read_grading_scores()` is called without an expected trace id and skips
