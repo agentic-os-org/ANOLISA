@@ -682,7 +682,8 @@ def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
         return bool(re.search(pattern, masked))
 
     for part in re.split(rf"({quoted}|[;&|\n()])", command, flags=re.DOTALL):
-        if not part:
+        # An escaped newline outside quotes joins the next line without adding a space.
+        if not part or part == "\\\n":
             continue
         if part not in (";", "&", "|", "\n", "(", ")"):
             current += part
