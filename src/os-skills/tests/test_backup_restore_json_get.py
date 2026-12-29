@@ -168,6 +168,48 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
         self.assertEqual(structured.returncode, 0, structured.stderr.decode("utf-8", "replace"))
         self.assertEqual(structured.stdout.decode("utf-8").strip(), "📦")
 
+    def test_duplicate_keys_reject_whole_document(self) -> None:
+        cases = (
+            ('{"SnapshotId":"s-real","SnapshotId":"s-shadow"}', ".SnapshotId"),
+            (r'{"SnapshotId":"s-real","\u0053napshotId":"s-shadow"}', ".SnapshotId"),
+            ('{"Disks":{"Disk":"d-1","Disk":"d-2"}}', "Disks.Disk"),
+            ('{"SnapshotId":"s-1","Meta":{"a":1,"a":2}}', ".SnapshotId"),
+            ('{"SnapshotId":"s-1","Items":[{"id":1,"id":2}]}', ".SnapshotId"),
+        )
+        for payload, path in cases:
+            with self.subTest(payload=payload, path=path):
+                result = self._run(payload, path)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    result.stderr.strip(),
+                    "json_get: invalid JSON: duplicate JSON key",
+                )
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_duplicate_non_ascii_or_surrogate_key_fails_cleanly_under_ascii(self) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        payloads = (
+            '{"键":"first","键":"second"}'.encode(),
+            b'{"\\ud800":"first","\\ud800":"second"}',
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                result = self._run_raw(payload, "键", env=env)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(
+                    result.stderr.strip(),
+                    b"json_get: invalid JSON: duplicate JSON key",
+                )
+                self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_same_key_in_distinct_sibling_objects_succeeds(self) -> None:
+        payload = json.dumps({"first": {"Id": "d-1"}, "second": {"Id": "d-2"}})
+        result = self._run(payload, "first.Id")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "d-1\n")
+
     def test_invalid_utf8_stdin_reports_invalid_json_without_traceback(self) -> None:
         env = dict(os.environ, PYTHONIOENCODING="ascii")
         result = self._run_raw(b'{"field":"\xff"}', "field", env=env)
