@@ -71,6 +71,8 @@ _RESPONSE_COMPRESSION_MARKERS = (
 )
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _MAX_SAMPLE_LINE_CHARS = 500
+# OpenClaw bounds both the stored frame and its original UTF-8 payload.
+_MAX_EVENT_BYTES = 4 * 1024 * 1024
 _SHELL_PREFIX_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do"})
 _ENV_VALUE_SHORT_OPTIONS = frozenset({"u", "C", "S", "a"})
 _ENV_VALUE_LONG_OPTIONS = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
@@ -784,6 +786,27 @@ def _quote_sqlite_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _unpack_sqlite_event(frame: object, size: object) -> bytes | None:
+    if not isinstance(frame, bytes) or not 0 < len(frame) <= _MAX_EVENT_BYTES:
+        return None
+    if type(size) is not int or not 0 < size <= _MAX_EVENT_BYTES:
+        return None
+    try:
+        from compression import zstd
+    except ImportError:
+        return None
+
+    try:
+        options = {zstd.DecompressionParameter.window_log_max: _MAX_EVENT_BYTES.bit_length() - 1}
+        decoder = zstd.ZstdDecompressor(options=options)
+        raw = decoder.decompress(frame, max_length=size + 1)
+    except zstd.ZstdError:
+        return None
+    if not isinstance(raw, bytes) or len(raw) != size or not decoder.eof or decoder.unused_data:
+        return None
+    return raw
+
+
 def _read_sqlite_session_events(
     store: Path,
     *,
@@ -798,11 +821,41 @@ def _read_sqlite_session_events(
             # table_info omits generated identity columns.
             columns = connection.execute("SELECT * FROM transcript_events LIMIT 0").description or ()
             col_lookup = {column[0].lower(): column[0] for column in columns}
-            if "session_id" not in col_lookup or "event_json" not in col_lookup:
+            has_event_json = "event_json" in col_lookup
+            has_event_zstd = "event_zstd" in col_lookup
+            if "session_id" not in col_lookup or not (has_event_json or has_event_zstd):
                 return None
-            select_cols = ["event_json", *(col for col in ("agent_id", "instance_id") if col in col_lookup)]
+
+            event_json_expr = _quote_sqlite_ident(col_lookup["event_json"]) if has_event_json else "NULL"
+            # Prefer plain JSON. Return an empty blob for invalid frames so they
+            # fail validation without copying an oversized value into Python.
+            packed_expr = "NULL"
+            size_expr = "NULL"
+            if has_event_zstd:
+                zstd_col = _quote_sqlite_ident(col_lookup["event_zstd"])
+                skip_packed = (
+                    f"{event_json_expr} IS NOT NULL OR {zstd_col} IS NULL"
+                    if has_event_json
+                    else f"{zstd_col} IS NULL"
+                )
+                packed_expr = (
+                    f"CASE WHEN {skip_packed} THEN NULL "
+                    f"WHEN typeof({zstd_col}) = 'blob' AND length({zstd_col}) <= {_MAX_EVENT_BYTES} "
+                    f"THEN {zstd_col} ELSE X'' END"
+                )
+                if "event_utf8_bytes" in col_lookup:
+                    size_col = _quote_sqlite_ident(col_lookup["event_utf8_bytes"])
+                    size_expr = f"CASE WHEN typeof({size_col}) = 'integer' THEN {size_col} ELSE NULL END"
+
+            extra_cols = [col for col in ("agent_id", "instance_id") if col in col_lookup]
+            select_exprs = [
+                event_json_expr,
+                packed_expr,
+                size_expr,
+                *(_quote_sqlite_ident(col_lookup[col]) for col in extra_cols),
+            ]
             order_expr = _quote_sqlite_ident(col_lookup["seq"]) if "seq" in col_lookup else "rowid"
-            quoted_select = ", ".join(_quote_sqlite_ident(col_lookup[col]) for col in select_cols)
+            quoted_select = ", ".join(select_exprs)
             session_col = _quote_sqlite_ident(col_lookup["session_id"])
             # Match the exact transcript ID even with numeric affinity or
             # a case-insensitive collation on the store's session column.
@@ -817,16 +870,21 @@ def _read_sqlite_session_events(
     if not records:
         return None
 
-    col_index = {name: idx for idx, name in enumerate(select_cols)}
+    extra_index = {name: idx for idx, name in enumerate(extra_cols, start=3)}
     matched_items: list[dict[str, Any]] = []
     partial = False
     for record in records:
-        row_agent = record[col_index["agent_id"]] if "agent_id" in col_index else None
-        row_instance = record[col_index["instance_id"]] if "instance_id" in col_index else None
+        row_agent = record[extra_index["agent_id"]] if "agent_id" in extra_index else None
+        row_instance = record[extra_index["instance_id"]] if "instance_id" in extra_index else None
         if not _matches_optional_id(row_agent, agent_id) or not _matches_optional_id(row_instance, instance_id):
             continue
 
-        raw_event = record[0]
+        raw_event, frame, size = record[0], record[1], record[2]
+        if frame is not None:
+            raw_event = _unpack_sqlite_event(frame, size)
+            if raw_event is None:
+                partial = True
+                continue
         try:
             if isinstance(raw_event, (bytes, bytearray, memoryview)):
                 raw_event = bytes(raw_event).decode("utf-8-sig")
