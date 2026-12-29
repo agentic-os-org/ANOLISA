@@ -898,6 +898,10 @@ JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容�
 例如，当 `message.content` 只含空格时，仍可用 `message.text` 中的 `Issue ID`
 识别实例。读取器以首条非空白提示词为准。
 
+统计时也会识别直接执行的命令路径。例如，`.venv/bin/pytest -q`
+计入测试次数，`/usr/bin/git -C src diff` 计入差异检查次数。
+`cat .venv/bin/pytest` 只读取文件，不计入测试次数。
+
 差异检查计数支持 `-C`、`-c` 和 `--no-pager` 等 Git 全局选项。
 例如，`git -C src diff` 计入一次检查，`git -C diff status` 中的
 `diff` 是目录名，不计入检查。

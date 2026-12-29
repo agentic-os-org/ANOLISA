@@ -904,13 +904,26 @@ def _matches_command(command: str, pattern: str, *, _depth: int = 0) -> bool:
     return any(_matches_scope(scope, pattern, quoted, _depth=_depth) for scope in _command_scopes(command))
 
 
+def _strip_executable_dir(command: str, quoted: str) -> str:
+    """Normalize a direct executable path without promoting file arguments to commands."""
+    if "/" not in command:
+        return command
+    first = re.match(rf"""\s*((?:{quoted}|[^\s'"\\<>])+)(?=\s|$)""", command, flags=re.DOTALL)
+    if first is None or "/" not in first[1] or re.match(r"[A-Za-z_]\w*(?:\[[^]]+\])?\+?=", first[1]):
+        return command
+    name = shlex.split(first[1])[0].rsplit("/", 1)[-1]
+    # A quoted path can contain spaces. Never turn one word into a script.
+    return name + command[first.end():] if re.fullmatch(r"[\w.-]+", name) else command
+
+
 def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) -> bool:
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
     parents: list[str] = []
     current = ""
 
-    def matches() -> bool:
+    def matches(current: str) -> bool:
+        current = _strip_executable_dir(current, quoted)
         if re.match(r"\s*(?:echo|printf)(?:\s|$)", current):
             return False
         if re.match(r"\s*(?:[^\s]*/)?(?:which|type)(?:\s|$)", current):
@@ -944,12 +957,12 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
         if part not in (";", "&", "|", "\n", "(", ")"):
             current += part
             continue
-        if matches():
+        if matches(current):
             return True
         if part == "(":
             parents.append(current)
         current = parents.pop() if part == ")" and parents else ""
-    return matches()
+    return matches(current)
 
 
 def _is_pytest_command(command: str) -> bool:
