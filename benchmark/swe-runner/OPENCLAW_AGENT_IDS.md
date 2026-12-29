@@ -39,3 +39,14 @@ session path components, with a 200-byte budget.
 cd benchmark/swe-runner
 PYTHONPATH=src python -m pytest tests/unit/agents/test_openclaw_agent_id_collisions.py -q
 ```
+
+## When punctuation changes an agent id
+
+For short lowercase ids, replacing an internal character with `-` also
+requires a digest. For example, `org/repo__1` becomes `org-repo__1-bef11d21`,
+while `org-repo__1` keeps its name. This separates their Docker cleanup
+filters even when the profiles start with the same directory name.
+
+The simple `owner/repo#number` shorthand above keeps its historical spelling.
+See the [identifier contract](references/openclaw-identifier-contract.md)
+for the exact exception, remaining aliases and how to inspect a run.

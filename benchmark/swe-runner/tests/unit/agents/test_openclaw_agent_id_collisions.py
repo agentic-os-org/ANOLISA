@@ -149,3 +149,99 @@ def test_session_component_stays_bounded_for_the_same_long_ids() -> None:
 
     assert safe_session_component(first) != safe_session_component(second)
     assert safe_session_component(first) != build_openclaw_agent_id(first)
+
+
+def test_short_profile_owners_get_separate_sandbox_scopes() -> None:
+    # A profile owner file can disambiguate directories, but Docker sees only
+    # the scope key. These inputs are all accepted by the OpenClaw adapter.
+    owners = (
+        "org-repo__1",
+        "org/repo__1",
+        "org:repo__1",
+        "org.repo__1",
+        "org repo__1",
+    )
+    scopes: dict[str, str] = {}
+    for owner in owners:
+        agent = build_openclaw_agent_id(owner)
+        scope = build_openclaw_agent_scope_key(agent)
+        assert scope not in scopes, (owner, scopes.get(scope))
+        scopes[scope] = owner
+
+    assert build_openclaw_agent_id(owners[0]) == owners[0]
+
+
+def test_inner_punctuation_uses_the_original_spelling_for_the_digest() -> None:
+    expected = {
+        "a/b": "a-b-c14cddc0",
+        "a+b": "a-b-300273da",
+        "a.b": "a-b-2e7336dc",
+        "a-b": "a-b",
+        "a_b": "a_b",
+    }
+    for raw, agent in expected.items():
+        assert build_openclaw_agent_id(raw) == agent
+        assert build_openclaw_agent_id(agent) == agent
+
+
+def test_distinct_separator_positions_survive_the_same_sanitized_prefix() -> None:
+    groups = (
+        ("lib/test-case", "lib-test/case", "lib/test/case", "lib-test-case"),
+        ("pkg+v1.2", "pkg.v1+2", "pkg-v1-2", "pkg:v1/2"),
+        ("x--y", "x+-y", "x-+y", "x++y", "x..y"),
+    )
+    for group in groups:
+        agents = [build_openclaw_agent_id(raw) for raw in group]
+        assert len(set(agents)) == len(group), group
+        for agent in agents:
+            assert _AGENT_ID_RE.fullmatch(agent)
+
+
+def test_mixed_case_and_separator_changes_keep_distinct_agents() -> None:
+    for separator in ("/", ".", " ", "+"):
+        raw = f"lib{separator}v2"
+        variants = (raw, raw.upper(), raw.title(), "lib-v2", "Lib-V2")
+        agents = {build_openclaw_agent_id(value) for value in variants}
+        assert len(agents) == len(variants)
+        assert "lib-v2" in agents
+        for agent in agents - {"lib-v2"}:
+            assert re.fullmatch(r"lib-v2-[a-f0-9]{8}", agent)
+
+
+def test_sanitized_agent_names_do_not_change_profile_candidates() -> None:
+    # Existing profile discovery and redo depend on the original stem.
+    for raw, stem in (
+        ("org/repo__1", "org-repo__1"),
+        ("lib:patch", "lib-patch"),
+        ("lib.v2", "lib.v2"),
+        ("patch v3", "patch-v3"),
+    ):
+        assert safe_session_component(raw) == stem
+        agent = build_openclaw_agent_id(raw)
+        assert agent != stem
+        assert agent != build_openclaw_agent_id(stem.replace(".", "-"))
+
+
+def test_lossy_ids_use_the_same_budget_on_both_sides_of_the_limit() -> None:
+    for length in (53, 54, 55, 62, 63, 64, 65, 200):
+        raw = "a/b" + "x" * (length - 3)
+        literal = raw.replace("/", "-")
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        agent = build_openclaw_agent_id(raw)
+
+        assert agent == f"{literal[:54]}-{digest}", length
+        assert len(agent) == min(length + 9, 63)
+        assert agent != build_openclaw_agent_id(literal)
+        assert _AGENT_ID_RE.fullmatch(agent)
+
+
+def test_loss_after_the_prefix_cutoff_still_changes_the_scope() -> None:
+    prefix = "x" * 54
+    for tail in ("1", "yy", "z" * 8):
+        raw_ids = [f"{prefix}{separator}{tail}" for separator in ("-", "/", ":", ".")]
+        agents = [build_openclaw_agent_id(raw) for raw in raw_ids]
+        assert agents[0] == raw_ids[0]
+        assert len(set(agents)) == len(raw_ids)
+        for raw, agent in zip(raw_ids, agents, strict=True):
+            if raw != agent:
+                assert agent == f"{prefix}-{hashlib.sha256(raw.encode()).hexdigest()[:8]}"
