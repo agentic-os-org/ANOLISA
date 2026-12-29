@@ -182,6 +182,15 @@ def test_equal_fresh_timestamps_have_deterministic_filename_order(prompt_session
     ("tail", "expected"),
     [
         ([], ""),
+        ([("assistant", " \t\n")], ""),
+        ([("assistant", "  answer  "), ("assistant", "")], "  answer  "),
+        (
+            [
+                ("assistant", "current answer"),
+                ("assistant", [{"type": "text", "text": " \n"}]),
+            ],
+            "current answer",
+        ),
         ([("assistant", [{"type": "toolCall"}]), ("toolResult", "done")], ""),
         (
             [
@@ -231,7 +240,12 @@ def test_prompt_ignores_failed_replies(
     actions.append(lambda: path.write_text(rows, encoding="utf-8"))
     session = module._send_prompt("Book a meeting", "agent", 10)
     assert session == str(path)
-    assert module._parse_assistant_response(session) == ("Booked" if recovered else "")
+    expected = "Booked" if recovered else ""
+    assert module._parse_assistant_response(session) == expected
+
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(reply(" \t", "stop"))
+    assert module._parse_assistant_response(session) == expected
 
 
 def test_send_prompt_bypasses_ambient_proxy_for_loopback_gateway(

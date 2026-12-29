@@ -383,6 +383,10 @@ on the row takes precedence. Equal timestamps keep file order.
 If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.
+In `scripts/prompt_task.py`, empty or whitespace-only text cannot answer a
+prompt or replace an answer in the same turn. A failed `stopReason` still
+clears the answer, even on a blank message. With no answer, the script
+prints `[no response]` and exits with status 1.
 
 A session header after a message or a second header, even with the same ID,
 invalidates the dialogue. The prompt reader returns no reply and the simulated
