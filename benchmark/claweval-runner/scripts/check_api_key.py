@@ -61,6 +61,31 @@ except ImportError:
     sys.exit(2)
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects repeated mapping keys instead of keeping the last."""
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        first_lines: dict[object, int] = {}
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge" or not isinstance(
+                key_node, yaml.ScalarNode
+            ):
+                continue
+            if key_node.tag == "tag:yaml.org,2002:value":
+                key = key_node.value
+            else:
+                key = self.construct_object(key_node)
+            line, column = key_node.start_mark.line + 1, key_node.start_mark.column + 1
+            if key in first_lines:
+                raise yaml.YAMLError(
+                    f"duplicate key at line {line}, column {column} "
+                    f"(first used at line {first_lines[key]})"
+                )
+            first_lines[key] = line
+        return node
+
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_CONFIG = REPO_DIR / "claw-eval" / "config.yaml"
@@ -111,7 +136,7 @@ def collect_targets_from_config(path: Path | str) -> list[dict]:
     if not resolved.exists():
         raise FileNotFoundError(resolved)
     with open(resolved, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=_UniqueKeyLoader)
     if data is None:
         data = {}
     if not isinstance(data, dict):

@@ -184,9 +184,33 @@ def _load_config_yaml(config_path: str | Path) -> dict:
     except (ValueError, OSError) as exc:
         print(f"[ERROR] {exc}")
         sys.exit(1)
+    class _UniqueKeyLoader(yaml.SafeLoader):
+        """SafeLoader that rejects repeated mapping keys instead of keeping the last."""
+
+        def compose_mapping_node(self, anchor):
+            node = super().compose_mapping_node(anchor)
+            first_lines = {}
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge" or not isinstance(
+                    key_node, yaml.ScalarNode
+                ):
+                    continue
+                if key_node.tag == "tag:yaml.org,2002:value":
+                    key = key_node.value
+                else:
+                    key = self.construct_object(key_node)
+                line, column = key_node.start_mark.line + 1, key_node.start_mark.column + 1
+                if key in first_lines:
+                    raise yaml.YAMLError(
+                        f"duplicate key at line {line}, column {column} "
+                        f"(first used at line {first_lines[key]})"
+                    )
+                first_lines[key] = line
+            return node
+
     try:
         with open(resolved, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=_UniqueKeyLoader)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
