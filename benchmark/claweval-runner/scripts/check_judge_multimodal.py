@@ -97,8 +97,20 @@ PROBE_PROMPT = (
 )
 
 
+_DEFAULT_TIMEOUT = 30.0
+
+
+def _validate_timeout(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("--timeout must be a positive finite number")
+    timeout = float(value)
+    if timeout != timeout or timeout <= 0 or timeout == float("inf"):
+        raise ValueError("--timeout must be a positive finite number")
+    return timeout
+
+
 def check_multimodal(model: str, base_url: str, api_key: str,
-                     client_factory=None) -> bool:
+                     client_factory=None, *, timeout: float = _DEFAULT_TIMEOUT) -> bool:
     """Test whether *model* can process image inputs.
 
     Args:
@@ -107,15 +119,19 @@ def check_multimodal(model: str, base_url: str, api_key: str,
         api_key: API key.
         client_factory: Optional callable(model, base_url, api_key) -> client.
             Injected for testability; defaults to ``openai.OpenAI``.
+        timeout: Request timeout in seconds passed to ``openai.OpenAI``.
 
     Returns True if the model appears to support vision, False otherwise.
     """
+    validated_timeout = _validate_timeout(timeout)
     if client_factory is None:
         try:
             from openai import OpenAI
         except ImportError:
             raise RuntimeError("openai package not available")
-        client_factory = lambda m, b, k: OpenAI(api_key=k, base_url=b)  # noqa: E731
+        client_factory = lambda m, b, k: OpenAI(
+            api_key=k, base_url=b, timeout=validated_timeout
+        )  # noqa: E731
 
     client = client_factory(model, base_url, api_key)
 
@@ -249,7 +265,18 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--model", help="Judge model ID")
     parser.add_argument("--base-url", help="Judge API base URL")
     parser.add_argument("--api-key", help="Judge API key")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=_DEFAULT_TIMEOUT,
+        help=f"Request timeout in seconds (default: {_DEFAULT_TIMEOUT})",
+    )
     args = parser.parse_args(argv)
+    try:
+        timeout = _validate_timeout(args.timeout)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
+        sys.exit(1)
 
     resolved_config: Path | None = None
     if args.config is not None:
@@ -307,7 +334,7 @@ def main(argv: list[str] | None = None):
     print()
 
     try:
-        ok = check_multimodal(model, base_url, api_key)
+        ok = check_multimodal(model, base_url, api_key, timeout=timeout)
     except Exception as exc:
         print(f"  Error: {exc}")
         sys.exit(1)
