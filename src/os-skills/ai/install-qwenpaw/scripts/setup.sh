@@ -172,8 +172,26 @@ if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+_resolve_script_dir() {
+  local source="$1" original="$1" dir target hops=0 read_source
+  while [ -L "$source" ]; do
+    [ "$hops" -lt 40 ] || break
+    dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" || break
+    read_source="$source"
+    [[ "$read_source" == -* ]] && read_source="./$read_source"
+    target="$(readlink "$read_source" 2>/dev/null)" || break
+    case "$target" in
+      /*) source="$target" ;;
+      *) source="$dir/$target" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  CDPATH= cd -P -- "$(dirname -- "$source")" && pwd && return 0
+  CDPATH= cd -P -- "$(dirname -- "$original")" && pwd
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
+SKILL_DIR="$(CDPATH= cd -P -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
