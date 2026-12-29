@@ -603,6 +603,8 @@ THP 参数、但 `systemctl enable ktuner-nonsysctl.service` 未成功，该键�
 {"error": "tune requires root (sudo ktuner tune)"}
 ```
 
+`run_all_verbose()` 的库调用者在基准测试辅助线程无法创建时会收到错误，而不是让进程中止。错误会指出失败的测量项（上下文切换或 TCP 延迟）并保留底层 I/O 错误，调用者可以跳过基准测试并继续输出诊断信息。
+
 网络 `net.ipv4.conf` 和 `net.ipv6.conf` 参数保留网卡大小写与字面点：`ktuner why net/ipv4/conf/Br0.100/forwarding` 指向 `Br0.100`。也接受点分隔别名。网卡包含字面点时，持久化使用首个分隔符为斜杠的键保留路径含义。当前内置规则不生成逐 VLAN 推荐。
 
 ## 安全性

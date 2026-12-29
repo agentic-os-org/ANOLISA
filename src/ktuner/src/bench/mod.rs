@@ -119,32 +119,57 @@ fn bench_syscall_overhead() -> Result<BenchResult> {
     })
 }
 
-fn bench_context_switch() -> Result<BenchResult> {
+fn measure_unix_round_trips(
+    mut client: std::os::unix::net::UnixStream,
+    peer: std::os::unix::net::UnixStream,
+    warmup: u64,
+    iterations: u64,
+    name: &str,
+) -> Result<std::time::Duration> {
     use std::io::{Read, Write};
+
+    let worker = std::thread::Builder::new()
+        .name(format!("ktuner-{name}"))
+        .spawn(move || -> std::io::Result<()> {
+            let mut peer = peer;
+            let mut byte = [0u8; 1];
+            for _ in 0..warmup + iterations {
+                peer.read_exact(&mut byte)?;
+                peer.write_all(&byte)?;
+            }
+            Ok(())
+        })
+        .with_context(|| format!("failed to spawn {name} benchmark worker"))?;
+
+    let exchange = (|| -> std::io::Result<std::time::Duration> {
+        let mut byte = [0u8; 1];
+        for _ in 0..warmup {
+            client.write_all(&byte)?;
+            client.read_exact(&mut byte)?;
+        }
+        let start = Instant::now();
+        for _ in 0..iterations {
+            client.write_all(&byte)?;
+            client.read_exact(&mut byte)?;
+        }
+        Ok(start.elapsed())
+    })();
+
+    drop(client);
+    let worker_result = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("{name} benchmark worker panicked"))?;
+    let elapsed = exchange.with_context(|| format!("measure {name} round trips"))?;
+    worker_result.with_context(|| format!("{name} benchmark worker failed"))?;
+    Ok(elapsed)
+}
+
+fn bench_context_switch() -> Result<BenchResult> {
     use std::os::unix::net::UnixStream;
 
     let iterations = 100_000u64;
-    let (mut sock1, mut sock2) = UnixStream::pair()?;
-    let buf = [0u8; 1];
-
-    let child = std::thread::spawn(move || {
-        let mut rbuf = [0u8; 1];
-        for _ in 0..iterations {
-            sock2.read_exact(&mut rbuf).ok();
-            sock2.write_all(&buf).ok();
-        }
-    });
-
-    let start = Instant::now();
-    let mut rbuf = [0u8; 1];
-    for _ in 0..iterations {
-        sock1.write_all(&buf)?;
-        sock1.read_exact(&mut rbuf)?;
-    }
-    let elapsed = start.elapsed();
-
-    child.join().unwrap();
-
+    let (sock1, sock2) = UnixStream::pair()?;
+    let elapsed = measure_unix_round_trips(sock1, sock2, 0, iterations, "context switch")?;
     Ok(context_switch_result(elapsed, iterations))
 }
 
@@ -353,37 +378,45 @@ fn bench_net_latency() -> Result<BenchResult> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let iterations = 50_000u64;
-
-    let child = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 1];
-        for _ in 0..iterations {
-            stream.read_exact(&mut buf).ok();
-            stream.write_all(&buf).ok();
-        }
-    });
-
+    let warmup = 100u64;
+    let measure_iterations = iterations - warmup;
     let mut stream = TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
-    let buf = [0u8; 1];
-    let mut rbuf = [0u8; 1];
 
-    // Warm up
-    for _ in 0..100 {
-        stream.write_all(&buf)?;
-        stream.read_exact(&mut rbuf)?;
-    }
+    let worker = std::thread::Builder::new()
+        .name("ktuner-net-latency".to_string())
+        .spawn(move || -> std::io::Result<()> {
+            let (mut peer, _) = listener.accept()?;
+            let mut byte = [0u8; 1];
+            for _ in 0..iterations {
+                peer.read_exact(&mut byte)?;
+                peer.write_all(&byte)?;
+            }
+            Ok(())
+        })
+        .with_context(|| "failed to spawn net latency (TCP) benchmark worker")?;
 
-    let measure_iterations = iterations - 100;
-    let start = Instant::now();
-    for _ in 0..measure_iterations {
-        stream.write_all(&buf)?;
-        stream.read_exact(&mut rbuf)?;
-    }
-    let elapsed = start.elapsed();
+    let exchange = (|| -> std::io::Result<std::time::Duration> {
+        let buf = [0u8; 1];
+        let mut rbuf = [0u8; 1];
+        for _ in 0..warmup {
+            stream.write_all(&buf)?;
+            stream.read_exact(&mut rbuf)?;
+        }
+        let start = Instant::now();
+        for _ in 0..measure_iterations {
+            stream.write_all(&buf)?;
+            stream.read_exact(&mut rbuf)?;
+        }
+        Ok(start.elapsed())
+    })();
 
-    child.join().unwrap();
-
+    drop(stream);
+    let worker_result = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("net latency (TCP) benchmark worker panicked"))?;
+    let elapsed = exchange.with_context(|| "measure net latency (TCP) round trips")?;
+    worker_result.with_context(|| "net latency (TCP) benchmark worker failed")?;
     let us_per_rtt = elapsed.as_micros() as f64 / measure_iterations as f64;
 
     Ok(BenchResult {
@@ -496,6 +529,13 @@ mod tests {
         assert_eq!(r.unit, "μs/RTT");
         assert_eq!(r.name, "context switch");
         assert!((r.value - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unix_round_trip_worker_reports_elapsed() {
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let elapsed = measure_unix_round_trips(client, peer, 1, 5, "test").unwrap();
+        assert!(elapsed > std::time::Duration::ZERO);
     }
 
     #[test]

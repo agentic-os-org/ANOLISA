@@ -724,6 +724,11 @@ recorded.
 {"error": "tune requires root (sudo ktuner tune)"}
 ```
 
+Library callers of `run_all_verbose()` receive an error when a benchmark helper
+thread cannot be spawned, instead of aborting the process. The error names the
+failed measurement (context switch or TCP latency) and preserves the underlying
+I/O error so callers can skip benchmarking and continue diagnostics.
+
 Network `net.ipv4.conf` and `net.ipv6.conf` names preserve interface case and literal dots: `ktuner why net/ipv4/conf/Br0.100/forwarding` addresses `Br0.100`. Dotted aliases are also accepted. Persistence retains that path with a slash-first key when an interface contains dots. Built-in rules do not currently generate per-VLAN recommendations.
 
 ## Security
