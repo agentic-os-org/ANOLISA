@@ -67,7 +67,8 @@ aliyun() {
             printf '%s\n' "${!response}"
             return "$STATUS" ;;
         ResizeDisk) printf '%s\n' "$RESIZE_REPLY" ;;
-        CreateSnapshot) : ;;
+        CreateSnapshot) echo '{"SnapshotId": "s-demo", "RequestId": "snap-req"}' ;;
+        DescribeSnapshots) echo '{"Snapshots": {"Snapshot": [{"SnapshotId": "s-demo", "Status": "accomplished"}]}}' ;;
         *) return 98 ;;
     esac
 }
@@ -112,8 +113,9 @@ class DescribeDisksTests(unittest.TestCase):
         after = reply(DATA, dict(DISK, Size=90), **COMPACT)
         expected = [
             "DescribeDisks --RegionId cn-test --MaxResults 50 --pager path=Disks.Disk --InstanceId i-test --DiskType system",
-            "CreateSnapshot --DiskId d-demo --SnapshotName pre-resize-FIXED",
-            "ResizeDisk --DiskId d-demo --NewSize 90 --RegionId cn-test "
+            "CreateSnapshot --region cn-test --DiskId d-demo --SnapshotName pre-resize-FIXED",
+            'DescribeSnapshots --region cn-test --SnapshotIds ["s-demo"]',
+            "ResizeDisk --DiskId d-demo --NewSize 90 --Type online --RegionId cn-test "
             "--ClientToken test-uuid",
             'DescribeDisks --RegionId cn-test --MaxResults 50 --pager path=Disks.Disk --DiskIds ["d-demo"]',
         ]
@@ -158,7 +160,8 @@ class DescribeDisksTests(unittest.TestCase):
                 self.assertIn("d-demo", result.stderr)
                 self.assertNotIn("OS_STAGE", result.stdout)
                 self.assertEqual(
-                    self.actions, ["DescribeDisks", "CreateSnapshot", "ResizeDisk"]
+                    self.actions,
+                    ["DescribeDisks", "CreateSnapshot", "DescribeSnapshots", "ResizeDisk"],
                 )
 
     def test_at_or_above_target_stops_before_changes(self) -> None:
@@ -187,7 +190,10 @@ class DescribeDisksTests(unittest.TestCase):
         self.assertNotIn("/dev/vdc", result.stdout)
         self.assertIn("OS_STAGE", result.stdout)
         query = f'DescribeDisks --RegionId cn-hangzhou --MaxResults 50 --pager path=Disks.Disk --DiskIds ["{DATA_ID}"]'
-        resize = f"ResizeDisk --DiskId {DATA_ID} --NewSize 200 --RegionId cn-hangzhou"
+        resize = (
+            f"ResizeDisk --DiskId {DATA_ID} --NewSize 200 --Type online "
+            "--RegionId cn-hangzhou"
+        )
         self.assertEqual(self.calls, [query.split(), resize.split(), query.split()])
 
     def test_invalid_replies_stop_before_changes(self) -> None:
@@ -368,6 +374,398 @@ resize2fs() { echo "EXT $*"; }
                 result = self.run_local(script, mount)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"XFS <{target}>", result.stdout)
+
+
+class OnlineResizeAndSnapshotWaitTests(unittest.TestCase):
+    FULL_STUBS = r"""
+exec 3>&1
+exec 4<<<"${DISK_REPLIES:-}"
+exec 5<<<"${SNAPSHOT_REPLIES:-}"
+curl() { case "$2" in */instance-id) echo i-test ;; *) echo cn-test ;; esac; }
+date() { echo FIXED; }
+cat() { echo test-uuid; }
+sleep() { printf 'SLEEP\t%s\n' "$*" >&3; }
+blockdev() { printf 'BLOCKDEV\t%s\n' "$*" >&3; }
+growpart() { printf 'GROWPART\t%s\n' "$*" >&3; }
+xfs_growfs() { printf 'XFS_GROWFS\t%s\n' "$*" >&3; }
+resize2fs() { printf 'RESIZE2FS\t%s\n' "$*" >&3; }
+lsblk() {
+    if [[ "$#" -eq 0 ]]; then
+        echo "vda 252:0 0 90G 0 disk"
+    elif [[ " $* " == *" --output SIZE "* ]]; then
+        echo "90G"
+    elif [[ " $* " == *" --output FSTYPE "* ]]; then
+        echo "${TEST_FS_TYPE:-xfs}"
+    else
+        echo "vda 90G"
+    fi
+}
+df() {
+    if [[ "$1" == "/" ]]; then
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/vda1 41943040 10000000 31943040 24% /"
+    else
+        echo "Filesystem Size Used Avail Use% Mounted on"
+        echo "/dev/vda1 90G 10G 80G 12% /"
+    fi
+}
+findmnt() {
+    local fs="${TEST_FS_TYPE:-xfs}"
+    case " $* " in
+        *" -nro FSTYPE --mountpoint / "*) echo "$fs" ;;
+        *" --source /dev/vda1 --mountpoint / --options rw "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+aliyun() {
+    local IFS=$'\t'
+    printf 'CALL\t%s\n' "$*" >&3
+    case "$2" in
+        DescribeDisks)
+            read -r -u 4 line || return 99
+            printf '%s\n' "$line"
+            return "${TEST_DISK_RC:-0}" ;;
+        CreateSnapshot)
+            printf '%s\n' "$CREATE_SNAPSHOT_REPLY"
+            return "${TEST_CREATE_SNAPSHOT_RC:-0}" ;;
+        DescribeSnapshots)
+            read -r -u 5 line || return 99
+            printf '%s\n' "$line"
+            return "${TEST_SNAPSHOT_RC:-0}" ;;
+        ResizeDisk)
+            echo '{"RequestId": "req-resize"}' ;;
+        *) return 98 ;;
+    esac
+}
+"""
+
+    def run_script(
+        self,
+        script: str,
+        disk_replies: list,
+        snapshot_replies: list = None,
+        create_snapshot_reply: str = None,
+        extra_env: dict = None,
+    ) -> subprocess.CompletedProcess:
+        body = script.replace("set -e\n", "set -e\n" + HELPERS, 1)
+        env = {
+            "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+            "DISK_REPLIES": "\n".join(disk_replies),
+            "SNAPSHOT_REPLIES": "\n".join(snapshot_replies or []),
+            "CREATE_SNAPSHOT_REPLY": (
+                create_snapshot_reply
+                if create_snapshot_reply is not None
+                else '{"SnapshotId":"s-snap1","RequestId":"req-snap"}'
+            ),
+        }
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run(
+            ["bash", "-c", self.FULL_STUBS + body],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        calls = re.findall(r"^CALL\tecs\t(.*)$", result.stdout, re.M)
+        self.calls = [call.split("\t") for call in calls]
+        self.actions = [call[0] for call in self.calls]
+        self.sleeps = re.findall(r"^SLEEP\t(.*)$", result.stdout, re.M)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    @staticmethod
+    def has_flag_value(call: list, flag: str, value: str) -> bool:
+        for idx in range(len(call) - 1):
+            if call[idx] == flag and call[idx + 1] == value:
+                return True
+        return False
+
+    @staticmethod
+    def snap_reply(*rows: object, **options: object) -> str:
+        return json.dumps({"Snapshots": {"Snapshot": list(rows)}}, **options)
+
+    def test_all_online_resize_invocations_pass_type_online(self) -> None:
+        # Check bash syntax of all scripts that invoke ResizeDisk or CreateSnapshot.
+        script_targets = [
+            ("SKILL.md", "### 步骤 1: 云平台扩容（使用 aliyun-ecs skill）"),
+            ("reference.md", "### 系统盘扩容脚本（增强版）"),
+            ("examples.md", "## 示例一：系统盘在线扩容（NVMe 设备）"),
+            ("examples.md", "## 示例二：数据盘在线扩容"),
+            ("examples.md", "## 示例四：创建快照后备份再扩容"),
+            ("examples.md", "## 示例五：批量扩容多个数据盘"),
+        ]
+        for page, heading in script_targets:
+            with self.subTest(syntax=(page, heading)):
+                syntax = subprocess.run(
+                    ["bash", "-n"],
+                    input=HELPERS + block(page, heading),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        # Check all 6 documented online ResizeDisk invocations across the 3 markdown files.
+        cmd_count = 0
+        for page in ("SKILL.md", "reference.md", "examples.md"):
+            text = (ROOT / page).read_text(encoding="utf-8")
+            for match in re.finditer(
+                r"(?m)^[ \t#]*.*aliyun ecs ResizeDisk(?:[^\n]*\\\n)*[^\n]*", text
+            ):
+                cmd_count += 1
+                cmd = match.group(0)
+                with self.subTest(page=page, cmd=cmd.strip()):
+                    self.assertRegex(cmd, r"--Type\s+online\b")
+        self.assertEqual(cmd_count, 6)
+
+        # Execute every runnable ResizeDisk script and verify --Type online at runtime.
+        batch = block("examples.md", "## 示例五：批量扩容多个数据盘")
+        batch_disks = [
+            reply({"DiskId": "disk-bp1111111111111111", "Size": 100}),
+            reply({"DiskId": "disk-bp2222222222222222", "Size": 500}),
+            reply({"DiskId": "disk-bp3333333333333333", "Size": 200}),
+        ]
+        run_cases = [
+            ("SKILL", SKILL, [reply(DISK), reply(dict(DISK, Size=90))], None, 1),
+            (
+                "REFERENCE",
+                REFERENCE,
+                [reply(DISK), reply(dict(DISK, Size=90))],
+                [self.snap_reply({"SnapshotId": "s-snap1", "Status": "accomplished"})],
+                1,
+            ),
+            ("SYSTEM", SYSTEM, [reply(DISK), reply(dict(DISK, Size=90))], None, 1),
+            ("DATA_DISK", DATA_DISK, [reply(DATA), reply(dict(DATA, Size=200))], None, 1),
+            ("BATCH", batch, batch_disks, None, 2),
+        ]
+        for label, script, disk_replies, snap_replies, expected_resizes in run_cases:
+            with self.subTest(script=label):
+                result = self.run_script(script, disk_replies, snap_replies)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resize_calls = [c for c in self.calls if c[0] == "ResizeDisk"]
+                self.assertEqual(len(resize_calls), expected_resizes)
+                for call in resize_calls:
+                    self.assertTrue(
+                        self.has_flag_value(call, "--Type", "online"),
+                        f"{label} ResizeDisk missing --Type online: {call}",
+                    )
+
+    def test_create_snapshot_passes_region_in_reference_and_examples(self) -> None:
+        ref_result = self.run_script(
+            REFERENCE,
+            [reply(DISK), reply(dict(DISK, Size=90))],
+            [self.snap_reply({"SnapshotId": "s-snap1", "Status": "accomplished"})],
+        )
+        self.assertEqual(ref_result.returncode, 0, ref_result.stderr)
+        ref_snaps = [c for c in self.calls if c[0] == "CreateSnapshot"]
+        self.assertEqual(len(ref_snaps), 1)
+        self.assertTrue(
+            self.has_flag_value(ref_snaps[0], "--region", "cn-test"),
+            f"reference.md CreateSnapshot missing --region: {ref_snaps[0]}",
+        )
+
+        ex_result = self.run_script(
+            SNAPSHOT,
+            [reply({"DiskId": "d-bp1234567890abcdef", "Size": 40})],
+        )
+        self.assertEqual(ex_result.returncode, 0, ex_result.stderr)
+        ex_snaps = [c for c in self.calls if c[0] == "CreateSnapshot"]
+        self.assertEqual(len(ex_snaps), 1)
+        self.assertTrue(
+            self.has_flag_value(ex_snaps[0], "--region", "cn-hangzhou"),
+            f"examples.md CreateSnapshot missing --region: {ex_snaps[0]}",
+        )
+
+    def test_expand_system_disk_polls_snapshot_until_accomplished_before_resize(self) -> None:
+        full_script = block("reference.md", "### 系统盘扩容脚本（增强版）")
+        other = {"SnapshotId": "s-other", "Status": "failed"}
+        snap_polls = [
+            self.snap_reply(
+                other, {"SnapshotId": "s-snap1", "Status": "progressing", "Progress": "20%"}, **COMPACT
+            ),
+            self.snap_reply(
+                {"SnapshotId": "s-snap1", "Status": "progressing", "Progress": "80%"}
+            ),
+            self.snap_reply(
+                other, {"SnapshotId": "s-snap1", "Status": "accomplished", "Progress": "100%"}, **COMPACT
+            ),
+        ]
+        for fs_type, expected_grow_marker in (
+            ("xfs", "XFS_GROWFS\t/"),
+            ("ext4", "RESIZE2FS\t/dev/vda1"),
+        ):
+            with self.subTest(fs_type=fs_type):
+                result = self.run_script(
+                    full_script,
+                    [reply(DISK), reply(dict(DISK, Size=90))],
+                    snap_polls,
+                    create_snapshot_reply='{"RequestId":"r1","SnapshotId":"s-snap1"}',
+                    extra_env={"TEST_FS_TYPE": fs_type},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self.actions,
+                    [
+                        "DescribeDisks",
+                        "CreateSnapshot",
+                        "DescribeSnapshots",
+                        "DescribeSnapshots",
+                        "DescribeSnapshots",
+                        "ResizeDisk",
+                        "DescribeDisks",
+                    ],
+                )
+                for snap_call in self.calls[2:5]:
+                    self.assertEqual(
+                        snap_call,
+                        [
+                            "DescribeSnapshots",
+                            "--region",
+                            "cn-test",
+                            "--SnapshotIds",
+                            '["s-snap1"]',
+                        ],
+                    )
+                self.assertTrue(self.has_flag_value(self.calls[5], "--Type", "online"))
+                self.assertEqual(self.sleeps, ["10", "10", "15", "2"])
+                self.assertIn("GROWPART\t/dev/vda 1", result.stdout)
+                self.assertIn(expected_grow_marker, result.stdout)
+
+    def test_expand_system_disk_aborts_before_resize_when_snapshot_fails(self) -> None:
+        full_script = block("reference.md", "### 系统盘扩容脚本（增强版）")
+        cases = [
+            [self.snap_reply({"SnapshotId": "s-snap1", "Status": "failed"})],
+            [
+                self.snap_reply({"SnapshotId": "s-snap1", "Status": "progressing"}),
+                self.snap_reply({"SnapshotId": "s-snap1", "Status": "failed"}),
+            ],
+        ]
+        for polls in cases:
+            with self.subTest(polls=len(polls)):
+                result = self.run_script(
+                    full_script,
+                    [reply(DISK), reply(dict(DISK, Size=90))],
+                    polls,
+                    create_snapshot_reply='{"SnapshotId":"s-snap1"}',
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("s-snap1", result.stderr)
+                self.assertNotIn("ResizeDisk", self.actions)
+                self.assertEqual(
+                    self.actions,
+                    ["DescribeDisks", "CreateSnapshot"] + ["DescribeSnapshots"] * len(polls),
+                )
+                self.assertNotIn("GROWPART", result.stdout)
+
+    def test_expand_system_disk_aborts_before_resize_on_snapshot_timeout(self) -> None:
+        full_script = block("reference.md", "### 系统盘扩容脚本（增强版）")
+        polls = [
+            self.snap_reply({"SnapshotId": "s-snap1", "Status": "progressing"}),
+            self.snap_reply({"SnapshotId": "s-snap1", "Status": "progressing"}),
+        ]
+        result = self.run_script(
+            full_script,
+            [reply(DISK), reply(dict(DISK, Size=90))],
+            polls,
+            create_snapshot_reply='{"SnapshotId":"s-snap1"}',
+            extra_env={"SNAPSHOT_WAIT_ATTEMPTS": "2", "SNAPSHOT_WAIT_INTERVAL": "5"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("s-snap1", result.stderr)
+        self.assertEqual(
+            self.actions,
+            ["DescribeDisks", "CreateSnapshot", "DescribeSnapshots", "DescribeSnapshots"],
+        )
+        self.assertEqual(self.sleeps, ["5"])
+        self.assertNotIn("ResizeDisk", self.actions)
+        self.assertNotIn("GROWPART", result.stdout)
+
+    def test_expand_system_disk_aborts_before_resize_on_invalid_snapshot_replies(self) -> None:
+        full_script = block("reference.md", "### 系统盘扩容脚本（增强版）")
+        for bad_create in (
+            "",
+            "not-json",
+            "{}",
+            '{"SnapshotId":""}',
+            '{"SnapshotId":"invalid-id"}',
+            '{"SnapshotId":"s-1","SnapshotId":"s-2"}',
+            '{"SnapshotId":"s-1\\"injected"}',
+        ):
+            with self.subTest(bad_create=bad_create):
+                result = self.run_script(
+                    full_script,
+                    [reply(DISK), reply(dict(DISK, Size=90))],
+                    [],
+                    create_snapshot_reply=bad_create,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.actions, ["DescribeDisks", "CreateSnapshot"])
+                self.assertNotIn("ResizeDisk", self.actions)
+
+        for bad_describe in (
+            "",
+            "not-json",
+            "{}",
+            self.snap_reply(),
+            self.snap_reply({"SnapshotId": "s-other", "Status": "accomplished"}),
+            self.snap_reply(
+                {"SnapshotId": "s-snap1", "Status": "accomplished"},
+                {"SnapshotId": "s-snap1", "Status": "accomplished"},
+            ),
+            self.snap_reply({"SnapshotId": "s-snap1", "Status": "unknown"}),
+            '{"Snapshots":{"Snapshot":[{"SnapshotId":"s-snap1","Status":"failed","Status":"accomplished"}]}}',
+        ):
+            with self.subTest(bad_describe=bad_describe):
+                result = self.run_script(
+                    full_script,
+                    [reply(DISK), reply(dict(DISK, Size=90))],
+                    [bad_describe],
+                    create_snapshot_reply='{"SnapshotId":"s-snap1"}',
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(
+                    self.actions,
+                    ["DescribeDisks", "CreateSnapshot", "DescribeSnapshots"],
+                )
+                self.assertNotIn("ResizeDisk", self.actions)
+
+        # CLI failures on CreateSnapshot or DescribeSnapshots must also abort before ResizeDisk.
+        fail_create = self.run_script(
+            full_script,
+            [reply(DISK), reply(dict(DISK, Size=90))],
+            [],
+            extra_env={"TEST_CREATE_SNAPSHOT_RC": "1"},
+        )
+        self.assertNotEqual(fail_create.returncode, 0)
+        self.assertEqual(self.actions, ["DescribeDisks", "CreateSnapshot"])
+
+        fail_describe = self.run_script(
+            full_script,
+            [reply(DISK), reply(dict(DISK, Size=90))],
+            [self.snap_reply({"SnapshotId": "s-snap1", "Status": "accomplished"})],
+            extra_env={"TEST_SNAPSHOT_RC": "1"},
+        )
+        self.assertNotEqual(fail_describe.returncode, 0)
+        self.assertEqual(
+            self.actions, ["DescribeDisks", "CreateSnapshot", "DescribeSnapshots"]
+        )
+
+        # Invalid wait configuration must abort before polling or resizing.
+        for env_key, bad_val in (
+            ("SNAPSHOT_WAIT_ATTEMPTS", "0"),
+            ("SNAPSHOT_WAIT_ATTEMPTS", "abc"),
+            ("SNAPSHOT_WAIT_INTERVAL", "-1"),
+        ):
+            with self.subTest(env_key=env_key, bad_val=bad_val):
+                bad_wait = self.run_script(
+                    full_script,
+                    [reply(DISK), reply(dict(DISK, Size=90))],
+                    [],
+                    extra_env={env_key: bad_val},
+                )
+                self.assertNotEqual(bad_wait.returncode, 0)
+                self.assertEqual(self.actions, ["DescribeDisks", "CreateSnapshot"])
 
 
 if __name__ == "__main__":
