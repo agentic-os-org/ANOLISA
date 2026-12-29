@@ -1405,7 +1405,8 @@ impl HookSystem {
                     }
                 }
             }
-            decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
+            let (raw, reason) = gate_decision(&out);
+            decision = fold_decision(decision, raw, reason);
 
             if let Some(ref specific) = out.hook_specific_output {
                 if let Some(patch) = specific.get("tool_input") {
@@ -1481,7 +1482,8 @@ impl HookSystem {
             let name = Self::hook_name(defs[i], i);
             self.collect_notifications(&out, &name, &mut notifications);
 
-            decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
+            let (raw, reason) = gate_decision(&out);
+            decision = fold_decision(decision, raw, reason);
             fold_additional_context(&mut additional_context, &out.hook_specific_output);
         }
 
@@ -1678,6 +1680,18 @@ fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String
         HookDecisionClass::Passthrough => current,
         HookDecisionClass::Invalid => fold_hook_failure(current, "returned invalid decision"),
     }
+}
+
+/// `continue: false` on a gating event (tool call, prompt) is a veto even when
+/// the hook gives no `decision`, so it must fold as a block.
+fn gate_decision(out: &HookOutput) -> (Option<&str>, Option<String>) {
+    let raw = out.decision.as_deref();
+    if out.should_continue == Some(false) && classify_hook_decision(raw) != HookDecisionClass::Block
+    {
+        let reason = out.stop_reason.clone().or_else(|| out.reason.clone());
+        return (Some("block"), reason);
+    }
+    (raw, out.reason.clone())
 }
 
 const MAX_APPROVAL_REASON_CHARS: usize = 500;
@@ -2388,6 +2402,41 @@ mod tests {
             HookDecision::Block("no rm allowed".to_string())
         );
         assert!(!result.notifications.is_empty());
+    }
+
+    #[tokio::test]
+    async fn continue_false_blocks_tool_calls_and_prompts() {
+        for (output, reason) in [
+            (
+                r#"{"continue":false,"stopReason":"policy stop"}"#,
+                "policy stop",
+            ),
+            (
+                r#"{"continue":false,"decision":"allow","reason":"frozen"}"#,
+                "frozen",
+            ),
+        ] {
+            let hook = HookDefinition {
+                command: format!("echo '{output}'"),
+                name: Some("guard".to_string()),
+                timeout: Some(5000),
+                ..Default::default()
+            };
+            let sys = HookSystem::from_config(&HooksConfig {
+                enabled: true,
+                pre_tool_use: vec![hook.clone()],
+                user_prompt_submit: vec![hook],
+                ..Default::default()
+            });
+            let blocked = HookDecision::Block(reason.to_string());
+
+            let tool = sys
+                .fire_pre_tool_use("s1", "/tmp", "tool-1", "any", &serde_json::json!({}), None)
+                .await;
+            assert_eq!(tool.decision, blocked, "{output}");
+            let prompt = sys.fire_user_prompt_submit("s1", "/tmp", "hello").await;
+            assert_eq!(prompt.decision, blocked, "{output}");
+        }
     }
 
     #[tokio::test]
