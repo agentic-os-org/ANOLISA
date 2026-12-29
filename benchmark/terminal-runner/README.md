@@ -236,6 +236,7 @@ A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
 A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
+In JSON, blank lines on either side of the colon in `{"TASK_COMPLETE": false}` also leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
 If the agent mentions a previous refusal and then confirms completion on the
 same line, the later marker counts. For example, `I could not report TASK_COMPLETE
