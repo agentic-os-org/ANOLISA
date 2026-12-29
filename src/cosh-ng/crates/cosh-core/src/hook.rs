@@ -594,6 +594,8 @@ impl HookSystem {
     fn matches_tool(def: &HookDefinition, tool_name: &str) -> bool {
         match &def.matcher {
             None => true,
+            // "*" conventionally matches every tool but is not a valid regex.
+            Some(pattern) if pattern.trim() == "*" => true,
             Some(pattern) => {
                 let matches_one = |name: &str| {
                     if let Ok(re) = Regex::new(pattern) {
@@ -2682,6 +2684,16 @@ mod tests {
             fail_open: false,
             require_output_when_env: None,
             env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn matcher_star_matches_every_tool() {
+        for matcher in ["*", " * "] {
+            let def = def_with_matcher(matcher);
+            for tool in ["shell", "read_file", "ext/mcp/server/tool"] {
+                assert!(HookSystem::matches_tool(&def, tool), "{matcher:?} {tool}");
+            }
         }
     }
 
