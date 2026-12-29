@@ -83,6 +83,9 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
         return ""
 
 
+_CONVERT_TIMEOUT = 120
+
+
 def phase_convert(
     session_file: str,
     task_yaml: str,
@@ -91,6 +94,7 @@ def phase_convert(
     audit_data_path: str = None,
     dialogue: DialogueProgress | None = None,
     env_snapshot_id: str | None = None,
+    timeout: float = _CONVERT_TIMEOUT,
 ) -> bool:
     """Convert openclaw session to claw-eval trace.
 
@@ -133,9 +137,18 @@ def phase_convert(
         cmd.extend(["--user-agent-rounds", str(dialogue.rounds)])
         if dialogue.done:
             cmd.append("--user-agent-done")
-    r = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
-    )
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"  [ERROR] trace converter timed out after {timeout}s")
+        return False
     if r.returncode != 0:
         stderr = r.stderr.strip() if isinstance(r.stderr, str) else ""
         stdout = r.stdout.strip() if isinstance(r.stdout, str) else ""
