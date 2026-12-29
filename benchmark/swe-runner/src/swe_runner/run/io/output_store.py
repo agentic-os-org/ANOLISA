@@ -459,7 +459,7 @@ class RunOutputStore:
     def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
         current_ids: set[str] = set()
         damaged: set[Path] = set()
-        legacy: list[tuple[str, dict[str, Any], Path | None]] = []
+        legacy: list[tuple[str, dict[str, Any], Path]] = []
         for result_file in _result_files(self.results_dir):
             try:
                 text = result_file.read_text(encoding="utf-8-sig")
@@ -485,11 +485,16 @@ class RunOutputStore:
                 expected_file: Path | None = self._expected_result_file(instance_id)
             except ValueError:
                 expected_file = None
-            current = expected_file is not None and result_file == expected_file
+            current = result_file == expected_file
             if not current and result_file.parent != self.results_dir:
+                damaged.add(result_file)
                 continue
             if agent_name is not None:
                 _check_agent(data.get("agent_name"), agent_name, result_file)
+            if expected_file is None:
+                # A top-level copy still records its agent, but needs a valid ID to resume.
+                damaged.add(result_file)
+                continue
             # A failed redo supersedes a legacy success even when we only
             # return successes. Check the agent on both files first.
             if current:
@@ -507,7 +512,7 @@ class RunOutputStore:
         for instance_id, row, expected_file in legacy:
             # A damaged summary cannot supply its ID, but its path still
             # distinguishes a broken current attempt from a legacy-only run.
-            if instance_id not in current_ids and (expected_file is None or expected_file not in damaged):
+            if instance_id not in current_ids and expected_file not in damaged:
                 yield instance_id, row
 
     def save_instance_result(self, result: InstanceResult) -> None:

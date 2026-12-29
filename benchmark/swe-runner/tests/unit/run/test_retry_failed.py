@@ -142,7 +142,7 @@ def test_cli_retry_failed_reaches_session(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("case", ["task", "team/project/task"])
-@pytest.mark.parametrize("damaged", [b'{"instance_id":', b"\xff"])
+@pytest.mark.parametrize("damaged", [b'{"instance_id":', b"\xff", b'{"instance_id":"task ","success":true}'])
 def test_cli_retries_damaged_current_result_despite_legacy_success(
     tmp_path: Path, sample_instance: SWEInstance, case: str, damaged: bytes
 ) -> None:
