@@ -2547,10 +2547,20 @@ find_tokenless_adapter_dir() {
         script_dir="$(CDPATH= cd -P -- "$(dirname -- "$original")" && pwd)"
     candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
 
+    local first_incomplete=""
     for candidate in "${candidates[@]}"; do
         [ -n "$candidate" ] || continue
-        [ -d "$candidate" ] && [ -f "$candidate/manifest.json" ] && echo "$candidate" && return 0
+        [ -d "$candidate" ] && [ -f "$candidate/manifest.json" ] || continue
+        if [ -f "$candidate/hermes/scripts/install.sh" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        [ -n "$first_incomplete" ] || first_incomplete="$candidate"
     done
+    if [ -n "$first_incomplete" ]; then
+        printf '%s\n' "$first_incomplete"
+        return 0
+    fi
     return 1
 }
 
