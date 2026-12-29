@@ -35,8 +35,13 @@ from tests.test_mcp_server_key_truncation import sanitize_server_name
 
 
 def _dispatch(
-    tmp_path: Path, text: str, details: dict, *,
-    server: str = "ce-mock-T001", task_id: str = "T001",
+    tmp_path: Path,
+    text: str,
+    details: dict | None,
+    *,
+    server: str = "ce-mock-T001",
+    task_id: str = "T001",
+    named: bool = True,
 ) -> dict:
     name = f"{server}__lookup"
     call = {"type": "toolCall", "id": "1", "name": name, "arguments": {}}
@@ -52,6 +57,10 @@ def _dispatch(
             "content": [{"type": "text", "text": text}],
         },
     ]
+    if not named:
+        del messages[1]["toolName"]
+    if details is None:
+        del messages[1]["details"]
     session = tmp_path / "session.jsonl"
     session.write_text(
         "".join(json.dumps({"type": "message", "message": m}) + "\n" for m in messages),
@@ -129,18 +138,46 @@ def test_foreign_native_result_preserves_trace(tmp_path: Path, server: str, stat
 
 
 @pytest.mark.parametrize(
+    "server", ["ce-mock-T002", "ce-sb-T002", "ce-mock-ff8b31a1df3dfa58e5831a"]
+)
+@pytest.mark.parametrize("details", [None, {}, {"mcpTool": "lookup"}])
+def test_named_reply_identifies_foreign_server_without_metadata(
+    tmp_path: Path, server: str, details: dict | None
+) -> None:
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous trace")
+    with pytest.raises(ValueError, match="MCP server does not match"):
+        _dispatch(tmp_path, "{}", details, server=server)
+    assert trace.read_bytes() == b"previous trace"
+
+
+def test_unnamed_legacy_reply_still_matches_by_id(tmp_path: Path) -> None:
+    event = _dispatch(tmp_path, "{}", None, server="ce-mock-test", named=False)
+    assert event["tool_name"] == "lookup"
+    assert event["response_status"] == 200
+
+
+@pytest.mark.parametrize("metadata", [True, False])
+@pytest.mark.parametrize(
     ("server", "task_id"),
     [
         ("ce-mock-ff8b31a1df3dfa58e5831a", "T093_pinbench_email_triage_report"),
+        ("ce-mock-T001__v2", "T001__v2"),
         ("ce-sb-T001", "T001"),
         ("ce-mock-T001", " T001 "),
-        ("ce-mock-T093_pinbench_email_triage_report", "T093_pinbench_email_triage_report"),
+        (
+            "ce-mock-T093_pinbench_email_triage_report",
+            "T093_pinbench_email_triage_report",
+        ),
         ("external", "T001"),
     ],
 )
-def test_matching_or_external_server(tmp_path: Path, server: str, task_id: str) -> None:
-    details = {"mcpServer": server, "mcpTool": "lookup"}
+def test_matching_or_external_server(
+    tmp_path: Path, server: str, task_id: str, metadata: bool
+) -> None:
+    details = {"mcpServer": server, "mcpTool": "lookup"} if metadata else None
     event = _dispatch(tmp_path, "{}", details, server=server, task_id=task_id)
+    assert event["tool_name"] == "lookup"
     assert event["response_status"] == 200
 
 

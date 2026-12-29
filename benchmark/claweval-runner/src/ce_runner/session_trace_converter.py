@@ -404,20 +404,33 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     return {}
 
 
-def _native_mcp_status(details: Any, call_name: str, task_id: str) -> int | None:
+def _native_mcp_status(
+    result: dict, call_name: str, task_id: str, task_tools: set[str]
+) -> int | None:
     """Check task identity before dropping the server prefix from a dispatch."""
-    if not isinstance(details, dict):
+    if not call_name.startswith(("ce-mock-", "ce-sb-")):
         return None
+    details = result.get("details")
+    if not isinstance(details, dict):
+        details = {}
     server = details.get("mcpServer")
     tool = details.get("mcpTool")
-    if (
-        not isinstance(server, str)
-        or not server.startswith(("ce-mock-", "ce-sb-"))
-        or not isinstance(tool, str)
-        or not tool
-        or call_name != f"{server}__{tool}"
-    ):
-        return None
+    matched = (
+        isinstance(server, str)
+        and isinstance(tool, str)
+        and tool
+        and call_name == f"{server}__{tool}"
+    )
+    if not matched:
+        # Some archives omit MCP details but keep the same qualified name
+        # on both messages. Check it before crediting a declared task tool.
+        if result.get("toolName") != call_name:
+            return None
+        tool = _dispatch_tool_name(call_name, task_id)
+        if tool not in task_tools or "__" not in call_name:
+            return None
+        server = call_name.removesuffix(f"__{tool}")
+
     mock = server.startswith("ce-mock-")
     if task_id:
         expected = mock_mcp_name(task_id) if mock else sandbox_mcp_name(task_id)
@@ -427,7 +440,7 @@ def _native_mcp_status(details: Any, call_name: str, task_id: str) -> int | None
             raise ValueError("MCP server does not match the task ID. Check the session and task YAML.")
 
     # OpenClaw records mock errors in details even when isError is false.
-    if not mock or details.get("status") != "error":
+    if not matched or not mock or details.get("status") != "error":
         return None
     data = details.get("structuredContent")
     status = data.get("clawEvalStatus") if isinstance(data, dict) else None
@@ -1492,7 +1505,7 @@ def convert_session_to_trace(
                 else None
             )
             call_name = tc_info["name"] if tc_info else ""
-            mock_error = _native_mcp_status(msg.get("details"), call_name, server_task_id)
+            mock_error = _native_mcp_status(msg, call_name, server_task_id, task_tools)
             is_error = msg.get("isError", False) or mock_error is not None
 
             result_content = [
