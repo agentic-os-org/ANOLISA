@@ -58,6 +58,13 @@ class OpenClawCaseProfile:
 
 
 def validate_profile_instance_id(instance_id: str) -> None:
+    _validate_profile_owner(instance_id)
+    if instance_id.endswith(("/", "\\")):
+        raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
+
+
+def _validate_profile_owner(instance_id: str) -> None:
+    """Older profiles could record a trailing separator as part of the ID."""
     if (
         not isinstance(instance_id, str)
         or not instance_id.isprintable()
@@ -67,12 +74,7 @@ def validate_profile_instance_id(instance_id: str) -> None:
         raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
     posix_path = PurePosixPath(instance_id)
     windows_path = PureWindowsPath(instance_id)
-    if (
-        posix_path.is_absolute()
-        or windows_path.is_absolute()
-        or bool(windows_path.root)
-        or instance_id.endswith(("/", "\\"))
-    ):
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.root:
         raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
 
 
@@ -171,7 +173,7 @@ def _recorded_profile_names(root: Path) -> dict[str, set[str]]:
         for owner, path in paths:
             if isinstance(path, str) and Path(path).parent == resolved:
                 with contextlib.suppress(ValueError):
-                    validate_profile_instance_id(owner)
+                    _validate_profile_owner(owner)
                     names.setdefault(owner, set()).add(normalize("NFC", Path(path).name))
     return names
 
@@ -193,7 +195,7 @@ def active_profile_dirs(root: Path) -> dict[str, Path]:
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError("expected a regular file")
             owner = marker.read_text(encoding="utf-8")
-            validate_profile_instance_id(owner)
+            _validate_profile_owner(owner)
         except ValueError:
             logger.warning("Skipping profile with invalid owner marker: %s", marker)
             continue
