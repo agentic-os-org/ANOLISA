@@ -111,6 +111,7 @@ class Orchestrator:
         if not instances:
             return []
 
+        store.check_existing_result_paths(instances)
         try:
             self._agent.prepare_batch(instances, self._settings)
             return self._run_prepared_batch(instances, resolved_output_dir)

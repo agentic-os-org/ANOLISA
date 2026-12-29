@@ -345,6 +345,10 @@ target JSON file. Standard SWE-bench IDs (for example `django__django-11099` or
 `foo.bar-1_2`) and relative slash-namespaced IDs (for example
 `team/project/case-1`) remain supported, and nested resume scans ignore files
 whose saved `instance_id` does not resolve to that exact relative path.
+If an earlier run saved `team/case`, a later run cannot use
+`team/case.json/part` in the same output directory, or vice versa. The
+runner detects the file/directory conflict before preparing the agent,
+including with `--redo`. Choose another `--output` for the conflicting case.
 
 ### Docker Registry
 
