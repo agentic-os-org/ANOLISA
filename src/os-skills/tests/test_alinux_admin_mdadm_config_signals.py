@@ -64,11 +64,12 @@ class MdadmConfigSignalCleanupTests(unittest.TestCase):
         env = {
             "HOME": str(root), "TMPDIR": str(tmpdir), "PATH": f"{bin_dir}:/usr/bin:/bin",
             "LOG_FILE": str(log_file), "READY_FILE": str(ready), "SCAN_FILE": str(scan_file),
-            "LC_ALL": "C", "TERM": "dumb",
+            "LC_ALL": "C", "TERM": "dumb", "MDADM_TERM_GRACE_SECONDS": "1",
         }
         proc = subprocess.Popen(
             [BASH, str(SCRIPT), "--config", str(config)], cwd=root, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         try:
             deadline = time.monotonic() + 10.0
@@ -79,8 +80,9 @@ class MdadmConfigSignalCleanupTests(unittest.TestCase):
             stdout, stderr = proc.communicate(timeout=10)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+                # A timeout must not strand the TERM-ignoring stub.
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
         events = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
         return proc.returncode, stdout, stderr, events, config, tmpdir
 
@@ -111,11 +113,46 @@ class MdadmConfigSignalCleanupTests(unittest.TestCase):
             )
             self.assertEqual(rc, 143, stdout + stderr)
             self.assertTrue(any(line.startswith("sudo kill -TERM ") for line in events), events)
+            self.assertFalse(any(line.startswith("sudo kill -KILL ") for line in events), events)
             rm_idx = next(i for i, line in enumerate(events) if line.startswith("sudo rm -f -- "))
             self.assertLess(events.index("tee_stopped"), rm_idx, events)
             self.assertEqual(list(tmpdir.iterdir()), [])
             self.assertEqual(list(config.parent.glob(".mdadm.conf.tmp.*")), [])
             self.assertEqual(config.read_text(encoding="utf-8"), ORIGINAL)
+
+    def test_stubborn_stage_is_reaped_before_cleanup(self) -> None:
+        tee = (
+            'printf partial > "$1"\n'
+            "trap '' TERM\n"
+            'printf "%s" "$$" > "$READY_FILE.pid"\n'
+            ': > "$READY_FILE"\n'
+            'exec sleep 30\n'
+        )
+        rm = (
+            'if kill -0 "$(cat "$READY_FILE.pid")" 2>/dev/null; then\n'
+            '  echo child_alive >> "$LOG_FILE"\n'
+            'fi\n'
+            f'exec "{REAL_RM}" "$@"\n'
+        )
+        for uid, sig in ((0, signal.SIGTERM), (1000, signal.SIGHUP)):
+            with self.subTest(uid=uid, sig=sig), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rc, out, err, events, config, tmpdir = self._run_and_signal(
+                    root, sig, uid=uid, custom_stubs={"tee": tee, "rm": rm},
+                )
+                self.assertEqual(rc, 128 + sig, out + err)
+                self.assertNotIn("child_alive", events)
+                pid = int((root / "ready.pid").read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                if uid:
+                    self.assertLess(events.index(f"sudo kill -TERM {pid}"),
+                                    events.index(f"sudo kill -KILL {pid}"))
+                self.assertEqual(list(tmpdir.iterdir()), [])
+                self.assertEqual(list(config.parent.glob(".mdadm.conf.tmp.*")), [])
+                self.assertEqual(config.read_text(encoding="utf-8"), ORIGINAL)
+                self.assertFalse((config.parent / "mdadm.conf.bak").exists())
+                self.assertFalse(any(line.startswith("dracut ") for line in events))
 
     def test_sigterm_during_backup_cp_cleans_up_without_replacing_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
