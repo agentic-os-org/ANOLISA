@@ -1422,6 +1422,110 @@ async fn mcp_tools_do_not_execute_before_approval() {
     }
 }
 
+/// Returns its index, so a test can tell which tool ran.
+struct NamedTool(usize, String);
+
+#[async_trait]
+impl Tool for NamedTool {
+    fn name(&self) -> &str {
+        &self.1
+    }
+
+    fn description(&self) -> &str {
+        &self.1
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::External
+    }
+
+    async fn invoke(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolResult, String> {
+        Ok(ToolResult::success(format!("ran tool {}", self.0)))
+    }
+}
+
+#[tokio::test]
+async fn extension_tools_have_unique_provider_safe_names() {
+    let long = "x".repeat(80);
+    let names = [
+        // These differ only in replaced characters.
+        "example.ops/mcp/inventory/lookup".to_string(),
+        "example_ops/mcp/inventory/lookup".to_string(),
+        // These differ only in the part cut off by the length limit.
+        format!("one/mcp/{long}/lookup"),
+        format!("two/mcp/{long}/lookup"),
+        // The second is a valid name that equals the first in changed form.
+        "mcp_.x_.y/mcp/inventory/lookup".to_string(),
+        "mcp__x__y_mcp_inventory_lookup_7eb500fb42f76772".to_string(),
+    ];
+    let mut seen = std::collections::HashSet::new();
+
+    for (index, name) in names.iter().enumerate() {
+        let mut config = CoreConfig::default();
+        config.agent.approval_mode = ApprovalMode::Recommend;
+        config.agent.allowed_tools.insert(name.clone());
+        let mut tools = ToolRegistry::new();
+        for (index, name) in names.iter().enumerate() {
+            tools.register(Box::new(NamedTool(index, name.clone())));
+        }
+        let declared = tools
+            .declarations()
+            .into_iter()
+            .find(|tool| &tool.description == name)
+            .unwrap()
+            .name;
+        assert!(declared.len() <= 64, "{declared}");
+        assert!(
+            declared
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{declared}"
+        );
+        assert!(seen.insert(declared.clone()), "duplicate {declared}");
+
+        let provider = MockProvider::new(vec![
+            vec![
+                GenerateEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-1".to_string(),
+                    name: declared.clone(),
+                },
+                GenerateEvent::ToolCallDelta {
+                    index: 0,
+                    arguments_delta: "{}".to_string(),
+                },
+                GenerateEvent::ToolCallEnd { index: 0 },
+                GenerateEvent::MessageEnd,
+            ],
+            vec![
+                GenerateEvent::TextDelta("Done.".to_string()),
+                GenerateEvent::MessageEnd,
+            ],
+        ]);
+        let mut core = CoshCore::new_legacy(config, Box::new(provider), tools);
+        let mut output = Vec::new();
+
+        core.handle_user_message("run it", &mut empty_reader().await, &mut output)
+            .await
+            .unwrap();
+
+        // Only the registered name is in the allowlist, so it was resolved.
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(&format!("ran tool {index}")), "{output}");
+        let history = serde_json::to_string(&core.messages).unwrap();
+        assert!(history.contains(&format!("\"{declared}\"")), "{history}");
+        assert!(!history.contains(&format!("\"{name}\"")), "{history}");
+    }
+}
+
 #[tokio::test]
 async fn text_only_response() {
     let provider = MockProvider::text_only("Hello from AI!");
