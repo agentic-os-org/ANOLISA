@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import shutil
 import signal
@@ -324,6 +325,46 @@ class DumpSqlGzipSignalTests(unittest.TestCase):
             self.assertLess(elapsed, 5.0, f"cleanup waited {elapsed:.1f}s for grace period")
             self.assertTrue({"dump_stopped", "gzip_stopped"}.issubset(events), events)
             self.assertEqual((list(out_dir.iterdir()), list(tmp_dir.iterdir())), ([], []))
+
+    def test_valid_grace_periods_publish_dump(self) -> None:
+        for term_grace in ("0008", str(2**63 - 1)):
+            with self.subTest(term_grace=term_grace), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                archive = root / "backup.sql.gz"
+                _write_stub(root, "mysqldump", 'printf "SELECT 1;\\n"\n')
+                env = {
+                    "PATH": f"{root}:/usr/bin:/bin",
+                    "TMPDIR": str(root),
+                    "TERM_GRACE_SECONDS": term_grace,
+                }
+                proc = subprocess.run(
+                    [BASH, str(SCRIPT), str(archive), "mysqldump", "myapp"],
+                    cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(gzip.decompress(archive.read_bytes()), b"SELECT 1;\n")
+
+    def test_rejects_grace_period_that_wraps_to_a_positive_integer(self) -> None:
+        for term_grace in ("18446744073709551617", "00018446744073709551617"):
+            with self.subTest(term_grace=term_grace), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                archive = root / "backup.sql.gz"
+                _write_stub(root, "mysqldump", 'printf "SELECT 1;\\n"\n')
+                env = {
+                    "PATH": f"{root}:/usr/bin:/bin",
+                    "TMPDIR": str(root),
+                    "TERM_GRACE_SECONDS": term_grace,
+                }
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    subprocess.run(
+                        [BASH, str(SCRIPT), str(archive), "mysqldump", "myapp"],
+                        cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                        text=True, check=True, timeout=10,
+                    )
+                self.assertEqual(raised.exception.returncode, 2, raised.exception.stderr)
+                self.assertIn("TERM_GRACE_SECONDS must be a positive integer", raised.exception.stderr)
+                self.assertFalse(archive.exists())
 
     def test_pipeline_failure_statuses_preserved_and_temp_cleaned(self) -> None:
         for label, dump_rc, gzip_rc, expected_rc in (
