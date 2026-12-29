@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from swe_runner.agents.openclaw.adapter import OpenClawAdapter
 from swe_runner.agents.openclaw.config import load_openclaw_config, resolve_openclaw_config_path
 from swe_runner.agents.openclaw.profile import OpenClawCaseProfile, OpenClawCaseProfileManager
@@ -77,9 +76,7 @@ def _make_settings(
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_openclaw_config_path_expands_explicit_tilde(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_resolve_openclaw_config_path_expands_explicit_tilde(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -91,9 +88,7 @@ def test_resolve_openclaw_config_path_expands_explicit_tilde(
 
 
 @pytest.mark.parametrize("raw_content", ["{invalid json5", ""])
-def test_load_openclaw_config_wraps_malformed_json5_into_runtime_error(
-    tmp_path: Path, raw_content: str
-) -> None:
+def test_load_openclaw_config_wraps_malformed_json5_into_runtime_error(tmp_path: Path, raw_content: str) -> None:
     cfg = tmp_path / "openclaw.json"
     cfg.write_text(raw_content, encoding="utf-8")
 
@@ -143,7 +138,7 @@ def test_profile_install_restores_previous_dir_on_base_exception(
             raise error
         return real_rename(self_path, destination)
 
-    monkeypatch.setattr(manager, "_ensure_profile_link", lambda _link, _target: False)
+    (profile_dir / ".swe-runner-instance-id").write_text("case-1", encoding="utf-8")
     monkeypatch.setattr(Path, "rename", fail_staged_install)
 
     with pytest.raises(error_type) as caught:
@@ -182,7 +177,7 @@ def test_profile_install_preserves_backup_and_primary_error_when_restore_fails(
             raise OSError("restore rename failed")
         return real_rename(self_path, destination)
 
-    monkeypatch.setattr(manager, "_ensure_profile_link", lambda _link, _target: False)
+    (profile_dir / ".swe-runner-instance-id").write_text("case-1", encoding="utf-8")
     monkeypatch.setattr(Path, "rename", fail_install_and_restore)
 
     with pytest.raises(KeyboardInterrupt) as caught:
@@ -442,7 +437,9 @@ def test_remove_stale_agent_containers_swallows_docker_errors(
     ):
         manager.remove_stale_agent_containers("case-1")
 
-    expected_marker = "OPENCLAW_STALE_SANDBOX_LIST_FAILED" if fail_step == "ps" else "OPENCLAW_STALE_SANDBOX_REMOVE_FAILED"
+    expected_marker = (
+        "OPENCLAW_STALE_SANDBOX_LIST_FAILED" if fail_step == "ps" else "OPENCLAW_STALE_SANDBOX_REMOVE_FAILED"
+    )
     assert expected_marker in caplog.text
 
 
@@ -508,7 +505,7 @@ def test_prepare_rolls_back_owned_resources_in_reverse_order(
     mock_sandbox_mgr.remove_agent_containers.side_effect = lambda agent_id: events.append("remove_sandbox")
 
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch(
             "swe_runner.agents.openclaw.adapter.get_git_revision",
@@ -576,7 +573,7 @@ def test_prepare_rollback_isolates_callback_and_logging_failures(
     mock_sandbox_mgr.remove_agent_containers.side_effect = fail_sandbox_cleanup
 
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.adapter.OpenClawCaseProfileManager", return_value=mock_profile_mgr),
@@ -620,7 +617,7 @@ def test_prepare_redo_preserves_prior_profile_when_staged_validation_fails(
 
     agent = OpenClawAdapter(base_config_path=base_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.sandbox.run_command", side_effect=fake_run),
@@ -645,7 +642,7 @@ def test_prepare_redo_preserves_prior_profile_when_staged_validation_fails(
         expected_match = "--headroom"
 
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.sandbox.run_command", side_effect=fake_run),

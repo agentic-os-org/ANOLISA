@@ -25,7 +25,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from swe_runner.agents import AgentEnvironmentError, AgentTimeoutError, get_agent
 from swe_runner.agents.openclaw.adapter import (
     OpenClawAdapter,
@@ -143,7 +142,9 @@ def test_prepare_preserves_previous_workspace_on_image_failure(tmp_path: Path, m
     # A mirror pull can succeed while tagging the canonical name fails.
     with (
         patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
-        patch("swe_runner.run.workspace.docker.run_command", side_effect=[success if mirror else failed, failed]) as run,
+        patch(
+            "swe_runner.run.workspace.docker.run_command", side_effect=[success if mirror else failed, failed]
+        ) as run,
         pytest.raises(RuntimeError, match="image unavailable"),
     ):
         OpenClawAdapter().prepare(make_instance(), settings)
@@ -152,7 +153,7 @@ def test_prepare_preserves_previous_workspace_on_image_failure(tmp_path: Path, m
     assert [marker.read_text(encoding="utf-8") for marker in markers] == ["previous run", "previous run"]
 
 
-def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path) -> None:
+def test_prepare_preserves_other_workspace_when_using_cached_image(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     stale = root / "openclaw-workspace" / "notes"
     stale.parent.mkdir(parents=True)
@@ -164,13 +165,14 @@ def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path)
         if cmd[1] == "image":
             assert stale.exists()
             return CommandResult(tuple(cmd), 0, "sha256:cached", "")
-        assert not stale.exists()
+        assert stale.exists()
         return CommandResult(tuple(cmd), 0, "", "")
 
     def check_checkout(work_dir: Path) -> str:
-        assert work_dir == root / "repo"
-        assert (root / "repo").is_dir()
-        assert not stale.exists()
+        assert work_dir.parent.parent == tmp_path.resolve()
+        assert work_dir.parent != root.resolve()
+        assert work_dir.is_dir()
+        assert stale.read_text(encoding="utf-8") == "previous run"
         raise RuntimeError("checkout ready")
 
     with (
@@ -182,8 +184,8 @@ def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path)
     ):
         OpenClawAdapter().prepare(make_instance(), make_settings(tmp_path))
 
-    assert not root.exists()
-    assert not stale.exists()
+    assert stale.read_text(encoding="utf-8") == "previous run"
+    assert not list(tmp_path.glob("workspace-*"))
 
 
 def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: Path) -> None:
@@ -218,7 +220,7 @@ def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: P
 
     agent = OpenClawAdapter(base_config_path=base_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.adapter.build_openclaw_prompt", return_value="fix the bug"),
@@ -229,7 +231,7 @@ def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: P
     config_path = Path(prepared.metadata["openclaw_config_path"])
     config = json.loads(config_path.read_text(encoding="utf-8"))
     agent_entries = config["agents"]["list"]
-    local_entry = next(item for item in agent_entries if item["id"] == "django__django-13448")
+    local_entry = next(item for item in agent_entries if item["id"] == prepared.metadata["agent_id"])
 
     assert prepared.prompt == "fix the bug"
     assert prepared.metadata["agent_id"] == local_entry["id"]
@@ -264,7 +266,7 @@ def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: P
         "ps",
         "-aq",
         "--filter",
-        "label=openclaw.sessionKey=agent:django__django-13448:main",
+        f"label=openclaw.sessionKey=agent:{prepared.metadata['agent_id']}:main",
     ] in commands
     assert ["docker", "rm", "-f", "stale-container"] in commands
 
@@ -298,7 +300,7 @@ def test_prepare_prefers_settings_base_config_over_adapter_default(tmp_path: Pat
 
     agent = OpenClawAdapter(base_config_path=adapter_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.adapter.build_openclaw_prompt", return_value="fix the bug"),
@@ -336,11 +338,13 @@ def test_prepare_writes_skill_agents_when_skill_enabled(tmp_path: Path) -> None:
 
     agent = OpenClawAdapter(base_config_path=base_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.adapter.build_openclaw_prompt", return_value="fix the bug"),
-        patch("swe_runner.agents.openclaw.adapter.load_optional_builtin_skill_text", return_value="# skill only\n\nDo X"),
+        patch(
+            "swe_runner.agents.openclaw.adapter.load_optional_builtin_skill_text", return_value="# skill only\n\nDo X"
+        ),
         patch("swe_runner.agents.openclaw.sandbox.run_command", side_effect=fake_run),
     ):
         prepared = agent.prepare(make_instance(), make_settings(tmp_path, use_skill=True))
@@ -382,7 +386,7 @@ def test_prepare_passes_per_case_prompt_into_user_prompt_when_enabled(tmp_path: 
     instance = make_instance()
     agent = OpenClawAdapter(base_config_path=base_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch(
@@ -432,7 +436,7 @@ def test_prepare_continues_when_per_case_prompt_file_is_missing(tmp_path: Path) 
 
     agent = OpenClawAdapter(base_config_path=base_config, profile_link_root=link_root)
     with (
-        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace_root),
+        patch("swe_runner.agents.openclaw.adapter.mkdtemp", return_value=workspace_root),
         patch("swe_runner.agents.openclaw.adapter.prepare_workspace_from_image", side_effect=fake_prepare_workspace),
         patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="base-rev"),
         patch("swe_runner.agents.openclaw.prompts.load_custom_prompt", return_value=None),

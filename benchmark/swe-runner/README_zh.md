@@ -522,7 +522,7 @@ agent 结束后，runner 从工作区提取 git diff 并写入 `preds.json`。
 
 ### `openclaw`
 
-`openclaw` adapter 使用 OpenClaw local 模式。每个实例都会创建独立的
+`openclaw` adapter 使用 OpenClaw local 模式。每次正在运行的尝试都有独立的
 OpenClaw profile、session 和 sandbox agent。
 
 主要行为：
@@ -530,14 +530,18 @@ OpenClaw profile、session 和 sandbox agent。
 - 将 SWE-bench repo 准备到临时工作区。
 - 将 repo 挂载到 OpenClaw sandbox 的 `/testbed`。
 - 将 OpenClaw workspace 放在单独的 `/workspace`。
-- 为每个实例生成独立 profile，写入 `<output>/run/openclaw-profiles/<profile_dir>/`。
+- 将 profile 写入 `<output>/run/openclaw-profiles/<profile_dir>/`。
 - 复制基础 OpenClaw 配置后，只修改该实例 profile 的配置。
 - 通过 `openclaw --profile <profile> agent --local --json ...` 执行。
 - 运行结束后清理 profile symlink、临时 workspace 和对应 sandbox 容器。
 
+每次尝试独立使用临时 repo、镜像准备容器、agent 和 session。现有 profile 链接会保留
+对应目录；重叠的尝试会分配另一个目录，而不是替换已有链接的 profile。若要保留独立的
+汇总、运行元数据和预测文件，请使用不同输出目录。
+
 多个实例 ID 映射到同一目录名时，runner 会为各实例分配独立的 profile。
 如果路径已被文件、符号链接或归属不符或不明的目录占用，runner 会给目录名加上后缀。
-只有原始实例 ID 完全匹配时，`--redo` 才会替换原有 profile。
+只有原始实例 ID 完全匹配且该 profile 没有链接时，`--redo` 才能替换它。
 可在 `run_metadata.json` 的 `openclaw_profile_dirs` 中查看实际路径。
 适配器在拉取 Docker 镜像或准备工作区前会校验 `instance_id`，无效时抛出 `ValueError`：
 拒绝首尾含空白字符的未裁剪 ID，要求至少含一个字母或数字，且不能含控制字符或以正斜杠、

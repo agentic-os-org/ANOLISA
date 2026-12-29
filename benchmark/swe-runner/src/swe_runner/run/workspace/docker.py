@@ -24,6 +24,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from swe_runner.common.commands import run_command
 from swe_runner.common.models import validate_docker_pull_registry
@@ -212,14 +213,17 @@ def prepare_workspace_from_image(
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
     reset_workspace: Callable[[], None] | None = None,
+    preparation_id: UUID | None = None,
 ) -> Path:
-    """Copy `/testbed` from a SWE-bench image into a host work directory."""
+    """Copy `/testbed`, using an attempt-owned container if given a unique ID."""
     target_dir = (
         resolve_replaceable_directory_path(work_dir, label="work_dir")
         if work_dir is not None
         else _default_work_dir(instance_id)
     )
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
+    if preparation_id is not None:
+        container_name += f"-{preparation_id.hex}"
 
     canonical_image = _validated_image_name(image_name)
     pull_docker_image(
@@ -234,29 +238,38 @@ def prepare_workspace_from_image(
     _remove_path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
-        stale_interrupt = _force_remove_container(
-            container_name,
-            instance_id=instance_id,
-            log_event="DOCKER_REMOVE_STALE_SKIP",
-        )
-        if stale_interrupt is not None:
-            raise stale_interrupt
+        if preparation_id is None:
+            stale_interrupt = _force_remove_container(
+                container_name,
+                instance_id=instance_id,
+                log_event="DOCKER_REMOVE_STALE_SKIP",
+            )
+            if stale_interrupt is not None:
+                raise stale_interrupt
 
         cleanup_interrupt: BaseException | None = None
+        cleanup_container = True
         try:
-            run_command(
-                ["docker", "create", "--name", container_name, canonical_image, "sleep", "1"],
-                check=True,
-            )
+            try:
+                run_command(
+                    ["docker", "create", "--name", container_name, canonical_image, "sleep", "1"],
+                    check=True,
+                )
+            except subprocess.CalledProcessError:
+                # A rejected create may mean the name is already owned by
+                # someone else. An interrupt has no such definite outcome.
+                cleanup_container = preparation_id is None
+                raise
             run_command(
                 ["docker", "cp", f"{container_name}:/testbed/.", str(target_dir)],
                 check=True,
             )
         finally:
-            cleanup_interrupt = _force_remove_container(
-                container_name,
-                instance_id=instance_id,
-            )
+            if cleanup_container:
+                cleanup_interrupt = _force_remove_container(
+                    container_name,
+                    instance_id=instance_id,
+                )
         if cleanup_interrupt is not None:
             raise cleanup_interrupt
         install_repo_exclude_rules(target_dir, instance_id=instance_id)

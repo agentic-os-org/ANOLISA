@@ -20,7 +20,6 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
-
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.openclaw import adapter, client, sandbox
 from swe_runner.agents.openclaw.profile import OpenClawCaseProfile, OpenClawCaseProfileManager
@@ -347,10 +346,9 @@ def test_adapter_and_trace_collection_follow_the_selected_profile(
     agent = adapter.OpenClawAdapter(base_config_path=base, profile_link_root=links)
     commands: list[list[str]] = []
 
-    def prepare_repo(*args: object, **kwargs: object) -> Path:
-        repo = workspace / "repo"
-        repo.mkdir(parents=True)
-        return repo
+    def prepare_repo(_image: str, *, work_dir: Path, **kwargs: object) -> Path:
+        work_dir.mkdir(parents=True)
+        return work_dir
 
     def run(cmd: list[str], **kwargs: object) -> CommandResult:
         stdout = ""
@@ -361,7 +359,9 @@ def test_adapter_and_trace_collection_follow_the_selected_profile(
             if cmd[3] == "agent":
                 _session(directory, cmd[cmd.index("--session-id") + 1])
             else:
-                stdout = json.dumps({"sandbox": {"workspaceRoot": str(workspace / "openclaw-workspace")}})
+                config = json.loads((directory / "openclaw.json").read_bytes())
+                entry = next(item for item in config["agents"]["list"] if item["id"] == cmd[cmd.index("--agent") + 1])
+                stdout = json.dumps({"sandbox": {"workspaceRoot": entry["sandbox"]["workspaceRoot"]}})
         return CommandResult(args=tuple(cmd), returncode=0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(adapter, "default_workspace_root", lambda _: workspace)
