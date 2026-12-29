@@ -822,6 +822,7 @@ class InstallerStageSignalCleanupTests(unittest.TestCase):
                 home.mkdir(); bins.mkdir(); tmpdir.mkdir()
                 env = {"HOME": str(home), "PATH": f"{bins}:/usr/local/bin:/usr/bin:/bin", "TMPDIR": str(tmpdir), "READY_FILE": str(ready)}
                 if site == "node":
+                    _stub(bins, "uname", "echo x86_64\n")
                     _stub(bins, "curl", 'case "$*" in *" -o "*) out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done; printf x > "$out"; : > "$READY_FILE"; sleep 30 ;; *) printf "node-v22.1.0-linux-x64.tar.xz\\n" ;; esac\n')
                     tail, target = f'\nDISTRO=linux\nOS=linux\nNODE_VERSION=22\nHAS_NODE=true\nHERMES_HOME="{home}/.hermes"\ninstall_node\n', tmpdir
                 else:
