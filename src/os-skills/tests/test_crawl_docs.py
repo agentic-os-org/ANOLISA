@@ -277,6 +277,26 @@ class CrawlDocsDestinationTests(unittest.TestCase):
             body.find("img").get("src"), f"<{crawler.BASE_URL}/map(1)%5C).png?from=%5C>"
         )
 
+    def test_literal_backslashes_in_prose_survive_rendering(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        markdown = MarkdownIt().enable("table")
+        for text in (r"Use \. or \+", r"Path C:\work\*\*.json", r"Share \\host\dir"):
+            for template in ("<p>{}</p>", "<table><tr><th>{}</th></tr></table>"):
+                with self.subTest(text=text, template=template):
+                    page = f'<div class="markdown-body">{template.format(text)}</div>'
+                    content = crawler.extract_markdown(page, "/guide")["content"]
+                    view = BeautifulSoup(markdown.render(content), "html.parser")
+                    self.assertEqual(view.get_text().strip(), text)
+                    self.assertIsNone(view.find("em"))
+
     def test_literal_prose_backticks_do_not_start_code_spans(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
