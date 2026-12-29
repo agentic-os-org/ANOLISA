@@ -550,6 +550,11 @@ def main():
     ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
+    # Trial names and the CSV destination can exceed the console encoding.
+    # Keep redirected diagnostics readable even for undecodable filenames.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+
     try:
         root_candidate = expand_validated_path(args.root, label="--root")
         validate_parent_ancestors(root_candidate, label="--root")
