@@ -300,3 +300,64 @@ def test_linked_dialogue_keeps_nested_times_and_full_reader(tmp_path: Path) -> N
     assert agent._build_conversation_for_user_agent(str(session)) == [
         {"role": "assistant", "text": "part one\npart two"},
     ]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_legacy_reply_replaces_draft_only_on_active_branch(tmp_path: Path, linked: bool):
+    from ce_runner import agent
+
+    session = tmp_path / "trial.session.jsonl"
+    trace = tmp_path / "trial.jsonl"
+
+    def reply(text, tokens):
+        return {"role": "assistant", "content": text, "usage": {"input": tokens, "output": 3}}
+
+    events = [{"type": "message", "message": reply("draft", 10)}]
+    if linked:
+        events[0].update(id="root", parentId=None)
+        events.append({"id": "discarded", "parentId": "root", "message": reply("old", 50)})
+    events.append({"message": reply("correction", 17)})
+    for kind in ("custom", None, ""):
+        events.append({"type": kind, "message": reply("quoted", 99)})
+    if linked:
+        parent = "root"
+        for i, event in enumerate(events[2:]):
+            event.update(id=str(i), parentId=parent)
+            parent = str(i)
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={})
+    end = json.loads(trace.read_bytes().splitlines()[-1])
+    assert end["final_text"] == "correction"
+    assert end["total_turns"] == 2
+    assert (end["input_tokens"], end["output_tokens"]) == (27, 6)
+    history = agent._build_conversation_for_user_agent(str(session))
+    assert [msg["text"] for msg in history] == ["draft", "correction"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_legacy_turn_cannot_certify_an_earlier_answer(tmp_path: Path, pending: bool):
+    from ce_runner import agent
+
+    session = tmp_path / "trial.session.jsonl"
+    trace = tmp_path / "trial.jsonl"
+    trace.write_bytes(b"previous trace")
+    draft = {"type": "message", "message": {"role": "assistant", "content": "draft"}}
+    if pending:
+        last = {"role": "user", "content": "Please revise"}
+        reason = "unanswered user follow-up"
+    else:
+        last = {"role": "assistant", "content": "partial", "stopReason": "error"}
+        reason = "stopReason=error"
+    session.write_text(json.dumps(draft) + "\n" + json.dumps({"message": last}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=reason):
+        convert_session_to_trace(
+            str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+        )
+    assert trace.read_bytes() == b"previous trace"
+    if pending:
+        assert agent._get_last_assistant_has_tool_calls(str(session)) is None
+    else:
+        with pytest.raises(agent.session_order.FailedTurn, match="error"):
+            agent._get_last_assistant_has_tool_calls(str(session))
