@@ -708,6 +708,9 @@ SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变�
 修改 `dev.parquet` 需要新的运行 ID，修改 `test.parquet` 则不影响续跑。
 评测过程中请勿修改所选文件。
 
+评测前，工具在一次读取中核对 JSON 数组和 JSONL 的实例 ID 并计算文件摘要。
+未选中的记录也会检查。单条大记录仍需能放入内存。SWE-bench 本身加载数据集的方式不变。
+
 若没有 `<split>.parquet`，SWE-bench 可读取 Hugging Face Datasets 在
 `<split>/` 下保存的数据。工具会跨分片检查选中的实例 ID，并按加载顺序
 为保存状态、数据集信息和实际使用的 Arrow 文件计算组合摘要。修改这些文件

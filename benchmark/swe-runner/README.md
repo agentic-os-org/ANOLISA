@@ -835,6 +835,11 @@ the selected file's instance IDs and digest. For example, with
 run ID, but changing `test.parquet` does not. Keep the file unchanged
 while grading.
 
+For JSON arrays and JSONL, the runner checks IDs and computes the digest
+in one pass before grading. It still reads every row, including unselected
+ones. A single large record must fit in memory. This does not change how
+the SWE-bench harness loads the dataset.
+
 For a split saved with Hugging Face Datasets in `<split>/`, SWE-bench
 uses that split when there is no `<split>.parquet`. The runner checks
 the selected IDs across shards and records a combined digest of the
