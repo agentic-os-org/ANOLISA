@@ -1682,7 +1682,7 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert sweep_threads() == original_sweeps
 
 
-@pytest.mark.parametrize("change", ["tool", "comment", "removed", "oracle"])
+@pytest.mark.parametrize("change", ["tool", "comment", "removed", "oracle", "order"])
 def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change):
     tasks = tmp_path / "tasks"
     manifest = _make_task_dir(tasks, "T001", "T001") / "task.yaml"
@@ -1690,7 +1690,9 @@ def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change
     if change == "oracle":
         oracle.parent.mkdir()
         oracle.write_bytes(b'{"canonical_answer":"one"}')
-    original = manifest.read_text(encoding="utf-8") + "tools: [{name: read}]\n"
+    original = manifest.read_text(encoding="utf-8") + (
+        "tools: [{name: read, input_schema: {properties: {user: {}, date: {}}}}]\n"
+    )
     manifest.write_text(original, encoding="utf-8")
     out = tmp_path / "traces"
     out.mkdir()
@@ -1717,6 +1719,11 @@ def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change
                 manifest.unlink()
             elif change == "oracle":
                 oracle.write_bytes(b'{"canonical_answer":"two"}')
+            elif change == "order":
+                manifest.write_text(
+                    original.replace("user: {}, date: {}", "date: {}, user: {}"),
+                    encoding="utf-8",
+                )
             else:
                 text = (
                     original.replace("name: read", "name: list")
@@ -1974,6 +1981,45 @@ def test_checkpoint_keeps_other_final_notes(tmp_path: Path) -> None:
         "SERP_DEV_KEY not set — web_search returns empty results",
     ]
     assert task["task_note"] == ["review required"]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_resume_keeps_tool_parameter_order(tmp_path, retry):
+    task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
+    manifest = task / "task.yaml"
+    original = manifest.read_text(encoding="utf-8")
+
+    def select(fields):
+        manifest.write_text(
+            original + "tools:\n  - name: read\n    input_schema:\n"
+            "      properties: {" + fields + "}\n",
+            encoding="utf-8",
+        )
+        return batch_runner._collect_task_inputs([str(task)])[2]
+
+    out = tmp_path / "batch"
+    out.mkdir()
+    options = {"trials_per_task": 1, "chunk_size": 1, "n_chunks": 1}
+    meta = select("user: {type: string, title: Who}, date: {type: string}")
+    entry = _trial_entry("T001", 1, passed=not retry, score=0.5 if retry else 1.0)
+    batch_resume.write_batch_checkpoint(out, [entry], task_meta=meta, **options)
+    same = select("user: {title: Who, type: string}, date: {type: string}")
+    retained, _ = batch_resume.load_resume_state(out, ["T001"], 1, task_meta=same)
+    batch_resume.write_batch_checkpoint(out, retained, task_meta=same, **options)
+    changed = select("date: {type: string}, user: {type: string, title: Who}")
+    with pytest.raises(ValueError, match="order mismatch"):
+        batch_resume.load_resume_state(
+            out, ["T001"], 1, task_meta=changed, retry_failed=retry
+        )
+
+    # Resaving an old grade cannot establish the order under which it ran.
+    checkpoint = out / "batch_checkpoint.json"
+    saved = json.loads(checkpoint.read_bytes())
+    del saved["entries"][0]["tool_order_sha256"]
+    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    legacy, _ = batch_resume.load_resume_state(out, ["T001"], 1, task_meta=changed)
+    batch_resume.write_batch_checkpoint(out, legacy, task_meta=changed, **options)
+    assert "tool_order_sha256" not in json.loads(checkpoint.read_bytes())["entries"][0]
 
 
 @pytest.mark.parametrize("change", ["prompt", "rename"])
