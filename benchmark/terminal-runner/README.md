@@ -247,6 +247,12 @@ stderr. A tool call in a payload, `meta.toolCalls` or `meta.tool_calls`
 counts without text if it has a nonblank `name` or `function.name`.
 A call ID or arguments alone do not count as a reply.
 
+For shell fences and completion markers, the runner reads
+`meta.finalAssistantVisibleText` first, then visible payload text or text
+blocks. It falls back to `meta.finalAssistantRawText` only when both sources
+are blank or absent. This keeps a raw draft from overriding the visible
+answer or the final message recorded in Harbor.
+
 When OpenClaw emits several JSON objects, the runner takes the first
 explicit failure or usable reply, checking stdout before stderr. A message
 containing only `isError: true` payloads cannot hide an abort or a later
