@@ -173,6 +173,18 @@ diff context even when your shell sets `GIT_LITERAL_PATHSPECS`,
 patch with `GIT_LITERAL_PATHSPECS=1`. Only the Git commands used to stage
 and extract the patch ignore these settings.
 
+### Subprocess isolation and timeout cleanup
+
+On POSIX systems, external commands launched through `swe-runner` (such as
+`cosh`, `openclaw`, `docker`, `git`, and environment checks) run in their own
+isolated process group (`start_new_session=True`). When a command exceeds its
+timeout or is aborted (for example via `KeyboardInterrupt`), the runner sends
+`SIGTERM` to the isolated process group, waits a short grace period, escalates
+to `SIGKILL` to reap surviving descendants (including `SIGTERM`-ignoring
+grandchildren), drains partial output within a bounded window, closes pipe
+descriptors, and reaps the child process before propagating the timeout or
+interrupt.
+
 ### Datasets
 
 `--subset` supports four built-in aliases:
