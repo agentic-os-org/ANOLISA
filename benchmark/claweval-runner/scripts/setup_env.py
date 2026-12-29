@@ -306,6 +306,7 @@ def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
     env["OPENCLAW_CONFIG_PATH"] = abs_config
     env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
     env.pop("OPENCLAW_HOME", None)
+    env.pop("OPENCLAW_PROFILE", None)
     return env
 
 
