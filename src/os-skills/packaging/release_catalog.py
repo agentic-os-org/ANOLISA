@@ -45,10 +45,10 @@ def read_catalog(source: Path) -> List[Path]:
         folder = source / path
         manifest = folder / "SKILL.md"
         if (
-            (source / path.parent).is_symlink()
-            or folder.is_symlink()
+            _is_link_or_junction(source / path.parent)
+            or _is_link_or_junction(folder)
             or not manifest.is_file()
-            or manifest.is_symlink()
+            or _is_link_or_junction(manifest)
         ):
             raise ValueError(f"released Skill has no regular SKILL.md: {path}")
         if path.name in names:
@@ -58,6 +58,25 @@ def read_catalog(source: Path) -> List[Path]:
     if not result:
         raise ValueError("the OS Skills release list is empty")
     return result
+
+
+_JUNCTION_REPARSE_TAG = 0xA0000003
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True for a symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            return bool(is_junction())
+        except OSError:
+            return False
+    try:
+        return getattr(path.lstat(), "st_reparse_tag", 0) == _JUNCTION_REPARSE_TAG
+    except OSError:
+        return False
 
 
 def release_manifest(text: str, released: List[Path]) -> str:
@@ -133,9 +152,9 @@ def check_payload(source: Path, released: List[Path]) -> None:
     for path in released:
         folder = source / path
         for child in folder.rglob("*"):
-            if child.is_symlink():
+            if _is_link_or_junction(child):
                 raise ValueError(
-                    f"released Skill payload contains a symlink: {child.relative_to(source)}"
+                    f"released Skill payload contains a symlink or junction: {child.relative_to(source)}"
                 )
             if child.name == "SKILL.md" and child.parent != folder:
                 raise ValueError(
