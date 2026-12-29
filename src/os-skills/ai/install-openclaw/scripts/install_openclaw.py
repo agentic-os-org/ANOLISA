@@ -306,6 +306,14 @@ def find_dropped_provider_model_refs(existing, config, merged):
         decision = agent.get("decisionModel")
         if isinstance(decision, str):
             agent_models.add(decision)
+        subagents = agent.get("subagents")
+        if isinstance(subagents, dict):
+            add_selection(subagents.get("model"))
+        heartbeat = agent.get("heartbeat")
+        if isinstance(heartbeat, dict):
+            heartbeat_model = heartbeat.get("model")
+            if isinstance(heartbeat_model, str):
+                agent_models.add(heartbeat_model)
 
     if isinstance(merged, dict):
         agents = merged.get("agents")
@@ -324,6 +332,11 @@ def find_dropped_provider_model_refs(existing, config, merged):
         entries = agents.get("entries") if isinstance(agents, dict) else None
         if isinstance(entries, dict):
             for agent in entries.values():
+                if isinstance(agent, dict):
+                    add_agent_models(agent)
+        agent_list = agents.get("list") if isinstance(agents, dict) else None
+        if isinstance(agent_list, list):
+            for agent in agent_list:
                 if isinstance(agent, dict):
                     add_agent_models(agent)
 
