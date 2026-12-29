@@ -314,6 +314,7 @@ def totals(runs, hosts_map, clean=None):
     token totals are ``None`` when no host cell produced a report."""
     out = {}
     metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
+    cache_metrics = ("prompt_tokens", "input_tokens", "cache_read_tokens")
     for a in ARMS:
         instances = 0
         g = dict.fromkeys(metrics, 0)
@@ -338,10 +339,15 @@ def totals(runs, hosts_map, clean=None):
                     ]
                     cell_totals = {}
                     for metric in metrics:
-                        values = [_count(row.get(metric)) for row in retained]
-                        cell_totals[metric] = (
-                            sum(values) if all(v is not None for v in values) else None
-                        )
+                        if metric in cache_metrics:
+                            values = [_count(row.get(metric)) for row in retained]
+                            cell_totals[metric] = (
+                                sum(values) if all(v is not None for v in values) else None
+                            )
+                        else:
+                            cell_totals[metric] = sum(
+                                (row.get(metric) or 0) for row in retained
+                            )
                     instances += len(retained)
                 else:
                     raw_instances = _count(cell_totals.get("instances"))
@@ -350,21 +356,26 @@ def totals(runs, hosts_map, clean=None):
                         if raw_instances is not None
                         else len(rep.get("instances", {}))
                     )
-                # Sticky unknown per metric across measured hosts: if any
-                # contributing host lacks a valid non-negative int for a metric,
-                # keep the pooled arm total as None rather than summing a
-                # partial pool into a fake zero.
+                # Sticky unknown per cache-composition metric across measured
+                # hosts: if any contributing host lacks a valid non-negative int
+                # for prompt_tokens, input_tokens, or cache_read_tokens, keep
+                # the pooled arm total as None rather than summing a partial
+                # pool into a fake zero. Non-cache metrics (requests,
+                # output_tokens) preserve the existing zero-default aggregation.
                 for metric in metrics:
-                    value = _count(cell_totals.get(metric))
-                    if value is None:
-                        if g[metric] is not None:
-                            sys.stderr.write(
-                                f"[analyze_runs] note: arm={a} host={host} has incomplete "
-                                f"usage metric '{metric}'; propagating null total\n"
-                            )
-                        g[metric] = None
-                    elif g[metric] is not None:
-                        g[metric] += value
+                    if metric in cache_metrics:
+                        value = _count(cell_totals.get(metric))
+                        if value is None:
+                            if g[metric] is not None:
+                                sys.stderr.write(
+                                    f"[analyze_runs] note: arm={a} host={host} has incomplete "
+                                    f"usage metric '{metric}'; propagating null total\n"
+                                )
+                            g[metric] = None
+                        elif g[metric] is not None:
+                            g[metric] += value
+                    else:
+                        g[metric] += cell_totals.get(metric) or 0
             else:
                 unmeasured_hosts.append(host)
             durations += [
