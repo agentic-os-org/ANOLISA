@@ -34,7 +34,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from .worker_paths import has_control_chars, validate_dir_path
 
@@ -67,19 +69,28 @@ def _clean_cli_output(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def check_openclaw_plugins() -> list[str]:
+def check_openclaw_plugins(
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
     """Run ``openclaw plugins doctor`` and report plugin load failures.
 
+    When *env* is provided, pass a copy as the subprocess environment so
+    ``openclaw plugins doctor`` inspects the intended OpenClaw profile.
     Returns a list of human-readable error strings (empty when healthy).
     """
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": _DOCTOR_TIMEOUT,
+    }
+    if env is not None:
+        run_kwargs["env"] = dict(env)
     try:
         proc = subprocess.run(
             ["openclaw", "plugins", "doctor"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_DOCTOR_TIMEOUT,
+            **run_kwargs,
         )
     except FileNotFoundError:
         return ["'openclaw' command not found (is openclaw installed?)"]

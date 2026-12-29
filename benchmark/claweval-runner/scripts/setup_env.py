@@ -56,6 +56,7 @@ if sys.version_info < (3, 11):
     sys.exit(1)
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -296,11 +297,33 @@ def validate_openclaw_config_path(config_path: str | Path | None = None) -> Path
 
 def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
     """Return a child environment pinned to the resolved OpenClaw config."""
-    resolved_config = validate_openclaw_config_path(config_path)
+    abs_config = os.path.abspath(validate_openclaw_config_path(config_path))
     env = os.environ.copy()
-    env["OPENCLAW_CONFIG"] = str(resolved_config)
-    env["OPENCLAW_CONFIG_PATH"] = str(resolved_config)
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
+    env.pop("OPENCLAW_HOME", None)
     return env
+
+
+def _call_check_openclaw_plugins(check_fn, env: dict[str, str]) -> list[str]:
+    """Invoke *check_fn* with *env* when accepted, preserving zero-arg stubs."""
+    try:
+        params = inspect.signature(check_fn).parameters
+    except (TypeError, ValueError):
+        return check_fn()
+    env_param = params.get("env")
+    accepts_env = (
+        env_param is not None
+        and env_param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_env:
+        return check_fn(env=env)
+    return check_fn()
 
 # claw-eval upstream repo and pinned revision. In the anolisa monorepo claw-eval
 # is not tracked as a git submodule, so the pin lives here explicitly to keep
@@ -1598,7 +1621,9 @@ def run_check_mode(config_path: str | Path | None = None):
         check_openclaw_plugins = None
         check_docker = None
     if check_openclaw_plugins:
-        plugin_errs = check_openclaw_plugins()
+        plugin_errs = _call_check_openclaw_plugins(
+            check_openclaw_plugins, _gateway_env(resolved_config)
+        )
         if plugin_errs:
             for pe in plugin_errs:
                 errors.append(f"openclaw plugin: {pe}")
@@ -1659,7 +1684,11 @@ def run_check_mode(config_path: str | Path | None = None):
                     log("  (skipped gateway health check — httpx not available)")
                 else:
                     try:
-                        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
+                        r = httpx.get(
+                            f"http://127.0.0.1:{port}/health",
+                            timeout=5,
+                            trust_env=False,
+                        )
                         if r.status_code == 200:
                             log(f"  ✅ Gateway healthy (port {port})")
                         else:

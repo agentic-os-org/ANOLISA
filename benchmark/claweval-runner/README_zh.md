@@ -112,6 +112,12 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
 解析；字面相对路径 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）会锚定在当前目录，不会被展开到 `$HOME`。
 
+`scripts/setup_env.py` 调用 `openclaw` 网关命令以及 `--check` 模式下的插件诊断
+（`openclaw plugins doctor`）时，会将 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH`
+和 `OPENCLAW_STATE_DIR` 固定为解析后的绝对配置文件路径及其父状态目录，并移除继承
+的 `OPENCLAW_HOME`；同时，`--check` 模式对本地网关 `/health` 的探测会绕过环境中的
+HTTP/SOCKS 代理变量。
+
 ### 不启动网关，单独运行单元测试
 
 在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：

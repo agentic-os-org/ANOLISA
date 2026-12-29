@@ -160,6 +160,12 @@ status 2 before setup, probing, or cleanup). Omit `--config` to use
 literal `./~/...` (plus Windows `~user` and POSIX `~\...`) paths stay anchored
 to the current directory instead of expanding into `$HOME`.
 
+When `scripts/setup_env.py` invokes `openclaw` gateway or plugin-doctor commands
+(including under `--check`), it pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`,
+and `OPENCLAW_STATE_DIR` to the absolute resolved config path and its parent
+state directory and clears any inherited `OPENCLAW_HOME`; its localhost gateway
+`/health` probe also bypasses ambient HTTP/SOCKS proxy environment variables.
+
 ### Running a unit test without a gateway
 
 From `benchmark/claweval-runner`, this task-inventory test uses temporary task
