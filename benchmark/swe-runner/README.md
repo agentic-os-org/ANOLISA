@@ -514,6 +514,11 @@ with unique keys, the runner cannot verify the agent or the dataset row.
 Restore the file named in the error or choose a fresh `--output` directory.
 This check also runs with `--redo` and `--retry-failed`.
 
+If the runner cannot list an OpenClaw profile directory or inspect an
+entry while building the input manifest, it keeps the previous manifest
+and stops before calling the agent for that instance. Restore read access
+or wait for the profile to stop changing, then retry the failed instance.
+
 `--retry-failed` skips only results with `success: true`, so preparation failures,
 agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted

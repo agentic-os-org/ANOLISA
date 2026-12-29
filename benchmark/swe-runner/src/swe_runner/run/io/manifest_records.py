@@ -20,7 +20,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, cast
 
@@ -145,20 +147,37 @@ def file_record(path: Path | str | None) -> dict[str, Any]:
     return record
 
 
+def _tree_files(root: Path) -> list[Path]:
+    """Collect regular files without suppressing directory or entry errors."""
+    pending = [root]
+    files: list[Path] = []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                mode = child.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(child)
+                elif stat.S_ISREG(mode):
+                    files.append(child)
+    return sorted(files)
+
+
 def directory_tree_record(path: Path | str | None) -> dict[str, Any]:
     if path is None:
         return {"path": None, "exists": False}
 
     root = resolve_io_path(path, label="directory_tree_record path")
-    exists = not root.is_symlink() and root.is_dir()
+    try:
+        exists = stat.S_ISDIR(root.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        exists = False
     record: dict[str, Any] = {"path": str(root), "exists": exists}
     if not exists:
         return record
 
     entries: list[dict[str, Any]] = []
-    for child in sorted(root.rglob("*")):
-        if child.is_symlink() or not child.is_file():
-            continue
+    for child in _tree_files(root):
         relative_path = child.relative_to(root).as_posix()
         digest, size = _file_digest_and_size(child)
         entries.append(

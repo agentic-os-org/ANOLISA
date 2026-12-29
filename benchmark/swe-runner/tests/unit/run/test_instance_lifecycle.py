@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -26,6 +27,7 @@ from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 from swe_runner.run.execution.instance_runner import run_instance
+from swe_runner.run.io.input_manifest import write_input_manifest
 from swe_runner.run.io.output_store import RunOutputStore
 
 
@@ -116,6 +118,38 @@ def test_manifest_failure_cleans_prepared_run_and_saves_failure(tmp_path: Path) 
     cleanup.assert_called_once_with()
     summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
     assert summary["metadata"] == {"session_id": "sess-1", "docker_image_name": "test-image"}
+
+
+@pytest.mark.parametrize("blocked", [".", "nested"])
+def test_profile_scan_error_keeps_manifest_and_stops_agent(tmp_path: Path, blocked: str) -> None:
+    profile = tmp_path / "profile"
+    (profile / "nested").mkdir(parents=True)
+    (profile / "config").write_bytes(b"root")
+    (profile / "nested" / "input").write_bytes(b"nested")
+    instance = _instance()
+    cleanup = Mock()
+    prepared = _prepared(instance, cleanup=cleanup)
+    prepared.work_dir = tmp_path / "repo"
+    prepared.metadata.update(openclaw_profile_dir=str(profile), docker_image_name="test-image")
+    adapter = FakeAdapter(prepared=prepared)
+    manifest = write_input_manifest(tmp_path, agent_name=adapter.name, prepared=prepared)
+    saved = manifest.read_bytes()
+    assert json.loads(saved)["files"]["openclaw_profile_dir"]["file_count"] == 2
+    scan = os.scandir
+
+    def fail_listing(directory):
+        if directory in (profile / blocked, str(profile / blocked)):
+            raise PermissionError("profile listing denied")
+        return scan(directory)
+
+    with patch("os.scandir", side_effect=fail_listing):
+        result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(instance)
+
+    assert result.agent_result.error == "Input manifest error: profile listing denied"
+    assert not result.success
+    assert adapter.run_calls == 0
+    cleanup.assert_called_once_with()
+    assert manifest.read_bytes() == saved
 
 
 def test_completed_run_saves_results_and_predictions_in_injected_store(tmp_path: Path) -> None:
