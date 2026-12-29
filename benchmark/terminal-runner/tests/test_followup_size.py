@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -110,7 +111,7 @@ def test_command_labels_alone_exceed_budget(runner: Any, tmp_path: Path) -> None
     [("页" * 2000, 102400), ('"\\\n' * 600, 65536)],
 )
 @pytest.mark.parametrize("trial_override", [False, True])
-@pytest.mark.parametrize("escape_unicode", [False, True])
+@pytest.mark.parametrize("encoding", ["literal", "escaped", "uppercase"])
 def test_echoed_feedback_leaves_room_for_reply(
     runner: Any,
     tmp_path: Path,
@@ -120,7 +121,7 @@ def test_echoed_feedback_leaves_room_for_reply(
     field: str,
     cap: int,
     trial_override: bool,
-    escape_unicode: bool,
+    encoding: str,
 ) -> None:
     key = f"OPENCLAW_MAX_{stream}_BYTES"
     extra = {key: str(cap)} if trial_override else {}
@@ -145,7 +146,11 @@ def test_echoed_feedback_leaves_room_for_reply(
             "payloads": [{"text": reply}],
             "meta": {"finalPromptText": prompts[-1], "systemPromptReport": "x" * 24000},
         }
-        data = json.dumps(result, ensure_ascii=escape_unicode)
+        data = json.dumps(result, ensure_ascii=encoding != "literal")
+        if encoding == "uppercase":
+            data = re.sub(
+                r"\\u[0-9a-f]{4}", lambda m: m[0][:2] + m[0][2:].upper(), data
+            )
         assert len(data.encode()) <= cap
         if stream == "STDERR":
             return 0, "log message", data
@@ -166,3 +171,14 @@ def test_echoed_feedback_leaves_room_for_reply(
     records = context.metadata["harbor_executions"]
     assert [r["command"] for r in records] == [cmd for batch in commands for cmd in batch]
     assert [r["stdout"] for r in records] == [field] * sum(batches)
+
+
+def test_unrelated_prompt_text_cannot_select_the_wrong_stream(runner: Any) -> None:
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"OPENCLAW_MAX_STDOUT_BYTES": "65536", "OPENCLAW_MAX_STDERR_BYTES": "4096"}
+    )
+    reply = {"meta": {"finalPromptText": "collect"}}
+    stdout = json.dumps({"finalPromptText": "old", "label": "collect"})
+    stderr = json.dumps(reply)
+    overhead = len(stderr.encode()) - len("collect")
+    assert agent._echo_budget(reply, stdout, stderr) == ((4096 - overhead) * 7 // 8, True)
