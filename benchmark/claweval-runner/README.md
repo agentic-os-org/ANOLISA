@@ -296,6 +296,13 @@ final process-group `SIGKILL` completes on normal exit, timeout, or
 interruption, then reaps the CLI process afterward so no signal is ever sent
 after ownership ends.
 
+When `ce_runner.sandbox.execute_task_sandbox()` runs with an explicit
+`config_path`, it forwards the resolved active config path into
+`ce_runner.agent` (`run_agent()` and `run_agent_with_user_agent()`, including
+multimodal first turns and UserAgent continuation turns) so CLI environment
+pinning, gateway port/token lookup, and `agents/<id>/sessions` discovery all
+stay pinned to the isolated OpenClaw profile instead of `~/.openclaw`.
+
 On the first turn, the runner looks for a transcript created or updated during
 the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from

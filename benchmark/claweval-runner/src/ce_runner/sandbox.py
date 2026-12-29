@@ -480,7 +480,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
                          gateway_port: int = 0,
                          ua_config: dict = None,
-                         config_path: str | None = None,
+                         config_path: str | Path | None = None,
                          skip_cleanup_dirs: bool = False,
                          *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
@@ -563,11 +563,28 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             )
             dialogue = DialogueProgress() if ua_enabled else None
             if dialogue is not None:
-                session_file = run_agent_with_user_agent(
-                    session_id, task_yaml, timeout, ua_config, agent_id=agent_id, progress=dialogue)
+                if config_path is not None:
+                    session_file = run_agent_with_user_agent(
+                        session_id, task_yaml, timeout, ua_config,
+                        agent_id=agent_id, progress=dialogue,
+                        config_path=active_config_path,
+                    )
+                else:
+                    session_file = run_agent_with_user_agent(
+                        session_id, task_yaml, timeout, ua_config,
+                        agent_id=agent_id, progress=dialogue,
+                    )
             else:
-                session_file = run_agent(session_id, task_yaml, timeout,
-                                         agent_id=agent_id)
+                if config_path is not None:
+                    session_file = run_agent(
+                        session_id, task_yaml, timeout,
+                        agent_id=agent_id, config_path=active_config_path,
+                    )
+                else:
+                    session_file = run_agent(
+                        session_id, task_yaml, timeout,
+                        agent_id=agent_id,
+                    )
 
             if not session_file:
                 return {"task_id": task_id, "error": last_agent_error() or "No session file found"}
