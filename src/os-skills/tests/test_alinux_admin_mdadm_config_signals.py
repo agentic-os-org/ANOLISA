@@ -41,6 +41,28 @@ def _blocking_body(label: str, *, pre: str = "") -> str:
 
 
 @unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX and Bash")
+class MdadmConfigArgumentTests(unittest.TestCase):
+    def test_rejects_missing_or_empty_config_path(self) -> None:
+        for args in (
+            ("--dry-run", "--config"),
+            ("--dry-run", "--config", ""),
+            ("--config", "", "--dry-run"),
+            ("--config", ""),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [BASH, str(SCRIPT), *args],
+                    # Block privileged commands if argument validation regresses.
+                    env={"PATH": "/usr/bin:/bin", "SUDO": "false"},
+                    capture_output=True, text=True, timeout=5,
+                )
+
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "Missing config path\n")
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "requires POSIX and Bash")
 class MdadmConfigSignalCleanupTests(unittest.TestCase):
     """Verify HUP/INT/TERM stop active children, remove temp files, and keep signal status."""
 

@@ -269,7 +269,7 @@ main() {
       -h|--help) usage; return 0 ;;
       --config)
         shift
-        if [ "$#" -eq 0 ]; then
+        if [ "$#" -eq 0 ] || [ -z "$1" ]; then
           echo "Missing config path" >&2
           return 2
         fi
