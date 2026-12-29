@@ -15,10 +15,12 @@
 import csv
 import importlib.util
 import json
+import ntpath
+import posixpath
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -158,21 +160,47 @@ def test_task_only_archive_keeps_outcomes_in_summary(entrypoint: ModuleType) -> 
     assert all(not row["Trial"] and not row["Trial ID"] and not row["Passed"] for row in rows)
 
 
-@pytest.mark.parametrize("prefix", ["C:\\run\\", "\\\\server\\share\\run\\", "/run/", "//work/"])
-def test_archive_paths_retain_failure_evidence(entrypoint: ModuleType, prefix: str) -> None:
+@pytest.mark.parametrize("host_path", [ntpath, posixpath], ids=["windows", "posix"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "C:\\run\\",
+        "\\\\server\\share\\run\\",
+        "//server/share/run/",
+        "/run/",
+        "//work/",
+    ],
+)
+def test_archive_paths_retain_failure_evidence(
+    entrypoint: ModuleType,
+    prefix: str,
+    host_path: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import report_formatting
+
+    # Exercise the reporting host's parser without replacing os.path for pytest.
+    monkeypatch.setattr(report_formatting, "os", SimpleNamespace(path=host_path))
     name = "T001_abc123.jsonl"
     trial = {"trace": prefix + name, "passed": False}
     data = [{"task_id": "T001", "trials": [trial]}]
     reports = {
         name: {
             "status": "fail",
-            "failure_classification": {"category": "tool_error", "key_reason_zh": "timeout"},
+            "failure_classification": {
+                "category": "tool_error",
+                "key_reason_zh": "timeout",
+            },
         }
     }
     builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
-    row = builder(data, reports)[1]
+    table = builder(data, reports)
+    row = table[1]
     assert row[4] == "abc123"
     assert row[-1] == "tool_error | timeout"
+    summary = next(csv.DictReader(entrypoint.render_csv(table).splitlines()))
+    assert summary["Trial ID"] == "abc123"
+    assert summary["Failure Reason"] == "tool_error | timeout"
     if hasattr(entrypoint, "build_structured_data"):
         result = entrypoint.build_structured_data(data, reports, "archived")
         assert result["failure_distribution"] == {"tool_error": 1}

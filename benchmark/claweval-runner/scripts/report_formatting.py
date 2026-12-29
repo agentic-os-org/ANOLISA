@@ -19,6 +19,7 @@ import io
 import math
 import ntpath
 import os
+import posixpath
 import sys
 import unicodedata
 from typing import Any
@@ -167,8 +168,10 @@ def trace_filename(trace_field: str | None) -> str:
         return ""
     if ntpath.isabs(trace_field) and ntpath.splitdrive(trace_field)[0]:
         basename = ntpath.basename(trace_field)
-        if basename or not trace_field.startswith("//"):
-            return basename
+        if not basename and trace_field.startswith("//"):
+            # On Windows, os.path also treats //dir/file.jsonl as a UNC root.
+            return posixpath.basename(trace_field)
+        return basename
     return os.path.basename(trace_field)
 
 
