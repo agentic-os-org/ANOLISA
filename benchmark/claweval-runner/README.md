@@ -919,6 +919,11 @@ that establish the order. Equal timestamps leave the request unanswered.
 A lone legacy reply can still match by ID, as can an unnamed reply when
 the matching result is known to predate the request.
 
+If the requested tool's result is repeated and at least one copy follows
+the single request, the first matching reply after that request supplies
+the dispatch. A different tool or unnamed reply cannot take its place.
+Reconvert affected sessions before grading again.
+
 Calls with the same timestamp keep their request order, including
 unanswered calls. Reconvert the original session before regrading if
 replies arrived out of order. A late result could otherwise make an
