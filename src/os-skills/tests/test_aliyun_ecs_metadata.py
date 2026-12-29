@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +25,68 @@ SCRIPT = (
     / "get-metadata.sh"
 )
 SKILL_DIR = SCRIPT.parents[1]
+METADATA_DOC = SKILL_DIR / "references" / "metadata-api.md"
+SKILL_DOC = SKILL_DIR / "SKILL.md"
 SCRIPT_REL = SCRIPT.relative_to(REPO_ROOT).as_posix()
+
+VALID_DOC_METADATA_PATHS = frozenset(
+    {
+        "instance-id",
+        "instance/instance-name",
+        "instance/instance-type",
+        "region-id",
+        "zone-id",
+        "hostname",
+        "serial-number",
+        "owner-account-id",
+        "image-id",
+        "mac",
+        "vpc-id",
+        "vswitch-id",
+        "private-ipv4",
+        "public-ipv4",
+        "eipv4",
+        "network/interfaces/macs/<MAC>/vpc-id",
+        "ram/security-credentials/",
+        "ram/security-credentials/<ROLE_NAME>",
+        "ram/security-credentials/$ROLE_NAME",
+        "public-keys/",
+        "dns-conf/nameservers",
+        "ntp-conf/ntp-servers",
+        "source-address",
+    }
+)
+INVALID_DOC_METADATA_PATHS = (
+    "ram-role-name",
+    "os-type",
+    "os-name",
+    "launch-time",
+    "security-groups",
+    "instance-type",
+)
+
+
+def extract_bash_block(doc: Path, heading: str) -> str:
+    text = doc.read_text(encoding="utf-8")
+    marker = heading + "\n"
+    if marker not in text:
+        raise AssertionError(f"missing heading {heading!r} in {doc}")
+    return text.split(marker, 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+
+
+def start_mock_server(handler_cls: type) -> tuple[HTTPServer, threading.Thread]:
+    server = HTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def stop_mock_servers(pairs: list[tuple[HTTPServer, threading.Thread]]) -> None:
+    for server, _ in pairs:
+        server.shutdown()
+        server.server_close()
+    for _, thread in pairs:
+        thread.join(timeout=5)
 
 
 def prepare_fake_curl(root: Path, token_output: str = "test-token") -> tuple[Path, Path]:
@@ -468,6 +531,201 @@ class TestAliyunEcsMetadata(unittest.TestCase):
                 ("GET", "/latest/meta-data/instance-id", "imds-v2-token"),
             ],
         )
+
+    def test_metadata_docs_use_valid_ecs_imds_paths(self) -> None:
+        url_re = re.compile(r"http://100\.100\.100\.200/latest/meta-data/([^\s`\"')]+)")
+        for doc in (METADATA_DOC, SKILL_DOC):
+            text = doc.read_text(encoding="utf-8")
+            found_paths = url_re.findall(text)
+            self.assertTrue(found_paths, f"no IMDS URLs found in {doc}")
+            for bad in INVALID_DOC_METADATA_PATHS:
+                self.assertNotIn(bad, found_paths, f"invalid IMDS path {bad!r} in {doc}")
+            unknown = sorted(set(found_paths) - VALID_DOC_METADATA_PATHS)
+            self.assertEqual(unknown, [], f"unverified IMDS paths in {doc}: {unknown}")
+        metadata_text = METADATA_DOC.read_text(encoding="utf-8")
+        self.assertIn("http://100.100.100.200/latest/meta-data/ram/security-credentials/", metadata_text)
+        self.assertIn("http://100.100.100.200/latest/meta-data/instance/instance-type", metadata_text)
+        self.assertIn(
+            "http://100.100.100.200/latest/meta-data/instance/instance-type",
+            SKILL_DOC.read_text(encoding="utf-8"),
+        )
+
+    def test_documented_ram_credentials_example_against_mock_imds(self) -> None:
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            self.skipTest("curl not available")
+        snippet = extract_bash_block(METADATA_DOC, "### 3. 获取 RAM 角色临时凭证")
+        with self.subTest(mode="quoted-role-url"):
+            self.assertIn(
+                '"http://100.100.100.200/latest/meta-data/ram/security-credentials/$ROLE_NAME"',
+                snippet,
+            )
+        sts_payload = {
+            "Code": "Success",
+            "AccessKeyId": "STS.exampleKeyId",
+            "AccessKeySecret": "exampleKeySecret",
+            "SecurityToken": "exampleSecurityToken",
+            "Expiration": "2026-12-30T00:00:00Z",
+        }
+        sts_bytes = json.dumps(sts_payload).encode("utf-8")
+        state = {"role_status": 200, "role_body": b"my-ecs-role\n"}
+        imds_requests: list[str] = []
+        proxy_hits: list[tuple[str, str]] = []
+
+        class MockRamIMDS(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                imds_requests.append(self.path)
+                if self.path == "/latest/meta-data/ram/security-credentials/":
+                    code, body = int(state["role_status"]), bytes(state["role_body"])
+                elif self.path == "/latest/meta-data/ram/security-credentials/my-ecs-role":
+                    code, body = 200, sts_bytes
+                else:
+                    code, body = 404, b"404 Not Found"
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+        class TrapProxy(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _trap(self) -> None:
+                proxy_hits.append((self.command, self.path))
+                self.send_response(200)
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"hijacked")
+
+            do_GET = do_PUT = do_POST = do_CONNECT = _trap
+
+        servers = [start_mock_server(MockRamIMDS), start_mock_server(TrapProxy)]
+        try:
+            imds_port = servers[0][0].server_address[1]
+            proxy_url = f"http://127.0.0.1:{servers[1][0].server_address[1]}"
+            runnable = snippet.replace(
+                "http://100.100.100.200", f"http://127.0.0.1:{imds_port}"
+            ).replace("--noproxy 100.100.100.200", "--noproxy 127.0.0.1")
+            base_path = str(Path(curl_bin).resolve().parent) + os.pathsep + "/usr/bin:/bin"
+
+            for mode, role_body, use_proxy in (
+                ("lf", b"my-ecs-role\n", False),
+                ("crlf-and-noproxy", b"my-ecs-role\r\n", True),
+            ):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    imds_requests.clear()
+                    proxy_hits.clear()
+                    state.update(role_status=200, role_body=role_body)
+                    env = {"PATH": base_path, "HOME": tmp, "LC_ALL": "C", "TERM": "dumb"}
+                    if use_proxy:
+                        env.update(
+                            http_proxy=proxy_url, HTTP_PROXY=proxy_url,
+                            ALL_PROXY=proxy_url, all_proxy=proxy_url, no_proxy="", NO_PROXY="",
+                        )
+                    proc = subprocess.run(
+                        [self.bash, "-c", runnable],
+                        cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+                    )
+                    self.assertEqual(proxy_hits, [], f"requests leaked to proxy: {proxy_hits}")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), sts_payload)
+                    self.assertEqual(
+                        imds_requests,
+                        [
+                            "/latest/meta-data/ram/security-credentials/",
+                            "/latest/meta-data/ram/security-credentials/my-ecs-role",
+                        ],
+                    )
+
+            for mode, role_status, role_body in (
+                ("no-role-404", 404, b"404 Not Found"),
+                ("empty-role-200", 200, b""),
+            ):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    imds_requests.clear()
+                    state.update(role_status=role_status, role_body=role_body)
+                    env = {"PATH": base_path, "HOME": tmp, "LC_ALL": "C", "TERM": "dumb"}
+                    proc = subprocess.run(
+                        [self.bash, "-c", runnable],
+                        cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertEqual(imds_requests, ["/latest/meta-data/ram/security-credentials/"])
+        finally:
+            stop_mock_servers(servers)
+
+    def test_documented_instance_type_examples_against_mock_imds(self) -> None:
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            self.skipTest("curl not available")
+        imds_requests: list[str] = []
+
+        class MockInstanceIMDS(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                imds_requests.append(self.path)
+                routes = {
+                    "/latest/meta-data/instance-id": b"i-bp1test",
+                    "/latest/meta-data/region-id": b"cn-hangzhou",
+                    "/latest/meta-data/instance/instance-type": b"ecs.g6e.large",
+                }
+                body = routes.get(self.path)
+                payload = body if body is not None else b"404 Not Found"
+                self.send_response(200 if body is not None else 404)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        servers = [start_mock_server(MockInstanceIMDS)]
+        try:
+            imds_port = servers[0][0].server_address[1]
+            base_path = str(Path(curl_bin).resolve().parent) + os.pathsep + "/usr/bin:/bin"
+            cases = (
+                (
+                    METADATA_DOC,
+                    "### 2. 根据实例规格动态配置",
+                    'printf "%s|%s\\n" "$INSTANCE_TYPE" "${WORKERS:-}"',
+                    "ecs.g6e.large|4",
+                    ["/latest/meta-data/instance/instance-type"],
+                ),
+                (
+                    SKILL_DOC,
+                    "### 3. 获取实例元数据（ECS实例内）",
+                    'printf "%s|%s|%s\\n" "$INSTANCE_ID" "$REGION_ID" "$INSTANCE_TYPE"',
+                    "i-bp1test|cn-hangzhou|ecs.g6e.large",
+                    [
+                        "/latest/meta-data/instance-id",
+                        "/latest/meta-data/region-id",
+                        "/latest/meta-data/instance/instance-type",
+                    ],
+                ),
+            )
+            for doc, heading, probe, expected_out, expected_paths in cases:
+                with self.subTest(doc=doc.name, heading=heading), tempfile.TemporaryDirectory() as tmp:
+                    imds_requests.clear()
+                    snippet = extract_bash_block(doc, heading).replace(
+                        "http://100.100.100.200", f"http://127.0.0.1:{imds_port}"
+                    )
+                    env = {"PATH": base_path, "HOME": tmp, "LC_ALL": "C", "TERM": "dumb"}
+                    proc = subprocess.run(
+                        [self.bash, "-c", snippet + "\n" + probe],
+                        cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout.strip(), expected_out)
+                    self.assertEqual(imds_requests, expected_paths)
+        finally:
+            stop_mock_servers(servers)
 
 
 if __name__ == "__main__":
