@@ -276,7 +276,7 @@ def test_harness_shorthand_preserves_clean_run_identity(tmp_path: Path, subset: 
     assert backend.call_args.kwargs["dataset_name"] == subset
 
 
-def _write_cases(dataset: Path, rows: list[dict[str, str]]) -> None:
+def _write_cases(dataset: Path, rows: list[dict[str, Any]]) -> None:
     if dataset.suffix == ".parquet":
         pq.write_table(pa.Table.from_pylist(rows), dataset, row_group_size=1)
     elif dataset.suffix == ".jsonl":
@@ -371,6 +371,38 @@ def test_unreadable_dataset_does_not_bind_run_id(tmp_path: Path, suffix: str, da
         retry = CliRunner().invoke(app, args)
         assert retry.exit_code == 0, retry.exception
         backend.assert_called_once()
+        assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("bad_id", [["case-2"], {"id": "case-2"}])
+def test_unhashable_dataset_id_keeps_run_available(tmp_path: Path, suffix: str, bad_id: object) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks{suffix}"
+    selected = {"instance_id": "case-1"}
+    _write_cases(dataset, [selected, {"instance_id": bad_id}])
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        rejected = CliRunner().invoke(app, args)
+        assert rejected.exit_code == 1, rejected.output
+        assert "instance_id" in rejected.output and "row 2" in rejected.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"previous"
+        assert not run.exists()
+        assert not (output / "prediction-inputs").exists()
+
+        # SWE-bench can still filter out unselected scalar IDs.
+        _write_cases(dataset, [selected, {"instance_id": None}, {"instance_id": 2}])
+        retry = CliRunner().invoke(app, args)
+        assert retry.exit_code == 0, retry.exception
+        backend.assert_called_once()
+        assert backend.call_args.kwargs["instance_ids"] == ["case-1"]
         assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
 
 

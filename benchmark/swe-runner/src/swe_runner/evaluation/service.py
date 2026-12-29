@@ -398,7 +398,7 @@ def _dataset_array(
         raise json.JSONDecodeError("Extra data after dataset", buffer, pos)
 
 
-def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None = None) -> Iterator[str]:
+def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None = None) -> Iterator[object]:
     """Stream dataset rows, optionally hashing the exact bytes of text inputs."""
     try:
         if source.suffix == ".parquet":
@@ -456,7 +456,7 @@ def _local_instance_ids(source: Path, *, update: Callable[[bytes], None] | None 
         ) from exc
 
 
-def _directory_split(source: Path, name: str) -> tuple[Iterable[str], list[Path]]:
+def _directory_split(source: Path, name: str) -> tuple[Iterable[object], list[Path]]:
     """Read the selected split as SWE-bench does, ignoring unrelated cache files."""
     from datasets import load_dataset, load_from_disk
     from datasets.exceptions import DatasetsError
@@ -480,11 +480,20 @@ def _directory_split(source: Path, name: str) -> tuple[Iterable[str], list[Path]
         raise PredictionInputError("Cannot verify the local dataset split. Check --subset and --split.") from exc
 
 
-def _check_selected_ids(ids: Iterable[str], selected: set[str]) -> None:
+def _check_selected_ids(ids: Iterable[object], selected: set[str]) -> None:
     """SWE-bench keys each worker's output and resume check by instance ID."""
     seen: set[str] = set()
-    for iid in ids:
-        if not isinstance(iid, str) or iid not in selected:
+    for row, iid in enumerate(ids, start=1):
+        # SWE-bench builds a set of all IDs before filtering the dataset.
+        if not isinstance(iid, str):
+            try:
+                hash(iid)
+            except TypeError as exc:
+                raise PredictionInputError(
+                    f"Invalid instance_id in local dataset row {row}. Use a string for the instance ID."
+                ) from exc
+            continue
+        if iid not in selected:
             continue
         if iid in seen:
             raise PredictionInputError(
