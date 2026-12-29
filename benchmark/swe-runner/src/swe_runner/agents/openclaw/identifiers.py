@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 
 _MAX_SESSION_COMPONENT_BYTES = 200
 _MAX_AGENT_ID_LENGTH = 63
 _AGENT_ID_DIGEST_LENGTH = 8
+_SIMPLE_ISSUE_ID = re.compile(r"[a-z0-9]+/[a-z0-9]+#[0-9]+")
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -52,11 +54,28 @@ def safe_session_component(value: str) -> str:
 
 
 def _map_agent_id_component(value: str) -> str:
-    chars = [
-        char.lower() if char.isascii() and char.isalnum() else char if char in "_-" else "-"
-        for char in value
-    ]
-    return "".join(chars)
+    """Keep the readable portion that can fit in an OpenClaw agent name."""
+    chars: list[str] = []
+    for char in value:
+        if char.isascii() and char.isalnum():
+            chars.append(char.lower())
+        elif chars:
+            # Leading separators do not count against the prefix budget.
+            chars.append("_" if char == "_" else "-")
+        if len(chars) == _MAX_AGENT_ID_LENGTH:
+            break
+    return "".join(chars).rstrip("-_") or "agent"
+
+
+def _can_use_bare_agent_id(instance_id: str, mapped: str) -> bool:
+    if len(instance_id) > _MAX_AGENT_ID_LENGTH:
+        return False
+    if instance_id == mapped:
+        return True
+
+    # Preserve the documented owner/repo#number spelling. Allowing hyphens
+    # inside either name would lose the boundary between owner and repo.
+    return _SIMPLE_ISSUE_ID.fullmatch(instance_id) is not None
 
 
 def _agent_id_digest(instance_id: str) -> str:
@@ -64,28 +83,19 @@ def _agent_id_digest(instance_id: str) -> str:
 
 
 def build_openclaw_agent_id(instance_id: str) -> str:
-    """Use the SWE-bench instance id as the OpenClaw local agent id.
+    """Derive the local agent name used for configuration and sandbox cleanup.
 
-    The readable form keeps lowercase ``[a-z0-9_-]`` ids that fit in 63
-    characters unchanged. OpenClaw truncates and lowercases agent ids, so an id
-    that is longer, or carries uppercase letters, would otherwise collide with
-    another instance's agent and share its sandbox scope key and profile
-    directory; those forms get a digest of the original id instead.
+    Even a short lowercase id can lose information when punctuation maps
+    to a hyphen. Compare the component with the original spelling before
+    deciding whether the sandbox scope needs a digest.
     """
     mapped = _map_agent_id_component(instance_id)
-    safe = mapped.strip("-_") or "agent"
-    readable = (
-        len(safe) <= _MAX_AGENT_ID_LENGTH
-        and len(instance_id) <= _MAX_AGENT_ID_LENGTH
-        and instance_id == instance_id.lower()
-        and instance_id.isascii()
-        and mapped == safe
-    )
-    if readable:
-        return safe
+    if _can_use_bare_agent_id(instance_id, mapped):
+        return mapped
+
     suffix = _agent_id_digest(instance_id)
-    prefix = safe[: _MAX_AGENT_ID_LENGTH - len(suffix) - 1].strip("-_")
-    return f"{prefix}-{suffix}" if prefix else suffix
+    prefix = mapped[: _MAX_AGENT_ID_LENGTH - len(suffix) - 1].rstrip("-_")
+    return f"{prefix}-{suffix}"
 
 
 def build_openclaw_session_id(instance_id: str) -> str:
