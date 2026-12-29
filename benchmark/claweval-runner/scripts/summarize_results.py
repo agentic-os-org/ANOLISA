@@ -64,6 +64,8 @@ from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    report_fs_path,
+    report_path_text,
     validate_dir_target,
     validate_file_target,
 )
@@ -76,7 +78,6 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_BASE_DIR = REPO_DIR
-_ASCII_FS = os.name == "posix" and sys.getfilesystemencoding() == "ascii"
 
 
 def find_latest_trace_dir(base: Path) -> Path | None:
@@ -142,9 +143,7 @@ def resolve_input(args) -> Path:
                 expanded = expand_report_path(
                     trimmed, flag="defaults.trace_dir", anchor_relative_tilde=False
                 )
-                if _ASCII_FS:
-                    # Match the filesystem representation of UTF-8 paths passed via argv.
-                    expanded = Path(os.fsdecode(str(expanded).encode("utf-8")))
+                expanded = Path(report_fs_path(str(expanded)))
                 traces = expanded if expanded.is_absolute() else config_path.parent / expanded
                 if not traces.is_absolute() and traces.parts and traces.parts[0].startswith("~"):
                     traces = Path.cwd() / traces
@@ -326,11 +325,7 @@ def main():
     if args.output is not None:
         newline = "" if args.format == "csv" else None
         write_summary(args.output, output, newline, sources, parser)
-        display_path = args.output
-        if _ASCII_FS:
-            # Recover the original bytes for display only, after the file is closed.
-            display_path = os.fsencode(display_path).decode("utf-8", "backslashreplace")
-        print(f"Written to {display_path}")
+        print(f"Written to {report_path_text(args.output)}")
     elif args.format == "csv":
         # csv.writer already terminated every record, including the last.
         if hasattr(sys.stdout, "reconfigure"):

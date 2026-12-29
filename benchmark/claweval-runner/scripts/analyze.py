@@ -81,6 +81,8 @@ from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    report_fs_path,
+    report_path_text,
     reserve_export_directory,
     trial_report_path,
     validate_dir_target,
@@ -332,7 +334,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
 
         record_outcome(i, report["status"])
 
-    print(f"Reports generated: {report_dir}")
+    print(f"Reports generated: {report_path_text(report_dir)}")
     return len(trace_files)
 
 
@@ -922,11 +924,11 @@ Examples:
 
     try:
         settings = load_config(args.config, args)
+        trace_dir = report_fs_path(settings["trace_dir"])
     except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
         sys.exit(f"Error: {error}")
 
     # Resolve trace dir
-    trace_dir = settings["trace_dir"]
     explicit_trace_dir = bool(args.trace_dir and args.trace_dir.strip())
     if not explicit_trace_dir and os.path.isdir(trace_dir):
         # If trace_dir points to the parent "traces" dir, find latest
@@ -966,6 +968,11 @@ Examples:
                 file=sys.stderr,
             )
             sys.exit(1)
+
+        try:
+            tasks_dir = report_fs_path(settings["tasks_dir"])
+        except UnicodeEncodeError as error:
+            sys.exit(f"Error: invalid tasks directory: {error}")
 
     batch_results_path = os.path.join(trace_dir, "batch_results.json")
     if not os.path.exists(batch_results_path):
@@ -1057,7 +1064,7 @@ Examples:
             if trace_files:
                 generate_reports(
                     trace_dir,
-                    settings["tasks_dir"],
+                    tasks_dir,
                     str(report_dir),
                     settings["judge_api_key"],
                     settings["judge_base_url"],
@@ -1090,7 +1097,11 @@ Examples:
 
             # Build structured JSON for AI consumption
             structured = build_structured_data(
-                data, reports, trace_name, verified_time=verified_time, totals=totals
+                data,
+                reports,
+                report_path_text(trace_name),
+                verified_time=verified_time,
+                totals=totals,
             )
 
             # Finish every write (including buffered close) before replacing any
@@ -1123,11 +1134,11 @@ Examples:
     except ExportBusyError as error:
         sys.exit(f"Error: cannot export batch reports to {output_dir}: {error}")
 
-    print(f"\nResults saved to: {output_dir}/")
-    print(f"  Summary:  {txt_path}")
-    print(f"            {csv_path}")
-    print(f"  Report:   {json_path}")
-    print(f"  Reports:  {report_dir}/ ({len(reports)} files)")
+    print(f"\nResults saved to: {report_path_text(output_dir)}/")
+    print(f"  Summary:  {report_path_text(txt_path)}")
+    print(f"            {report_path_text(csv_path)}")
+    print(f"  Report:   {report_path_text(json_path)}")
+    print(f"  Reports:  {report_path_text(report_dir)}/ ({len(reports)} files)")
     print()
     print(summary_text)
 

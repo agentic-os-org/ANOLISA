@@ -41,6 +41,7 @@ Usage:
 """
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -69,7 +70,12 @@ REPO_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
 from report_formatting import unique_batch_fields
-from report_paths import check_report_inputs, trial_report_path  # noqa: E402
+from report_paths import (  # noqa: E402
+    check_report_inputs,
+    report_fs_path,
+    report_path_text,
+    trial_report_path,
+)
 from task_paths import (  # noqa: E402
     expand_script_path,
     has_control_chars,
@@ -413,6 +419,11 @@ def main():
     parser.add_argument("--no-llm", action="store_true",
                         help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
+    if (
+        hasattr(sys.stdout, "reconfigure")
+        and codecs.lookup(sys.stdout.encoding).name == "ascii"
+    ):
+        sys.stdout.reconfigure(encoding="utf-8")
 
     for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir"), ("output_dir", "--output-dir")):
         raw_dir = getattr(args, attr)
@@ -426,11 +437,12 @@ def main():
 
     try:
         settings = load_config(args.config, args)
+        trace_dir = report_fs_path(settings["trace_dir"])
+        tasks_dir = report_fs_path(settings["tasks_dir"])
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError) as error:
         print(f"Error: failed to load configuration: {error}", file=sys.stderr)
         sys.exit(1)
 
-    trace_dir = settings["trace_dir"]
     output_dir = settings["output_dir"]
 
     settings["classify_failures"] = not args.no_llm
@@ -445,7 +457,9 @@ def main():
 
     try:
         trace_dir_path = validate_dir_target(expand_script_path(trace_dir, label="--trace-dir"), label="--trace-dir", must_exist=True)
-        tasks_dir_path = validate_dir_target(expand_script_path(settings["tasks_dir"], label="--tasks-dir"), label="--tasks-dir")
+        tasks_dir_path = validate_dir_target(
+            expand_script_path(tasks_dir, label="--tasks-dir"), label="--tasks-dir"
+        )
         output_dir_path = validate_dir_target(expand_script_path(output_dir, label="--output-dir"), label="--output-dir")
     except (ValueError, NotADirectoryError) as error:
         parser.error(str(error))
@@ -537,7 +551,7 @@ def main():
         print(f"LLM classification: {llm_ok} ok, {llm_err} errors")
     else:
         print("LLM classification: disabled (--no-llm)")
-    print(f"Reports written to: {output_dir}")
+    print(f"Reports written to: {report_path_text(output_dir)}")
 
 
 if __name__ == "__main__":

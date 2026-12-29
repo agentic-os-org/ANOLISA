@@ -535,13 +535,70 @@ def test_invalid_grade_is_isolated(
     assert expected_field in bad["failure_reason"][0]["message"]
 
 
+@pytest.mark.parametrize(
+    ("entry", "encoding"),
+    [
+        ("analyze.py", "ascii"),
+        ("generate_trial_reports.py", "ascii"),
+        ("generate_trial_reports.py", "utf-16-le"),
+    ],
+)
+def test_utf8_configured_report_directories(
+    tmp_path: Path, entry: str, encoding: str
+) -> None:
+    config = tmp_path / "配置" / "config.yaml"
+    traces = config.parent / "轨迹"
+    task = config.parent / "任务" / "T001"
+    traces.mkdir(parents=True)
+    task.mkdir(parents=True)
+    config.write_text(
+        "defaults:\n  trace_dir: 轨迹\n  tasks_dir: 任务\n", encoding="utf-8"
+    )
+    (task / "task.yaml").write_text("task_name: 邮件\n", encoding="utf-8")
+    (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+    (traces / "T001_abc.jsonl").write_text(
+        '{"type":"grading_result","task_id":"T001","passed":true,"task_score":1}\n',
+        encoding="utf-8",
+    )
+    output = tmp_path / "报告"
+    args = [sys.executable, str(SCRIPTS / entry), "--config", str(config)]
+    args.extend(["--output-dir", str(output)])
+    if entry == "analyze.py":
+        # This passing trace never needs classification.
+        args.extend(["--judge-api-key", "unused", "--judge-model", "unused"])
+        output = output / traces.name / "reports"
+    else:
+        args.append("--no-llm")
+
+    result = subprocess.run(
+        args,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": encoding,
+        },
+        capture_output=True,
+        timeout=20,
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = "utf-8" if encoding == "ascii" else encoding
+    assert str(output) in result.stdout.decode(expected)
+    report = json.loads((output / "T001_abc.json").read_text(encoding="utf-8"))
+    assert report["task_name"] == "邮件"
+    assert (report["status"], report["task_score"]) == ("succ", 1)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX C locale")
 @pytest.mark.parametrize("entry", ["analyze.py", "generate_trial_reports.py"])
 @pytest.mark.parametrize("conversation", ["hello", "你好 😀"], ids=["ascii", "utf8"])
 def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
     traces = tmp_path / "traces"
     traces.mkdir()
-    output = tmp_path / "reports"
+    output = tmp_path / ("reports" if conversation == "hello" else "报告")
     name = "T001_example_abc123"
     events = [
         {"type": "conversation", "messages": [{"role": "assistant", "content": conversation}]},
@@ -592,6 +649,7 @@ def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
         timeout=20,
     )
     assert result.returncode == 0, result.stderr
+    assert str(report_dir) in result.stdout
     report = json.loads((report_dir / f"{name}.json").read_text(encoding="utf-8"))
     assert (report["status"], report["task_score"]) == ("succ", 1)
 
