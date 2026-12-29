@@ -99,6 +99,20 @@ def test_empty_runner_batch_keeps_null_rate_and_partial_archives(
     _check(tmp_path, module, [], {"trials_per_task": 1, "mean_pass_at_1": 0})
 
 
+@pytest.mark.parametrize("marker", ["trial_score_sum", "task_mean_sum"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_score_markers_without_a_batch_average(tmp_path, monkeypatch, marker, empty):
+    module = _analyze(monkeypatch)
+    trial = {"task_score": 0.0, "passed": False}
+    data = [] if empty else [{"task_id": "A", "trials": [trial]}]
+    summary = {"trials_per_task": 1}
+    _check(tmp_path, module, data, summary)
+    _check(tmp_path, module, data, {**summary, marker: "fsum"})
+    for invalid in ("unknown", None):
+        with pytest.raises(ValueError, match=marker):
+            _check(tmp_path, module, data, {**summary, marker: invalid})
+
+
 @pytest.mark.parametrize("other", [{"trial": 3}, {"trial": True}, {"trial": 0}, {}])
 def test_numbered_runner_trials_must_cover_the_declared_slots(tmp_path, monkeypatch, other):
     module = _analyze(monkeypatch)

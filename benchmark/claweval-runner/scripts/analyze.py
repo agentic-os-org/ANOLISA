@@ -447,13 +447,7 @@ def _check_batch_average(summary: dict, groups: list, attempts: int) -> None:
         raise ValueError("avg_score must be a finite number")
     # Unmarked archives used built-in sum within each task. Choose one
     # rule up front so a stale retry cannot match an alternate average.
-    trial_sum = sum
-    if "trial_score_sum" in summary:
-        if summary["trial_score_sum"] != "fsum":
-            raise ValueError("unknown trial_score_sum in batch_summary.json")
-        trial_sum = math.fsum
-    if "task_mean_sum" in summary and summary["task_mean_sum"] != "fsum":
-        raise ValueError("unknown task_mean_sum in batch_summary.json")
+    trial_sum = math.fsum if "trial_score_sum" in summary else sum
     # Pass counters can determine the exact pass rate without revealing
     # a missing task's unrounded score. Never average just the retained tasks.
     if sum(len(group) for group in groups) != attempts:
@@ -615,6 +609,10 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     if "trials_per_task" in summary:
         if type(k) is not int or k <= 0:
             raise ValueError("trials_per_task must be a positive integer")
+        # Markers select the runner checks even when the batch omits avg_score.
+        for marker in ("trial_score_sum", "task_mean_sum"):
+            if marker in summary and summary[marker] != "fsum":
+                raise ValueError(f"unknown {marker} in batch_summary.json")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
         check_estimates = summary.get("trial_score_sum") == "fsum"
