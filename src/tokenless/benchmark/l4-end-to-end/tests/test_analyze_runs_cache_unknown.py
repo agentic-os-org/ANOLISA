@@ -242,3 +242,94 @@ def test_unknown_input_tokens_also_withholds_both_cache_shares(
     assert arm["fresh_input_share"] is None
     assert arm["cache_read_share"] is None
     assert "incomplete usage metric 'input_tokens'" in proc.stderr
+
+
+@pytest.mark.parametrize("prompt_value", [ABSENT, None], ids=["absent", "null"])
+def test_unknown_prompt_tokens_also_withholds_both_cache_shares(
+    tmp_path: Path, prompt_value: Any
+) -> None:
+    runs = tmp_path / "runs"
+    report_path = _write_run(runs, cache_value=20)
+    raw = json.loads(report_path.read_text(encoding="utf-8"))
+    if prompt_value is ABSENT:
+        raw["totals"].pop("prompt_tokens", None)
+        raw["instances"]["good"].pop("prompt_tokens", None)
+    else:
+        raw["totals"]["prompt_tokens"] = None
+        raw["instances"]["good"]["prompt_tokens"] = None
+    report_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    proc, data = _run_analyze(runs, tmp_path / "out.json")
+    arm = data["totals_by_arm"]["a"]
+
+    assert arm["requests"] == 2
+    assert arm["output_tokens"] == 20
+    assert arm["prompt_tokens"] is None
+    assert arm["input_tokens"] == 80
+    assert arm["cache_read_tokens"] == 20
+    assert arm["fresh_input_share"] is None
+    assert arm["cache_read_share"] is None
+    assert "incomplete usage metric 'prompt_tokens'" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "disagreeing_instance",
+    [False, True],
+    ids=["standard", "retained-recompute"],
+)
+def test_sparse_report_preserves_non_cache_zero_totals_while_cache_shares_stay_unknown(
+    tmp_path: Path, disagreeing_instance: bool
+) -> None:
+    runs = tmp_path / "runs"
+    report_path = _write_run(
+        runs, cache_value=ABSENT, disagreeing_instance=disagreeing_instance
+    )
+    raw = json.loads(report_path.read_text(encoding="utf-8"))
+    for key in ("requests", "output_tokens"):
+        raw["totals"].pop(key, None)
+        raw["instances"]["good"].pop(key, None)
+    report_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    proc, data = _run_analyze(runs, tmp_path / "out.json")
+    arm = data["totals_by_arm"]["a"]
+
+    assert arm["instances"] == 1
+    assert arm["requests"] == 0
+    assert arm["output_tokens"] == 0
+    assert arm["prompt_tokens"] == 100
+    assert arm["input_tokens"] == 100
+    assert arm["cache_read_tokens"] is None
+    assert arm["cache_read_share"] is None
+    assert arm["fresh_input_share"] is None
+    assert "cache_read_tokens" in proc.stderr
+    assert "'requests'" not in proc.stderr
+    assert "'output_tokens'" not in proc.stderr
+
+
+def test_sparse_host_plus_populated_host_sums_non_cache_totals_and_withholds_cache_shares(
+    tmp_path: Path,
+) -> None:
+    runs = tmp_path / "runs"
+    sparse_report = _write_run(runs, cache_value=ABSENT, host_dir="host1")
+    raw = json.loads(sparse_report.read_text(encoding="utf-8"))
+    for key in ("requests", "output_tokens"):
+        raw["totals"].pop(key, None)
+        raw["instances"]["good"].pop(key, None)
+    sparse_report.write_text(json.dumps(raw), encoding="utf-8")
+
+    _write_run(runs, cache_value=10, host_dir="host2")
+
+    proc, data = _run_analyze(runs, tmp_path / "out.json")
+    arm = data["totals_by_arm"]["a"]
+
+    assert arm["instances"] == 2
+    assert arm["requests"] == 2
+    assert arm["output_tokens"] == 20
+    assert arm["prompt_tokens"] == 200
+    assert arm["input_tokens"] == 190
+    assert arm["cache_read_tokens"] is None
+    assert arm["cache_read_share"] is None
+    assert arm["fresh_input_share"] is None
+    assert "cache_read_tokens" in proc.stderr
+    assert "'requests'" not in proc.stderr
+    assert "'output_tokens'" not in proc.stderr
