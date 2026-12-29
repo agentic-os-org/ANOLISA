@@ -1617,6 +1617,8 @@ If a batch keeps the worker's original copy after the second archive copy
 fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
 uses its relative paths to match otherwise unpaired files for the same task
 and trial. Same-stem pairs take precedence. Ambiguous links stay unpaired.
+If the map identifies a same-stem pair for a task and trial, a separate
+worker copy and trace claiming that attempt remain unpaired.
 Worker trial numbers start at one. If two candidate pairs claim the same
 task and trial, the audit lists the files separately even when their names
 are distinct.
