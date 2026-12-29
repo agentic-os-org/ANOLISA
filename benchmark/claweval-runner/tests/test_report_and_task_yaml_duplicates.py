@@ -35,6 +35,20 @@ def _write_duplicate_task(tasks: Path) -> Path:
     return manifest
 
 
+def test_report_evidence_preserves_merge_and_explicit_override(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    task = tasks / "T001"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text(
+        "base: &base\n  text: inherited\n"
+        "task_id: T001\n"
+        "prompt: {<<: *base, text: explicit}\n",
+        encoding="utf-8",
+    )
+    info = report_evidence.load_task_info("T001", str(tasks))
+    assert info["prompt"] == "explicit"
+
+
 def test_report_evidence_rejects_duplicate_task_yaml_keys(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write_duplicate_task(tasks)
