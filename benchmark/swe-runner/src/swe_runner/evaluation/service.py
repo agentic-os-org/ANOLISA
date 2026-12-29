@@ -27,6 +27,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
@@ -732,7 +733,43 @@ def _harness_dataset_path(source: str) -> Path:
     return Path(source)
 
 
+_PROCESS_EVALUATION_LOCK = threading.Lock()
+
+
 def run_evaluation(
+    preds_path: Path | str,
+    output_dir: Path | str,
+    *,
+    subset: str = "lite",
+    split: str = "test",
+    workers: int = 4,
+    timeout: int = 1800,
+    run_id: str = "eval",
+    cache_level: str = "env",
+    namespace: str | None = "swebench",
+) -> None:
+    if not _PROCESS_EVALUATION_LOCK.acquire(blocking=False):
+        raise PredictionInputError(
+            "Another evaluation is already active in this process. "
+            "Wait for it to finish or run evaluations in separate processes."
+        )
+    try:
+        _run_evaluation(
+            preds_path,
+            output_dir,
+            subset=subset,
+            split=split,
+            workers=workers,
+            timeout=timeout,
+            run_id=run_id,
+            cache_level=cache_level,
+            namespace=namespace,
+        )
+    finally:
+        _PROCESS_EVALUATION_LOCK.release()
+
+
+def _run_evaluation(
     preds_path: Path | str,
     output_dir: Path | str,
     *,
