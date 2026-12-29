@@ -49,7 +49,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 | 7 | 确保 openclaw gateway 服务:缺失/禁用则 `install`,停止则 `start` |
 | 8 | 运行 `scripts/configure_model.py --non-interactive`，密钥从环境变量 `MODEL_API_KEY` 读取(透传可选的 `MODEL_BASE_URL`、`MODEL_ID`、`JUDGE_MODEL_ID`;`MODEL_API_KEY` 未设置或为空白时跳过) |
 | 9 | 通过 npm 安装 `mcporter`(MCP 工具分发所需) |
-| 10 | 修补 `claw-eval/Dockerfile.agent` —— 备份为 `.bak` 并移除 TUNA 镜像行 |
+| 10 | 首次将 `claw-eval/Dockerfile.agent` 备份为 `.bak`，再移除 TUNA 镜像行。两份文件均先暂存。脚本保留首份备份，检测到原文件被修改就停止。写入失败时，排除原因后可重试。 |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
 | 12 | 从 Hugging Face 下载并解压任务 fixtures(视频等;`--skip-fixtures` 可跳过) |
 | 13 | 校验:`ce-runner --help`、`claw-eval --help`、`openclaw gateway status`、Docker、环境清洁度 |

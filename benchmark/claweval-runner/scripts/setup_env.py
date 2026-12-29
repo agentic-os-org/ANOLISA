@@ -65,8 +65,11 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -884,6 +887,18 @@ def setup_mcporter():
     log(f"  ✅ mcporter installed: {ver.stdout.strip()}")
 
 
+@contextmanager
+def _stage_dockerfile(target: Path, content: bytes) -> Iterator[Path]:
+    """Prepare complete bytes on the destination filesystem before publishing."""
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as directory:
+        staged = Path(directory) / target.name
+        with staged.open("xb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield staged
+
+
 def patch_dockerfile_remove_tuna_mirror():
     """Remove Tsinghua (TUNA) PyPI mirror lines from claw-eval/Dockerfile.agent.
 
@@ -897,14 +912,27 @@ def patch_dockerfile_remove_tuna_mirror():
         log("  Dockerfile.agent not found, skipping TUNA mirror patch")
         return
 
+    target = dockerfile.resolve(strict=True)
     backup = dockerfile.with_suffix(dockerfile.suffix + ".bak")
+    if not target.is_file():
+        raise OSError(f"Expected a regular Dockerfile: {target}")
+    contents = target.read_bytes()
     if not backup.exists():
-        shutil.copy2(dockerfile, backup)
+        with _stage_dockerfile(backup, contents) as staged:
+            shutil.copystat(target, staged)
+            # Never replace a backup published by a concurrent installer.
+            if os.name == "nt":
+                os.rename(staged, backup)  # Windows refuses an existing destination.
+            else:
+                os.link(staged, backup)
         log(f"  Backed up original Dockerfile.agent to {backup.name}")
     else:
+        if not backup.is_file() or backup.resolve(strict=True) == target:
+            raise OSError(f"Expected a separate Dockerfile backup: {backup}")
         log(f"  Backup already exists at {backup.name}, leaving untouched")
 
-    original = dockerfile.read_text(encoding="utf-8")
+    # Decode bytes directly so editing a mirror line preserves other line endings.
+    original = contents.decode("utf-8")
     new_lines: list[str] = []
     removed = 0
     for line in original.splitlines(keepends=True):
@@ -922,7 +950,14 @@ def patch_dockerfile_remove_tuna_mirror():
         log("  No TUNA mirror lines found; Dockerfile.agent unchanged")
         return
 
-    dockerfile.write_text(new_content, encoding="utf-8")
+    with _stage_dockerfile(target, new_content.encode("utf-8")) as staged:
+        # A rename alone can replace a read-only file in a writable directory.
+        # Recheck write access and the bytes we based the patch on without truncating.
+        with target.open("r+b") as current:
+            if current.read() != contents:
+                raise OSError(f"Dockerfile changed during setup: {target}")
+        shutil.copymode(target, staged)
+        os.replace(staged, target)
     log(f"  ✅ Removed {removed} TUNA mirror line(s) from Dockerfile.agent")
 
 

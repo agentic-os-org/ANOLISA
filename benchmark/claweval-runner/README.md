@@ -49,7 +49,7 @@ These must be installed **before** running `setup_env.py`:
 | 7 | Ensure openclaw gateway service: `install` if missing/disabled, `start` if stopped |
 | 8 | Run `scripts/configure_model.py --non-interactive`, which reads `MODEL_API_KEY` from the environment (forwarding optional `MODEL_BASE_URL`, `MODEL_ID`, `JUDGE_MODEL_ID`; skipped if `MODEL_API_KEY` is unset/blank) |
 | 9 | Install `mcporter` via npm (required for MCP tool dispatch) |
-| 10 | Patch `claw-eval/Dockerfile.agent` — backup to `.bak` and remove TUNA mirror lines |
+| 10 | Save the first `claw-eval/Dockerfile.agent` as `.bak` and remove TUNA mirror lines. Both writes are staged. Setup preserves the first backup and stops if it detects an intervening edit. After a failed write, fix the cause and retry. |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
 | 12 | Download + extract task fixtures from Hugging Face (videos, etc.; `--skip-fixtures` to skip) |
 | 13 | Verify: `ce-runner --help`, `claw-eval --help`, `openclaw gateway status`, Docker, env cleanliness |
