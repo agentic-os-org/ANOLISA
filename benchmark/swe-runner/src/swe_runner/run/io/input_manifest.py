@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -118,9 +119,9 @@ def dataset_row_digest(instance: SWEInstance) -> str:
     return sha256_bytes(canonical_json_bytes(instance.model_dump(mode="json")))
 
 
-def is_current_manifest(output_dir: Path, path: Path, instance_id: str) -> bool:
-    """Only the writer's path can identify a saved row. Ignore backup manifests."""
-    return path == _manifest_path(output_dir, instance_id)
+def selected_manifest_paths(output_dir: Path, instance_ids: Iterable[str]) -> dict[Path, str]:
+    """Identify selected rows by their writer paths, independently of the saved IDs."""
+    return {_manifest_path(output_dir, instance_id): instance_id for instance_id in instance_ids}
 
 
 def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifest_path: Path) -> dict[str, Any]:

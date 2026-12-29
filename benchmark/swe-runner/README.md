@@ -508,6 +508,10 @@ after an upgrade stops after writing the manifest but before replacing
 the legacy result, resume refuses to reuse that result. Run `--redo` again
 to finish the update. For an untouched older run, resume checks the
 manifest hash when available and otherwise falls back to the instance ID.
+Before reusing a result, the runner checks that the manifest at the
+selected case's path names that case. A malformed dataset record, invalid
+hash requirement or explicit null or empty hash also prevents reuse.
+Backup copies do not supply row evidence.
 
 If an existing `input_manifest.json` cannot be decoded as a JSON object
 with unique keys, the runner cannot verify the agent or the dataset row.

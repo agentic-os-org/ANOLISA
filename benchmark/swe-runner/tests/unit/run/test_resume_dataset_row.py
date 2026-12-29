@@ -169,6 +169,46 @@ def test_unreadable_manifest_cannot_hide_changed_row(
     agent.prepare_batch.assert_not_called()
 
 
+@pytest.mark.parametrize("retry_failed", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"instance_id": "another-case"},
+        {"dataset": []},
+        {"dataset": {"row_sha256": None}},
+        {"dataset": {"row_sha256": ""}},
+        {"dataset": {"result_requires_row_sha256": 1}},
+    ],
+)
+def test_invalid_current_manifest_cannot_hide_a_legacy_result(
+    tmp_path: Path, sample_instance: SWEInstance, retry_failed: bool, damage: dict
+) -> None:
+    _save_attempt(tmp_path, sample_instance, success=True)
+    result = tmp_path / "results" / f"{sample_instance.instance_id}.json"
+    manifest = next(tmp_path.glob("input-manifests/*/input_manifest.json"))
+    _make_legacy(result, manifest)
+    manifest.write_text(json.dumps(json.loads(manifest.read_bytes()) | damage), encoding="utf-8")
+    changed = sample_instance.model_copy(update={"base_commit": "revised"})
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    agent = Mock()
+    agent.name = "cosh"
+    with pytest.raises(RunResumeError, match=r"manifest.*--redo"):
+        Orchestrator(agent, retry_failed=retry_failed).run_batch([changed], tmp_path)
+    agent.prepare_batch.assert_not_called()
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_bad_manifest_row_only_blocks_reuse(tmp_path: Path, sample_instance: SWEInstance) -> None:
+    _save_attempt(tmp_path, sample_instance, success=False)
+    manifest = next(tmp_path.glob("input-manifests/*/input_manifest.json"))
+    payload = json.loads(manifest.read_bytes())
+    payload["instance_id"] = "another-case"
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    store = RunOutputStore(tmp_path)
+    assert store.check_resume("cosh", candidates=[sample_instance], successful_only=True) == set()
+    assert store.check_resume("cosh", candidates=[]) == {sample_instance.instance_id}
+
+
 def test_legacy_result_without_manifest_retains_id_fallback(tmp_path: Path, sample_instance: SWEInstance) -> None:
     _save_attempt(tmp_path, sample_instance, success=True)
     result = tmp_path / "results" / f"{sample_instance.instance_id}.json"

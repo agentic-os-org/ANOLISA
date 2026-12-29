@@ -30,7 +30,7 @@ from typing import Any, TextIO
 
 from swe_runner.common.models import InstanceResult, Prediction, SWEInstance
 from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
-from swe_runner.run.io.input_manifest import dataset_row_digest, is_current_manifest
+from swe_runner.run.io.input_manifest import dataset_row_digest, selected_manifest_paths
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot, merge_run_metadata
 
@@ -370,6 +370,7 @@ class RunOutputStore:
             if isinstance(prediction, dict):
                 _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
         selected = {case.instance_id: case for case in candidates}
+        expected = selected_manifest_paths(self.output_dir, selected)
         manifests: dict[str, dict[str, Any]] = {}
         for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
             try:
@@ -382,32 +383,33 @@ class RunOutputStore:
                     f"Cannot verify {path}: {exc}. Restore the manifest or use a new --output directory."
                 ) from exc
             _check_agent(manifest.get("agent_name"), agent_name, path)
-            instance_id = manifest.get("instance_id")
-            dataset = manifest.get("dataset")
-            if (
-                isinstance(instance_id, str)
-                and instance_id in selected
-                and isinstance(dataset, dict)
-                and is_current_manifest(self.output_dir, path, instance_id)
-            ):
-                manifests[instance_id] = dataset
+            if path in expected:
+                # Keep only row evidence. A failed attempt being retried need not match.
+                manifests[expected[path]] = {
+                    "instance_id": manifest.get("instance_id"),
+                    "dataset": manifest.get("dataset", {}),
+                }
 
         attempted: set[str] = set()
         for instance_id, result in self._attempted_results(successful_only, agent_name):
             if instance_id in selected:
-                self._check_row(selected[instance_id], result, manifests.get(instance_id, {}))
+                self._check_row(selected[instance_id], result, manifests.get(instance_id))
             attempted.add(instance_id)
         return attempted
 
     @staticmethod
-    def _check_row(instance: SWEInstance, result: dict[str, Any], dataset: dict[str, Any]) -> None:
+    def _check_row(instance: SWEInstance, result: dict[str, Any], manifest: dict[str, Any] | None) -> None:
         digest = dataset_row_digest(instance)
-        saved = dataset.get("row_sha256")
-        if "row_sha256" not in result and dataset.get("result_requires_row_sha256") is True:
+        dataset = manifest["dataset"] if manifest is not None else {}
+        if manifest is not None and manifest["instance_id"] != instance.instance_id:
+            reason = "the input manifest identifies a different instance"
+        elif not isinstance(dataset, dict) or not isinstance(dataset.get("result_requires_row_sha256", False), bool):
+            reason = "the input manifest has invalid dataset metadata"
+        elif "row_sha256" not in result and dataset.get("result_requires_row_sha256") is True:
             reason = "the result lacks the row hash required by the current input manifest"
         elif "row_sha256" in result and result["row_sha256"] != digest:
             reason = "the dataset row differs from the saved result"
-        elif isinstance(saved, str) and saved and saved != digest:
+        elif "row_sha256" in dataset and dataset["row_sha256"] != digest:
             reason = "the dataset row differs from the saved input manifest"
         else:
             return
