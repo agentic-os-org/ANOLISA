@@ -340,7 +340,8 @@ def _check_batch_artifacts(
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
-            entries = by_id[task_id].get("trials", [])
+            row = by_id[task_id]
+            entries = row.get("trials", [])
             if len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
             # Native successes omit the number and native errors count from
@@ -358,6 +359,15 @@ def _check_batch_artifacts(
                 numbers.add(number)
             if not native and numbers and len(numbers) != trials:
                 raise ValueError(f"{task_id}: incomplete trial numbering")
+            if not native and "error" in row:
+                # One explicitly error-free attempt rules out a task error.
+                # A missing field proves neither success nor failure.
+                if row["error"]:
+                    conflict = any("error" in t and not t["error"] for t in entries)
+                else:
+                    conflict = all(t.get("error") for t in entries)
+                if conflict:
+                    raise ValueError(f"{task_id}: task error disagrees with trials")
         # Extra native tasks and missing verdicts can still pass or fail.
         min_any = min_all = 0
         max_any = max_all = task_count - len(by_id)
