@@ -262,6 +262,10 @@ def _validate_service_name(svc: dict) -> str:
         raise ValueError(
             f"mock service requires a non-empty string 'name', got {name!r}"
         )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise ValueError(
+            f"mock service 'name' must not contain control characters, got {name!r}"
+        )
     return name
 
 
@@ -760,13 +764,15 @@ class MockServiceManager:
                     return False
             return True
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             if self._is_healthy(url, method):
                 return True
             if proc is not None and isinstance(proc.poll(), int):
                 return False
-            time.sleep(0.5)
-        return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining))
 
     # ---- Service calls ----
 
