@@ -97,7 +97,7 @@ impl GenAISqliteStore {
             .into_iter()
             .collect();
 
-        let samples = query_samples(&conn, &pids, range_start, range_end, max_points.max(1))?;
+        let samples = query_samples(&conn, &pids, range_start, range_end, max_points)?;
         let phases = derive_phases(&calls, range_start, range_end);
         Ok(Some(SessionResourceTimeline {
             session_id: session_id.to_string(),
@@ -114,6 +114,7 @@ fn query_samples(
     end_ns: i64,
     max_points: usize,
 ) -> Result<Vec<ResourceSample>, rusqlite::Error> {
+    use rusqlite::types::Value;
     if pids.is_empty() {
         return Ok(Vec::new());
     }
@@ -123,42 +124,74 @@ fn query_samples(
         .join(",");
     let start_index = pids.len() + 1;
     let end_index = pids.len() + 2;
-    let stride_index = pids.len() + 3;
+    let sample_index = pids.len() + 3;
     let limit_index = pids.len() + 4;
     let filter =
         format!("pid IN ({placeholders}) AND timestamp_ns BETWEEN ?{start_index} AND ?{end_index}");
-    let values: Vec<rusqlite::types::Value> = pids
+    let mut values: Vec<Value> = pids
         .iter()
-        .map(|pid| rusqlite::types::Value::Integer(*pid as i64))
+        .map(|pid| Value::Integer(i64::from(*pid)))
         .collect();
-    let mut count_values = values.clone();
-    count_values.push(rusqlite::types::Value::Integer(start_ns));
-    count_values.push(rusqlite::types::Value::Integer(end_ns));
+    values.push(Value::Integer(start_ns));
+    values.push(Value::Integer(end_ns));
+    // Read both the group widths and the selected observations from one snapshot.
+    let snapshot = (pids.len() > 1 && conn.is_autocommit())
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let total: usize = conn.query_row(
         &format!("SELECT COUNT(*) FROM agent_resource_samples WHERE {filter}"),
-        rusqlite::params_from_iter(count_values),
-        |row| row.get::<_, i64>(0).map(|count| count.max(0) as usize),
+        rusqlite::params_from_iter(&values),
+        |row| row.get(0),
     )?;
-    let stride = total.max(1).div_ceil(max_points.max(1));
-    let sql = format!(
-        "SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes
-         FROM (
-             SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes,
-                    ROW_NUMBER() OVER (ORDER BY timestamp_ns ASC, pid ASC) AS row_num
+    let max_points = max_points.max(1);
+    let sql = if total > max_points && pids.len() > 1 {
+        // The dashboard averages readings per PID and sums them by nearest second.
+        let mut buckets = conn.prepare(&format!(
+            "SELECT CAST(ROUND(timestamp_ns / 1e9) AS INTEGER) AS second, COUNT(*)
+             FROM agent_resource_samples WHERE {filter} GROUP BY second ORDER BY second"
+        ))?;
+        let mut sample = |count: usize| {
+            sample_seconds(
+                buckets.query(rusqlite::params_from_iter(&values))?,
+                count.max(max_points),
+                max_points,
+            )
+        };
+        let (mut seconds, eligible) = sample(total)?;
+        if eligible > 0 && eligible < total {
+            // With a very small cap some buckets cannot fit at all.
+            // Recalculate the spacing over only the rows that can be shown.
+            seconds = sample(eligible)?.0;
+        }
+        let json = serde_json::to_string(&seconds)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        values.push(Value::Text(json));
+        format!(
+            "SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes
              FROM agent_resource_samples
-             WHERE {filter}
-         )
-         WHERE (row_num - 1) % ?{stride_index} = 0
-         ORDER BY timestamp_ns ASC, pid ASC
-         LIMIT ?{limit_index}"
-    );
-    let mut query_values = values;
-    query_values.push(rusqlite::types::Value::Integer(start_ns));
-    query_values.push(rusqlite::types::Value::Integer(end_ns));
-    query_values.push(rusqlite::types::Value::Integer(stride as i64));
-    query_values.push(rusqlite::types::Value::Integer(max_points.max(1) as i64));
+             WHERE {filter} AND ROUND(timestamp_ns / 1e9) IN (SELECT value FROM json_each(?{sample_index}))
+             ORDER BY timestamp_ns ASC, pid ASC
+             LIMIT ?{limit_index}"
+        )
+    } else {
+        let stride = total.max(1).div_ceil(max_points);
+        values.push(Value::Integer(stride as i64));
+        format!(
+            "SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes
+             FROM (
+                 SELECT timestamp_ns, pid, agent_name, cpu_percent, memory_bytes,
+                        ROW_NUMBER() OVER (ORDER BY timestamp_ns ASC, pid ASC) AS row_num
+                 FROM agent_resource_samples
+                 WHERE {filter}
+             )
+             WHERE (row_num - 1) % ?{sample_index} = 0
+             ORDER BY timestamp_ns ASC, pid ASC
+             LIMIT ?{limit_index}"
+        )
+    };
+    values.push(Value::Integer(max_points as i64));
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(rusqlite::params_from_iter(query_values), |row| {
+    let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
         Ok(ResourceSample {
             timestamp_ns: row.get(0)?,
             pid: row.get(1)?,
@@ -167,7 +200,71 @@ fn query_samples(
             memory_bytes: row.get(4)?,
         })
     })?;
-    rows.collect::<Result<_, _>>()
+    let samples = rows.collect::<Result<_, _>>()?;
+    drop(statement);
+    if let Some(tx) = snapshot {
+        tx.commit()?;
+    }
+    Ok(samples)
+}
+
+fn sample_seconds(
+    mut rows: rusqlite::Rows<'_>,
+    total: usize,
+    budget: usize,
+) -> rusqlite::Result<(Vec<i64>, usize)> {
+    #[derive(Default)]
+    struct SamplingState {
+        credit: usize,
+        offset: usize,
+        pending: Option<i64>,
+    }
+    let interval = total.div_ceil(budget);
+    // One candidate per observed bucket width, independent of session duration.
+    let mut by_width = std::collections::BTreeMap::<usize, SamplingState>::new();
+    let mut first = None;
+    let mut selected = Vec::new();
+    let mut eligible = 0;
+    let mut remaining = budget;
+    while let Some(row) = rows.next()? {
+        let second: i64 = row.get(0)?;
+        let width: usize = row.get(1)?;
+        first.get_or_insert(second);
+        if width > budget {
+            continue;
+        }
+        eligible += width;
+        // For each width keep floor(n * budget / total) of its n buckets.
+        // A stream of raw values cannot crowd out simultaneous minute rollups.
+        let state = by_width.entry(width).or_default();
+        // Rotate through a sampling interval to avoid repeatedly choosing
+        // the same PID when equal-width groups alternate membership.
+        if state.pending.is_none() || state.credit / budget == state.offset {
+            state.pending = Some(second);
+        }
+        state.credit += budget;
+        if state.credit >= total {
+            selected.extend(state.pending.take());
+            remaining -= width;
+            state.credit -= total;
+            state.offset = (state.offset + 1) % interval;
+        }
+    }
+
+    // Spend spare rows on complete buckets, preferring wider ones.
+    for (width, state) in by_width.into_iter().rev() {
+        if width <= remaining
+            && let Some(second) = state.pending
+        {
+            selected.push(second);
+            remaining -= width;
+        }
+    }
+    if selected.is_empty() {
+        // No complete bucket fits. The outer LIMIT bounds the first one.
+        selected.extend(first);
+    }
+    Ok((selected, eligible))
 }
 
 fn derive_phases(calls: &[SessionCall], range_start: i64, range_end: i64) -> Vec<SessionPhase> {
