@@ -83,6 +83,43 @@ def test_live_reply_cannot_precede_the_first_header(tmp_path: Path, linked: bool
     assert agent._build_conversation_for_user_agent(path) == []
 
 
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("middle", [False, True])
+def test_damaged_object_invalidates_live_history(tmp_path: Path, linked: bool, middle: bool) -> None:
+    session = tmp_path / "session.jsonl"
+    reply = message("a", None, "assistant", "previous answer")
+    if not linked:
+        del reply["parentId"]
+    prefix = "diagnostic\n\n" + json.dumps(reply)
+    session.write_text(prefix, encoding="utf-8-sig")
+    path = str(session)
+    assert _parse_assistant_response(path) == "previous answer"
+
+    damaged = '  {"type":"message","message":{"role":"user","content":"private"}'
+    later = message("b", "a", "assistant", "later") if linked else reply
+    suffix = "\n" + json.dumps(later) if middle else ""
+    session.write_text(prefix + "\n" + damaged + suffix, encoding="utf-8-sig")
+    assert _parse_assistant_response(path) == ""
+    assert agent._get_last_assistant_has_tool_calls(path) is None
+    assert agent._build_conversation_for_user_agent(path) == []
+    with pytest.raises(ValueError, match="Invalid session JSON object at line 4") as error:
+        list(agent.session_order.dialogue_messages(path))
+    assert "private" not in str(error.value)
+
+
+def test_decoder_limit_cannot_restore_the_previous_answer(tmp_path: Path) -> None:
+    session = tmp_path / "session.jsonl"
+    depth = max(10000, 2 * sys.getrecursionlimit())
+    nested = "[" * depth + "]" * depth
+    session.write_text(
+        '{"message":{"role":"assistant","content":"old"}}\n'
+        '{"message":{"role":"user","content":"revise","extra":' + nested + '}}',
+        encoding="utf-8",
+    )
+    assert _parse_assistant_response(str(session)) == ""
+    assert agent._build_conversation_for_user_agent(str(session)) == []
+
+
 def test_late_header_preserves_previous_trace(tmp_path: Path) -> None:
     session, trace = tmp_path / "session.jsonl", tmp_path / "trace.jsonl"
     header = {"type": "session", "id": "new"}
