@@ -213,6 +213,29 @@ def _lock_csv_publication(lock: BinaryIO, output: Path) -> None:
         raise
 
 
+def _report_csvs(output: Path) -> tuple[Path, Path, Path]:
+    return output / "trace_summary.csv", output / "trace_model_summary.csv", output / "trace_metrics/trace_metrics.csv"
+
+
+def is_trace_csv_output(source: Path, output: Path) -> bool:
+    """Publication replaces fixed reports and retires even unselected detail CSVs."""
+    source = source.resolve()
+    output = output.resolve()
+    # resolve() can preserve the input spelling on case-insensitive volumes.
+    for report in _report_csvs(output):
+        try:
+            if source.samefile(report):
+                return True
+        except FileNotFoundError:
+            continue
+
+    details = output / "trace_details"
+    if not details.is_dir() or not source.parent.samefile(details):
+        return False
+    # Publication matches the directory entry, not the spelling supplied to the CLI.
+    return any(path.match("*.csv") and source.samefile(path) for path in details.iterdir())
+
+
 def _publish_csvs(staged: Path, output: Path) -> None:
     """Roll back ordinary publication failures while the writer holds the lock."""
     details = output / "trace_details"
@@ -225,9 +248,7 @@ def _publish_csvs(staged: Path, output: Path) -> None:
         except FileExistsError:
             if not stat.S_ISDIR(folder.lstat().st_mode) or folder.is_junction():
                 raise OSError(f"Expected a local report directory: {folder}") from None
-    summary = output / "trace_summary.csv"
-    model_summary = output / "trace_model_summary.csv"
-    metrics_csv = metrics / "trace_metrics.csv"
+    summary, model_summary, metrics_csv = _report_csvs(output)
     # Keep prior files outside the auto-cleaned staging area: if restoration
     # itself fails, never discard the remaining originals.
     with ExitStack() as rollback:
@@ -260,6 +281,15 @@ def _publish_csvs(staged: Path, output: Path) -> None:
             staged / summary.name,
         ]:
             destination = output / source.relative_to(staged)
+            # Every old report was moved to the backup. A remaining name
+            # can alias an unrelated input (case.CSV on a case-insensitive
+            # volume, for example). It has no backup to roll back to.
+            try:
+                destination.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError(f"Refusing to replace {destination}. Choose a different --output directory.")
             source.replace(destination)
             rollback.callback(destination.unlink)
         rollback.pop_all()

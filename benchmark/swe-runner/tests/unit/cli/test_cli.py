@@ -680,6 +680,104 @@ def test_analyze_traces_dry_run_previews_explicit_window_and_profiles_dir(tmp_pa
     assert not (output / "analyze-traces").exists()
 
 
+@pytest.mark.parametrize(
+    "target",
+    ["trace_details/retired.csv", "trace_metrics/trace_metrics.csv", "trace_summary.csv", "trace_model_summary.csv"],
+)
+def test_analyze_traces_protects_metadata_from_publication(tmp_path, target):
+    source = tmp_path / "analyze-traces" / target
+    source.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    source.write_bytes(original)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.symlink_to(source)
+    args = ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)]
+    assert runner.invoke(app, [*args, "--dry-run"]).exit_code == 0
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1
+        assert "--run-metadata" in result.output
+        collect.assert_not_called()
+    assert metadata.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["trace_summary.csv", "trace_model_summary.csv", "trace_metrics/trace_metrics.csv", "trace_details/retired.csv"],
+)
+def test_analyze_traces_checks_case_aliases_on_the_output_volume(tmp_path, target):
+    report = tmp_path / "analyze-traces" / target
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"previous report")
+    metadata = report.parent / report.name.upper()
+    aliases_report = metadata.exists()
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+        if aliases_report:
+            assert result.exit_code == 1
+            assert "--run-metadata" in result.output
+            collect.assert_not_called()
+        else:
+            assert result.exit_code == 0, result.output
+            collect.assert_called_once()
+    assert metadata.read_bytes() == original
+
+
+def test_analyze_traces_protects_generated_detail_alias(tmp_path):
+    output = tmp_path / "analyze-traces"
+    metadata = output / "trace_details" / "case.CSV"
+    metadata.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    generated = metadata.with_suffix(".csv")
+    aliases_report = generated.exists()
+    summary = output / "trace_summary.csv"
+    summary.write_bytes(b"previous summary")
+    trace = tmp_path / "case" / "trace.json"
+    trace.parent.mkdir()
+    trace.write_text('{"session_id":"s","total_input_tokens":5}', encoding="utf-8")
+
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[trace]):
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+    if aliases_report:
+        assert result.exit_code == 1, result.output
+        assert "--output" in result.output
+        assert summary.read_bytes() == b"previous summary"
+    else:
+        assert result.exit_code == 0, result.output
+        assert generated.is_file()
+    assert metadata.read_bytes() == original
+
+
+def test_analyze_traces_rejects_hard_link_to_fixed_csv(tmp_path):
+    report = tmp_path / "analyze-traces" / "trace_summary.csv"
+    report.parent.mkdir()
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    report.write_bytes(original)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.hardlink_to(report)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+        assert result.exit_code == 1
+        assert "--run-metadata" in result.output
+        collect.assert_not_called()
+    assert report.read_bytes() == original
+
+
+def test_analyze_traces_keeps_non_csv_metadata_in_details(tmp_path):
+    metadata = tmp_path / "analyze-traces" / "trace_details" / "run_metadata.json"
+    metadata.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]):
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+    assert result.exit_code == 0, result.output
+    assert metadata.read_bytes() == original
+    assert (tmp_path / "analyze-traces" / "trace_summary.csv").is_file()
+
+
 def test_analyze_traces_dry_run_previews_metadata_window_with_time_padding(tmp_path):
     metadata_path = tmp_path / "run_metadata.json"
     metadata_path.write_text(
