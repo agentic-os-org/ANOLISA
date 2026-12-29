@@ -177,11 +177,12 @@ tar -tzf "$BACKUP_FILE" | tail -5
 # sudo mkfs.xfs /dev/vda1
 # sudo mount /dev/vda1 /mnt/newroot
 (
+    set -o pipefail
     BACKUP="/backups/system/system_20240315_143022.tar.gz"
     TARGET="/mnt/newroot"
     mountpoint -q -- "$TARGET" || { echo "目标盘未挂载：$TARGET" >&2; exit 1; }
-    sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" > /dev/null || {
-        echo "归档校验失败，未写入目标盘" >&2
+    sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
         exit 1
     }
     sudo tar -xzpf "$BACKUP" -C "$TARGET" || {
@@ -339,10 +340,15 @@ sudo mount /dev/vda1 /mnt
 
 # 2. 恢复系统文件（二选一）
 # 方式 A：从 tar 备份。先完整校验，未显示“[OK]”时不要继续后面的步骤
-BACKUP="/backups/system/system_20240315_143022.tar.gz"
-sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" > /dev/null \
-    && sudo tar -xzpf "$BACKUP" -C /mnt \
-    && echo "[OK] 系统文件已恢复"
+(
+    set -o pipefail
+    BACKUP="/backups/system/system_20240315_143022.tar.gz"
+    sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
+        exit 1
+    }
+    sudo tar -xzpf "$BACKUP" -C /mnt && echo "[OK] 系统文件已恢复"
+)
 # 方式 B：从 restic
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \

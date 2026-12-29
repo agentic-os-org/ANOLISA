@@ -200,9 +200,12 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
     stage=""
     trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
 
-    # 第一步：完整校验归档，只显示前 20 项。sed 会读完整个列表，head 会提前退出
+    # 第一步：读完整个列表，确认有可恢复的条目，只显示前 20 项
     [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
-    tar -tzf "$BACKUP" | sed -n '1,20p' || exit 1
+    tar -tzf "$BACKUP" | LC_ALL=C awk 'NR <= 20 { print } END { if (!NR) exit 1 }' || {
+        echo "归档校验失败或没有可恢复的条目" >&2
+        exit 1
+    }
 
     # 第二步：解压到全新目录
     mkdir -p -- "$RESTORE_TO" || exit 1
