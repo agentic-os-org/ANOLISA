@@ -429,7 +429,7 @@ sudo ./scripts/install-deps.sh
 sudo ./scripts/setup.sh
 ```
 
-`setup.sh`、`check-env.sh` 与 `build-kernel.sh` 在使用 `uname -r` 拼软件包名、`/boot/config-<release>` 和 `/lib/modules/<release>/build` 之前，会拒绝空值、`.`、`..`、以 `-` 开头，或含 `/`、空白、换行及其他 `[A-Za-z0-9._+-]` 之外字符的内核版本。校验规则集中在 `scripts/packages.sh` 的 `is_valid_kernel_ver` / `require_kernel_release`，由各脚本共用。
+`setup.sh`、`check-env.sh`、`install-deps.sh`、`verify-env.sh` 与 `build-kernel.sh` 在使用 `uname -r` 拼软件包名、`/boot/config-<release>` 和 `/lib/modules/<release>/build` 之前，会拒绝空值、`.`、`..`、以 `-` 开头，或含 `/`、空白、换行及其他 `[A-Za-z0-9._+-]` 之外字符的内核版本。校验规则集中在 `scripts/packages.sh` 的 `is_valid_kernel_ver` / `require_kernel_release`，由各脚本共用。
 
 ### Alinux4 常见问题
 
