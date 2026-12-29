@@ -113,6 +113,78 @@ class TestCleanupMockServices:
             assert cleanup_mock_services() == 0
         mock_kill.assert_not_called()
 
+    def test_parse_ps_output_rejects_invented_non_positive_and_non_ascii_pids(self):
+        from ce_runner.infra import _parse_ps_output
+
+        stdout = (
+            "  PID  PPID  PGID COMMAND\n"
+            "   -1     1   100 python mock_services/neg.py\n"
+            "    0     1   100 python mock_services/zero.py\n"
+            " 1_23     1   123 python mock_services/underscore.py\n"
+            " \u0661\u0662\u0663     1   123 python mock_services/arabic.py\n"
+            "  700     1   700 python -c 'x\u2028-1 1 700 python mock_services/injected.py'\n"
+            "  701     1   701 python -c 'y\u20290 1 701 python mock_services/injected2.py'\n"
+            "  800     1   800 python mock_services/real.py\n"
+        )
+        entries = _parse_ps_output(stdout)
+        assert [e.pid for e in entries] == [700, 701, 800]
+        assert entries[0].args.endswith("injected.py'")
+        assert entries[1].args.endswith("injected2.py'")
+
+        # Same strictness for 3-column (no PGID) ps output.
+        legacy_stdout = (
+            "  PID  PPID COMMAND\n"
+            "   -1     1 python mock_services/neg.py\n"
+            "    0     1 python mock_services/zero.py\n"
+            " 1_23     1 python mock_services/underscore.py\n"
+            "  900     1 python mock_services/real.py\n"
+        )
+        assert [e.pid for e in _parse_ps_output(legacy_stdout)] == [900]
+
+    @pytest.mark.parametrize(
+        ("args", "expected"),
+        [
+            ("python3 -c 'import time; time.sleep(120)' mock_services/data.json", False),
+            ("python report.py mock_services/data.json", False),
+            ("bash -c 'grep x /opt/mock_services/a.py'", False),
+            ("env PYTHONPATH=/opt/mock_services/gmail python other_worker.py", False),
+            ("python scripts/check_openclaw_env.py --config /tmp/mock_services/openclaw.json", False),
+            ("python mock_services/gmail/server.py --port 9101", True),
+            ("env FOO=1 python3 mock_services/gmail/server.py --port 9102", True),
+            ("python -m mock_services.gmail.server --port 9103", True),
+            ("uvicorn mock_services.slack.server:app --port 9105", True),
+            ("python src/ce_runner/_service_exec.py python mock_services/gmail/server.py --port 9106", True),
+        ],
+    )
+    def test_is_mock_service_args_matches_only_invocation_target(self, args: str, expected: bool):
+        from ce_runner.infra import _is_mock_service_args
+
+        assert _is_mock_service_args(args) is expected
+
+    def test_cleanup_spares_non_target_mentions_and_uses_utf8_replace_for_ps(self):
+        from ce_runner.infra import cleanup_mock_services
+
+        lines = [
+            "700 1 700 python -c 'x\u2028-1 1 700 python mock_services/evil.py'",
+            "701 1 701 python -c 'y\u20280 1 701 python mock_services/evil2.py'",
+            "702 1 702 python report.py mock_services/data.json",
+            "703 1 703 env PYTHONPATH=/opt/mock_services/gmail python other_worker.py",
+            "800 1 800 python mock_services/real.py",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)) as mock_run, \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            n = cleanup_mock_services()
+
+        assert mock_run.call_args.kwargs["encoding"] == "utf-8"
+        assert mock_run.call_args.kwargs["errors"] == "replace"
+        mock_kill.assert_not_called()
+        assert [c.args for c in mock_killpg.call_args_list] == [(800, signal.SIGTERM)]
+        assert n == 1
+
 
 class TestPosixGuardsAndTreeIsolation:
     def test_missing_posix_os_attributes_fall_back_to_os_kill(self):
