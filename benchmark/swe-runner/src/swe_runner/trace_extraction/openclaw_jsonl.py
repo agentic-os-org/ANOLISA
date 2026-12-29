@@ -668,6 +668,10 @@ def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
     def matches() -> bool:
         if re.match(r"\s*(?:echo|printf)(?:\s|$)", current):
             return False
+        if re.match(r"\s*(?:[^\s]*/)?(?:which|type)(?:\s|$)", current):
+            return False
+        if re.match(r"\s*command\s+(?:-\S+\s+)*-[a-zA-Z]*[vV][a-zA-Z]*(?:\s|$)", current):
+            return False
         shell = re.match(r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+", current)
         if shell:
             try:
