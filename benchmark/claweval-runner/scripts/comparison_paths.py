@@ -33,7 +33,11 @@ def has_control_chars(value: str) -> bool:
 
 
 def _valid_home_value(value: str) -> bool:
-    return bool(value.strip()) and not has_control_chars(value)
+    path = Path(value)
+    # Path.is_absolute() can accept a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return not has_control_chars(value) and path.is_absolute()
 
 
 def _is_current_user_tilde(raw: str) -> bool:
@@ -48,6 +52,8 @@ def _is_bare_home_target(raw: str) -> bool:
 
 def _has_available_home(raw: str) -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
+    if not raw.startswith("~") or has_control_chars(raw):
+        return False
     is_current = _is_current_user_tilde(raw)
     if not is_current and (os.name == "nt" or raw.startswith("~\\")):
         return False
@@ -55,9 +61,10 @@ def _has_available_home(raw: str) -> bool:
         if "USERPROFILE" in os.environ:
             return _valid_home_value(os.environ["USERPROFILE"])
         if "HOMEPATH" in os.environ:
-            return _valid_home_value(os.environ["HOMEPATH"]) and not has_control_chars(
-                os.environ.get("HOMEDRIVE", "")
-            )
+            drive = os.environ.get("HOMEDRIVE", "")
+            if has_control_chars(drive):
+                return False
+            return _valid_home_value(os.path.join(drive, os.environ["HOMEPATH"]))
         return _valid_home_value(os.environ.get("HOME", ""))
     if is_current and "HOME" in os.environ:
         return _valid_home_value(os.environ["HOME"])
@@ -70,7 +77,7 @@ def _has_available_home(raw: str) -> bool:
             return callable(getuid) and callable(getpwuid) and _valid_home_value(getpwuid(getuid()).pw_dir)
         getpwnam = getattr(pwd, "getpwnam", None)
         return callable(getpwnam) and _valid_home_value(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
-    except (ImportError, KeyError, AttributeError):
+    except (ImportError, KeyError, AttributeError, OSError):
         return False
 
 
@@ -91,9 +98,11 @@ def expand_validated_path(path: str | os.PathLike[str], *, label: str) -> Path:
         if is_current or (os.name != "nt" and not raw.startswith("~\\")):
             if not _has_available_home(raw):
                 raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+            if os.name == "nt" and os.path.splitdrive(raw[1:].lstrip("/\\"))[0]:
+                raise ValueError(f"{label} cannot specify a drive after '~': {raw!r}")
             try:
                 expanded = os.path.expanduser(raw)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 raise ValueError(f"cannot expand home directory in {label}: {raw!r}") from exc
             if expanded.startswith("~"):
                 home_env = os.environ.get("HOME", "")
@@ -103,7 +112,7 @@ def expand_validated_path(path: str | os.PathLike[str], *, label: str) -> Path:
                 else:
                     raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
             if not _valid_home_value(expanded):
-                raise ValueError(f"{label} resolves to a path containing control characters")
+                raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
             return Path(expanded)
     candidate = Path(raw)
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
