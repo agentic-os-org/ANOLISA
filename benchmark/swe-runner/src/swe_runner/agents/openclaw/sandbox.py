@@ -32,6 +32,7 @@ from pathlib import Path
 
 from swe_runner.agents.openclaw.client import _resolve_cli_executable
 from swe_runner.agents.openclaw.config import (
+    build_openclaw_profile_env,
     load_openclaw_config,
     resolve_openclaw_home_dir,
     resolve_openclaw_state_dir_from_env,
@@ -734,6 +735,7 @@ class OpenClawSandboxManager:
         try:
             result = run_command(
                 [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
+                env=build_openclaw_profile_env(config_path=self._config_path),
                 timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
             )
             if result.returncode != 0:
@@ -853,6 +855,7 @@ class OpenClawSandboxManager:
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
         result = run_command(
             [self._cli_path, "--profile", self._profile, "sandbox", "explain", "--agent", spec.agent_id, "--json"],
+            env=build_openclaw_profile_env(config_path=self._config_path),
             timeout=_SANDBOX_EXPLAIN_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:

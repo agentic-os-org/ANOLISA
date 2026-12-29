@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,15 @@ from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.path_validation import (
     _is_directory_syntax,
     resolve_directory_path,
+    resolve_file_path,
     resolve_filesystem_path,
+)
+
+_OPENCLAW_PROFILE_ENV_VARS = (
+    "OPENCLAW_CONFIG_PATH",
+    "OPENCLAW_STATE_DIR",
+    "OPENCLAW_HOME",
+    "OPENCLAW_CONFIG",
 )
 
 # ---------------------------------------------------------------------------
@@ -131,6 +140,41 @@ def resolve_openclaw_config_path(config_path: Path | str | None = None) -> Path:
     if env_config_path is not None:
         return env_config_path
     return _resolve_openclaw_config_target(resolve_openclaw_state_dir() / "openclaw.json", "OpenClaw config path")
+
+
+def build_openclaw_profile_env(
+    config_path: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a child process environment pinned to one per-case OpenClaw profile.
+
+    Copies ``base_env`` (or ``os.environ``), removes inherited OpenClaw path
+    overrides (``OPENCLAW_CONFIG_PATH``, ``OPENCLAW_STATE_DIR``,
+    ``OPENCLAW_HOME``, ``OPENCLAW_CONFIG``), and when ``config_path`` or
+    ``state_dir`` is provided pins ``OPENCLAW_CONFIG_PATH`` and
+    ``OPENCLAW_STATE_DIR`` to absolute paths (defaulting ``OPENCLAW_STATE_DIR``
+    to ``resolved_config.parent``).
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for env_name in _OPENCLAW_PROFILE_ENV_VARS:
+        env.pop(env_name, None)
+
+    resolved_config: Path | None = None
+    if config_path is not None:
+        resolved_config = Path(os.path.abspath(resolve_file_path(config_path, label="config_path")))
+        env["OPENCLAW_CONFIG_PATH"] = str(resolved_config)
+
+    resolved_state_dir: Path | None = None
+    if state_dir is not None:
+        resolved_state_dir = Path(os.path.abspath(resolve_directory_path(state_dir, label="state_dir")))
+    elif resolved_config is not None:
+        resolved_state_dir = resolved_config.parent
+
+    if resolved_state_dir is not None:
+        env["OPENCLAW_STATE_DIR"] = str(resolved_state_dir)
+
+    return env
 
 
 def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:

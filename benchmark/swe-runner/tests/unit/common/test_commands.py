@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -79,6 +80,48 @@ def test_run_command_normalizes_text_output() -> None:
         encoding="utf-8",
         errors="replace",
     )
+
+
+def test_run_command_forwards_env_copy_only_when_provided() -> None:
+    caller_env = {"CUSTOM_FLAG": "1", "PATH": "/usr/bin"}
+    with patch("swe_runner.common.commands.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(stdout="ok", stderr="", returncode=0)
+        run_command(["echo", "hi"], env=caller_env)
+
+    assert mock_run.call_args.kwargs["env"] == caller_env
+    assert mock_run.call_args.kwargs["env"] is not caller_env
+
+    with patch("swe_runner.common.commands.subprocess.run") as mock_raw:
+        mock_raw.return_value = MagicMock(stdout=b"ok", stderr=b"", returncode=0)
+        run_command(["echo", "hi"], env=caller_env, preserve_newlines=True)
+
+    assert mock_raw.call_args.kwargs["env"] == caller_env
+    assert mock_raw.call_args.kwargs["env"] is not caller_env
+
+    with patch("swe_runner.common.commands.subprocess.run") as mock_default_raw:
+        mock_default_raw.return_value = MagicMock(stdout=b"ok", stderr=b"", returncode=0)
+        run_command(["echo", "hi"], preserve_newlines=True)
+
+    assert "env" not in mock_default_raw.call_args.kwargs
+
+
+def test_run_command_env_applies_to_child_process_without_mutating_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SWE_RUNNER_HOST_LEAK", "host-value")
+    child_env = dict(os.environ)
+    child_env.pop("SWE_RUNNER_HOST_LEAK", None)
+    child_env["SWE_RUNNER_PINNED"] = "pinned-value"
+
+    script = (
+        "import json, os; "
+        "print(json.dumps({'leak': os.environ.get('SWE_RUNNER_HOST_LEAK'), "
+        "'pinned': os.environ.get('SWE_RUNNER_PINNED')}))"
+    )
+    result = run_command([sys.executable, "-c", script], env=child_env, check=True)
+    assert json.loads(result.stdout) == {"leak": None, "pinned": "pinned-value"}
+    assert os.environ.get("SWE_RUNNER_HOST_LEAK") == "host-value"
+    assert "SWE_RUNNER_PINNED" not in os.environ
 
 
 def test_run_command_preserves_subprocess_exceptions() -> None:

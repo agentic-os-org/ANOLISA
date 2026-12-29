@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,6 +75,7 @@ def run_command(
     args: Sequence[str],
     *,
     cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
     timeout: float | None = None,
     check: bool = False,
     encoding: str = "utf-8",
@@ -85,7 +86,9 @@ def run_command(
     """Run a text command and return a normalized result.
 
     Pass a nonempty sequence of arguments. Bare strings and byte buffers
-    are rejected before launching the subprocess.
+    are rejected before launching the subprocess. When ``env`` is provided,
+    a shallow copy is passed to ``subprocess.run`` without mutating the
+    caller's mapping or ``os.environ``.
 
     ``subprocess`` exceptions are intentionally preserved so callers can map
     them to their own domain errors; nonzero checked exits raise
@@ -102,16 +105,27 @@ def run_command(
     if not normalized_args:
         raise ValueError("Command arguments must not be empty")
     resolved_cwd = resolve_directory_path(cwd, label="cwd") if cwd is not None else None
+    subprocess_env = dict(env) if env is not None else None
     if preserve_newlines or preserve_stdout_bytes:
         # Text mode translates CRLF and bare CR even on Linux. For data
         # such as a diff, those bytes can be part of a hunk's context.
-        raw = subprocess.run(
-            list(normalized_args),
-            cwd=resolved_cwd,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        if subprocess_env is not None:
+            raw = subprocess.run(
+                list(normalized_args),
+                cwd=resolved_cwd,
+                env=subprocess_env,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+        else:
+            raw = subprocess.run(
+                list(normalized_args),
+                cwd=resolved_cwd,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
         stdout_errors = "surrogateescape" if preserve_stdout_bytes and raw.returncode == 0 else errors
         result = CommandResult(
             args=normalized_args,
@@ -120,16 +134,30 @@ def run_command(
             stderr=_decode_stream(raw.stderr, encoding=encoding, errors=errors),
         )
     else:
-        completed = subprocess.run(
-            list(normalized_args),
-            cwd=str(resolved_cwd) if resolved_cwd is not None else None,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            encoding=encoding,
-            errors=errors,
-        )
+        cwd_text = str(resolved_cwd) if resolved_cwd is not None else None
+        if subprocess_env is not None:
+            completed = subprocess.run(
+                list(normalized_args),
+                cwd=cwd_text,
+                env=subprocess_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                encoding=encoding,
+                errors=errors,
+            )
+        else:
+            completed = subprocess.run(
+                list(normalized_args),
+                cwd=cwd_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                encoding=encoding,
+                errors=errors,
+            )
         result = CommandResult(
             args=normalized_args,
             returncode=completed.returncode,
