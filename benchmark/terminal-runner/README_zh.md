@@ -280,6 +280,8 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，并在调用环境未显式指定时清除继承的 `OPENCLAW_HOME` 和 `OPENCLAW_CONFIG`，确保重试使用同一份试验文件。
 
+生成试验用 `openclaw.json` 时，运行器不仅会将 `agents.defaults.sandbox` 设为 `{"mode": "off"}`，还会将选中 `agents.list` 条目上的 `sandbox` 覆盖为 `{"mode": "off"}`（按 `OPENCLAW_AGENT_ID` 不区分大小写匹配；使用默认 `"main"` 且列表中无 `"main"` 条目时回退匹配 `"default": true`），同时保持其他条目和宿主机 `~/.openclaw/openclaw.json` 不变。
+
 ### 自动 skill 提示
 
 Skill 提示按优先级从高到低加载：
