@@ -1628,6 +1628,7 @@ with status 2 before printing totals or replacing the CSV. Restore
 directory access and retry. A missing `sessions/` directory still allows
 the audit to report traces without an archive.
 
+The token audit writes UTF-8 to stdout so names survive redirected output.
 For `--csv`, choose a separate output file. If the destination is a selected
 session, trace or session map, even through a hard link or symlink, the
 command exits with an error and preserves the input.

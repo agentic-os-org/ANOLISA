@@ -41,6 +41,35 @@ def write_pair(root: Path, name: str) -> None:
     (run / "trial.jsonl").write_text(json.dumps(trace) + "\n", encoding="utf-8")
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_ascii_console_preserves_unicode_audit_names(tmp_path: Path, missing: bool):
+    write_pair(tmp_path, "演示")
+    if missing:
+        (tmp_path / "演示" / "trial.jsonl").unlink()
+    report = tmp_path / "结果.csv"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(tmp_path),
+            "--detail",
+            "--csv",
+            str(report),
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "ascii"},
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "演示/trial" in result.stdout
+    assert str(report) in result.stdout
+    status = "missing_trace" if missing else "ok"
+    assert f"演示,trial,{status}," in report.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("suffix", [".session.jsonl", ".SESSION.JSONL"])
 @pytest.mark.parametrize("tokens", [10, 17])
 def test_trace_case_alias_is_counted_once(tmp_path: Path, suffix: str, tokens: int) -> None:
