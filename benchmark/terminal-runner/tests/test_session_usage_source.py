@@ -150,3 +150,37 @@ def test_known_id_still_wins_over_newer_transcript_and_trajectory(trial: Trial) 
     write_rows(sessions / "other.trajectory.jsonl", 30, {"type": "run"})
     report = run("active")
     assert report is not None and report["total_tokens"] == 10
+
+
+def test_one_file_two_sessions(trial: Trial) -> None:
+    sessions, run = trial
+    fixture = Path(__file__).resolve().parent / "fixtures" / "conflicting_session_headers.jsonl"
+    (sessions / "active.jsonl").write_bytes(fixture.read_bytes())
+    assert run("active") is None
+
+
+def test_matching_filename_with_other_session_header_is_rejected(trial: Trial) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl",
+        2_000_000_000,
+        {"type": "session", "id": "other"},
+        usage(8, 2),
+    )
+    assert run("active") is None
+
+
+def test_repeated_same_session_header_still_reports_usage(trial: Trial) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl",
+        2_000_000_000,
+        {"type": "session", "id": "active"},
+        usage(8, 2),
+        {"type": "session", "id": "active"},
+        usage(5, 1),
+    )
+    report = run("active")
+    assert report is not None
+    assert report["num_rounds"] == 2
+    assert report["total_tokens"] == 16
