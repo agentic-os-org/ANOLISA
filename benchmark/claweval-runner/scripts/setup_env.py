@@ -935,15 +935,21 @@ def patch_dockerfile_remove_tuna_mirror():
     original = contents.decode("utf-8")
     new_lines: list[str] = []
     removed = 0
+    dropped_terminal_line = False
     for line in original.splitlines(keepends=True):
         stripped = line.strip().rstrip("\\").strip()
-        if stripped.startswith("-i https://pypi.tuna.tsinghua.edu.cn"):
+        if stripped.startswith("-i https://pypi.tuna.tsinghua.edu.cn") or stripped.startswith(
+            "--trusted-host pypi.tuna.tsinghua.edu.cn"
+        ):
             removed += 1
+            dropped_terminal_line = not line.rstrip("\r\n").rstrip().endswith("\\")
             continue
-        if stripped.startswith("--trusted-host pypi.tuna.tsinghua.edu.cn"):
-            removed += 1
-            continue
+        if dropped_terminal_line and new_lines:
+            new_lines[-1] = re.sub(r"[ \t]*\\(\r?\n|\r)?$", r"\1", new_lines[-1])
+            dropped_terminal_line = False
         new_lines.append(line)
+    if dropped_terminal_line and new_lines:
+        new_lines[-1] = re.sub(r"[ \t]*\\(\r?\n|\r)?$", r"\1", new_lines[-1])
     new_content = "".join(new_lines).replace(" (PyPI via TUNA mirror)", "")
 
     if new_content == original:
