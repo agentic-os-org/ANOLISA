@@ -80,8 +80,11 @@ def build_component(domain: str, mode: str) -> Component | None:
     def optional(module: str):
         try:
             return importlib.import_module(module)
-        except ImportError:
-            return None
+        except ModuleNotFoundError as exc:
+            # Only the requested module or an absent parent means no entry.
+            if exc.name and (module == exc.name or module.startswith(exc.name + ".")):
+                return None
+            raise
 
     if domain == "json":
         module = optional("headroom.transforms.smart_crusher")
