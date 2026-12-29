@@ -117,8 +117,10 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 LOG_FILE="~/build.log"
                 OS_RELEASE_FILE="~/os-release"
                 BOOT_CONFIG_DIR="~/boot"
+                KBUILD_OUTPUT="~/kbuild"
+                KCONFIG_CONFIG="~/board.config"
                 source "{SCRIPT}"
-                printf '%s\n' "$OUTPUT_DIR" "$WORK_DIR" "$LOG_FILE" "$OS_RELEASE_FILE" "$BOOT_CONFIG_DIR"
+                printf '%s\n' "$OUTPUT_DIR" "$WORK_DIR" "$LOG_FILE" "$OS_RELEASE_FILE" "$BOOT_CONFIG_DIR" "$KBUILD_OUTPUT" "$KCONFIG_CONFIG"
                 ps() {{ :; }}
                 show_status
                 """
@@ -129,6 +131,8 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertIn(f"{home}/build.log", result.stdout)
             self.assertIn(f"{home}/os-release", result.stdout)
             self.assertIn(f"{home}/boot", result.stdout)
+            self.assertIn(f"{home}/kbuild", result.stdout)
+            self.assertIn(f"{home}/board.config", result.stdout)
             self.assertIn("tilde log line", result.stdout)
             self.assertFalse((root / "~").exists())
 
