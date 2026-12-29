@@ -2,18 +2,78 @@
 # SPDX-License-Identifier: Apache-2.0
 # Publish a private SQL archive only when both sides of the pipeline succeed.
 set -euo pipefail
+set +m
 
 tmp=""
 pipe_dir=""
 dump_pid=""
 gzip_pid=""
+TERM_GRACE_SECONDS="${TERM_GRACE_SECONDS-5}"
+
+validate_term_grace() {
+    case "$TERM_GRACE_SECONDS" in
+        ''|*[!0-9]*)
+            echo 'dump_sql_gzip: TERM_GRACE_SECONDS must be a positive integer' >&2
+            return 2
+            ;;
+    esac
+    TERM_GRACE_SECONDS=$((10#$TERM_GRACE_SECONDS))
+    if (( TERM_GRACE_SECONDS < 1 )); then
+        echo 'dump_sql_gzip: TERM_GRACE_SECONDS must be a positive integer' >&2
+        return 2
+    fi
+}
+
+signal_stage() {
+    local pid=$1 signal=$2
+    [ -n "$pid" ] || return 0
+    # Signal the process group and the leader PID: before setsid(2) runs the
+    # group does not exist yet, and a stage blocked opening the FIFO may not
+    # have exec'd setsid at all.
+    kill "-$signal" -- "-$pid" 2>/dev/null || true
+    kill "-$signal" "$pid" 2>/dev/null || true
+}
+
+pid_alive() {
+    local pid=$1 stat
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/stat" ]; then
+        read -r stat < "/proc/$pid/stat" 2>/dev/null || return 1
+        case "${stat##*) }" in
+            Z\ *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+stage_alive() {
+    local pid=$1
+    [ -n "$pid" ] || return 1
+    kill -0 -- "-$pid" 2>/dev/null && return 0
+    pid_alive "$pid"
+}
 
 stop_active_pipeline() {
     # Signal both stages before waiting so neither stays blocked on the FIFO
     # while the other shuts down. Send TERM (not INT, which POSIX ignores for
-    # backgrounded commands).
-    [ -n "$dump_pid" ] && kill -TERM "$dump_pid" 2>/dev/null || true
-    [ -n "$gzip_pid" ] && kill -TERM "$gzip_pid" 2>/dev/null || true
+    # backgrounded commands), then escalate to KILL if a stage or any of its
+    # descendants ignores TERM.
+    local dump_group=$dump_pid
+    local gzip_group=$gzip_pid
+    signal_stage "$dump_group" TERM
+    signal_stage "$gzip_group" TERM
+    # SECONDS has one-second granularity, so wait until it is strictly greater
+    # than the grace period to guarantee at least TERM_GRACE_SECONDS elapse.
+    SECONDS=0
+    while stage_alive "$dump_group" || stage_alive "$gzip_group"; do
+        if (( SECONDS > TERM_GRACE_SECONDS )); then
+            signal_stage "$dump_group" KILL
+            signal_stage "$gzip_group" KILL
+            break
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
     if [ -n "$dump_pid" ]; then
         wait "$dump_pid" 2>/dev/null || true
         dump_pid=""
@@ -50,6 +110,7 @@ case "$1" in
     mysqldump|mariadb-dump|pg_dump|pg_dumpall) ;;
     *) echo "Unsupported SQL dump command: $1" >&2; exit 2 ;;
 esac
+validate_term_grace || exit $?
 
 publish_dump() {
     local archive=$1 destination=$2 bytes
@@ -78,12 +139,33 @@ pipe_dir=$(mktemp -d)
 pipe_path="$pipe_dir/sql.pipe"
 mkfifo -- "$pipe_path"
 
+# Keep the caller's terminal available to the dump stage for interactive
+# password prompts. setsid detaches the stage's controlling terminal, so
+# clients that open /dev/tty fall back to stdin without SIGTTIN. Non-tty
+# stdin stays on /dev/null as it did for background jobs without job control.
+if [ -t 0 ]; then
+    exec 3<&0
+else
+    exec 3</dev/null
+fi
+
 # Connect dump and gzip via a private FIFO and wait explicitly so HUP/INT/TERM
 # traps fire immediately instead of deferring until a foreground pipeline exits.
-gzip < "$pipe_path" > "$tmp" &
-gzip_pid=$!
-"$@" > "$pipe_path" &
-dump_pid=$!
+# Each stage runs in its own session/process group so cleanup can signal
+# descendants even after the stage leader exits.
+if command -v setsid >/dev/null 2>&1; then
+    setsid -- gzip < "$pipe_path" > "$tmp" &
+    gzip_pid=$!
+    setsid -- "$@" <&3 > "$pipe_path" &
+    dump_pid=$!
+else
+    set -m
+    gzip < "$pipe_path" > "$tmp" &
+    gzip_pid=$!
+    "$@" <&3 > "$pipe_path" &
+    dump_pid=$!
+    set +m
+fi
 
 dump_rc=0
 wait "$dump_pid" || dump_rc=$?
