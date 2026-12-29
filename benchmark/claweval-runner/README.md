@@ -1137,6 +1137,10 @@ For sandbox `Bash`, a negative `exit_code` means a timeout or termination
 by a signal. Reconvert affected sessions so these attempts count as failures.
 A positive exit code still counts as a completed command.
 
+If a sandbox reply includes a diagnostic text block alongside the JSON
+result, the converter still checks the operation for errors. If the blocks
+form one JSON response, only its top-level fields determine the status.
+
 Gateway health checks, including polling after a restart, and local mock service
 resets bypass HTTP proxies set in the environment. Set `gateway.port` in
 `openclaw.json` to an integer from 1 to 65535. The runner skips the health
