@@ -249,14 +249,46 @@ def test_same_time_reply_before_request_cannot_be_replaced(tmp_path: Path, other
     assert dispatch["response_body"] == ""
 
 
-def test_older_named_result_does_not_block_a_legacy_reply(tmp_path: Path) -> None:
+@pytest.mark.parametrize("other", ["list", None])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("order", ["after", "split", "first"])
+def test_repeated_named_result_keeps_its_dispatch(
+    tmp_path: Path, other: str | None, failed: bool, order: str
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    request = _message("assistant", [call], 1)
+    stray = _message("toolResult", [{"type": "text", "text": "inbox"}], 2)
+    stray["message"].update(toolCallId="x", isError=not failed)
+    if other:
+        stray["message"]["toolName"] = other
+    exact = _message("toolResult", [{"type": "text", "text": "read"}], 3)
+    exact["message"].update(toolCallId="x", toolName="lookup", isError=failed)
+    rows = {
+        "after": [request, stray, exact, exact],
+        "split": [exact, request, stray, exact],
+        "first": [request, exact, stray, exact],
+    }[order]
+
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == 1
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["response_body"] == "read"
+    assert dispatch["response_status"] == (500 if failed else 200)
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_older_named_result_does_not_block_a_legacy_reply(
+    tmp_path: Path, copies: int
+) -> None:
     old = _message("toolResult", [{"type": "text", "text": "old"}], 0)
     old["message"].update(toolCallId="x", toolName="lookup", isError=True)
     call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
     reply = _message("toolResult", [{"type": "text", "text": "current"}], 2)
     reply["message"]["toolCallId"] = "x"
 
-    events, _ = _convert(tmp_path, [old, _message("assistant", [call], 1), reply])
+    rows = [old] * copies + [_message("assistant", [call], 1), reply]
+    events, _ = _convert(tmp_path, rows)
     (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
     assert dispatch["response_status"] == 200
     assert dispatch["response_body"] == "current"

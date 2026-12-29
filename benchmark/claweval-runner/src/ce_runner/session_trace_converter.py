@@ -173,6 +173,7 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
     # recorded time even though the request appears later in the file.
     future: dict[str, tuple[datetime, Decimal]] = {}
     early: set[int] = set()
+    named_after_request: set[str] = set()
     for index in reversed(range(len(events))):
         event = events[index]
         if event.get("type") != "message":
@@ -197,6 +198,10 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
                     tools = calls[key]
                     name = block.get("name", "")
                     tools[name] = index if name not in tools else None
+                    # Scanning backwards, these replies follow the request in
+                    # file order. A repeated name has no unique reply index.
+                    if name in replies.get(key, {}):
+                        named_after_request.add(key)
                     start = _event_time(_session_timestamp(event))
                     if start is not None and (key not in future or start < future[key]):
                         future[key] = start
@@ -224,7 +229,11 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
                     # A stray reply must not consume the only request before
                     # its exact match. Earlier rows still need timestamp proof.
                     match = results.get(tool)
-                    if match is not None:
+                    if match is None:
+                        # A replay still identifies the requested tool. Only
+                        # moving an early result needs a unique position.
+                        require_name = key in named_after_request
+                    else:
                         require_name = True
                         # Only a provably stale match leaves room for an
                         # unnamed legacy reply. Equal times prove no order.
