@@ -105,7 +105,10 @@ def load_config(config_path: str | None, args: argparse.Namespace) -> dict:
     )
 
 
-def get_llm_client(api_key: str, base_url: str):
+_LLM_TIMEOUT = 60.0
+
+
+def get_llm_client(api_key: str, base_url: str, *, timeout: float = _LLM_TIMEOUT):
     try:
         from openai import OpenAI
     except ImportError:
@@ -114,6 +117,7 @@ def get_llm_client(api_key: str, base_url: str):
     return OpenAI(
         api_key=api_key,
         base_url=base_url,
+        timeout=timeout,
     )
 
 
