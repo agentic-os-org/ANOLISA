@@ -245,6 +245,37 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
 
+    def test_non_ipv4_default_gateway_falls_back_to_nexthop_route(self) -> None:
+        routes = [
+            "default via 2001:db8::1 dev eth0",
+            "default nhid 42 via 192.168.1.1 dev eth1",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_non_ipv4_nexthop_gateway_falls_back_to_next_nexthop_route(self) -> None:
+        routes = [
+            "default nhid 41 via 2001:db8::1 dev eth0",
+            "default nhid 42 via 192.168.1.1 dev eth1",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_all_non_ipv4_via_and_nexthop_gateways_fail_without_ping(self) -> None:
+        routes = [
+            "default via 2001:db8::1 dev eth0",
+            "default nhid 42 via 2001:db8::2 dev eth1",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no IPv4 default gateway found", result.stderr)
+            self.assertEqual(lines, [])
+
     def test_invalid_ipv4_gateway_fails_without_ping(self) -> None:
         for route in (
             "default via not-an-ip dev eth0",
