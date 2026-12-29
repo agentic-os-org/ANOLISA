@@ -33,7 +33,7 @@ lifecycle: production
 - `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
 - `setup.sh` 用 `printf` 原样打印检测到的 gcc、make、kmod 版本行和不支持的架构名，不会把其中的反斜杠转义解释为控制字符；版本输出里的 `\c`、`\n` 或反斜杠转义的 ANSI 序列不会截断状态行或注入终端控制字符
 - 刷新上游内核源码时，脚本先在临时目录内解压并检查 `Makefile`，再替换不完整的旧目录。解压时不会进入 `CDPATH` 指向的其他 `unpack` 目录。解压失败时旧目录保持原样。如果替换失败且无法自动恢复，请按错误信息给出的路径找回旧目录中的 `.config` 等文件。替换成功后旧目录会被清理，请事先备份本地修改。
-- `verify-env.sh` 在 Step 4 拒绝含控制字符的 `KERNEL_BUILD_DIR`，以及 `readlink -f` 解析出的符号链接目标路径中的控制字符（命中时以同一条消息失败，不再打印解析后的路径），并在构建目录缺失、软链断裂、不是目录、不可访问或 Kbuild `Makefile` 缺失/不可读时跳过 Step 8 编译；在切换至临时目录前将相对 `KERNEL_BUILD_DIR` 解析为绝对路径；Step 8 通过环境变量向静态 `Makefile` 传入 `KERNEL_DIR` 与 `M`（并对 `M` 中的 `$` 转义），避免路径中的 Make/Shell 元字符被求值或截断
+- `verify-env.sh` 在 Step 4 拒绝含控制字符的 `KERNEL_BUILD_DIR`，以及 `readlink -f` 解析出的符号链接目标路径中的控制字符（命中时以同一条消息失败，不再打印解析后的路径），并在构建目录缺失、软链断裂、不是目录、不可访问或 Kbuild `Makefile` 缺失/不可读时跳过 Step 8 编译；`setup.sh` 和 `check-env.sh` 同样拒绝解析后的符号链接目标路径中的控制字符（`setup.sh` 向 stderr 报同一条消息并以状态 1 退出，`check-env.sh` 将构建目录标记为缺失且无效并在摘要中报告）；在切换至临时目录前将相对 `KERNEL_BUILD_DIR` 解析为绝对路径；Step 8 通过环境变量向静态 `Makefile` 传入 `KERNEL_DIR` 与 `M`（并对 `M` 中的 `$` 转义），避免路径中的 Make/Shell 元字符被求值或截断
 - `packages.sh` 为 `make`、`rpmbuild` 与 `sudo` 提供包装函数，在子 shell 中清除 `MAKEFLAGS`、`GNUMAKEFLAGS`、`MFLAGS`、`MAKEFILES`、`MAKEOVERRIDES`、`MAKELEVEL` 和 `MAKE` 后再调用真实命令，避免调用方的 make 环境把 `verify-env.sh` / `build-kernel.sh` 的内部编译变成 dry-run 或重定向到其他 makefile；`PATH`、`TMPDIR` 与调用方环境保持不变
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟
