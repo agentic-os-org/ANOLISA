@@ -435,6 +435,7 @@ def analyze_traces_command(
     end: str,
     run_metadata: str | Path | None,
     dry_run: bool = False,
+    model_percentiles: bool = False,
 ) -> TraceAnalysisCommandResult | dict[str, object]:
     """Collect available traces and export analysis CSV files."""
     # Collection publishes numbered traces that a retry would count again.
@@ -487,6 +488,7 @@ def analyze_traces_command(
         output_dir=analyze_output,
         trim_ratio=trim_ratio,
         trace_files=trace_files,
+        model_percentiles=model_percentiles,
     )
     return TraceAnalysisCommandResult(
         recorded_trace_count=len(trace_files) if trace_files is not None else None,

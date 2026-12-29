@@ -1102,6 +1102,18 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
+To compare typical and high-usage runs, add `--model-percentiles`. Only
+`trace_model_summary.csv` gains columns. Each model gets a sample count,
+P50 and P95 for input tokens, output tokens, total tokens and steps. Each
+metric uses the same executions as its mean, before trimming. Missing or
+blank counts retain the existing zero default. Invalid counts are excluded
+per field. A total needs both counts from the same execution.
+
+For `n` samples, percentile `p` is the value at one-based rank `ceil(p * n / 100)`
+in ascending order. With 18 runs of 10 tokens and two of 110, the mean is
+20, P50 is 10 and P95 is 110. With no samples the count is zero and both
+percentiles are blank.
+
 CSV means, including trimmed means, are rounded from the exact counts
 to two decimal places. Ties go to the even hundredth. For example,
 107 input tokens over 40 executions give `2.68`.
@@ -1249,6 +1261,7 @@ relative `./~/...` paths and literal spaces are preserved.
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
+| `--model-percentiles` | `false` | Append sample counts and P50/P95 to the model summary. |
 | `--trim-ratio` | `0.1` | Finite numeric tail trim ratio in `[0, 0.5)` (rejects booleans, non-numeric values, non-finite floats, and out-of-range integers including arbitrarily large integers with an analysis error instead of `OverflowError`/`ValueError`). Both normal and dry runs reject invalid values before writing logs or collecting traces. |
 | `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory (requires `--start` or `--run-metadata`) |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |

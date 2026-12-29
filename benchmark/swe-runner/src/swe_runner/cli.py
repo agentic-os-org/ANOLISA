@@ -245,6 +245,11 @@ def analyze_traces(
     ),
     output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     trim_ratio: float = typer.Option(0.1, "--trim-ratio", help="Tail trim ratio for trimmed means"),
+    model_percentiles: bool = typer.Option(
+        False,
+        "--model-percentiles",
+        help="Append sample counts and P50/P95 for tokens and steps to the per-model CSV",
+    ),
     openclaw_profiles_dir: str | None = typer.Option(
         None,
         "--openclaw-profiles-dir",
@@ -266,6 +271,7 @@ def analyze_traces(
             trace_root=trace_root,
             output=output,
             trim_ratio=trim_ratio,
+            model_percentiles=model_percentiles,
             openclaw_profiles_dir=openclaw_profiles_dir,
             start=start,
             end=end,
