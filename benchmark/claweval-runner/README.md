@@ -889,6 +889,12 @@ aborting the scan, so later terminal usage and valid grading records remain
 reachable (and trailing replacement or identity-mismatch records are still
 enforced).
 
+If a read error interrupts the scan, a later record could still change
+the verdict. The runner discards the partial grade and keeps token counts
+already read. A successful grader exit then yields `grader_result_unavailable`.
+A nonzero exit retains the grader error. Once the trace is readable,
+resume the batch with `--resume-from DIR --retry-failed` to retry the trial.
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if

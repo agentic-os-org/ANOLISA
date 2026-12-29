@@ -17,6 +17,7 @@ denominator of the real batch aggregation.
 """
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -120,6 +121,50 @@ def test_successfully_graded_zero_and_positive_scores_remain_authoritative(
     assert not result.get("error")
     assert result["task_score"] == score
     assert result["passed"] is (score >= 0.75)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "error"), [(0, "grader_result_unavailable"), (1, "grader_rc_1")]
+)
+def test_interrupted_read_discards_grade_but_keeps_usage(
+    pipeline: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    error: str,
+) -> None:
+    trace = tmp_path / "trial.jsonl"
+    original = (
+        b'{"type":"trace_start","trace_id":"a"}\n'
+        b'{"type":"trace_end","input_tokens":0,"output_tokens":7}\n'
+    )
+    trace.write_bytes(original)
+
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        attempt = cmd[cmd.index("--grading-attempt-id") + 1]
+        grade = {"type": "grading_result", "grading_attempt_id": attempt}
+        first = dict(grade, passed=True, task_score=1, scores={"completion": 1})
+        last = dict(grade, passed=False, task_score=0)
+        prefix = original + json.dumps(first).encode() + b"\n"
+        staged = trace.with_suffix(".tmp")
+        staged.write_bytes(prefix + json.dumps(last).encode() + b"\n")
+        staged.replace(trace)
+
+        class InterruptedTrace(io.FileIO):
+            def __next__(self) -> bytes:
+                if self.tell() == len(prefix):
+                    raise OSError("read failed before replacement grade")
+                return super().__next__()
+
+        monkeypatch.setattr(pipeline, "open", InterruptedTrace, raising=False)
+        return types.SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    assert result.get("error") == error
+    assert result["passed"] is False
+    assert result["task_score"] == result["completion"] == 0
+    assert (result["input_tokens"], result["output_tokens"]) == (0, 7)
 
 
 @pytest.mark.parametrize("verdict", ["false", "true", None, [], {}, 2, 1.0])

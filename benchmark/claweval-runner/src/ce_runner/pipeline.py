@@ -294,7 +294,9 @@ def _read_grading_scores(
                     scores["passed"] = passed
                     grading_result_seen = True
     except Exception:
-        pass
+        # An unread tail may replace the grade. Keep measured trace_end usage.
+        scores.update(empty)
+        return scores, False
     return scores, grading_result_seen
 
 
