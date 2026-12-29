@@ -268,6 +268,10 @@ reply, even if metadata repeats the diagnostic. If the only response is
 an `isError: true` payload with text, the no-output guard still treats it
 as a reply and does not retry the same prompt.
 
+If a payload repeats `isError`, any `true` value marks that payload as a
+diagnostic. Other payloads in the same reply can still supply commands
+or confirm completion.
+
 A zero CLI exit code does not guarantee a successful turn. The external agent
 fails the trial if the reply sets `meta.aborted` to `true`, reports `error`,
 `aborted` or `length` in `meta.stopReason`, or supplies a nonempty `meta.error.kind`
