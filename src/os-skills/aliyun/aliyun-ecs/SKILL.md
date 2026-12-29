@@ -85,7 +85,7 @@ REGION_ID=$(curl -s http://100.100.100.200/latest/meta-data/region-id)
 INSTANCE_TYPE=$(curl -s http://100.100.100.200/latest/meta-data/instance/instance-type)
 ```
 
-> 更多Metadata字段及使用方法请参考 [metadata-api.md](references/metadata-api.md)；脚本 `scripts/get-metadata.sh` 支持 V1 和 IMDSv2（直连绕过环境代理并设置连接/总超时，IMDSv2 校验 `TOKEN_TTL` 且未获有效 token 时直接失败不降级 V1），并在调用 `curl` 前拒绝空路径、前导 `/`、`..`、空白/控制字符、`?`、`#`、`%`、反斜杠和 curl 通配符 `[`、`]`、`{`、`}`；调用 `curl` 时始终传入 `-g`（`--globoff`）。
+> 更多Metadata字段及使用方法请参考 [metadata-api.md](references/metadata-api.md)；脚本 `scripts/get-metadata.sh` 支持 V1 和 IMDSv2（直连绕过环境代理并设置连接/总超时，IMDSv2 校验 `TOKEN_TTL` 且未获有效 token 时直接失败不降级 V1），并在调用 `curl` 前拒绝空路径、前导 `/`、`..`、空白/控制字符、`?`、`#`、`%`、反斜杠和 curl 通配符 `[`、`]`、`{`、`}`；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝；`--v2` 模式同样校验 `TOKEN_URL`，V1 模式忽略未使用的 `TOKEN_URL`；调用 `curl` 时始终传入 `-g`（`--globoff`），并把 URL 放在 `--` 之后。
 
 ## 常用操作
 
