@@ -639,11 +639,12 @@ def _link_process_polls(
                 del pending[session]
 
 
-def _join_shell_lines(command: str) -> str:
-    """Remove shell line continuations before splitting the recorded command."""
-    if "\\\n" not in command:
+def _prepare_shell_command(command: str) -> str:
+    """Join continued lines and strip redirection descriptors before shlex."""
+    if "\\\n" not in command and ">" not in command and "<" not in command:
         return command
     quote = ""
+    word_start = 0
     parts = []
     chars = iter(command)
     for char in chars:
@@ -658,6 +659,14 @@ def _join_shell_lines(command: str) -> str:
             quote = ""
         elif not quote and char in ("'", '"'):
             quote = char
+        if not quote and char in " \t\r\n;&|()<>":
+            # Only bare digits touching a redirect are a descriptor. After
+            # shlex, 2>file, '2'>file and 2 >file would be indistinguishable.
+            if char in "<>":
+                word = "".join(parts[word_start:])
+                if word.isascii() and word.isdigit():
+                    del parts[word_start:]
+            word_start = len(parts) + 1
         parts.append(char)
     return "".join(parts)
 
@@ -939,7 +948,7 @@ def _parse_mcporter_call(
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
-    command = _join_shell_lines(command)
+    command = _prepare_shell_command(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -948,17 +957,24 @@ def _parse_mcporter_call(
     except ValueError:
         return None
 
-    separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
+    redirects = {">", ">>", "<", ">&", "<&", "&>", "&>>", "<<<", "<>"}
     command_boundaries = {";", "&&", "||", "|", "&", "("}
     for index, token in enumerate(tokens[:-1]):
         if token.rsplit("/", 1)[-1] != "mcporter":
             continue
         if index and tokens[index - 1] not in command_boundaries:
             continue
-        end = index + 1
-        while end < len(tokens) and tokens[end] not in separators:
-            end += 1
-        arguments = _mcporter_call_args(tokens[index + 1 : end])
+        argv = []
+        remaining = iter(tokens[index + 1 :])
+        for part in remaining:
+            if part in command_boundaries or part == ")":
+                break
+            if part in redirects:
+                # The shell consumes the target even after MCPorter's --.
+                next(remaining, None)
+            else:
+                argv.append(part)
+        arguments = _mcporter_call_args(argv)
         if arguments:
             break
     else:
@@ -979,8 +995,7 @@ def _parse_mcporter_call(
         index == 0
         and command.strip().count("\n") == sum(part.count("\n") for part in parts)
         and not any(
-            part and not part.strip(lexer.punctuation_chars)
-            and part not in {">", ">>", "<", ">&", "<&", "&>", "&>>", "<<<", "<>"}
+            part and not part.strip(lexer.punctuation_chars) and part not in redirects
             for part in parts
         )
     )

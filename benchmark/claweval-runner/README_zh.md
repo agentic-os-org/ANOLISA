@@ -1002,6 +1002,10 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `--` 后的参数按原文处理。位置参数过多或对应字段不全是字符串时，只保留具名输入。
 请重新转换旧会话再评分，让评分器能把服务错误对应到原始请求。
 
+`2>/dev/null`、`2>&1` 等 Shell 重定向不会传入工具参数。
+在 `lookup 2 >out` 中，空格分隔的 `2` 仍是位置参数。
+请先重新转换受影响的会话，再评分。轨迹会保留原始 `exec` 命令。
+
 `--config` 等全局选项可放在 `call` 前后。例如，
 `mcporter --config run.json call lookup` 和
 `mcporter call --config run.json lookup` 现在生成相同的工具记录，

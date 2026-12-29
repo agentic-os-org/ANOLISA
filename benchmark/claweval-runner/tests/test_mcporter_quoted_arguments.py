@@ -464,6 +464,33 @@ def test_mcporter_positional_requests(
     assert virtual["request_body"] == expected
 
 
+@pytest.mark.parametrize(
+    ("args", "query"),
+    [
+        ("outlook 2>/dev/null", "outlook"),
+        ("outlook 2>>errors.log", "outlook"),
+        ("-- https://a.test/?q=x 2>&1", "https://a.test/?q=x"),
+        ("2>'error log' outlook", "outlook"),
+        ("outlook 2>errors | cat", "outlook"),
+        ("outlook 2\\\n>/dev/null", "outlook"),
+        ("2 >/dev/null", "2"),
+        ("'2'>/dev/null", "2"),
+        (r"\2>/dev/null", "2"),
+        ("'2>/dev/null'", "2>/dev/null"),
+        ("version2>/dev/null", "version2"),
+        ("'message 2'>/dev/null", "message 2"),
+        (r"message\ 2>/dev/null", "message 2"),
+    ],
+)
+def test_mcporter_redirects_keep_positional_input(
+    tmp_path: Path, args: str, query: str
+) -> None:
+    command = f"mcporter call claw-eval-demo.lookup {args}"
+    raw, virtual = _dispatches(tmp_path, command, fields={"query": {"type": "string"}})
+    assert raw["request_body"] == {"command": command}
+    assert virtual["request_body"] == {"query": query}
+
+
 def _dispatches(
     tmp_path: Path, command: str, *, details=None, text="found", fields=None
 ) -> list[dict]:
