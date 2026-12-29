@@ -496,6 +496,11 @@ the legacy result, resume refuses to reuse that result. Run `--redo` again
 to finish the update. For an untouched older run, resume checks the
 manifest hash when available and otherwise falls back to the instance ID.
 
+If an existing `input_manifest.json` cannot be decoded as a JSON object
+with unique keys, the runner cannot verify the agent or the dataset row.
+Restore the file named in the error or choose a fresh `--output` directory.
+This check also runs with `--redo` and `--retry-failed`.
+
 `--retry-failed` skips only results with `success: true`, so preparation failures,
 agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted

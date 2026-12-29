@@ -354,20 +354,23 @@ class RunOutputStore:
         for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-            except ValueError:
-                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
-                continue
-            if isinstance(manifest, dict):
-                _check_agent(manifest.get("agent_name"), agent_name, path)
-                instance_id = manifest.get("instance_id")
-                dataset = manifest.get("dataset")
-                if (
-                    isinstance(instance_id, str)
-                    and instance_id in selected
-                    and isinstance(dataset, dict)
-                    and is_current_manifest(self.output_dir, path, instance_id)
-                ):
-                    manifests[instance_id] = dataset
+                if not isinstance(manifest, dict):
+                    raise ValueError("expected a JSON object")
+            except (ValueError, RecursionError) as exc:
+                # For older results this can be the only record of the dataset row.
+                raise RunResumeError(
+                    f"Cannot verify {path}: {exc}. Restore the manifest or use a new --output directory."
+                ) from exc
+            _check_agent(manifest.get("agent_name"), agent_name, path)
+            instance_id = manifest.get("instance_id")
+            dataset = manifest.get("dataset")
+            if (
+                isinstance(instance_id, str)
+                and instance_id in selected
+                and isinstance(dataset, dict)
+                and is_current_manifest(self.output_dir, path, instance_id)
+            ):
+                manifests[instance_id] = dataset
 
         attempted: set[str] = set()
         for instance_id, result in self._attempted_results(successful_only, agent_name):
