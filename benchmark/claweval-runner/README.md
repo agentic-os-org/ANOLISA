@@ -1270,6 +1270,15 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+On POSIX systems, `ce_runner.parallel.start_mock_services_with_offset()` starts
+each mock service in its own session and process group (`start_new_session=True`),
+rejects negative `port_offset` values before spawning any service, clamps
+readiness-loop health probe timeouts and retry sleeps to the remaining
+`ready_timeout` budget, and rolls back failed or interrupted startups by
+terminating each service's isolated process group (`SIGTERM` then `SIGKILL`) so
+worker grandchildren cannot survive as orphans while always sparing the caller's
+process group.
+
 A standalone MCPorter call counts once when the grader computes recovery
 from tool failures. The trace keeps the original `exec` and matching
 `process` polls with `mcporter_transport_for` pointing to the virtual tool

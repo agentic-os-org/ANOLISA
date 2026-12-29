@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -45,10 +47,168 @@ from .worker_paths import validate_dir_path, validate_file_path
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
 
+_POPEN_CLASS = subprocess.Popen
+_SIGTERM: int | None = getattr(signal, "SIGTERM", None)
+_SIGKILL: int | None = getattr(signal, "SIGKILL", None)
+
+
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _safe_getpgrp() -> int | None:
+    """Return the caller's process group ID, or None if unavailable."""
+    getpgrp = getattr(os, "getpgrp", None)
+    if not callable(getpgrp):
+        return None
+    try:
+        pgid = getpgrp()
+    except OSError:
+        return None
+    return pgid if _is_positive_int(pgid) else None
+
+
+def _isolated_pgid(proc: object) -> int | None:
+    """Return *proc*'s PGID only when it leads a group distinct from ours."""
+    if os.name == "nt":
+        return None
+    getpgid = getattr(os, "getpgid", None)
+    pid = getattr(proc, "pid", None)
+    if not callable(getpgid) or not _is_positive_int(pid):
+        return None
+    caller_pgid = _safe_getpgrp()
+    if caller_pgid is None:
+        return None
+    try:
+        pgid = getpgid(pid)
+    except (ProcessLookupError, OSError, TypeError):
+        return None
+    return pgid if _is_positive_int(pgid) and pgid == pid and pgid != caller_pgid else None
+
+
+def _reap_proc(proc: object, timeout: float = 2.0) -> None:
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def _wait_unreaped(proc: subprocess.Popen, timeout: float) -> bool | None:
+    """Wait up to *timeout*s via non-reaping waitid, or None if unsupported."""
+    if not isinstance(proc, _POPEN_CLASS) or proc.returncode is not None:
+        return None
+    pid = getattr(proc, "pid", None)
+    if not _is_positive_int(pid):
+        return None
+    waitid = getattr(os, "waitid", None)
+    consts = tuple(
+        getattr(os, name, None)
+        for name in ("P_PID", "WEXITED", "WNOWAIT", "WNOHANG")
+    )
+    if not callable(waitid) or not all(isinstance(c, int) for c in consts):
+        return None
+    p_pid, wexited, wnowait, wnohang = consts
+    flags = wexited | wnowait | wnohang
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.005
+    while True:
+        try:
+            res = waitid(p_pid, pid, flags)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return True
+        except OSError as exc:
+            return None if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL) else True
+        if res is not None and getattr(res, "si_pid", 1) != 0:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
+def _wait_pgid_gone(killpg, pgid: int, timeout: float) -> bool:
+    """Poll ``killpg(pgid, 0)`` until no processes remain in *pgid*."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.005
+    while True:
+        try:
+            killpg(pgid, 0)
+        except (ProcessLookupError, OSError):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
+def _killpg_quiet(killpg, pgid: int, sig: int | None) -> None:
+    if sig is None:
+        return
+    try:
+        killpg(pgid, sig)
+    except Exception:
+        pass
+
 
 def _terminate_spawned(spawned: list) -> None:
     """Stop already-spawned service processes in reverse order (best-effort)."""
-    for proc in reversed(spawned):
+    killpg = getattr(os, "killpg", None)
+    caller_pgid = _safe_getpgrp()
+
+    for item in reversed(spawned):
+        if isinstance(item, tuple) and len(item) == 2:
+            proc, owned_pgid = item
+        else:
+            proc, owned_pgid = item, _isolated_pgid(item)
+
+        use_pgid = (
+            os.name != "nt"
+            and callable(killpg)
+            and _SIGTERM is not None
+            and _is_positive_int(owned_pgid)
+            and caller_pgid is not None
+            and owned_pgid != caller_pgid
+        )
+        if use_pgid:
+            try:
+                killpg(owned_pgid, _SIGTERM)
+            except ProcessLookupError:
+                _reap_proc(proc)
+                continue
+            except OSError:
+                use_pgid = False
+
+        if use_pgid:
+            if isinstance(proc, _POPEN_CLASS):
+                if proc.returncode is None and _wait_unreaped(proc, 3.0) is not None:
+                    _killpg_quiet(killpg, owned_pgid, _SIGKILL)
+                    _reap_proc(proc)
+                    _wait_pgid_gone(killpg, owned_pgid, 1.0)
+                    continue
+                if proc.returncode is None:
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        _killpg_quiet(killpg, owned_pgid, _SIGKILL)
+                        _reap_proc(proc)
+                        _wait_pgid_gone(killpg, owned_pgid, 1.0)
+                        continue
+                if not _wait_pgid_gone(killpg, owned_pgid, 0.5):
+                    _killpg_quiet(killpg, owned_pgid, _SIGKILL)
+                    _wait_pgid_gone(killpg, owned_pgid, 1.0)
+                continue
+
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                _killpg_quiet(killpg, owned_pgid, _SIGKILL)
+                _reap_proc(proc)
+            continue
+
         try:
             proc.terminate()
         except Exception:
@@ -60,10 +220,7 @@ def _terminate_spawned(spawned: list) -> None:
                 proc.kill()
             except Exception:
                 pass
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+            _reap_proc(proc)
 
 
 def setup_parallel_workers(
@@ -92,6 +249,8 @@ def setup_parallel_workers(
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
     port_offset = _validate_port_offset(port_offset)
+    if port_offset < 0:
+        raise ValueError(f"port_offset must be non-negative, got {port_offset!r}")
     normalized_yaml = str(
         validate_file_path(task_yaml, label="task_yaml", must_exist=True)
     )
@@ -150,15 +309,20 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
 
             # Windows execvp exits the launcher and leaves a separate service.
             # Readiness and startup cleanup need the service's own handle.
+            popen_kwargs: dict[str, object] = {
+                "env": env,
+                "cwd": project_root,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
             if os.name != "nt":
                 # Apply RLIMIT_AS without a preexec_fn in the threaded runner.
                 launcher = Path(__file__).with_name("_service_exec.py")
                 cmd = [_PYTHON, str(launcher), *cmd]
-            proc = subprocess.Popen(
-                cmd, env=env, cwd=project_root,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             spawned.append(proc)
+            spawned[-1] = (proc, _isolated_pgid(proc))
 
             if not health_check:
                 rc = proc.poll()
@@ -174,9 +338,15 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
             deadline = time.monotonic() + timeout_s
             ready = False
             last_error: Exception | None = None
-            while time.monotonic() < deadline:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                probe_timeout = min(2.0, max(0.05, remaining))
                 try:
-                    r = _probe_health(health_check, health_method, timeout=2)
+                    r = _probe_health(
+                        health_check, health_method, timeout=probe_timeout
+                    )
                     if r.status_code == 200:
                         ready = True
                         break
@@ -191,7 +361,10 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                         f"process exited prematurely with code {rc}"
                     )
                     break
-                time.sleep(0.5)
+                sleep_remaining = deadline - time.monotonic()
+                if sleep_remaining <= 0:
+                    break
+                time.sleep(min(0.5, sleep_remaining))
             if not ready:
                 raise RuntimeError(
                     f"mock service '{name}' failed to become healthy within "
