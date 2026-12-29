@@ -381,6 +381,39 @@ class CheckerTests(unittest.TestCase):
         problems, _info = self.mod.check_heartbeat(str(self.root), "default")
         self.assertTrue(any("no heartbeat" in p for p in problems), problems)
 
+    def test_rejects_agent_id_path_traversal(self):
+        escaped = self.root / "escaped"
+        _write(escaped / "HEARTBEAT.md", "- check mail\n")
+        _write(escaped / "agent.json", json.dumps({"heartbeat": {"enabled": True}}))
+        for agent_id in ("../escaped", "..\\escaped", "a/b", "a\\b", ".", "..", "", "/tmp"):
+            with self.subTest(agent_id=agent_id):
+                problems, info = self.mod.check_heartbeat(str(self.root), agent_id)
+                self.assertTrue(any("--agent-id" in p for p in problems), problems)
+                self.assertIsNone(info["workspace"])
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root), "--agent-id", agent_id],
+                    capture_output=True, text=True, encoding="utf-8",
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("--agent-id", result.stdout)
+                self.assertNotIn("Heartbeat is enabled", result.stdout)
+
+    def test_rejects_heartbeat_filename_path_separators(self):
+        for filename in ("../HEARTBEAT.md", "sub/HEARTBEAT.md", "sub\\HEARTBEAT.md", ".", "..", "", "/tmp/HEARTBEAT.md"):
+            with self.subTest(filename=filename):
+                env = {"QWENPAW_HEARTBEAT_FILE": filename}
+                problems, info = self.mod.check_heartbeat(str(self.root), "default", env)
+                self.assertTrue(any("QWENPAW_HEARTBEAT_FILE" in p for p in problems), problems)
+                self.assertIsNone(info["heartbeat_file"])
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    capture_output=True, text=True, encoding="utf-8",
+                    env={**os.environ, **env},
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("QWENPAW_HEARTBEAT_FILE", result.stdout)
+                self.assertNotIn("Heartbeat is enabled", result.stdout)
+
     def test_env_override_legacy_note_and_invalid_json(self):
         (self.workspace / "HEARTBEAT.md").rename(self.workspace / "CHECK.md")
         env = {"QWENPAW_HEARTBEAT_FILE": "CHECK.md"}
