@@ -1631,6 +1631,8 @@ the audit to report traces without an archive.
 For `--csv`, choose a separate output file. If the destination is a selected
 session, trace or session map, even through a hard link or symlink, the
 command exits with an error and preserves the input.
+This includes JSONL files inspected during discovery, even if they have
+no trace header. A CSV cannot fill a missing session, trace or map path.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.

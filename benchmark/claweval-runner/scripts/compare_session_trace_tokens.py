@@ -443,7 +443,7 @@ def _join_worker_copies(
     return [pair for pair in pairs if pair[0] not in used] + joined
 
 
-def find_pairs(run_dir: Path):
+def find_pairs(run_dir: Path, *, sources: list[Path] | None = None):
     sess_dir = run_dir / "sessions"
     # glob() can hide scan errors. Only an absent archive directory is
     # expected when conversion saved the traces but no session copies.
@@ -457,9 +457,16 @@ def find_pairs(run_dir: Path):
         sessions = {}
     pairs = []
     traces = {path.name: path for path in run_dir.iterdir() if path.match("*.jsonl")}
+    if sources is not None:
+        # Pairing can discard an inspected file or join two different stems.
+        # Keep the original inputs and missing counterparts for the CSV check.
+        sources.append(run_dir / "session_map.json")
+        sources.extend(sessions.values())
     aliases = {}
     for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
+        if sources is not None:
+            sources.append(trace)
         if not trace.is_file():
             pairs.append((stem, session, None))
             continue
@@ -476,6 +483,8 @@ def find_pairs(run_dir: Path):
             alias = aliases.get(trace.name.casefold())
             if alias is not None and trace.samefile(alias):
                 continue
+            if sources is not None:
+                sources.append(trace)
             # Decode errors are signalled by None. Only the first readable
             # object can identify a trace, even if a log mentions one later.
             for record in _iter_jsonl_records(trace):
@@ -483,6 +492,8 @@ def find_pairs(run_dir: Path):
                     continue
                 if record.get("type") == "trace_start":
                     pairs.append((trace.stem, None, trace))
+                    if sources is not None:
+                        sources.append(sess_dir / f"{trace.stem}.session.jsonl")
                     # Legacy headers can omit the task. An explicit ID must
                     # agree with the map before joining two different names.
                     if "task_id" in record:
@@ -500,11 +511,17 @@ def _check_csv_target(
     try:
         previous = target.stat()
     except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(previous.st_mode):
+        previous = None
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
         ap.error(f"--csv expected a regular file: {display_name}")
     for source in sources:
-        if os.path.samestat(previous, source.stat()):
+        try:
+            current = source.stat()
+        except FileNotFoundError:
+            if source.resolve() == target:
+                ap.error(f"--csv would create an audit input {source}")
+            continue
+        if previous is not None and os.path.samestat(previous, current):
             ap.error(f"--csv would overwrite input file {source}")
     return previous
 
@@ -620,19 +637,14 @@ def main():
 
     for run_dir in runs:
         try:
-            pairs = find_pairs(run_dir)
+            pairs = find_pairs(run_dir, sources=sources if args.csv else None)
         except OSError as exc:
             ap.error(f"cannot scan run {run_dir}: {exc}")
-        mapping = run_dir / "session_map.json"
-        if args.csv and mapping.is_file():
-            sources.append(mapping)
         if not pairs:
             if args.run is not None:
                 ap.error(f"no session/trace pairs found in selected run: {args.run}")
             continue
         for stem, sess, trace in pairs:
-            if args.csv:
-                sources.extend(path for path in (sess, trace) if path is not None)
             summary["total_pairs"] += 1
             if sess is None:
                 summary["missing_session"] += 1

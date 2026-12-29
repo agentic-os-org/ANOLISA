@@ -204,6 +204,43 @@ def test_csv_preserves_selected_inputs(tmp_path: Path, name: str) -> None:
     assert "CSV written" not in result.stdout
 
 
+@pytest.mark.parametrize("link", ["direct", "symlink", "hardlink"])
+def test_csv_preserves_headerless_trace_without_session(tmp_path: Path, link: str) -> None:
+    write_pair(tmp_path, "run")
+    source = tmp_path / "run/older.jsonl"
+    # A headerless trace can be audited again after its session is restored.
+    original = (tmp_path / "run/trial.jsonl").read_bytes()
+    source.write_bytes(original)
+    target = tmp_path / "audit.csv"
+    if link == "direct":
+        target = source
+    elif link == "symlink":
+        target.symlink_to(source)
+    else:
+        target.hardlink_to(source)
+    result = invoke(tmp_path, "--csv", str(target))
+    assert result.returncode == 2
+    assert "--csv" in result.stderr and source.name in result.stderr
+    assert "=== Summary ===" not in result.stdout
+    assert source.read_bytes() == target.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["trial.jsonl", "sessions/trial.session.jsonl", "session_map.json"])
+def test_csv_cannot_create_missing_audit_inputs(tmp_path: Path, name: str) -> None:
+    write_pair(tmp_path, "run")
+    run = tmp_path / "run"
+    trace = run / "trial.jsonl"
+    trace.write_bytes(b'{"type":"trace_start"}\n' + trace.read_bytes())
+    target = run / name
+    target.unlink(missing_ok=True)
+    before = invoke(tmp_path, "--run", "run")
+    assert before.returncode == 0
+    result = invoke(tmp_path, "--run", "run", "--csv", str(target))
+    assert result.returncode == 2 and "--csv" in result.stderr
+    assert not target.exists()
+    assert invoke(tmp_path, "--run", "run").stdout == before.stdout
+
+
 @pytest.mark.parametrize("link_type", ["hard", "symbolic"])
 def test_csv_preserves_linked_input_from_earlier_run(
     tmp_path: Path, link_type: str
