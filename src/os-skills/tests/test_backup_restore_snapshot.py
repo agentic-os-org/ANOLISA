@@ -438,5 +438,74 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
         self.assertFalse(desc.startswith(("http://", "https://")))
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+class SnapshotPolicyTests(unittest.TestCase):
+    def run_policy(
+        self, reply: str, create: int = 0, apply: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        steps = [
+            _extract_bash_block("创建自动快照策略"),
+            _extract_bash_block("将策略应用到云盘"),
+        ]
+        stub = """
+aliyun() {
+    case "$2" in
+        CreateAutoSnapshotPolicy) echo "$REPLY"; return "$CREATE_RC" ;;
+        ApplyAutoSnapshotPolicy) echo "apply $*"; return "$APPLY_RC" ;;
+        *) return 9 ;;
+    esac
+}
+"""
+        return subprocess.run(
+            ["bash", "-c", stub + "\n".join(steps)],
+            capture_output=True,
+            text=True,
+            input="y\ny\n",
+            timeout=10,
+            env={
+                "PATH": os.environ["PATH"],
+                "REGION": "cn-test",
+                "DISK_ID": "d-test",
+                "REPLY": reply,
+                "CREATE_RC": str(create),
+                "APPLY_RC": str(apply),
+            },
+        )
+
+    def test_unconfirmed_policy_never_reaches_apply(self) -> None:
+        for status, reply in (
+            (9, '{"AutoSnapshotPolicyId":"sp-stale"}'),
+            (0, "not JSON"),
+            (0, "{}"),
+            (0, '{"AutoSnapshotPolicyId":null}'),
+            (0, '{"AutoSnapshotPolicyId":"d-wrong"}'),
+            (0, '{"AutoSnapshotPolicyId":"sp-a","other":NaN}'),
+            (0, '{"AutoSnapshotPolicyId":"sp-a","AutoSnapshotPolicyId":"sp-b"}'),
+        ):
+            with self.subTest(status=status, reply=reply):
+                result = self.run_policy(reply, create=status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("apply ", result.stdout)
+                self.assertNotIn("[OK]", result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_application_reports_cli_result(self) -> None:
+        for status in (7, 0):
+            with self.subTest(status=status):
+                result = self.run_policy(
+                    '{"AutoSnapshotPolicyId":"sp-new"}', apply=status
+                )
+                self.assertIn("--autoSnapshotPolicyId sp-new", result.stdout)
+                self.assertIn('--diskIds ["d-test"]', result.stdout)
+                if status:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("[OK] 自动快照策略已应用", result.stdout)
+                    self.assertIn("d-test", result.stderr)
+                    self.assertIn("sp-new", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("[OK] 自动快照策略已应用", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

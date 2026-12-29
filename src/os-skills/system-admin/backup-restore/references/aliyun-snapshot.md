@@ -232,28 +232,64 @@ aliyun ecs DescribeSnapshots \
 
 ### 创建自动快照策略
 
+先确认地域、目标云盘和快照费用，获得用户授权后再按顺序执行以下两个 Bash 片段。[创建策略](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createautosnapshotpolicy)成功后，还需[应用到云盘](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-applyautosnapshotpolicy)才能为该盘安排自动快照。
+
 ```bash
+set -euo pipefail
+: "${REGION:?请先确认地域}"
+command -v python3 >/dev/null || { echo "请安装 Python 3" >&2; exit 1; }
+
 # 每天凌晨 2 点自动快照，保留 7 天
-POLICY_RESULT=$(aliyun ecs CreateAutoSnapshotPolicy \
+POLICY_ID=$(aliyun ecs CreateAutoSnapshotPolicy \
     --region "$REGION" \
     --regionId "$REGION" \
     --autoSnapshotPolicyName "daily-backup-policy" \
     --timePoints '["2"]' \
     --repeatWeekdays '["1","2","3","4","5","6","7"]' \
-    --retentionDays 7)
+    --retentionDays 7 \
+    | python3 -c '
+import json, re, sys
 
-POLICY_ID=$(echo "$POLICY_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['AutoSnapshotPolicyId'])")
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate key")
+    return fields
+
+def reject_constant(token):
+    raise ValueError("invalid number")
+
+try:
+    text = sys.stdin.buffer.read().decode("utf-8-sig")
+    data = json.loads(text, object_pairs_hook=unique_fields, parse_constant=reject_constant)
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+key = data.get("AutoSnapshotPolicyId") if isinstance(data, dict) else None
+if not isinstance(key, str) or not re.fullmatch(r"sp-[A-Za-z0-9][A-Za-z0-9_-]*", key):
+    sys.exit(1)
+print(key)
+') || {
+    echo "无法确认自动快照策略已创建，请先在 $REGION 核对 daily-backup-policy 的状态" >&2
+    exit 1
+}
 echo "[OK] 自动快照策略已创建：$POLICY_ID"
 ```
 
 ### 将策略应用到云盘
 
+单独执行时，请先设置已核实的 `REGION`、`POLICY_ID` 和 `DISK_ID`。若调用失败，先检查该盘已关联的策略，再决定是否重试。
+
 ```bash
+set -euo pipefail
+: "${REGION:?请先确认地域}" "${POLICY_ID:?请先确认策略 ID}" "${DISK_ID:?请先确认云盘 ID}"
 aliyun ecs ApplyAutoSnapshotPolicy \
     --region "$REGION" \
     --regionId "$REGION" \
     --autoSnapshotPolicyId "$POLICY_ID" \
-    --diskIds "[\"$DISK_ID\"]"
+    --diskIds "[\"$DISK_ID\"]" || {
+    echo "无法确认策略 $POLICY_ID 已应用到云盘 $DISK_ID，请核对关联状态" >&2
+    exit 1
+}
 
 echo "[OK] 自动快照策略已应用到云盘 $DISK_ID"
 ```
