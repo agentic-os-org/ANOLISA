@@ -3174,3 +3174,37 @@ def test_raw_mcporter_web_rejects_expressions_and_multiple_blocks(
             response_body=variant,
         )
         assert module._grading_dispatch(dispatch, real_web=True) is dispatch
+
+def test_read_grading_scores_interrupted_scan_marks_grade_unavailable(
+    pipeline_env: SimpleNamespace, tmp_path: Path
+) -> None:
+    from io import BytesIO
+    from unittest.mock import patch
+
+    prefix = (
+        b'{"type":"trace_start","trace_id":"t"}\n'
+        b'{"type":"trace_end","input_tokens":12,"output_tokens":4}\n'
+        b'{"type":"grading_result","grading_attempt_id":"a","passed":true,"task_score":1}\n'
+    )
+    trace = prefix + (
+        b'{"type":"grading_result","grading_attempt_id":"a","passed":false,"task_score":0}\n'
+    )
+
+    class Interrupted(BytesIO):
+        def __next__(self):
+            if self.tell() == len(prefix):
+                raise OSError("trace read failed")
+            return super().__next__()
+
+    with patch.object(
+        pipeline_env.module, "open", return_value=Interrupted(trace), create=True
+    ):
+        scores, seen = pipeline_env.module._read_grading_scores(
+            "trial.jsonl", expected_trace_id="t", expected_attempt_id="a"
+        )
+    assert seen is False
+    assert scores["passed"] is False
+    assert scores["task_score"] == 0.0
+    assert scores["completion"] == 0.0
+    assert scores["input_tokens"] == 12
+    assert scores["output_tokens"] == 4

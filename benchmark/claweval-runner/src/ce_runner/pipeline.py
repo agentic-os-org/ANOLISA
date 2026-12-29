@@ -294,7 +294,10 @@ def _read_grading_scores(
                     scores["passed"] = passed
                     grading_result_seen = True
     except Exception:
-        pass
+        # An interrupted scan may have stopped before a replacement grade;
+        # clear any earlier verdict while keeping trace_end token counts.
+        scores.update(empty)
+        grading_result_seen = False
     return scores, grading_result_seen
 
 
