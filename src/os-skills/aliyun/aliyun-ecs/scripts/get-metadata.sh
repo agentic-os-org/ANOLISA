@@ -39,6 +39,22 @@ validate_token() {
   fi
 }
 
+has_invalid_url_chars() {
+  local url="$1"
+  [[ "$url" == -* ]] ||
+    [[ "$url" == *[[:space:][:cntrl:]]* ]] ||
+    [[ "$url" == *\\* ]]
+}
+
+validate_http_url() {
+  local name="$1" url="$2"
+  if [ -z "$url" ] || has_invalid_url_chars "$url" ||
+     [[ ! "$url" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#] ]]; then
+    printf 'Invalid %s: expected an http:// or https:// URL\n' "$name" >&2
+    return 1
+  fi
+}
+
 normalize_metadata_base() {
   while [[ $METADATA_BASE == */ ]]; do
     METADATA_BASE="${METADATA_BASE%/}"
@@ -49,9 +65,21 @@ normalize_metadata_base() {
   fi
 }
 
+validate_metadata_base() {
+  normalize_metadata_base || return 1
+  if [[ "$METADATA_BASE" == *[?#]* ]]; then
+    printf 'Invalid METADATA_BASE: must not contain query or fragment\n' >&2
+    return 1
+  fi
+  validate_http_url METADATA_BASE "$METADATA_BASE"
+}
+
+validate_token_url() {
+  validate_http_url TOKEN_URL "$TOKEN_URL"
+}
+
 fetch_token() {
-  curl_imds -X PUT "$TOKEN_URL" \
-    -H "X-aliyun-ecs-metadata-token-ttl-seconds: $TOKEN_TTL"
+  curl_imds -X PUT -H "X-aliyun-ecs-metadata-token-ttl-seconds: $TOKEN_TTL" -- "$TOKEN_URL"
 }
 
 fetch_metadata() {
@@ -59,9 +87,9 @@ fetch_metadata() {
   if [ "$#" -ge 2 ]; then
     local token="$2"
     validate_token "$token" || return 1
-    curl_imds -H "X-aliyun-ecs-metadata-token: $token" "$METADATA_BASE/$path"
+    curl_imds -H "X-aliyun-ecs-metadata-token: $token" -- "$METADATA_BASE/$path"
   else
-    curl_imds "$METADATA_BASE/$path"
+    curl_imds -- "$METADATA_BASE/$path"
   fi
 }
 
@@ -116,12 +144,13 @@ main() {
 
   local path="$1"
   validate_path "$path" || return 2
-  normalize_metadata_base || return 2
+  validate_metadata_base || return 2
   validate_positive_int CONNECT_TIMEOUT "$CONNECT_TIMEOUT" || return 2
   validate_positive_int MAX_TIME "$MAX_TIME" || return 2
 
   if [ "$use_v2" -eq 1 ]; then
     validate_token_ttl "$TOKEN_TTL" || return 2
+    validate_token_url || return 2
     local token=""
     local cr=$'\r'
     token=$(fetch_token)
