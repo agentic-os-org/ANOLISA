@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -274,6 +276,166 @@ class SnapshotRestoreTests(unittest.TestCase):
         self.assertIn("--DiskId d-restored", calls[1])
         self.assertIn("挂载请求已提交", result.stdout)
         self.assertNotIn("云盘已挂载", result.stdout)
+
+
+RECORD_ALIYUN_STUB = r"""
+aliyun() {
+    "$TEST_PYTHON" -c '
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[2:]) + "\n")
+' "$CALLS_FILE" "$@"
+    case "$2" in
+        CreateAutoSnapshotPolicy)
+            echo '{"AutoSnapshotPolicyId":"sp-test"}'
+            ;;
+        ApplyAutoSnapshotPolicy)
+            echo '{"RequestId":"req-apply"}'
+            ;;
+        DescribeAutoSnapshotPolicyEx)
+            echo 'AutoSnapshotPolicyId | Status'
+            ;;
+        CopySnapshot)
+            echo '{"SnapshotId":"s-copied"}'
+            ;;
+        *)
+            echo "unexpected api: $2" >&2
+            return 2
+            ;;
+    esac
+}
+"""
+
+
+def _extract_bash_block(heading: str) -> str:
+    text = DOC.read_text(encoding="utf-8")
+    parts = re.split(rf"(?m)^##+ {re.escape(heading)}$\n", text, maxsplit=1)
+    if len(parts) != 2:
+        raise AssertionError(f"heading not found: {heading}")
+    match = re.search(r"```bash\n(.*?)```", parts[1], re.S)
+    if match is None:
+        raise AssertionError(f"bash block not found under: {heading}")
+    return match.group(1)
+
+
+def _parse_flags(tokens: list[str]) -> dict[str, list[str]]:
+    flags: dict[str, list[str]] = {}
+    current: str | None = None
+    for token in tokens:
+        if token.startswith("--"):
+            current = token
+            flags.setdefault(current, [])
+        elif current is not None:
+            flags[current].append(token)
+    return flags
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
+    def _run_section(
+        self,
+        heading: str,
+        *,
+        answer: str = "",
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        script = _extract_bash_block(heading)
+        with tempfile.TemporaryDirectory() as tmp:
+            calls_file = Path(tmp) / "calls.jsonl"
+            calls_file.touch()
+            env = {
+                "HOME": tmp,
+                "PATH": os.environ["PATH"],
+                "TEST_PYTHON": sys.executable,
+                "CALLS_FILE": str(calls_file),
+                "REGION": "cn-hangzhou",
+            }
+            if extra_env:
+                env.update(extra_env)
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + RECORD_ALIYUN_STUB + script],
+                cwd=tmp,
+                input=answer,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env=env,
+            )
+            calls = [
+                json.loads(line)
+                for line in calls_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            return result, calls
+
+    def test_create_auto_snapshot_policy_passes_required_region_id(self) -> None:
+        result, calls = self._run_section("创建自动快照策略")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sp-test", result.stdout)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[:2], ["ecs", "CreateAutoSnapshotPolicy"])
+        flags = _parse_flags(argv[2:])
+        self.assertEqual(flags.get("--region"), ["cn-hangzhou"])
+        self.assertEqual(flags.get("--regionId"), ["cn-hangzhou"])
+        self.assertEqual(json.loads(flags["--timePoints"][0]), ["2"])
+        self.assertEqual(
+            json.loads(flags["--repeatWeekdays"][0]),
+            ["1", "2", "3", "4", "5", "6", "7"],
+        )
+        self.assertEqual(flags.get("--retentionDays"), ["7"])
+
+    def test_apply_auto_snapshot_policy_passes_required_region_id(self) -> None:
+        result, calls = self._run_section(
+            "将策略应用到云盘",
+            extra_env={"POLICY_ID": "sp-test", "DISK_ID": "d-test"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("d-test", result.stdout)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[:2], ["ecs", "ApplyAutoSnapshotPolicy"])
+        flags = _parse_flags(argv[2:])
+        self.assertEqual(flags.get("--region"), ["cn-hangzhou"])
+        self.assertEqual(flags.get("--regionId"), ["cn-hangzhou"])
+        self.assertEqual(flags.get("--autoSnapshotPolicyId"), ["sp-test"])
+        self.assertEqual(json.loads(flags["--diskIds"][0]), ["d-test"])
+
+    def test_describe_auto_snapshot_policy_uses_valid_api_casing(self) -> None:
+        result, calls = self._run_section("查看现有策略")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[:2], ["ecs", "DescribeAutoSnapshotPolicyEx"])
+        flags = _parse_flags(argv[2:])
+        self.assertEqual(flags.get("--region"), ["cn-hangzhou"])
+        output_fields = flags.get("--output", [])
+        self.assertTrue(any(f.startswith("cols=") for f in output_fields), output_fields)
+        self.assertIn("rows=AutoSnapshotPolicies.AutoSnapshotPolicy", output_fields)
+
+    def test_copy_snapshot_passes_required_destination_description(self) -> None:
+        cancelled, calls = self._run_section("快照跨地域复制", answer="n\n")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(calls, [])
+
+        result, calls = self._run_section("快照跨地域复制", answer="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("s-copied", result.stdout)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[:2], ["ecs", "CopySnapshot"])
+        flags = _parse_flags(argv[2:])
+        self.assertEqual(flags.get("--region"), ["cn-hangzhou"])
+        self.assertEqual(len(flags.get("--SnapshotId", [])), 1)
+        self.assertEqual(len(flags.get("--DestinationRegionId", [])), 1)
+        self.assertEqual(len(flags.get("--DestinationSnapshotName", [])), 1)
+        desc_vals = flags.get("--DestinationSnapshotDescription", [])
+        self.assertEqual(len(desc_vals), 1, f"missing --DestinationSnapshotDescription in {argv}")
+        desc = desc_vals[0]
+        self.assertGreaterEqual(len(desc), 2)
+        self.assertLessEqual(len(desc), 256)
+        self.assertFalse(desc.startswith(("http://", "https://")))
 
 
 if __name__ == "__main__":

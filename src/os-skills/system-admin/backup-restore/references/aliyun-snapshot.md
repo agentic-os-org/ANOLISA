@@ -236,6 +236,7 @@ aliyun ecs DescribeSnapshots \
 # 每天凌晨 2 点自动快照，保留 7 天
 POLICY_RESULT=$(aliyun ecs CreateAutoSnapshotPolicy \
     --region "$REGION" \
+    --regionId "$REGION" \
     --autoSnapshotPolicyName "daily-backup-policy" \
     --timePoints '["2"]' \
     --repeatWeekdays '["1","2","3","4","5","6","7"]' \
@@ -250,6 +251,7 @@ echo "[OK] 自动快照策略已创建：$POLICY_ID"
 ```bash
 aliyun ecs ApplyAutoSnapshotPolicy \
     --region "$REGION" \
+    --regionId "$REGION" \
     --autoSnapshotPolicyId "$POLICY_ID" \
     --diskIds "[\"$DISK_ID\"]"
 
@@ -259,7 +261,7 @@ echo "[OK] 自动快照策略已应用到云盘 $DISK_ID"
 ### 查看现有策略
 
 ```bash
-aliyun ecs DescribeAutoSnapshotPolicyEX \
+aliyun ecs DescribeAutoSnapshotPolicyEx \
     --region "$REGION" \
     --output cols=AutoSnapshotPolicyId,AutoSnapshotPolicyName,TimePoints,RetentionDays,Status \
     --output rows=AutoSnapshotPolicies.AutoSnapshotPolicy
@@ -407,7 +409,8 @@ COPY_RESULT=$(aliyun ecs CopySnapshot \
     --region "$REGION" \
     --SnapshotId "$SOURCE_SNAPSHOT_ID" \
     --DestinationRegionId "$TARGET_REGION" \
-    --DestinationSnapshotName "cross-region-$(date +%Y%m%d)")
+    --DestinationSnapshotName "cross-region-$(date +%Y%m%d)" \
+    --DestinationSnapshotDescription "跨地域复制 $(date '+%Y-%m-%d %H:%M:%S')")
 
 echo "[OK] 跨地域复制已提交"
 echo "  目标地域：$TARGET_REGION"
