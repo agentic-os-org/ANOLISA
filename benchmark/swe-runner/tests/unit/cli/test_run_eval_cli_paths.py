@@ -233,6 +233,65 @@ def test_run_allows_an_instance_list_with_a_reserved_basename_elsewhere(tmp_path
     session.return_value.execute.assert_called_once()
 
 
+@pytest.mark.parametrize("source", ["trace", "reverse", "session", "metadata"])
+def test_analysis_preserves_discovered_inputs(tmp_path: Path, source: str) -> None:
+    log = tmp_path / "analyze-traces" / "swe-runner.analyze-traces.log"
+    log.parent.mkdir()
+    summary = log.parent / "trace_summary.csv"
+    summary.write_bytes(b"previous")
+    args = ["analyze-traces", "--output", str(tmp_path)]
+    if source in {"trace", "reverse"}:
+        path = tmp_path / "traces/case/trace1.json"
+        args.extend(["--trace-root", str(tmp_path / "traces")])
+        data = b'{"total_input_tokens":42}'
+    else:
+        profile = tmp_path / "profiles/p"
+        path = profile / "agents/main/sessions/s1.jsonl"
+        data = b'{"type":"session","id":"s1"}\n{"role":"assistant","usage":{"input":42}}\n'
+        if source == "metadata":
+            metadata = tmp_path / "run_metadata.json"
+            run = {
+                "started_at_ns": 1,
+                "session_ids": {"case": "s1"},
+                "openclaw_profile_dirs": {"case": str(profile)},
+            }
+            metadata.write_text(json.dumps(run), encoding="utf-8")
+            args.extend(["--run-metadata", str(metadata)])
+        else:
+            args.extend(["--start", "1", "--openclaw-profiles-dir", str(profile.parent)])
+
+    path.parent.mkdir(parents=True)
+    if source == "reverse":
+        log.write_bytes(data)
+        path.symlink_to(log)
+    else:
+        path.write_bytes(data)
+        if source == "trace":
+            log.symlink_to(path)
+        else:
+            log.hardlink_to(path)
+
+    assert _invoke_guarded([*args, "--dry-run"]).exit_code == 0
+    result = _invoke_guarded(args)
+    assert result.exit_code == 1
+    assert log.name in result.output and path.name in result.output
+    assert path.read_bytes() == data
+    assert summary.read_bytes() == b"previous"
+
+
+def test_separate_analysis_log_allows_identical_contents(tmp_path: Path) -> None:
+    log = tmp_path / "analyze-traces" / "swe-runner.analyze-traces.log"
+    trace = log.parent / "traces/case/trace1.json"
+    trace.parent.mkdir(parents=True)
+    trace.write_bytes(b'{"total_input_tokens":42}')
+    log.write_bytes(trace.read_bytes())
+    with patch.object(cli_commands, "setup_logging") as setup:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    setup.assert_called_once()
+    assert b"case" in (log.parent / "trace_summary.csv").read_bytes()
+
+
 def test_analysis_preserves_metadata_that_aliases_log(tmp_path: Path) -> None:
     log = tmp_path / "analyze-traces" / "swe-runner.analyze-traces.log"
     log.parent.mkdir()

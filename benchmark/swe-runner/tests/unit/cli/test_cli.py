@@ -380,6 +380,7 @@ def test_analyze_traces_can_collect_from_openclaw_jsonl(tmp_path):
     profiles_dir = tmp_path / "openclaw-profiles"
     fake_plan = SimpleNamespace(
         should_collect=True,
+        input_files=lambda trace_root: (),
         collect=lambda trace_root: [tmp_path / "traces" / "inst" / "trace1.json"],
     )
 
@@ -417,6 +418,7 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
     metadata_path = tmp_path / "run_metadata.json"
     fake_plan = SimpleNamespace(
         should_collect=True,
+        input_files=lambda trace_root: (),
         collect=lambda trace_root: [tmp_path / "traces" / "inst" / "trace1.json"],
     )
 

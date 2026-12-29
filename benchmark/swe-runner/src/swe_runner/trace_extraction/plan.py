@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
 
+from swe_runner.trace_extraction.analysis import _iter_trace_files
 from swe_runner.trace_extraction.helpers import (
     ExtractionError,
     _read_unique_json,
@@ -125,6 +127,19 @@ class TraceCollectionPlan(BaseModel):
             source_name=source_plan.name,
             source_plan=source_plan,
         )
+
+    def input_files(self, trace_root: Path) -> Iterator[Path]:
+        """Yield inputs without collecting sessions or writing numbered traces."""
+        if not self.should_collect:
+            for _, path in _iter_trace_files(trace_root):
+                yield path
+            return
+
+        # A registered source can expose its own discovery rules. Collection
+        # ignores old numbered traces and exports only the newly recorded set.
+        discover = getattr(self.source_plan, "input_files", None)
+        if discover is not None:
+            yield from discover()
 
     def collect(self, trace_root: str | Path) -> list[Path] | None:
         """Execute trace collection. Returns None if should_collect is False."""

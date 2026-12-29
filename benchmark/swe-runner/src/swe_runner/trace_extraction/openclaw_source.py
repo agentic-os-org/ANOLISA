@@ -21,6 +21,7 @@ from pathlib import Path
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path
+from swe_runner.trace_extraction.openclaw_jsonl import _iter_session_files
 from swe_runner.trace_extraction.recording import record_openclaw_jsonl_traces_in_window
 from swe_runner.trace_extraction.sources import (
     TraceSourcePlan,
@@ -41,6 +42,10 @@ class OpenClawJsonlTraceSourcePlan:
     session_ids: set[str] | None = None
     name: str = "openclaw_jsonl"
     session_instances: dict[str, str] | None = None
+
+    def input_files(self) -> list[Path]:
+        """Include every transcript read to decide which sessions match."""
+        return _iter_session_files(self.profiles_root, self.profile_dirs)
 
     def collect(self, trace_root: Path | str) -> list[Path]:
         """Record OpenClaw JSONL traces into runner trace JSON files."""
