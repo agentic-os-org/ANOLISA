@@ -57,6 +57,81 @@ class CoshReleaseCatalogTest(unittest.TestCase):
                 {"name": "fixture", "version": "1.0.0", "skills": ["released"]},
             )
 
+    def test_duplicate_keys_rejected_with_path_before_any_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packaging = source / "packaging"
+            packaging.mkdir()
+            (packaging / "released-skills.txt").write_text("ai/alpha\n", encoding="utf-8")
+            skill = source / "ai" / "alpha" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("x\n", encoding="utf-8")
+
+            root_manifest = source / "cosh-extension.json"
+            root_manifest.write_text(
+                json.dumps({"name": "fixture", "skills": []}), encoding="utf-8"
+            )
+            root_before = root_manifest.read_text(encoding="utf-8")
+            category_manifest = source / "ai/cosh-extension.json"
+            duplicate = '{"meta": {"name": "a", "na\\u006de": "b"}, "skills": []}'
+            category_manifest.write_text(duplicate, encoding="utf-8")
+
+            with self.assertRaises(ValueError) as error:
+                sync_manifests(source, write=True)
+            self.assertIn(
+                "duplicate JSON key 'name' at $.meta.name", str(error.exception)
+            )
+
+            self.assertEqual(root_manifest.read_text(encoding="utf-8"), root_before)
+            self.assertEqual(category_manifest.read_text(encoding="utf-8"), duplicate)
+
+    def test_nested_duplicate_keys_include_array_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packaging = source / "packaging"
+            packaging.mkdir()
+            (packaging / "released-skills.txt").write_text("ai/alpha\n", encoding="utf-8")
+            skill = source / "ai" / "alpha" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("x\n", encoding="utf-8")
+            manifest = source / "cosh-extension.json"
+            manifest.write_text(
+                '{"items": [{"a b": 1, "a b": 2}], "skills": []}',
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ValueError) as error:
+                sync_manifests(source, write=False)
+            self.assertIn(
+                "duplicate JSON key 'a b' at $.items[0]['a b']",
+                str(error.exception),
+            )
+
+    def test_same_key_in_separate_objects_is_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packaging = source / "packaging"
+            packaging.mkdir()
+            (packaging / "released-skills.txt").write_text("ai/alpha\n", encoding="utf-8")
+            skill = source / "ai" / "alpha" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("x\n", encoding="utf-8")
+            root_manifest = source / "cosh-extension.json"
+            root_manifest.write_text(
+                json.dumps(
+                    {"meta": {"name": "a"}, "other": {"name": "b"}, "skills": []}
+                ),
+                encoding="utf-8",
+            )
+            category_manifest = source / "ai/cosh-extension.json"
+            category_manifest.write_text(
+                json.dumps({"meta": {"name": "c"}, "skills": []}), encoding="utf-8"
+            )
+
+            self.assertEqual(
+                sync_manifests(source, write=False), [root_manifest, category_manifest]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
