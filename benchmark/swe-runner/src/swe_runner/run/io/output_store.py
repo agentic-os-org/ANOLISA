@@ -400,6 +400,8 @@ class RunOutputStore:
         return ids
 
     def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
+        current_ids: set[str] = set()
+        legacy: list[tuple[str, dict[str, Any]]] = []
         for result_file in _result_files(self.results_dir):
             try:
                 text = result_file.read_text(encoding="utf-8-sig")
@@ -420,13 +422,28 @@ class RunOutputStore:
                 continue
             # Namespaced IDs are written under their own subdirectories.
             # Only count nested files at the exact path the writer uses.
-            if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+            current = result_file == self.results_dir / f"{instance_id}.json"
+            if not current and result_file.parent != self.results_dir:
                 continue
             if agent_name is not None:
                 _check_agent(data.get("agent_name"), agent_name, result_file)
+            # A failed redo supersedes a legacy success even when we only
+            # return successes. Check the agent on both files first.
+            if current:
+                current_ids.add(instance_id)
             if successful_only and data.get("success") is not True:
                 continue
-            yield instance_id, data
+            if current:
+                yield instance_id, data
+            else:
+                # Directory order is unspecified. Retain only the row check
+                # until we know whether the writer's path supplied a result.
+                row = {"row_sha256": data["row_sha256"]} if "row_sha256" in data else {}
+                legacy.append((instance_id, row))
+
+        for instance_id, row in legacy:
+            if instance_id not in current_ids:
+                yield instance_id, row
 
     def save_instance_result(self, result: InstanceResult) -> None:
         """Persist one instance result and its prediction when present."""

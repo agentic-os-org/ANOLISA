@@ -505,6 +505,13 @@ agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
 that patch. `--retry-failed` and `--redo` are mutually exclusive.
 
+If a legacy top-level summary and a valid `results/<instance_id>.json`
+identify the same case, resume uses the latter for the outcome and dataset
+row check. This includes IDs such as `team/project/case`. After a failed
+`--redo`, an older success can no longer suppress `--retry-failed`. The
+runner still checks both files for agent conflicts and leaves legacy
+files in place.
+
 If the runner cannot list the results directory or one of its subdirectories,
 resume stops before preparing the agent. Restore access and retry rather than
 rerunning a saved success. A missing results directory is normal on the first
