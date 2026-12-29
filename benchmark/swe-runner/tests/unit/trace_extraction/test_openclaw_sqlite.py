@@ -701,3 +701,83 @@ def test_packed_turn_requires_bounded_original_size(tmp_path: Path, size: int | 
         db.execute("INSERT INTO transcript_events VALUES ('session-1', 1, NULL, NULL, ?, ?)", (b"frame", size))
     with pytest.raises(SqliteUsageError, match="event_zstd"):
         read_store_usage(store)
+
+def test_read_store_usage_validates_later_aggregates_after_first_mismatch(
+    tmp_path: Path,
+) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    mismatch = json.dumps(
+        {"type": "model.completed", "data": {"usage": {"input": 13, "output": 3, "cacheRead": 0}}}
+    )
+    duplicate = (
+        '{"type":"trace.artifacts","data":{"usage":'
+        '{"input":12,"input":13,"output":3,"cacheRead":0}}}'
+    )
+    negative = (
+        '{"type":"trace.artifacts","data":{"usage":'
+        '{"input":12,"output":-1,"cacheRead":0}}}'
+    )
+    for index, (rows, key) in enumerate([
+        ([mismatch, duplicate], "input"),
+        ([duplicate, mismatch], "input"),
+        ([mismatch, negative], "output"),
+        ([negative, mismatch], "output"),
+    ]):
+        store = _write_store(
+            tmp_path / f"openclaw-agent-{index}.sqlite", turns=[counters], aggregate=counters
+        )
+        with closing(sqlite3.connect(store)) as connection, connection:
+            connection.execute("DELETE FROM trajectory_runtime_events")
+            for row in rows:
+                connection.execute(
+                    "INSERT INTO trajectory_runtime_events VALUES (?)", (row,)
+                )
+        with pytest.raises(SqliteUsageError, match=key):
+            read_store_usage(store)
+
+
+def test_read_store_usage_keeps_first_valid_disagreement_in_either_order(
+    tmp_path: Path,
+) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    first = {"input": 13, "output": 3, "cacheRead": 0}
+    second = {"input": 14, "output": 3, "cacheRead": 0}
+    for rows in ([first, second], [second, first]):
+        store = _write_store(
+            tmp_path / f"order-{rows[0]['input']}.sqlite",
+            turns=[counters],
+            aggregate=counters,
+        )
+        with closing(sqlite3.connect(store)) as connection, connection:
+            connection.execute("DELETE FROM trajectory_runtime_events")
+            for usage in rows:
+                connection.execute(
+                    "INSERT INTO trajectory_runtime_events VALUES (?)",
+                    (json.dumps({"type": "model.completed", "data": {"usage": usage}}),),
+                )
+        usage = read_store_usage(store)
+        assert usage.aggregate_agrees is False
+        assert usage.reported is not None
+        assert usage.reported["input"] == rows[0]["input"]
+
+
+def test_read_store_usage_ignores_invalid_aggregates_from_other_sessions(
+    tmp_path: Path,
+) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    store = _write_store(tmp_path / "scoped.sqlite", turns=[counters], aggregate=counters)
+    duplicate = (
+        '{"type":"trace.artifacts","data":{"usage":'
+        '{"input":12,"input":13,"output":3,"cacheRead":0}}}'
+    )
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("ALTER TABLE trajectory_runtime_events ADD COLUMN session_id TEXT")
+        connection.execute(
+            "UPDATE trajectory_runtime_events SET session_id = ?", ("session-1",)
+        )
+        connection.execute(
+            "INSERT INTO trajectory_runtime_events VALUES (?, ?)",
+            (duplicate, "other-session"),
+        )
+    usage = read_store_usage(store)
+    assert usage.aggregate_agrees is True
