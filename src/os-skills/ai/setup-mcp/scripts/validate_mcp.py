@@ -112,7 +112,7 @@ def _backup_privately(src_path, dst_path):
         with open(src_path, "rb") as src:
             fd, staging = tempfile.mkstemp(
                 dir=dst_dir,
-                prefix=f".{os.path.basename(dst_path)}.",
+                prefix=".",
                 suffix=".tmp",
             )
             with os.fdopen(fd, "wb") as dst:
@@ -169,7 +169,7 @@ def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
     dst_dir = os.path.dirname(os.path.abspath(backup_path)) or "."
     try:
         with tempfile.TemporaryDirectory(
-            dir=dst_dir, prefix=f".{os.path.basename(backup_path)}."
+            dir=dst_dir, prefix="."
         ) as tmp_dir:
             staged_link = os.path.join(tmp_dir, "link")
             os.symlink(link_target, staged_link)
@@ -181,7 +181,7 @@ def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
     moved_backup = False
     try:
         fd, saved_backup = tempfile.mkstemp(
-            dir=dst_dir, prefix=f".{os.path.basename(backup_path)}.", suffix=".bak"
+            dir=dst_dir, prefix=".", suffix=".bak"
         )
         os.close(fd)
         os.replace(backup_path, saved_backup)
@@ -507,7 +507,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     try:
         fd, staging = tempfile.mkstemp(
             dir=target_dir,
-            prefix=f".{os.path.basename(target)}.",
+            prefix=".",
             suffix=".tmp",
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
