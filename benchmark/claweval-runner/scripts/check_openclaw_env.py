@@ -633,33 +633,46 @@ def check_docker_containers() -> list[str]:
 
 
 def _config_entries(config: Path) -> set[Path]:
-    """Keep the chosen config, its link chain and the backups written with it."""
+    """Collect every directory entry needed to reach the config and its backups."""
+    pending = [
+        Path(str(base) + suffix)
+        for base in (config.absolute(), config.resolve())
+        for suffix in ("", ".bak", ".last-good")
+    ]
+    visited: set[Path] = set()
     protected: set[Path] = set()
-    target = config.resolve()
-    for base in (config, target):
-        for suffix in ("", ".bak", ".last-good"):
-            path = Path(str(base) + suffix).absolute()
-            # Keep intermediate links too. Removing one can break the
-            # selected profile even if the final target survives.
-            while True:
-                entry = path.parent.resolve() / path.name
-                if entry in protected:
-                    break
-                protected.update((path, entry))
-                if not entry.is_symlink():
-                    break
-                path = entry.parent / entry.readlink()
+    while pending:
+        path = pending.pop()
+        if not path.name or path in visited:
+            continue
+        visited.add(path)
 
-    # An agent or workspace directory may contain the active profile.
-    return protected.union(*(path.parents for path in protected))
+        # Two paths can reach the same file through different directory links.
+        # Follow each original parent even when the final entry is already known.
+        pending.append(path.parent)
+        entry = path.parent.resolve() / path.name
+        if entry in protected:
+            continue
+        protected.add(entry)
+        try:
+            mode = entry.lstat().st_mode
+        except FileNotFoundError:
+            # An optional backup can be absent while its parent links are live.
+            continue
+        if stat.S_ISLNK(mode):
+            pending.append(entry.parent / entry.readlink())
+    return protected
 
 
-def _iterdir_safe(directory: Path, config: Path) -> tuple[list[Path], str | None]:
+def _iterdir_safe(directory: Path, protected: set[Path]) -> tuple[list[Path], str | None]:
     """List cleanup candidates without reporting protected entries as stale."""
     try:
-        protected = _config_entries(config)
+        # Compare the link itself so unrelated aliases remain removable.
         parent = directory.resolve()
-        return sorted(p for p in directory.iterdir() if parent / p.name not in protected), None
+        candidates = [
+            path for path in directory.iterdir() if parent / path.name not in protected
+        ]
+        return sorted(candidates), None
     except (OSError, RuntimeError) as exc:
         return [], f"cannot inspect directory {directory}: {exc}"
 
@@ -673,8 +686,13 @@ def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     if not openclaw_dir.is_dir():
         return []
 
+    try:
+        protected = _config_entries(config_file)
+    except (OSError, RuntimeError) as exc:
+        return [f"cannot inspect config paths for {config_file}: {exc}"]
+
     # Check workspace-claweval-* directories
-    entries, err = _iterdir_safe(openclaw_dir, config_file)
+    entries, err = _iterdir_safe(openclaw_dir, protected)
     if err is not None:
         issues.append(err)
     for d in entries:
@@ -684,7 +702,7 @@ def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Check agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        agent_entries, err = _iterdir_safe(agents_dir, config_file)
+        agent_entries, err = _iterdir_safe(agents_dir, protected)
         if err is not None:
             issues.append(err)
         for d in agent_entries:
@@ -694,7 +712,7 @@ def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Check mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        mcporter_entries, err = _iterdir_safe(mcporter_dir, config_file)
+        mcporter_entries, err = _iterdir_safe(mcporter_dir, protected)
         if err is not None:
             issues.append(err)
         for f in mcporter_entries:
@@ -924,8 +942,15 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     if not openclaw_dir.is_dir():
         return []
 
+    # Establish the full set before the first removal, including backup links.
+    try:
+        protected = _config_entries(config_file)
+    except (OSError, RuntimeError) as exc:
+        print(f"  ⚠️  cannot inspect config paths for {config_file}: {exc}")
+        return []
+
     # Remove workspace-claweval-* directories
-    entries, err = _iterdir_safe(openclaw_dir, config_file)
+    entries, err = _iterdir_safe(openclaw_dir, protected)
     if err is not None:
         print(f"  ⚠️  {err}")
     for d in entries:
@@ -939,7 +964,7 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        agent_entries, err = _iterdir_safe(agents_dir, config_file)
+        agent_entries, err = _iterdir_safe(agents_dir, protected)
         if err is not None:
             print(f"  ⚠️  {err}")
         for d in agent_entries:
@@ -953,7 +978,7 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        mcporter_entries, err = _iterdir_safe(mcporter_dir, config_file)
+        mcporter_entries, err = _iterdir_safe(mcporter_dir, protected)
         if err is not None:
             print(f"  ⚠️  {err}")
         for f in mcporter_entries:
@@ -1142,9 +1167,7 @@ def main(argv: list[str] | None = None):
             print("\n❌ Cleanup incomplete")
             sys.exit(2)
     else:
-        openclaw_dir = resolved_config.parent
         quoted_cfg = shlex.quote(str(resolved_config))
-        quoted_dir = shlex.quote(str(openclaw_dir))
         print(f"❌ Found {len(all_issues)} issue(s)")
         print("\nCleanup with:")
         if effective_config is not None:
@@ -1153,9 +1176,8 @@ def main(argv: list[str] | None = None):
             print("  python scripts/check_openclaw_env.py --fix")
         print("  or manually:")
         print("    openclaw agents delete claweval-<task_id> --force")
-        print(f"    rm -rf {quoted_dir}/workspace-claweval-*")
-        print(f"    rm -rf {quoted_dir}/agents/claweval-*")
-        print(f"    rm -f {quoted_dir}/mcporter/claw-eval-*.json")
+        if fs_issues:
+            print("    Review each reported path. Wildcards can delete active config links.")
         print("    pkill -f mock_services")
         print("    docker rm -f $(docker container ls -aq --filter label=app=claw-eval)")
         sys.exit(1)

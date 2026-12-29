@@ -37,3 +37,15 @@ non-finite numbers, floats that cannot round-trip through `json.dumps`, and
 integers too long for `int()`. Those notes are advisory: they let `--fix`
 decide whether rewriting the file would lose user data, and do not fail a
 check-only read.
+
+## Profiles reached through directory links
+
+An OpenClaw profile can depend on a workspace even when the JSON file lives
+elsewhere. If a directory link passes through that workspace, removing it
+breaks the profile. The filesystem check and `--fix` follow the directory
+links used by the selected config and its backups before identifying leftovers.
+
+Review individual findings before manual cleanup. A wildcard can also match
+an active directory that the checker excluded. See the
+[filesystem cleanup contract](references/openclaw-env-check-contract.md)
+for a sample layout, backup handling and exit codes.
