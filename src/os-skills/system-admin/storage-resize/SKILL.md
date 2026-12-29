@@ -133,34 +133,40 @@ verify_resize "$DISK_ID" "$NEW_SIZE" || exit 1
 ### 步骤 2: 操作系统内扩容
 
 ```bash
-# 2.1 识别设备类型
-lsblk
+# 2.1 按根挂载点确定系统盘和分区号（LVM 等布局不适用）
+ROOT_PART=$(findmnt -nro SOURCE --mountpoint /)
+ROOT_PART=${ROOT_PART%%\[*}  # Btrfs 子卷会附带 [/子卷名]
+DISK=$(lsblk -dnro PKNAME "$ROOT_PART")
+PARTITION=${ROOT_PART##*[!0-9]}
+echo "磁盘：$DISK，分区：$ROOT_PART（分区号 $PARTITION）"
 
-# 2.2 NVMe 设备重新扫描（关键步骤！）
-# 云盘扩容后，NVMe 设备需要重新扫描控制器才能识别新容量
-echo 1 > /sys/block/nvme0n1/device/rescan_controller
+# 2.2 重新扫描设备（关键步骤！）
+if [[ "$DISK" == nvme* ]]; then
+    echo 1 > "/sys/block/$DISK/device/rescan_controller"
+else
+    blockdev --rereadpt "/dev/$DISK"  # 设备正在使用时会报 busy，属正常现象
+fi
 
-# 2.3 验证新容量已识别
-lsblk /dev/nvme0n1
+# 2.3 验证新容量已识别，仍是旧容量时不要继续
+lsblk "/dev/$DISK"
 
-# 2.4 扩容分区
-growpart /dev/nvme0n1 3
+# 2.4 扩容分区。返回 NOCHANGE 时，若 lsblk 显示分区已占满磁盘，继续 2.5
+growpart "/dev/$DISK" "$PARTITION"
 
 # 2.5 扩容文件系统
-# 先确认文件系统类型
-FS_TYPE=$(df -T / | tail -1 | awk '{print $2}')
+FS_TYPE=$(findmnt -nro FSTYPE --mountpoint /)
 
 if [ "$FS_TYPE" = "xfs" ]; then
     xfs_growfs /
 elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/nvme0n1p3
+    resize2fs "$ROOT_PART"
 elif [ "$FS_TYPE" = "btrfs" ]; then
     btrfs filesystem resize max /
 fi
 
 # 2.6 验证结果
 df -h /
-lsblk /dev/nvme0n1
+lsblk "/dev/$DISK"
 ```
 
 ---
@@ -322,13 +328,24 @@ if ! MOUNTPOINT=$(findmnt --list --noheadings --output TARGET \
 fi
 
 # 扩容分区
-# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+# 上次若停在扩展文件系统之前，分区已是最大，growpart 会返回 NOCHANGE。
+# 分区无法扩大时也返回 NOCHANGE，因此要核对分区和文件系统。
+FS_SIZE_BEFORE=""
 if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$PARTITION"); then
     if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
         echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
         exit 1
     fi
-    echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+    # 大小以 512 字节扇区计。growpart 会在盘尾留出不到 2MiB。
+    DISK_SECTORS=$(blockdev --getsz "/dev/$DEVICE")
+    PART_END=$(partx -gro END --nr "$PARTITION" "/dev/$DEVICE")
+    if (( DISK_SECTORS - PART_END > 4096 )); then
+        echo "❌ $PART_DEV 没有占满磁盘：后面可能还有其他分区" >&2
+        echo "$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    FS_SIZE_BEFORE=$(df --output=size "$MOUNTPOINT" | tail -n 1)
+    echo "分区已占满磁盘，继续扩展文件系统"
 fi
 printf '%s\n' "$GROW_OUTPUT"
 
@@ -337,6 +354,11 @@ if [ "$FS_TYPE" = "xfs" ]; then
     xfs_growfs "$MOUNTPOINT"
 else
     resize2fs "$PART_DEV"
+fi
+
+if [ -n "$FS_SIZE_BEFORE" ] && [ "$(df --output=size "$MOUNTPOINT" | tail -n 1)" -le "$FS_SIZE_BEFORE" ]; then
+    echo "❌ 分区和文件系统都没有变大：可能此前已扩容完成，或系统未识别新的云盘容量，请用 lsblk 核对" >&2
+    exit 1
 fi
 
 echo "✅ 扩容完成！"

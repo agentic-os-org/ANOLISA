@@ -142,7 +142,7 @@ echo ""
 if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
   echo "⚠️  警告：当前容量已大于等于目标容量"
   echo "   当前：${CURRENT_SIZE}GB, 目标：${NEW_SIZE}GB"
-  echo "   若系统内尚未扩容，请从 SKILL.md 的“步骤 2: 操作系统内扩容”继续"
+  echo "   本脚本不会接着做系统内扩容。若此前中断，请按 SKILL.md 的“步骤 2: 操作系统内扩容”完成，其中的命令会按根分区确定磁盘"
   exit 0
 fi
 
@@ -350,13 +350,24 @@ if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint /) ||
   exit 1
 fi
 echo "   根分区：$PART_DEV（$FS_TYPE）"
-# growpart 在分区已是最大时也返回非零。上次可能停在这里，仍需扩展文件系统。
+# 上次若停在扩展文件系统之前，分区已是最大，growpart 会返回 NOCHANGE。
+# 分区无法扩大时也返回 NOCHANGE，因此要核对分区和文件系统。
+FS_SIZE_BEFORE=""
 if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$ROOT_PARTITION"); then
   if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
     echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
     exit 1
   fi
-  echo "分区大小未变，继续扩展文件系统。若容量仍未增加，请确认系统已识别新的云盘容量"
+  # 大小以 512 字节扇区计，1GiB 为 2097152 扇区。growpart 会在盘尾留出不到 2MiB。
+  DISK_SECTORS=$(blockdev --getsz "/dev/$DEVICE")
+  PART_END=$(partx -gro END --nr "$ROOT_PARTITION" "/dev/$DEVICE")
+  if (( DISK_SECTORS < NEW_SIZE * 2097152 || DISK_SECTORS - PART_END > 4096 )); then
+    echo "❌ $PART_DEV 没有扩大到目标容量：系统可能未识别新的云盘容量，或该分区后面还有其他分区" >&2
+    echo "$GROW_OUTPUT" >&2
+    exit 1
+  fi
+  FS_SIZE_BEFORE=$(df --output=size / | tail -n 1)
+  echo "分区已占满磁盘，继续扩展文件系统"
 fi
 printf '%s\n' "$GROW_OUTPUT"
 echo ""
@@ -366,14 +377,17 @@ echo "📁 扩容文件系统..."
 
 if [ "$FS_TYPE" = "xfs" ]; then
   xfs_growfs /
-  echo "   ✅ XFS 文件系统扩容完成"
 elif [ "$FS_TYPE" = "ext4" ]; then
   resize2fs "$PART_DEV"
-  echo "   ✅ EXT4 文件系统扩容完成"
 else
   btrfs filesystem resize max /
-  echo "   ✅ Btrfs 文件系统扩容完成"
 fi
+
+if [ -n "$FS_SIZE_BEFORE" ] && [ "$(df --output=size / | tail -n 1)" -le "$FS_SIZE_BEFORE" ]; then
+  echo "❌ 分区和文件系统都没有变大：可能此前已扩容完成，或系统未识别新的云盘容量，请用 lsblk 核对" >&2
+  exit 1
+fi
+echo "   ✅ $FS_TYPE 文件系统扩容完成"
 echo ""
 
 # ========== 步骤 9: 验证结果 ==========
@@ -588,18 +602,23 @@ fuser -vm /dev/nvme0n1
 ### 问题 7: growpart 报错 "NOCHANGE"
 
 ```bash
-# 原因 1：分区已经是最大，例如上次扩容在扩展文件系统前中断
+# 原因 1：分区已占满磁盘，例如上次扩容在扩展文件系统前中断
 # 原因 2：系统还没有识别到新的云盘容量
+# 原因 3：该分区后面还有其他分区，无法扩大
 
-# 对比磁盘和分区容量
-lsblk /dev/nvme0n1
+# 以系统盘为例，按根挂载点确定磁盘，再对比磁盘和分区
+ROOT_PART=$(findmnt -nro SOURCE --mountpoint /)
+ROOT_PART=${ROOT_PART%%\[*}
+DISK=$(lsblk -dnro PKNAME "$ROOT_PART")
+lsblk "/dev/$DISK"
 
-# 分区与磁盘容量接近：跳过 growpart，直接扩展文件系统
-xfs_growfs /                 # XFS
-resize2fs /dev/nvme0n1p3     # EXT4
+# 分区已占满磁盘：跳过 growpart，直接扩展文件系统
+xfs_growfs /              # XFS
+resize2fs "$ROOT_PART"    # EXT4
 
 # 磁盘仍显示旧容量：先重新扫描设备，再执行 growpart
-echo 1 > /sys/block/nvme0n1/device/rescan_controller
+echo 1 > "/sys/block/$DISK/device/rescan_controller"    # NVMe
+blockdev --rereadpt "/dev/$DISK"                        # VirtIO/SATA
 ```
 
 ---
