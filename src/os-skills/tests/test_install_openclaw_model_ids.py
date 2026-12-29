@@ -178,6 +178,69 @@ class OpenClawModelIdValidationTests(unittest.TestCase):
                     self.assertEqual(config_path.read_text(encoding="utf-8"), original)
                     self.assertFalse(config_path.with_name("openclaw.json.bak").exists())
 
+    def test_preserves_namespaced_model_ids_without_double_stripping(self) -> None:
+        args = _make_args(
+            self.installer,
+            "--provider-id", "openrouter",
+            "--model-id", "openrouter/anthropic/claude-sonnet-4",
+            "--extra-model", "openrouter/Qwen/Qwen3-Coder",
+        )
+        config, metadata = self.installer.build_config(args)
+        self.assertEqual(metadata["provider_id"], "openrouter")
+        self.assertEqual(metadata["model_id"], "anthropic/claude-sonnet-4")
+        self.assertEqual(
+            metadata["primary_model"], "openrouter/anthropic/claude-sonnet-4"
+        )
+        self.assertEqual(
+            config["agents"]["defaults"]["model"]["primary"],
+            "openrouter/anthropic/claude-sonnet-4",
+        )
+        provider_models = config["models"]["providers"]["openrouter"]["models"]
+        provider_ids = [entry["id"] for entry in provider_models]
+        self.assertEqual(provider_ids[0], "anthropic/claude-sonnet-4")
+        self.assertEqual(provider_ids[1], "Qwen/Qwen3-Coder")
+        self.assertEqual(
+            {f"openrouter/{model_id}" for model_id in provider_ids},
+            set(config["agents"]["defaults"]["models"]),
+        )
+
+    def test_namespaced_model_does_not_collide_with_builtin_defaults_or_bypass_bounds(
+        self,
+    ) -> None:
+        bad_args = _make_args(
+            self.installer,
+            "--model-id", "bailian/org/qwen3.6-plus",
+            "--context-window", "4096",
+            "--max-tokens", "8192",
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            self.installer.build_config(bad_args)
+        self.assertIn("org/qwen3.6-plus", str(ctx.exception))
+        self.assertIn("--max-tokens (8192)", str(ctx.exception))
+
+        ok_args = _make_args(
+            self.installer,
+            "--model-id", "bailian/org/qwen3.6-plus",
+            "--context-window", "8192",
+            "--max-tokens", "4096",
+        )
+        config, metadata = self.installer.build_config(ok_args)
+        self.assertEqual(metadata["model_id"], "org/qwen3.6-plus")
+        provider_models = config["models"]["providers"]["bailian"]["models"]
+        ids = [entry["id"] for entry in provider_models]
+        self.assertEqual(ids[0], "org/qwen3.6-plus")
+        self.assertEqual(ids.count("qwen3.6-plus"), 1)
+        self.assertEqual(provider_models[0]["contextWindow"], 8192)
+        self.assertEqual(provider_models[0]["maxTokens"], 4096)
+
+        trailing_args = _make_args(self.installer, "--model-id", "bailian/org/")
+        trailing_config, trailing_meta = self.installer.build_config(trailing_args)
+        self.assertEqual(trailing_meta["model_id"], "org/")
+        self.assertEqual(
+            trailing_config["models"]["providers"]["bailian"]["models"][0]["id"],
+            "org/",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

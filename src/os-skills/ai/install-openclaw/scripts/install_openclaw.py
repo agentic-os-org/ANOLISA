@@ -844,8 +844,9 @@ def validate_positive_int(value, flag):
     return value
 
 
-def build_model(model_id, args):
-    model_id = strip_provider_prefix(model_id)
+def build_model(model_id, args, *, strip_prefix=True):
+    if strip_prefix:
+        model_id = strip_provider_prefix(model_id)
     defaults = MODEL_DEFAULTS.get(model_id)
     if defaults is None:
         context_window = validate_positive_int(args.context_window, "--context-window")
@@ -958,7 +959,7 @@ def build_config(args):
                     "baseUrl": base_url,
                     "apiKey": api_key,
                     "api": provider_api,
-                    "models": [build_model(model, args) for model in model_refs],
+                    "models": [build_model(model, args, strip_prefix=False) for model in model_refs],
                 },
             },
         },
