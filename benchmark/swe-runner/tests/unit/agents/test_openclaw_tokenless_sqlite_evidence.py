@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from swe_runner.agents.openclaw.headroom_evidence import write_headroom_evidence
 from swe_runner.agents.openclaw.tokenless_evidence import write_tokenless_evidence
 
 
@@ -293,3 +294,62 @@ def test_unusable_sqlite_store_degrades_cleanly_without_crashing(tmp_path: Path,
         updates["openclaw_tokenless_evidence_strong"],
     ) == ("0", "false", "false")
     assert (evidence["session"]["observation_status"], evidence["session"]["exists"]) == ("unobservable", False)
+
+
+def test_jsonl_evidence_excludes_foreign_session_until_matching_header(tmp_path: Path) -> None:
+    metadata, store = _make_profile(tmp_path)
+    session = store.parent.parent / "sessions/session-1.jsonl"
+    header = {"type": "session", "id": "session-1"}
+    foreign = _exec_event("rtk git diff", extra_tools=[{"type": "toolCall", "name": "headroom_retrieve"}])
+    rows = [
+        header,
+        _exec_event("git status"),
+        {"type": "session", "id": "other"},
+        foreign,
+        _tool_result_event(),
+        header,
+        _exec_event("git log"),
+    ]
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    _write_sqlite_events(store, [("session-1", json.dumps(foreign), 1)])
+
+    updates = write_tokenless_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata, raw_output="")
+    headroom = write_headroom_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata)
+    token = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    proxy = json.loads(Path(headroom["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    for summary in (token, proxy):
+        assert summary["source"] == "jsonl"
+        assert summary["observation_status"] == "partial"
+        assert summary["tool_call_count"] == 2
+    assert token["sample_exec_commands"] == ["git status", "git log"]
+    assert token["tool_result_count"] == token["rtk_command_count"] == 0
+    assert updates["openclaw_tokenless_hook_seen"] == updates["openclaw_tokenless_evidence_strong"] == "false"
+    assert proxy["headroom_tool_call_count"] is None
+
+
+@pytest.mark.parametrize("wrong_id", ["session_id", "sessionId", "instance_id", "instanceId", "agent_id", "agentId"])
+def test_jsonl_event_identity_only_filters_the_conflicting_row(tmp_path: Path, wrong_id: str) -> None:
+    metadata, store = _make_profile(tmp_path)
+    session = store.parent.parent / "sessions/session-1.jsonl"
+    rows = [
+        _exec_event("rtk git diff", **{wrong_id: "other"}),
+        _exec_event("rtk git status", instanceId="case-1", agent_id="case-1", sessionId="session-1"),
+    ]
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    updates = write_tokenless_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata, raw_output="")
+    summary = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    assert summary["sample_exec_commands"] == ["rtk git status"]
+    assert updates["openclaw_tokenless_evidence_strong"] == "true"
+
+
+def test_jsonl_repeated_header_keeps_ordinary_event_ids(tmp_path: Path) -> None:
+    metadata, store = _make_profile(tmp_path)
+    session = store.parent.parent / "sessions/session-1.jsonl"
+    header = {"type": "session", "id": "session-1"}
+    rows = [header, _exec_event("git status", id="a", parentId=None), header, _exec_event("rtk ls", id="b", parentId="a")]
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    updates = write_tokenless_evidence(output_dir=tmp_path, instance_id="case-1", metadata=metadata, raw_output="")
+    summary = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))["session"]
+    assert summary["observation_status"] == "observed"
+    assert summary["line_count"] == 4
+    assert summary["sample_exec_commands"] == ["git status", "rtk ls"]

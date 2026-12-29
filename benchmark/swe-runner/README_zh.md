@@ -389,6 +389,11 @@ swe-runner run \
 对普通列与生成列均校验可选的 `agent_id` 与 `instance_id`；遇到损坏的事件行时将
 `observation_status` 标记为 `"partial"`，同时继续统计有效的 `exec` 与 RTK 调用。
 
+Tokenless 和 Headroom 根据会话头（`type: session` 中的 `id`）跳过其他会话的记录，
+直到再次读到目标会话头。单条事件的会话、代理或实例 ID 与本次运行不符时，只跳过该事件。
+若有记录被排除，JSONL 证据标记为 `partial`，保留匹配的调用，不叠加 SQLite 计数。
+没有 ID 的旧记录仍按会话文件名归属。
+
 Host 二进制必须是可执行的普通文件（包括指向可执行文件的 symlink）。
 不可执行的候选会被跳过，以继续查找后续安装位置。两个 helper 都解析成功后
 才会写入注入文件，复制时保留源文件权限。

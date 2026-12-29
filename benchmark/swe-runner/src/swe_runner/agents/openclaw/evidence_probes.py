@@ -30,7 +30,7 @@ import stat
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -139,6 +139,45 @@ def read_json_lines(path: Path | None) -> JsonlReadResult:
         items=tuple(items),
         malformed_lines=malformed_lines,
     )
+
+
+def _id_conflicts(actual: object, expected: str | None) -> bool:
+    if not expected or actual is None:
+        return False
+    return not isinstance(actual, str) or actual.strip() not in ("", expected)
+
+
+def read_session_jsonl(
+    path: Path | None, *, session_id: str | None, agent_id: str | None, instance_id: str | None
+) -> JsonlReadResult:
+    """Keep session evidence scoped to the run even when transcripts share a file."""
+    result = read_json_lines(path)
+    expected = {
+        "session_id": session_id,
+        "sessionId": session_id,
+        "agent_id": agent_id,
+        "agentId": agent_id,
+        "instance_id": instance_id,
+        "instanceId": instance_id,
+    }
+    selected = []
+    in_session = True
+    for item in result.items:
+        # A header scopes subsequent untagged turns. An event ID only
+        # identifies that event and must never switch sessions.
+        if item.get("type") == "session" and session_id:
+            header = item.get("id")
+            if header not in (None, ""):
+                in_session = header == session_id
+        if not in_session:
+            continue
+        if any(_id_conflicts(item.get(key), wanted) for key, wanted in expected.items()):
+            continue
+        selected.append(item)
+
+    if len(selected) == len(result.items):
+        return result
+    return replace(result, status="partial", items=tuple(selected))
 
 
 def iter_json_line_objects(path: Path | None) -> Iterator[dict[str, Any]]:

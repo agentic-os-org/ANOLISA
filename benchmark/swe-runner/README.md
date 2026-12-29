@@ -421,6 +421,13 @@ optional `agent_id` and `instance_id` checks across ordinary and generated
 columns, and reports `observation_status: "partial"` when malformed rows appear
 alongside valid `exec` and RTK calls.
 
+Tokenless and Headroom use the session header (`type: session`, `id`) to
+exclude another session's turns until the requested session resumes. A
+conflicting session, agent or instance ID on an individual event excludes
+only that event. If either check drops records, the JSONL evidence is
+`partial`. The runner keeps matching calls and does not add SQLite counts.
+Older transcripts without IDs still use the session filename.
+
 Only executable regular files (including executable symlink targets) are
 eligible host binaries. Non-executable candidates are skipped so later
 installed candidates remain available. Both helpers must resolve before any

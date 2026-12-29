@@ -40,7 +40,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     plugin_config_probe,
     plugin_trajectory_probe,
     read_json_file,
-    read_json_lines,
+    read_session_jsonl,
     safe_int,
     safe_is_file,
     string_bool,
@@ -906,7 +906,7 @@ def _summarize_session_jsonl(
     agent_id: str | None = None,
     instance_id: str | None = None,
 ) -> dict[str, object]:
-    jsonl_result = read_json_lines(path)
+    jsonl_result = read_session_jsonl(path, session_id=session_id, agent_id=agent_id, instance_id=instance_id)
     summary: dict[str, object] = {
         "path": str(path) if path is not None else None,
         "exists": jsonl_result.exists,
