@@ -313,9 +313,8 @@ def _separate_cell_paragraphs(body):
             ):
                 continue
             if previous_paragraph:
-                # A real HTML br is flattened by markdownify in inline mode.
-                # A text node leaves a literal break in the Markdown cell.
-                child.insert_before("<br>")
+                # convert_br keeps real cell breaks distinct from literal text.
+                child.insert_before(_tag_factory(cell).new_tag("br"))
             previous_paragraph = True
 
 
@@ -913,10 +912,10 @@ def _convert_guide(html: str) -> str:
     # The fast path sees HTML entities, while escape() sees decoded text.
     # In <your region>, CommonMark treats the second word as an HTML attribute.
     word = r"[A-Za-z][A-Za-z0-9-]*"
-    placeholder = rf"(?!br(?:&gt;|>))/?{word}(?:[ \t\r\n]+{word})*"
+    placeholder = rf"/?{word}(?:[ \t\r\n]+{word})*"
     # Decoded comments, declarations and tags with attributes can disappear
     # as raw HTML. Keep URL and email autolinks outside this prefix match.
-    markup = rf"(?!br(?:&gt;|>))(?:[!?]|/?{word}(?=[ \t\r\n/]|&gt;|>))"
+    markup = rf"(?:[!?]|/?{word}(?=[ \t\r\n/]|&gt;|>))"
     has_placeholders = re.search(rf"&lt;{markup}", html)
     if (
         "<pre" not in html and "<code" not in html

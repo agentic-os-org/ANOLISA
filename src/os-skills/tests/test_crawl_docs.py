@@ -950,12 +950,16 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             '<tr><td><p>One</p></td><td><p>Only</p></td></tr>'
             '<tr><td><p>A</p>and<p>B</p></td><td>Mixed</td></tr></table></div>'
         )
-        converter = self.crawl_docs.markdownify
-        render = converter.markdownify
-        with mock.patch.object(converter, "markdownify", wraps=render) as convert:
-            data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
         # The dependency-free renderer can only check the converter input.
-        self.assertEqual(convert.call_args.args[0].count("&lt;br&gt;"), 2)
+        render = self.crawl_docs.markdownify.markdownify
+        convert_page = (
+            render if render is _simple_markdownify else self.crawl_docs._convert_guide
+        )
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", wraps=convert_page
+        ) as convert:
+            data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+        self.assertEqual(len(_simple_soup(convert.call_args.args[0]).find_all("br")), 2)
         if render is not _simple_markdownify:
             rows = [
                 line for line in data["content"].splitlines() if line.startswith("|")

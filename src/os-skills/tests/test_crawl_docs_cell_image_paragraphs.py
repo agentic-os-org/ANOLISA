@@ -55,11 +55,10 @@ class CrawlDocsCellImageParagraphTests(unittest.TestCase):
         )
         soup = _simple_soup(html)
         crawler._separate_cell_paragraphs(soup)
-        cells = {cell.get("id"): str(cell) for cell in soup.find_all("td")}
-        self.assertEqual(cells["img_then_text"].count("&lt;br&gt;"), 1)
-        self.assertEqual(cells["text_then_img"].count("&lt;br&gt;"), 1)
-        self.assertEqual(cells["img_then_img"].count("&lt;br&gt;"), 1)
-        self.assertEqual(cells["no_src_img"].count("&lt;br&gt;"), 1)
+        cells = {cell.get("id"): cell for cell in soup.find_all("td")}
+        for name in ("img_then_text", "text_then_img", "img_then_img", "no_src_img"):
+            with self.subTest(cell=name):
+                self.assertEqual(len(cells[name].find_all("br")), 1)
 
     def test_extract_markdown_preserves_br_between_table_image_and_caption(self) -> None:
         crawler = _load_crawl_docs()
@@ -71,7 +70,7 @@ class CrawlDocsCellImageParagraphTests(unittest.TestCase):
         with mock.patch.object(crawler, "_convert_guide", return_value="ok") as convert:
             crawler.extract_markdown(html, "/docs/index.html")
         converted_html = convert.call_args.args[0]
-        self.assertIn("&lt;br&gt;<p>Caption</p>", converted_html)
+        self.assertRegex(converted_html, r"<br(?:/>|></br>|>)<p>Caption</p>")
 
 
 if __name__ == "__main__":
