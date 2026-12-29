@@ -517,6 +517,11 @@ class RunOutputStore:
 
     def save_instance_result(self, result: InstanceResult) -> None:
         """Persist one instance result and its prediction when present."""
+        # Predictions and resume markers are keyed independently.
+        if result.prediction is not None and result.prediction.instance_id != result.instance.instance_id:
+            raise ValueError(
+                f"Prediction for {result.prediction.instance_id!r} does not match instance {result.instance.instance_id!r}."
+            )
         logger.info(
             "OUTPUT_SAVE_START instance=%s success=%s has_prediction=%s output_dir=%s",
             result.instance.instance_id,

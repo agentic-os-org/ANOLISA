@@ -71,6 +71,41 @@ def test_save_instance_result_writes_result_and_prediction(tmp_path: Path) -> No
     assert predictions["inst-1"]["model_patch"] == "diff"
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_rejects_prediction_for_another_instance(tmp_path: Path, existing: bool) -> None:
+    store = RunOutputStore(tmp_path / "run")
+    case = _instance("team/case")
+    prediction = Prediction(instance_id="team/Case", model_name_or_path="cosh", model_patch="new patch")
+    if existing:
+        store.write_prediction(prediction.model_copy(update={"model_patch": "previous patch"}))
+        store.save_instance_result(
+            InstanceResult(
+                instance=case,
+                prediction=None,
+                agent_result=AgentResult(raw_output="", patch=None, success=False, duration_seconds=1),
+                success=False,
+            )
+        )
+        old_predictions = store.predictions_path.read_bytes()
+        old_result = store.result_path(case.instance_id).read_bytes()
+
+    result = InstanceResult(
+        instance=case,
+        prediction=prediction,
+        agent_result=AgentResult(raw_output="", patch="new patch", success=True, duration_seconds=1),
+        success=True,
+    )
+    with pytest.raises(ValueError, match="team/Case.*team/case"):
+        store.save_instance_result(result)
+
+    if existing:
+        assert store.predictions_path.read_bytes() == old_predictions
+        assert store.result_path(case.instance_id).read_bytes() == old_result
+        assert store.load_attempted_instance_ids(successful_only=True) == set()
+    else:
+        assert not store.output_dir.exists()
+
+
 @pytest.mark.parametrize("success", [True, False])
 def test_resume_finds_saved_namespaced_instance(tmp_path: Path, success: bool) -> None:
     store = RunOutputStore(tmp_path)
