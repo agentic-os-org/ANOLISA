@@ -1326,6 +1326,16 @@ def convert_session_to_trace(
                 status = 500
         if status == 200 and _mcporter_error(result_body):
             status = 500
+        if status == 200:
+            # MCPorter prints just the bridge's structuredContent in JSON
+            # mode. A pipeline can hide its exit code. Require one complete
+            # receipt so duplicate fields and ordinary payloads stay data.
+            receipt = re.fullmatch(
+                r'\s*\{\s*"clawEvalStatus"\s*:\s*([45][0-9]{2})\s*\}\s*',
+                result_body,
+            )
+            if receipt:
+                status = int(receipt[1])
 
         return {
             "type": "tool_dispatch",

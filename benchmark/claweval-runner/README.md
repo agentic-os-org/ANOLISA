@@ -1238,6 +1238,9 @@ For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
 can belong to another process, so the converter uses the existing diagnostics.
+If the only output is the mock bridge's `{"clawEvalStatus": 404}` (or another
+4xx or 5xx code), a pipeline exit of zero or a missing exit code no longer
+counts as a successful tool call. Reconvert affected sessions before grading.
 
 For a declared tool, a quoted call such as
 `mcporter call 'claw-eval-demo.lookup(query: "a, b")'` also produces a
