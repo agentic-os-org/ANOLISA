@@ -24,9 +24,10 @@ import pytest
 from typer.testing import CliRunner
 
 from swe_runner.cli import app
-from swe_runner.common.models import AgentResult, InstanceResult, OutputConfig, Settings, SWEInstance
+from swe_runner.common.models import AgentResult, InstanceResult, OutputConfig, Prediction, Settings, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.input_manifest import dataset_row_digest
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 
@@ -164,3 +165,65 @@ def test_session_forwards_retry_failed_to_orchestrator(tmp_path: Path, sample_in
         session.execute()
 
     assert orchestrator.call_args.kwargs["retry_failed"] is True
+
+
+@pytest.mark.parametrize("case", ["case", "team/project/case"])
+def test_retry_failed_uses_written_result_over_legacy_success(
+    tmp_path: Path, sample_instance: SWEInstance, case: str
+) -> None:
+    store = RunOutputStore(tmp_path)
+    instance = sample_instance.model_copy(update={"instance_id": case})
+    agent = Mock()
+    agent.name = "cosh"
+    legacy = tmp_path / "results/legacy.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({"instance_id": case, "success": True}), encoding="utf-8")
+    original = legacy.read_bytes()
+    assert store.load_attempted_instance_ids(successful_only=True) == {case}
+
+    def run_attempt(patch_text: str | None, *, redo: bool) -> None:
+        runner = Orchestrator(
+            agent,
+            redo=redo,
+            retry_failed=not redo,
+            progress_factory=lambda total: nullcontext(Mock()),
+            on_result=store.save_instance_result,
+        )
+        result = InstanceResult(
+            instance=instance,
+            success=bool(patch_text),
+            prediction=Prediction(instance_id=case, model_name_or_path="cosh", model_patch=patch_text)
+            if patch_text
+            else None,
+            agent_result=AgentResult(raw_output="", patch=patch_text, success=bool(patch_text), duration_seconds=1),
+        )
+        with patch.object(runner, "run_single", return_value=result) as worker:
+            assert runner.run_batch([instance], tmp_path) == [result]
+            worker.assert_called_once()
+
+    store.write_prediction(Prediction(instance_id=case, model_name_or_path="cosh", model_patch="old"))
+    run_attempt(None, redo=True)
+    assert json.loads(store.predictions_path.read_bytes()) == {}
+    assert store.load_attempted_instance_ids() == {case}
+    assert store.load_attempted_instance_ids(successful_only=True) == set()
+    run_attempt("replacement", redo=False)
+    assert json.loads(store.predictions_path.read_bytes())[case]["model_patch"] == "replacement"
+    assert store.check_resume("cosh", successful_only=True, candidates=[instance]) == {case}
+    assert legacy.read_bytes() == original
+
+
+def test_current_result_owns_row_check_but_all_results_must_match_agent(
+    tmp_path: Path, sample_instance: SWEInstance
+) -> None:
+    store = RunOutputStore(tmp_path)
+    instance = sample_instance.model_copy(update={"instance_id": "current"})
+    store.results_dir.mkdir()
+    current = store.results_dir / "current.json"
+    legacy = store.results_dir / "legacy.json"
+    summary = {"instance_id": "current", "success": True, "row_sha256": dataset_row_digest(instance)}
+    current.write_text(json.dumps(summary), encoding="utf-8")
+    legacy.write_text('{"instance_id":"current","success":true,"row_sha256":"old"}', encoding="utf-8")
+    assert store.check_resume("cosh", candidates=[instance]) == {"current"}
+    legacy.write_text('{"instance_id":"current","agent_name":"other"}', encoding="utf-8")
+    with pytest.raises(RunResumeError, match="other"):
+        store.check_resume("cosh", successful_only=True, candidates=[instance])
