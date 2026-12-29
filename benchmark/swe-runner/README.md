@@ -1255,6 +1255,8 @@ The report counts one active SQLite store per original instance ID. After
 normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
+`token-report` keeps a trailing `/` or `\` in older owner IDs. New runs
+still reject IDs ending in either separator.
 
 If two instance IDs claim a retained legacy profile, or the metadata
 selects two installed profiles for the same instance, `token-report` stops
