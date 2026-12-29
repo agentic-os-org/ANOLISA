@@ -388,6 +388,11 @@ def _join_worker_copies(
     }
     if not sessions or not traces:
         return pairs
+    direct = {
+        (f"sessions/{session.name}", trace.name): stem.rsplit("_", 1)[0]
+        for stem, session, trace in pairs
+        if session is not None and trace is not None
+    }
     mapping = run_dir / "session_map.json"
     try:
         with mapping.open(encoding="utf-8-sig") as stream:
@@ -415,10 +420,14 @@ def _join_worker_copies(
             continue
         by_session[source] += 1
         by_trace[target] += 1
-        if source not in sessions or target not in traces:
-            continue
         task, trial = item.get("task_id"), item.get("trial")
         if not isinstance(task, str) or not task or type(trial) is not int or trial < 1:
+            continue
+        # A direct pair needs no recovery, but its mapped attempt cannot
+        # also certify a different worker copy left behind by a retry.
+        if direct.get((source, target)) == task:
+            by_trial[task, trial] += 1
+        if source not in sessions or target not in traces:
             continue
         # Batch worker and converter choose independent random suffixes.
         if (
