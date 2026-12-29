@@ -257,6 +257,11 @@ of submitting a prediction with altered bytes or only part of the edit.
 
 ### Resume and Rerun
 
+Each selected instance needs a distinct result path. For example,
+`team/case` and `team//case` both write `results/team/case.json`.
+The same file cannot also serve as the directory for `team/case.json/part`.
+Choose different IDs before running the batch, including with `--redo`.
+
 By default, runner checks `<output>/run/results/*.json` and skips instances that
 already have result files. Use `--redo` to force a rerun:
 

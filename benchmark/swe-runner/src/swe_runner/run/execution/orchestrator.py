@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -34,7 +34,26 @@ logger = logging.getLogger(__name__)
 
 
 class DuplicateInstanceError(ValueError):
-    """Raised when a selected batch repeats an instance ID used for workspace and output paths."""
+    """Raised when selected cases share an ID or need incompatible result paths."""
+
+
+def _check_result_paths(store: RunOutputStore, instance_ids: Iterable[str]) -> None:
+    # Path collapses repeated separators and dot segments. Check parents
+    # separately so a file/directory conflict is independent of batch order.
+    owners: dict[Path, str] = {}
+    for instance_id in instance_ids:
+        path = store.result_path(instance_id)
+        if path in owners:
+            raise DuplicateInstanceError(f"Shared result path for {owners[path]!r} and {instance_id!r}: {path}")
+        owners[path] = instance_id
+    for path, instance_id in owners.items():
+        for parent in path.parents:
+            if parent == store.results_dir:
+                break
+            if parent in owners:
+                raise DuplicateInstanceError(
+                    f"Conflicting result paths for {owners[parent]!r} and {instance_id!r}: {parent} must be a directory"
+                )
 
 
 class Orchestrator:
@@ -75,8 +94,10 @@ class Orchestrator:
         if duplicate_ids:
             raise DuplicateInstanceError(f"Duplicate instance IDs in selected batch: {', '.join(duplicate_ids)}")
 
+        store = RunOutputStore(resolved_output_dir)
+        _check_result_paths(store, counts)
         # Even --redo retains predictions for cases outside the selected batch.
-        attempted = RunOutputStore(resolved_output_dir).check_resume(
+        attempted = store.check_resume(
             self._agent.name, successful_only=self._retry_failed, candidates=() if self._redo else instances
         )
         if attempted and not self._redo:

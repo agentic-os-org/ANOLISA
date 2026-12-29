@@ -329,13 +329,17 @@ class RunOutputStore:
         )
         return self.run_metadata_path
 
+    def result_path(self, instance_id: str) -> Path:
+        """Return the result file, preserving namespaces in the instance ID."""
+        return self.results_dir / f"{instance_id}.json"
+
     def write_instance_result_file(self, result: InstanceResult) -> None:
         """Write a per-instance result summary under ``results/<instance_id>.json``."""
         self.results_dir.mkdir(parents=True, exist_ok=True)
         summary = build_instance_result_summary(result)
         # A later attempt can overwrite the manifest before publishing its result.
         summary["row_sha256"] = dataset_row_digest(result.instance)
-        result_file = self.results_dir / f"{result.instance.instance_id}.json"
+        result_file = self.result_path(result.instance.instance_id)
         _write_json_atomic(result_file, summary)
 
         logger.info(
@@ -445,7 +449,7 @@ class RunOutputStore:
                 continue
             # Namespaced IDs are written under their own subdirectories.
             # Only count nested files at the exact path the writer uses.
-            current = result_file == self.results_dir / f"{instance_id}.json"
+            current = result_file == self.result_path(instance_id)
             if not current and result_file.parent != self.results_dir:
                 continue
             if agent_name is not None:

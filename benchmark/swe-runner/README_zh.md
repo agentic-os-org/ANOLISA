@@ -244,6 +244,10 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 
 ### 续跑与重跑
 
+每个选中的实例都需要独立的结果路径。例如，`team/case` 和 `team//case`
+都会写入 `results/team/case.json`。这个文件也不能同时作为
+`team/case.json/part` 的父目录。即使使用 `--redo`，也请先改用不同的实例 ID。
+
 默认情况下，runner 会检查 `<output>/run/results/*.json`，跳过已经有
 result 文件的实例。需要重新运行时使用：
 
