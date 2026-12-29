@@ -106,10 +106,12 @@ echo "Verifying installation..."
 resolve_build_dir() {
     if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
         BUILD_DIR="$KERNEL_BUILD_DIR"
-        case "$BUILD_DIR" in
-            "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
-            "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
-        esac
+        if [ -n "${HOME:-}" ]; then
+            case "$BUILD_DIR" in
+                "~") BUILD_DIR="$HOME" ;;
+                "~/"*) BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+            esac
+        fi
     else
         BUILD_DIR="/lib/modules/$KERNEL_VER/build"
     fi

@@ -135,6 +135,46 @@ class TestKernelBuildDirTilde(unittest.TestCase):
         self.assertIn("Kernel build directory verified", proc.stdout)
         self.assertIn(f"Using KERNEL_BUILD_DIR override: {root}", proc.stdout)
 
+    def test_install_deps_keeps_diagnostics_when_home_is_empty_or_unset(self) -> None:
+        for label, home in (("empty", ""), ("unset", None)):
+            with self.subTest(home=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                if home is not None:
+                    proc = run_install_deps(
+                        root,
+                        self.bash,
+                        build_dir_mode="missing",
+                        extra_env={"HOME": home, "KERNEL_BUILD_DIR": "~/kbuild"},
+                    )
+                else:
+                    run_install_deps(
+                        root,
+                        self.bash,
+                        build_dir_mode="missing",
+                        extra_env={"KERNEL_BUILD_DIR": "~/kbuild"},
+                    )
+                    env = {
+                        "PATH": str(root / "bin"),
+                        "TMPDIR": str(root),
+                        "LC_ALL": "C",
+                        "TERM": "dumb",
+                        "KERNEL_BUILD_DIR": "~/kbuild",
+                    }
+                    proc = subprocess.run(
+                        [self.bash, "./scripts/install-deps.sh"],
+                        cwd=str(root),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=60,
+                    )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Kernel build directory not found", proc.stdout)
+                self.assertIn("~/kbuild", proc.stdout)
+                self.assertIn("Installation Incomplete", proc.stdout)
+
     def test_check_env_expands_tilde_in_kernel_build_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
