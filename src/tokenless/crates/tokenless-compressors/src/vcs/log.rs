@@ -23,7 +23,9 @@
 //! Stage 1 cleanly.
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, compute_key, recovery_instruction};
 use tokenless_protocol::estimate_tokens;
 
@@ -48,11 +50,18 @@ const STAGE2_MIN_LOSSLESS_TOKENS: usize = 1_500;
 /// before paying Stash write and recovery-instruction overhead.
 const MIN_RETRIEVABLE_SAVINGS_OVER_LOSSLESS: usize = 500;
 
-/// Key commit trailers retained verbatim during Stage 2 body folding.
-///
-/// Matches both RFC-822 colon trailers (`Fixes: ...`, `Closes: ...`) and
-/// colonless GitHub issue/URL reference lines (`Fixes #123`, `Closes https://...`)
-/// without matching ordinary prose sentences such as `Fixes a race condition`.
+// Colonless issue references need a target so ordinary prose like
+// "Fixes a race condition" still folds. Share the same keyword list across
+// local issues, full URLs and cross-repository owner/repo#number references.
+static ISSUE_TRAILER: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i-u)^(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?)[ \t]+",
+        r"(?:#|https?://|[a-z0-9-]+/[a-z0-9_.-]+#[0-9]+[.,;:!?)]?(?:[ \t]|$))",
+    ))
+});
+
+/// Trailer prefixes retained verbatim during Stage 2 body folding.
+/// Keep the fix, close, resolve and ref variants in sync with `ISSUE_TRAILER`.
 const KEY_TRAILER_PREFIXES: &[&str] = &[
     "fixes:",
     "fix:",
@@ -77,25 +86,6 @@ const KEY_TRAILER_PREFIXES: &[&str] = &[
     "tested-by:",
     "reported-by:",
     "suggested-by:",
-    "fixes #",
-    "fix #",
-    "fixed #",
-    "closes #",
-    "close #",
-    "closed #",
-    "resolves #",
-    "resolve #",
-    "resolved #",
-    "refs #",
-    "ref #",
-    "fixes http://",
-    "fixes https://",
-    "closes http://",
-    "closes https://",
-    "resolves http://",
-    "resolves https://",
-    "refs http://",
-    "refs https://",
 ];
 
 /// Stable operations performed inside the VCS log domain.
@@ -730,7 +720,7 @@ fn is_key_trailer(line: &str) -> bool {
         line.len() >= prefix.len()
             && line.is_char_boundary(prefix.len())
             && line[..prefix.len()].eq_ignore_ascii_case(prefix)
-    })
+    }) || ISSUE_TRAILER.as_ref().is_ok_and(|re| re.is_match(line))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
