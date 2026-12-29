@@ -147,6 +147,32 @@ class LvmSnapshotSignalCleanupTests(unittest.TestCase):
                 )
                 self.assertEqual(list((root / "backups").iterdir()), [])
 
+    def test_signal_stops_stubborn_tar_and_child_before_cleanup(self) -> None:
+        # The child inherits ignored TERM. Keeping its pipe open makes an
+        # orphan observable even when the parent exits cooperatively.
+        for sudo, parent in (("", "ignore"), ("sudo", "exit")):
+            with self.subTest(sudo=sudo, parent=parent), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                tar = (
+                    "trap '' TERM\n"
+                    "sleep 6 &\n"
+                    'printf partial > "$2"\n'
+                    + ("trap 'exit 143' TERM\n" if parent == "exit" else "")
+                    + ': > "$READY_FILE"\nwait\n'
+                )
+                start = time.monotonic()
+                rc, stdout, stderr, events = self._run_and_signal(
+                    root, signal.SIGTERM, overrides={"SUDO": sudo}, tar_body=tar
+                )
+                self.assertLess(time.monotonic() - start, 5, events)
+                self.assertEqual(rc, 143, stderr)
+                self.assertEqual(stdout, "")
+                self.assertEqual(list((root / "backups").iterdir()), [])
+                self.assertEqual(
+                    [line.split()[0] for line in events if line.startswith(("umount ", "lvremove "))],
+                    ["umount", "lvremove"],
+                )
+
     def test_sigterm_preserves_existing_archive_and_removes_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
