@@ -29,6 +29,17 @@ def _duplicate_task_yaml(tmp_path: Path) -> Path:
     return manifest
 
 
+def test_session_converter_rejects_duplicate_keys_in_merge_source(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "T001"
+    task.mkdir(parents=True)
+    manifest = task / "task.yaml"
+    manifest.write_text(
+        "task_id: T001\nprompt: {<<: {text: old, text: new}}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate key 'text'"):
+        session_trace_converter.load_task_yaml(manifest)
+
+
 def test_session_converter_preserves_merge_and_explicit_override(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "T001"
     task.mkdir(parents=True)
