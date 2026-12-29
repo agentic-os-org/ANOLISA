@@ -210,6 +210,25 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         )
         self.assertIn('| Run `printf "a  b"` |', saved.splitlines())
 
+    def test_break_keeps_children_attached_by_older_parsers(self) -> None:
+        from bs4 import BeautifulSoup
+
+        # Recreate the tree produced by Beautiful Soup 4.12 and 4.13
+        # for a self-closing break after a bare one.
+        soup = BeautifulSoup("<pre><code>prepare<br></code></pre>", "html.parser")
+        step = soup.new_tag("span")
+        step.string = "verify"
+        soup.find("br").append(step)
+        self.crawl_docs._use_newlines_in_code_blocks(soup)
+        self.assertEqual(soup.find("code").get_text(), "prepare\nverify")
+
+    def test_saved_example_keeps_commands_after_mixed_breaks(self) -> None:
+        saved = self._saved(
+            "<p>Run these steps:<br>Use a local copy.</p>"
+            "<pre><code>prepare<br/>configure<br /><span>verify</span></code></pre>"
+        )
+        self.assertIn("prepare\nconfigure\nverify", saved)
+
     def test_fenced_example_keeps_final_argument_space(self) -> None:
         # Losing the escaped space changes the final argument to printf.
         command = "printf '%s' tail\\ "

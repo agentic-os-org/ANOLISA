@@ -510,13 +510,23 @@ def _flatten_nested_tables(body: Any, soup: Any) -> None:
         table.replace_with(inline)
 
 
+def _replace_break(tag: Any, separator: str) -> None:
+    # Older Beautiful Soup versions can attach content to a self-closing
+    # break after an earlier bare <br>. Keep that content in the document.
+    if getattr(tag, "contents", None):
+        tag.insert_before(separator)
+        tag.unwrap()
+    else:
+        tag.replace_with(separator)
+
+
 def _use_newlines_in_code_blocks(body):
     """Replace br inside pre with the newline it displays as."""
     for pre in body.find_all("pre"):
         for line_break in pre.find_all("br"):
             # markdownify renders br as two spaces and a newline. In a code block
             # the spaces are literal and break a shell line ending in a backslash.
-            line_break.replace_with("\n")
+            _replace_break(line_break, "\n")
 
 
 _INLINE_CODE_TAGS = ("code", "kbd", "samp")
@@ -670,7 +680,7 @@ def _extract_document_title(soup: Any) -> str:
         # A heading is one line in the cache. Only explicit breaks need a
         # separator. Inline tags can split a word across several text nodes.
         for br in heading.find_all("br"):
-            br.replace_with(" ")
+            _replace_break(br, " ")
         title = _plain_title_line(heading.get_text())
         if title:
             return title
