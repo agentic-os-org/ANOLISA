@@ -520,8 +520,8 @@ impl BM25Store {
     /// backslash-escaped so they match literally. Scoring is a coarse
     /// term-frequency sum plus time decay — no BM25 is available off the
     /// MATCH path, but recall (not ranking) is the goal. `category` is applied
-    /// here too, so the LIKE fallback filters before its `LIMIT` exactly like
-    /// the MATCH path does.
+    /// here too, so the LIKE fallback filters before Rust scoring and before
+    /// the OR retry's pool `LIMIT`.
     fn search_like(
         &self,
         tokens: &[&str],
@@ -536,6 +536,9 @@ impl BM25Store {
         }
         let (agent_filter, agent_param) = agent_scope_sql_like(scope);
         let (category_filter, category_param) = category_filter_sql(category, "?");
+        // Read the clock once per scan so a slow full AND scan cannot make a
+        // newer row look older merely because its turn came later.
+        let now_ms = Utc::now().timestamp_millis();
 
         let run_query =
             |joiner: &str, pool: usize, rank_matches: bool| -> Result<Vec<(String, String, i64)>> {
@@ -561,11 +564,16 @@ impl BM25Store {
                         .join(" + ");
                     format!("ORDER BY ({match_sum}) DESC")
                 } else {
-                    // No SQL ORDER BY on the AND path: the LIKE path has no
-                    // rank, and ordering by mtime would discard high-frequency
-                    // old documents before Rust scoring.
+                    // No SQL ORDER BY or LIMIT on the AND path: the LIKE path
+                    // has no rank, and ordering or limiting by arbitrary row
+                    // order would discard high-frequency old documents before
+                    // Rust scoring sees them.
                     String::new()
                 };
+                // The AND path must hand every match to Rust so term frequency
+                // can rank the full candidate set before `top_k` truncation.
+                // Only the ranked OR retry keeps a SQL-side pool bound.
+                let limit_clause = if rank_matches { "LIMIT ?" } else { "" };
 
                 // Parenthesise the LIKE clause so OR-joined terms don't bind
                 // looser than the trailing AND filters.
@@ -577,7 +585,7 @@ impl BM25Store {
                 WHERE ({like_clause}) {cold_filter} {superseded_filter} {agent_filter}
                       {category_filter}
                 {order_clause}
-                LIMIT ?
+                {limit_clause}
                 "#
                 );
 
@@ -598,8 +606,8 @@ impl BM25Store {
                     for s in &like_patterns {
                         bind.push(rusqlite::types::Value::Text(s.clone()));
                     }
+                    bind.push(rusqlite::types::Value::Integer(sqlite_limit(pool.max(1))));
                 }
-                bind.push(rusqlite::types::Value::Integer(sqlite_limit(pool.max(1))));
 
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |row| {
@@ -655,7 +663,7 @@ impl BM25Store {
                 .iter()
                 .map(|t| body_lower.matches(&t.to_lowercase()).count() as f64)
                 .sum();
-            let decay = time_decay(mtime_ms, self.time_decay_lambda);
+            let decay = time_decay_at(mtime_ms, self.time_decay_lambda, now_ms);
             out.push(SearchHit {
                 path,
                 snippet,
@@ -2156,6 +2164,40 @@ mod tests {
         assert!(
             !hits.iter().any(|h| h.path.starts_with("notes/")),
             "category filter leaked a non-fact path: {hits:?}"
+        );
+    }
+
+    /// The short-CJK LIKE fallback must score every matching row before the
+    /// final `top_k` truncation. Limiting the unordered AND query in SQL drops
+    /// high-frequency rows that sit past the initial pool.
+    #[test]
+    fn search_like_and_path_scores_all_matches_before_truncating() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for i in 0..12 {
+            s.upsert(
+                &format!("weak-{i:02}.md"),
+                0,
+                0,
+                "花名 is mentioned once here",
+                None,
+            )
+            .unwrap();
+        }
+        s.upsert(
+            "strong.md",
+            0,
+            0,
+            "花名 花名 花名 repeated in the late document",
+            None,
+        )
+        .unwrap();
+
+        let hits = s.search("花名", 2, true).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0], "strong.md",
+            "high-frequency row past the old top_k*4 pool must be scored: {paths:?}"
         );
     }
 
