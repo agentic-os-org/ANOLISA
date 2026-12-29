@@ -60,12 +60,35 @@ ifneq ($(filter reload,$(MAKECMDGOALS)),)
 install: unload
 endif
 
-status status-after-unload:
+status:
 	@echo "=== Module Status ==="
 	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
 	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
 		echo "Module is loaded"; \
 		printf '%s\n' "$$matched"; \
+	else \
+		echo "Module is not loaded"; \
+	fi
+	@echo ""
+	@echo "=== Device Status ==="
+	@if [ -c /dev/$(DEVICE_NAME) ]; then \
+		echo "Device exists: /dev/$(DEVICE_NAME)"; \
+		ls -l /dev/$(DEVICE_NAME); \
+	else \
+		echo "Device not found: /dev/$(DEVICE_NAME)"; \
+	fi
+	@echo ""
+	@echo "=== Recent dmesg logs ==="
+	@bash "$(MODULE_DIR)/../dmesg_filter.sh" "$(MODULE_NAME)" 10 "No recent logs found"
+
+status-after-unload:
+	@echo "=== Module Status ==="
+	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
+	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
+		echo "Module is loaded"; \
+		printf '%s\n' "$$matched"; \
+		echo "Error: module $(MODULE_NAME) is still loaded after unload" >&2; \
+		exit 1; \
 	else \
 		echo "Module is not loaded"; \
 	fi

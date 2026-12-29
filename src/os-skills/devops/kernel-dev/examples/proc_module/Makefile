@@ -60,12 +60,35 @@ ifneq ($(filter reload,$(MAKECMDGOALS)),)
 install: unload
 endif
 
-status status-after-unload:
+status:
 	@echo "=== Module Status ==="
 	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
 	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
 		echo "Module is loaded"; \
 		printf '%s\n' "$$matched"; \
+	else \
+		echo "Module is not loaded"; \
+	fi
+	@echo ""
+	@echo "=== Proc Entry Status ==="
+	@if [ -f /proc/$(PROC_NAME) ]; then \
+		echo "Proc entry exists: /proc/$(PROC_NAME)"; \
+		ls -l /proc/$(PROC_NAME); \
+	else \
+		echo "Proc entry not found: /proc/$(PROC_NAME)"; \
+	fi
+	@echo ""
+	@echo "=== Recent dmesg logs ==="
+	@bash "$(MODULE_DIR)/../dmesg_filter.sh" "$(MODULE_NAME)" 10 "No recent logs found"
+
+status-after-unload:
+	@echo "=== Module Status ==="
+	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
+	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
+		echo "Module is loaded"; \
+		printf '%s\n' "$$matched"; \
+		echo "Error: module $(MODULE_NAME) is still loaded after unload" >&2; \
+		exit 1; \
 	else \
 		echo "Module is not loaded"; \
 	fi
