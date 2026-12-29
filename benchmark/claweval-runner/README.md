@@ -1040,7 +1040,6 @@ in sorted order without building a second table in memory.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
-If JSON nesting exceeds the decoder limit, the error names the affected file.
 Nonzero scores must fit the range of a Python float without rounding to zero.
 All three paths must name files, expand leading `~` only when a usable home
 directory is available (keeping literal spaces and `./~/...`), and reject blank,
@@ -1328,6 +1327,12 @@ When converting with `--audit-data` or regrading an existing trace, include
 an audit object for every service with a required action. A missing or
 invalid object stops the operation before the output is replaced. An empty
 action list in a captured object still counts as evidence.
+
+Audit JSON objects must not repeat a field, whether read from `--audit-data`
+or from a live response for a required service. Duplicate fields are rejected
+before a previous trace can be replaced, instead of silently keeping the last
+value. Empty action lists and separate action objects with repeated field names
+remain valid.
 
 For a regrade, check the last `audit_snapshot` for each required service.
 It must include `audit_data`. An explicit `{}` is valid. If the field is
