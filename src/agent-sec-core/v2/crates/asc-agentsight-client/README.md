@@ -183,8 +183,14 @@ Schema 4 uses the same cgroup route for observed Kubernetes memory-v1 targets.
 The [Session client](src/client/cgroup/session.rs) derives the authorization UUID
 from the full instance identity and the exact Session key. It can therefore
 look up a saved target after restart without registering a replacement container.
-Preparation reads the remote version. Only the current attempt retains that
-version. The repository stores the stable target reference before the first write.
+
+Before reading the remote version on each create or update attempt, the client
+calls `session.get_capabilities`. A `session_execution_disabled` gap rejects the
+plan with `AGENTSIGHT_SESSION_DISABLED`. The client requires carrier ABI 3,
+`file_syscalls` and `shell_inheritance` even when the cgroup baseline is available.
+Missing support returns `AGENTSIGHT_SESSION_UNSUPPORTED`. Cleanup uses the saved
+target without this probe. Only the current attempt retains the remote version.
+The repository stores the stable target reference before the first write.
 
 After registration the client checks Session ownership and version, then sends
 the complete deny policy with `lifetime=instance` and `coverage_mode=file_syscalls`.

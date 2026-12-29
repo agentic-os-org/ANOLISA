@@ -38,12 +38,94 @@ fn session(response: &str, data: &Value) -> Value {
     ok("session", json!({"response":response,"data":data}))
 }
 
+fn session_caps() -> Value {
+    json!({
+        "carrier_abi": 3, "file_syscalls": true, "shell_inheritance": true,
+        "gaps": ["existing_memory_mappings_outside_scope"]
+    })
+}
+
+fn capabilities() -> Value {
+    session("capabilities", &session_caps())
+}
+
 fn receipt(s: &Value) -> Value {
     session("policy", s)
 }
 
 fn history(records: &Value) -> [Value; 2] {
     [ok("registered", target()), session("policies", records)]
+}
+
+#[test]
+fn disabled_sessions_leave_the_cgroup_baseline_available() {
+    let disabled = session(
+        "capabilities",
+        &json!({
+            "carrier_abi": 3, "file_syscalls": false, "shell_inheritance": false,
+            "gaps": ["session_execution_disabled"]
+        }),
+    );
+    let calls = server(vec![disabled, ok("capabilities", super::caps())], |c, _| {
+        let err = c.prepare_apply(&plan(7, &deletion())).unwrap_err();
+        assert_eq!(err.kind, FailureKind::Rejected);
+        assert_eq!(err.code, "AGENTSIGHT_SESSION_DISABLED");
+        c.prepare_apply(&super::container_plan(7)).unwrap();
+    });
+    assert_eq!(
+        calls,
+        [
+            json!({"command":"session","params":{"command":"get_capabilities"}}),
+            json!({"command":"get_capabilities"}),
+        ]
+    );
+}
+
+#[test]
+fn unsupported_sessions_stop_before_lookup_and_registration() {
+    for (field, value) in [
+        ("carrier_abi", json!(2)),
+        ("file_syscalls", json!(false)),
+        ("shell_inheritance", json!(false)),
+    ] {
+        let mut data = session_caps();
+        data[field] = value;
+        let calls = server(vec![session("capabilities", &data)], |c, _| {
+            let err = c.prepare_apply(&plan(7, &deletion())).unwrap_err();
+            assert_eq!(err.kind, FailureKind::Rejected);
+            assert_eq!(err.code, "AGENTSIGHT_SESSION_UNSUPPORTED");
+        });
+        assert_eq!(
+            calls,
+            [json!({"command":"session","params":{"command":"get_capabilities"}})]
+        );
+    }
+}
+
+#[test]
+fn failed_capability_queries_are_retried_on_the_next_preparation() {
+    let replies = vec![
+        Value::Null,
+        session("policies", &json!([])),
+        capabilities(),
+        error("not_found"),
+    ];
+    let calls = server(replies, |c, _| {
+        let plan = plan(7, &deletion());
+        for _ in 0..2 {
+            assert_eq!(
+                c.prepare_apply(&plan).unwrap_err().kind,
+                FailureKind::Retryable
+            );
+        }
+        c.prepare_apply(&plan).unwrap();
+    });
+    assert!(
+        calls[..3]
+            .iter()
+            .all(|op| op["params"]["command"] == "get_capabilities")
+    );
+    assert_eq!(calls[3]["params"]["command"], "get");
 }
 
 #[test]
@@ -61,14 +143,15 @@ fn create_replace_clear_and_reapply_preserve_authorization_and_baseline() {
     let second = status(2, Some(&deletion()));
     let empty = status(3, None);
     let restored = status(4, Some(&deletion()));
-    let mut replies = vec![error("not_found")];
+    let mut replies = vec![capabilities(), error("not_found")];
     replies.extend(history(&json!([sibling])));
-    replies.extend([receipt(&first), receipt(&first)]);
+    replies.extend([receipt(&first), capabilities(), receipt(&first)]);
     replies.extend(history(&json!([first, sibling])));
     replies.extend([
         receipt(&second),
         receipt(&second),
         receipt(&empty),
+        capabilities(),
         receipt(&empty),
     ]);
     replies.extend(history(&json!([sibling, empty])));
@@ -93,19 +176,25 @@ fn create_replace_clear_and_reapply_preserve_authorization_and_baseline() {
             Presence::Present
         );
     });
-    for (i, s) in [(3, first), (7, second), (9, empty), (13, restored)] {
+    for i in [0, 5, 12] {
+        assert_eq!(
+            calls[i],
+            json!({"command":"session","params":{"command":"get_capabilities"}})
+        );
+    }
+    for (i, s) in [(4, first), (9, second), (11, empty), (16, restored)] {
         assert_eq!(
             calls[i],
             json!({"command":"session","params":{"command":"apply","params":s["request"]}})
         );
     }
-    for i in [0, 4, 8, 10] {
+    for i in [1, 6, 10, 13] {
         assert_eq!(
             calls[i],
             json!({"command":"session","params":{"command":"get","params":{"authorization_id":AUTH}}})
         );
     }
-    for i in [1, 5, 11] {
+    for i in [2, 7, 14] {
         assert_eq!(calls[i]["command"], "register_observed_cgroup_target");
         assert_eq!(
             calls[i + 1],
@@ -118,9 +207,14 @@ fn create_replace_clear_and_reapply_preserve_authorization_and_baseline() {
 fn uncertain_writes_read_back_once_and_replay_without_an_extra_version() {
     let ready = status(1, Some(&deletion()));
     let empty = status(2, None);
-    let mut replies = vec![error("not_found")];
+    let mut replies = vec![capabilities(), error("not_found")];
     replies.extend(history(&json!([])));
-    replies.extend([Value::Null, receipt(&ready), receipt(&ready)]);
+    replies.extend([
+        Value::Null,
+        receipt(&ready),
+        capabilities(),
+        receipt(&ready),
+    ]);
     replies.extend(history(&json!([ready])));
     replies.extend([
         receipt(&ready),
@@ -167,13 +261,13 @@ fn stale_or_foreign_history_cannot_authorize_a_write() {
         json!([status(2, None)]),
         json!([]),
     ] {
-        let mut replies = vec![receipt(&old)];
+        let mut replies = vec![capabilities(), receipt(&old)];
         replies.extend(history(&records));
         let calls = server(replies, |c, _| {
             let a = c.prepare_apply(&plan(7, &deletion())).unwrap();
             assert!(c.update(&[], &a).error.is_some());
         });
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
     }
 }
 
@@ -195,7 +289,7 @@ fn only_an_exact_confirmed_receipt_counts_as_present() {
     ] {
         let mut s = status(1, Some(&deletion()));
         *s.pointer_mut(field).unwrap() = value;
-        let mut replies = vec![error("not_found")];
+        let mut replies = vec![capabilities(), error("not_found")];
         replies.extend(history(&json!([])));
         replies.push(receipt(&s));
         server(replies, |c, _| {
@@ -213,11 +307,12 @@ fn blocked_installation_advances_the_version_only_on_a_new_attempt() {
     blocked["state"] = json!("blocked");
     blocked["policy_committed"] = json!(false);
     blocked["coverage_ready"] = json!(false);
-    let mut replies = vec![error("not_found")];
+    let mut replies = vec![capabilities(), error("not_found")];
     replies.extend(history(&json!([])));
     replies.extend([
         error("commit_indeterminate"),
         receipt(&blocked),
+        capabilities(),
         receipt(&blocked),
     ]);
     replies.extend(history(&json!([blocked])));
@@ -229,8 +324,8 @@ fn blocked_installation_advances_the_version_only_on_a_new_attempt() {
         assert_eq!(a.target, retry.target);
         assert!(c.update(&[], &retry).error.is_none());
     });
-    assert_eq!(calls[4]["params"]["command"], "get");
-    assert_eq!(calls[8]["params"]["params"]["expected_version"], 1);
+    assert_eq!(calls[5]["params"]["command"], "get");
+    assert_eq!(calls[10]["params"]["params"]["expected_version"], 1);
 }
 
 #[test]
@@ -239,6 +334,7 @@ fn unavailable_runtime_and_unconfirmed_cleanup_are_not_success() {
     let mut empty = status(2, None);
     empty["coverage_ready"] = json!(false);
     let mut replies = vec![
+        capabilities(),
         error("not_found"),
         ok("registered", target()),
         error("not_found"),
@@ -279,7 +375,7 @@ fn tampered_or_mixed_targets_cannot_dispatch() {
             .code,
         "AGENTSIGHT_SESSION_REQUIRES_OBSERVED_TARGET"
     );
-    server(vec![error("not_found")], |c, _| {
+    server(vec![capabilities(), error("not_found")], |c, _| {
         let mut a = c.prepare_apply(&plan(7, &deletion())).unwrap();
         let mut other = a.target.clone();
         let mut key: Value = serde_json::from_slice(&other.cleanup).unwrap();
@@ -297,7 +393,7 @@ fn tampered_or_mixed_targets_cannot_dispatch() {
 fn lost_cgroup_identity_prevents_application() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static OBS: AtomicUsize = AtomicUsize::new(0);
-    let mut replies = vec![error("not_found")];
+    let mut replies = vec![capabilities(), error("not_found")];
     replies.extend(history(&json!([])));
     server(replies, |_, socket| {
         let c = CgroupClient::new(socket, |_| {
@@ -314,7 +410,7 @@ fn lost_cgroup_identity_prevents_application() {
 
 #[test]
 fn an_older_receipt_with_identical_rules_cannot_confirm_a_newer_version() {
-    let mut replies = vec![receipt(&status(2, Some(&deletion())))];
+    let mut replies = vec![capabilities(), receipt(&status(2, Some(&deletion())))];
     replies.extend(history(&json!([status(1, Some(&deletion()))])));
     server(replies, |c, _| {
         let a = c.prepare_apply(&plan(8, &deletion())).unwrap();
@@ -329,12 +425,15 @@ fn an_older_receipt_with_identical_rules_cannot_confirm_a_newer_version() {
 fn changed_registration_cannot_take_over_an_existing_session() {
     let mut prior = status(1, Some(&deletion()));
     prior["request"]["registration_id"] = json!(super::ID8);
-    let calls = server(vec![receipt(&prior), ok("registered", target())], |c, _| {
-        let a = c.prepare_apply(&plan(7, &deletion())).unwrap();
-        assert_eq!(
-            c.update(&[], &a).error.unwrap().code,
-            "AGENTSIGHT_SESSION_IDENTITY_CONFLICT"
-        );
-    });
-    assert_eq!(calls.len(), 2);
+    let calls = server(
+        vec![capabilities(), receipt(&prior), ok("registered", target())],
+        |c, _| {
+            let a = c.prepare_apply(&plan(7, &deletion())).unwrap();
+            assert_eq!(
+                c.update(&[], &a).error.unwrap().code,
+                "AGENTSIGHT_SESSION_IDENTITY_CONFLICT"
+            );
+        },
+    );
+    assert_eq!(calls.len(), 3);
 }

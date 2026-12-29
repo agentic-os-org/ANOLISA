@@ -76,6 +76,7 @@ struct Intent {
 #[derive(Serialize)]
 #[serde(tag = "command", content = "params", rename_all = "snake_case")]
 pub(super) enum Command<'a> {
+    GetCapabilities,
     List { registration_id: Uuid },
     Get { authorization_id: Uuid },
     Apply(&'a Request),
@@ -84,8 +85,17 @@ pub(super) enum Command<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "response", content = "data", rename_all = "snake_case")]
 pub(super) enum Response {
+    Capabilities(SessionCapabilities),
     Policies(Vec<Status>),
     Policy(Status),
+}
+
+#[derive(Deserialize)]
+pub(super) struct SessionCapabilities {
+    carrier_abi: u32,
+    file_syscalls: bool,
+    shell_inheritance: bool,
+    gaps: Vec<String>,
 }
 
 // List also returns sibling authorizations with deadlines and no file policy.
@@ -183,6 +193,7 @@ impl CgroupClient {
         };
         key.validate()?;
         self.session_registration(&key)?;
+        self.check_session_capabilities()?;
         let authorization_id = key.authorization_id()?;
         let current = self.get_session(&key, authorization_id)?;
         if current.as_ref().is_some_and(|s| s.state == State::Revoked) {
@@ -203,6 +214,24 @@ impl CgroupClient {
             })
             .map_err(|_| invalid())?,
         })
+    }
+
+    fn check_session_capabilities(&self) -> Result<(), Failure> {
+        let Response::Capabilities(caps) = self.session_call(Command::GetCapabilities)? else {
+            return Err(mismatch());
+        };
+        // A disabled holder still advertises ABI v3. Other gaps can describe coverage limits.
+        if caps
+            .gaps
+            .iter()
+            .any(|gap| gap == "session_execution_disabled")
+        {
+            return Err(reject("AGENTSIGHT_SESSION_DISABLED"));
+        }
+        if caps.carrier_abi != 3 || !caps.file_syscalls || !caps.shell_inheritance {
+            return Err(reject("AGENTSIGHT_SESSION_UNSUPPORTED"));
+        }
+        Ok(())
     }
 
     fn session_registration(&self, key: &SessionTarget) -> Result<CgroupRegistration, Failure> {

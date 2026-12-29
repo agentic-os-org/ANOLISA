@@ -567,6 +567,12 @@ fn session_socket(listener: &std::os::unix::net::UnixListener) -> Vec<Value> {
                 success("registered", &target)
             }
             "session" => match p["command"].as_str().unwrap() {
+                "get_capabilities" => session(
+                    "capabilities",
+                    &json!({
+                        "carrier_abi": 3, "file_syscalls": true, "shell_inheritance": true, "gaps": []
+                    }),
+                ),
                 "get" => changes.last().map_or_else(
                     || json!({"Err":{"code":"not_found","message":"fixture"}}),
                     |s| session("policy", s),
