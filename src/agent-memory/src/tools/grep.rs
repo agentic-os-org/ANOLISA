@@ -82,6 +82,16 @@ pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec
     };
 
     let max = opts.max.unwrap_or(DEFAULT_MAX_HITS);
+    if max == 0 {
+        // Avoid scanning the tree and never exceed a zero-hit cap; inputs
+        // above have already been validated.
+        svc.audit_log(
+            AuditEntry::new(TOOL)
+                .path(relative_to_mount(&svc.mount, &dir))
+                .bytes(0),
+        );
+        return Ok(Vec::new());
+    }
     let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
     let mut hits = Vec::new();
 
@@ -223,5 +233,105 @@ mod tests {
         .expect("grep must not panic on a mid-character line cap");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text.chars().count(), MAX_LINE_LEN / 3);
+    }
+
+    #[test]
+    fn grep_honors_zero_max_without_returning_matches() {
+        let (_tmp, svc) = setup();
+        svc.write("notes/a.md", "needle one\nneedle two\n", false)
+            .unwrap();
+        svc.write("notes/b.md", "needle three\n", false).unwrap();
+
+        let hits = grep(
+            &svc,
+            "needle",
+            GrepOptions {
+                dir: "notes".into(),
+                max: Some(0),
+                ..Default::default()
+            },
+        )
+        .expect("max=0 must succeed with an empty hit list");
+        assert!(hits.is_empty(), "expected 0 hits for max=0, got {hits:?}");
+
+        let grep_entries: Vec<serde_json::Value> = svc
+            .session
+            .as_ref()
+            .unwrap()
+            .read_log()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|entry: &serde_json::Value| entry["tool"] == "mem_grep")
+            .collect();
+        assert_eq!(grep_entries.len(), 1);
+        assert_eq!(grep_entries[0]["ok"], true);
+        assert_eq!(grep_entries[0]["path"], "notes");
+        assert_eq!(grep_entries[0]["bytes"], 0);
+
+        let one = grep(
+            &svc,
+            "needle",
+            GrepOptions {
+                dir: "notes".into(),
+                max: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn grep_zero_max_still_validates_inputs() {
+        let (_tmp, svc) = setup();
+        svc.write("notes/a.md", "needle\n", false).unwrap();
+
+        assert!(matches!(
+            grep(
+                &svc,
+                "",
+                GrepOptions {
+                    max: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(MemoryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            grep(
+                &svc,
+                "needle",
+                GrepOptions {
+                    dir: "notes/a.md".into(),
+                    max: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(MemoryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            grep(
+                &svc,
+                "[unclosed",
+                GrepOptions {
+                    max: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(MemoryError::Regex(_))
+        ));
+        assert!(matches!(
+            grep(
+                &svc,
+                "needle",
+                GrepOptions {
+                    r#type: Some("[unclosed".into()),
+                    max: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(MemoryError::Glob(_))
+        ));
     }
 }
