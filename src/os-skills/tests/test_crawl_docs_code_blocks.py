@@ -104,6 +104,10 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         crawler = _load_crawl_docs()
         markdown = MarkdownIt().enable("table")
         for body, expected in (
+            ("<p>Use &lt;br&gt; here.</p>", "Use <br> here."),
+            ('<a href="/doc">Type &lt;br&gt;</a>', "Type <br>"),
+            ("<table><tr><td>&lt;br&gt;</td></tr></table>", "<br>"),
+            ("<p><code>&lt;br&gt;</code></p>", "<br>"),
             ("<p>Keep &lt;!-- note --&gt; here.</p>", "Keep <!-- note --> here."),
             ('<p>&lt;?xml version="1.0"?&gt;</p>', '<?xml version="1.0"?>'),
             ('<a href="/doc">Use &lt;item id="a"&gt;</a>', 'Use <item id="a">'),
