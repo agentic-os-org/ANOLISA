@@ -179,12 +179,13 @@ def usage(arm, selected=None):
     )
 
 
-def input_window_hash(arm, locator=None):
-    fingerprints = {}
+def input_window_hash(arm, locator=None, *, predictions_hash):
+    # A later read could label the verified score with a replacement patch.
+    # None records that predictions were absent when we checked the score.
+    fingerprints = {"run/preds.json": predictions_hash}
     for relative in (
         "selection.json",
         "run/run_metadata.json",
-        "run/preds.json",
         "report.json",
         "tool-results.json",
     ):
@@ -277,7 +278,7 @@ def load(path, input_index=1):
                     else f"重复目录 {repeat_index}"
                 )
                 locator = f"输入 {input_index}/运行根 {root_index}/{repeat_label}/arm-{letter} "
-                window_hash = input_window_hash(arm, locator)
+                window_hash = input_window_hash(arm, locator, predictions_hash=predictions_hash)
                 identity = run_id if identified else "input-window:" + window_hash
                 row = Row(
                     "l4",

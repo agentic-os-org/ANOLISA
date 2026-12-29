@@ -1032,6 +1032,41 @@ def test_copied_l4_windows_count_usage_once_and_keep_changed_evidence(tmp_path):
     assert len(combine(load(root) + load(copy))) == 2
 
 
+@pytest.mark.parametrize("change", ["replace", "remove", "create"])
+def test_l4_window_keeps_the_predictions_used_for_scoring(tmp_path, change):
+    from reportgen import l4
+
+    root = l4_snapshot(tmp_path, run_id="recorded-run")
+    score_l4_snapshot(root, ["fixture"])
+    preds = root / "out/repeat-1/arm-b/run/preds.json"
+    pending = preds.with_suffix(".next")
+    if change == "create":
+        preds.replace(pending)
+    elif change == "replace":
+        save(pending, {"fixture": {"model_patch": "different patch"}})
+
+    before = l4.load(root)[0]
+    verify = l4.verified_score
+
+    def update_after_verification(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        if change == "remove":
+            preds.unlink()
+        else:
+            pending.replace(preds)
+        return result
+
+    with patch.object(l4, "verified_score", update_after_verification):
+        during = l4.load(root)[0]
+    after = l4.load(root)[0]
+    assert during.task == before.task
+    assert during.input_hash == before.input_hash != after.input_hash
+    assert len(combine([during, after])) == 2
+    if change == "replace":
+        assert during.task["status"] == "scored"
+        assert after.task["status"] == "unscored"
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_matching_l4_snapshot_retains_later_verified_score(tmp_path, reverse):
     import shutil
