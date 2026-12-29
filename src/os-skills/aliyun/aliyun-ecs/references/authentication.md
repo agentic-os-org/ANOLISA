@@ -3,7 +3,7 @@
 ## 支持的认证模式
 
 ```
-aliyun configure --mode {AK|RamRoleArn|EcsRamRole|OIDC|External|CredentialsURI|ChainableRamRoleArn|CloudSSO}
+aliyun configure --mode {AK|RamRoleArn|EcsRamRole|OIDC|External|CredentialsURI|ChainableRamRoleArn|CloudSSO|OAuth}
 ```
 
 ## 各认证模式详解
