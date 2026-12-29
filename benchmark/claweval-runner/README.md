@@ -1502,6 +1502,12 @@ number of passing trials can produce that rate. In a single task with
 two trials, one pass and one failure give `0.5`. Even if both verdicts
 are missing, `pass_at_2=1` and `pass_hat_2=0` still require that rate.
 
+For ce-runner batches with an `fsum` marker (`trial_score_sum` or
+`task_mean_sum`), Phase 2 checks `avg_score` even when all trials passed.
+It averages the unrounded task means, excluding errored attempts and tasks
+with no valid trials. It skips this comparison if a non-error score is
+missing or the results include unrequested tasks.
+
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
 `trials_per_task` must match `--trials`.

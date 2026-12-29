@@ -407,6 +407,90 @@ def test_integration_checks_single_attempt_rate(
         assert "mean_pass_at_1" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("average", "exit_code"), [(0.8, 0), (1.0, 1)])
+def test_integration_checks_batch_score_even_when_all_trials_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    average: float,
+    exit_code: int,
+) -> None:
+    def produce(command: str) -> None:
+        rows = [{"task_id": "T001", "trials": [{"task_score": 0.8, "passed": True}]}]
+        summary = {
+            "trials_per_task": 1,
+            "pass_hat_1": 1,
+            "pass_at_1": 1,
+            "mean_pass_at_1": 1.0,
+            "trial_score_sum": "fsum",
+            "task_mean_sum": "fsum",
+            "avg_score": average,
+        }
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == exit_code
+    if exit_code:
+        assert "avg_score disagrees" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("average", "exit_code"), [(0.7501, 0), (0.75, 1), (0.7334, 1)]
+)
+def test_integration_weights_unrounded_task_means_equally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, average: float, exit_code: int
+) -> None:
+    def produce(command: str) -> None:
+        rows = [
+            {
+                "task_id": "T001",
+                "trials": [
+                    {"task_score": 0.80004},
+                    {"error": "timeout", "task_score": 0},
+                ],
+            },
+            {"task_id": "T002", "trials": [{"task_score": 0.70014}] * 2},
+        ]
+        # Averaging the three scores gives 0.7334. Rounding each task gives 0.75.
+        summary = {
+            "pass_hat_2": 0,
+            "trial_score_sum": "fsum",
+            "task_mean_sum": "fsum",
+            "avg_score": average,
+        }
+        run = tmp_path / "traces" / command
+        _write_batch(run, rows, summary)
+        (run / "T002_12345678.jsonl").write_bytes(b"{}\n")
+
+    assert _run_cli(
+        tmp_path, monkeypatch, "ce-runner", produce, tasks="T001,T002", trials=2
+    ) == exit_code
+
+
+@pytest.mark.parametrize(
+    ("mode", "marked", "trial"),
+    [
+        ("native", True, {"task_score": 0.8}),
+        ("ce-runner", False, {"task_score": 0.8}),
+        ("ce-runner", True, {}),
+    ],
+)
+def test_integration_skips_unverifiable_batch_score(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    marked: bool,
+    trial: dict,
+) -> None:
+    def produce(command: str) -> None:
+        rows = [{"task_id": "T001", "trials": [trial]}]
+        summary = {"pass_hat_1": 1, "avg_score": 1.0}
+        if marked:
+            summary["trial_score_sum"] = "fsum"
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce) == 0
+
+
 @pytest.mark.parametrize(("pass_at", "exit_code"), [(1, 1), (2, 0)])
 def test_native_extra_cannot_hide_mixed_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass_at: int, exit_code: int

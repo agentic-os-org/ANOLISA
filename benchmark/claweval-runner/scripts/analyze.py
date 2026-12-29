@@ -71,6 +71,7 @@ from report_formatting import (
     trial_numbers,
     trial_totals as _trial_totals,
     unique_batch_fields,
+    validate_batch_average,
     validate_pass_flags,
     validate_pass_rate,
 )
@@ -433,7 +434,7 @@ def _check_runner_means(
     marked = "trial_score_sum" in summary or "task_mean_sum" in summary
     if marked and "avg_score" in summary:
         # All-error tasks contribute attempts to the pass rate but no score.
-        _check_batch_average(summary, groups, attempts - archived_error_attempts)
+        validate_batch_average(summary, groups, attempts - archived_error_attempts)
     if "mean_pass_at_1" not in summary:
         return
     if implied_min is not None:
@@ -443,38 +444,7 @@ def _check_runner_means(
     validate_pass_rate(summary["mean_pass_at_1"], attempts, min_passes, max_passes)
 
     if not marked and min_passes == max_passes and "avg_score" in summary:
-        _check_batch_average(summary, groups, attempts)
-
-
-def _check_batch_average(summary: dict, groups: list, attempts: int) -> None:
-    """Reconstruct the unrounded task means only if all scores survive."""
-    if not _finite_number(summary["avg_score"]):
-        raise ValueError("avg_score must be a finite number")
-    # Unmarked archives used built-in sum within each task. Choose one
-    # rule up front so a stale retry cannot match an alternate average.
-    trial_sum = math.fsum if "trial_score_sum" in summary else sum
-    # Pass counters can determine the exact pass rate without revealing
-    # a missing task's unrounded score. Never average just the retained tasks.
-    if sum(len(group) for group in groups) != attempts:
-        return
-    task_means = []
-    for group in groups:
-        scores = [trial.get("task_score") for trial in group if not trial.get("error")]
-        if any(type(score) not in (int, float) for score in scores):
-            return  # A partial archive cannot establish the score.
-        if scores:
-            task_means.append(trial_sum(scores) / len(scores))
-    if "task_mean_sum" in summary:
-        score_sum = math.fsum(task_means)
-    else:
-        # Older runners used sequential addition even with trial_score_sum.
-        # Built-in sum can change the last digit on Python 3.12 and later.
-        score_sum = 0.0
-        for mean in task_means:
-            score_sum += mean
-    expected = round(score_sum / len(task_means), 4) if task_means else 0.0
-    if summary["avg_score"] != expected:
-        raise ValueError("avg_score disagrees with batch_results.json")
+        validate_batch_average(summary, groups, attempts)
 
 
 def _check_runner_wall_time(summary: dict, groups: list, *, complete: bool) -> float | None:
@@ -702,7 +672,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             if summary.get("mean_pass_at_1") is not None:
                 raise ValueError("mean_pass_at_1 must be null for an empty batch")
             if "avg_score" in summary:
-                _check_batch_average(summary, groups, 0)
+                validate_batch_average(summary, groups, 0)
         # Unmarked native archives without a pass rate can store unrounded totals.
         if marked or (data and "mean_pass_at_1" in summary):
             verified_time = _check_runner_wall_time(summary, groups, complete=not missing)
