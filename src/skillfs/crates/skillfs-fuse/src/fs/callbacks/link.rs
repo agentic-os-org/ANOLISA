@@ -2,7 +2,6 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use fuser::{FileType, ReplyData, ReplyEntry, Request};
 use tracing::{debug, warn};
@@ -427,7 +426,7 @@ impl SkillFs {
                         .with_caller(req.uid(), req.gid())
                         .with_detail(format!("class={} target={}", class_label, target_str)),
                 );
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&path_type), &attr, 0);
             }
             Err(e) => {
                 let err = errno(&e);
@@ -770,7 +769,7 @@ impl SkillFs {
                             source_path_str, new_path_str
                         )),
                 );
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&new_path_type), &attr, 0);
             }
             Err(e) => {
                 let err = errno(&e);

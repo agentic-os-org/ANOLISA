@@ -2,7 +2,6 @@
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use fuser::{FileType, ReplyEmpty, ReplyEntry, Request};
 use skillfs_core::{parser, store::adopt_directory_name};
@@ -342,7 +341,7 @@ impl SkillFs {
                     _ => {}
                 }
 
-                reply.entry(&Duration::from_secs(1), &attr, 0);
+                reply.entry(&self.mutation_attr_ttl(&path_type), &attr, 0);
             }
             Err(e) => {
                 warn!(op = "mkdir", path = %path_str, error = %e, "mkdir failed");
