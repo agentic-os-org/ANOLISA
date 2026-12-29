@@ -171,10 +171,10 @@ def scan_tasks(prefix_filter: str | None = None,
 
     tasks = []
     for d in sorted(root.iterdir()):
-        if not d.is_dir():
+        if d.is_symlink() or not d.is_dir():
             continue
         task_yaml = d / "task.yaml"
-        if not task_yaml.is_file():
+        if task_yaml.is_symlink() or not task_yaml.is_file():
             continue
 
         try:
