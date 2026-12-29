@@ -1804,6 +1804,11 @@ Pass@1 and PassHatK when rounding would make a different value look like
 `0`, `0.75` or `1`. For example, a failing average of `0.7499` stays
 `0.7499`. Timing columns keep their usual formatting.
 
+Task and trial pass percentages normally use one decimal place. If rounding
+would hide a pass or failure, both summary tables and `report.json` keep
+extra digits. For example, 2,000 passes in 2,001 trials show as `99.95%`
+in the table and `99.95` in `trial_pass_rate`.
+
 If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
 show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is

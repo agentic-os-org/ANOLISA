@@ -306,6 +306,18 @@ def count_passed_tasks(data: list[dict[str, Any]]) -> int:
     return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))
 
 
+def reported_pass_percentage(passed: int, total: int) -> float:
+    """Keep a mixed batch distinguishable from zero passes or a perfect run."""
+    if not total:
+        return 0.0
+    rate = passed / total * 100
+    rounded = round(rate, 1)
+    if 0 < passed < total and rounded in (0.0, 100.0):
+        # Resolve one result even when the batch spans thousands of trials.
+        return round(rate, len(str(total)) - 1)
+    return rounded
+
+
 def trial_numbers(trials: list[dict[str, Any]]) -> list[int]:
     """Keep retry gaps, falling back to file order for the whole task."""
     numbers = [trial.get("trial", 0) for trial in trials]

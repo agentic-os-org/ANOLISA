@@ -220,6 +220,45 @@ def test_archived_batch_renders_summary_without_judge(
     assert "Step 3: Building summary table" in output
 
 
+@pytest.mark.parametrize(
+    ("total", "passed", "percent"),
+    [(2001, 2000, 99.95), (2001, 1, 0.05), (3, 2, 66.7), (2, 2, 100.0), (2, 0, 0.0)],
+)
+def test_archived_pass_percentages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    total: int,
+    passed: int,
+    percent: float,
+) -> None:
+    batch = _batch(tmp_path, "batch", 100)
+    source = batch / "batch_results.json"
+    rows = [
+        {
+            "task_id": f"T{i}",
+            "avg_passed": i < passed,
+            "trials": [{"passed": i < passed}],
+        }
+        for i in range(total)
+    ]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(out)])
+    _script("analyze", monkeypatch).main()
+    report = json.loads((out / "batch/report.json").read_text(encoding="utf-8"))
+    assert report["summary"]["pass_rate"] == percent
+    assert report["summary"]["trial_pass_rate"] == percent
+
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["summarize_results.py", "--input", str(source)])
+    _script("summarize_results", monkeypatch).main()
+    saved = (out / "batch/summary.txt").read_text(encoding="utf-8")
+    for table in (saved, capsys.readouterr().out):
+        assert f"Summary: {total} tasks, {passed} passed ({percent}%)" in table
+        assert f"Trials: {total} total, {passed} passed ({percent}%)" in table
+
+
 @pytest.mark.parametrize("trace_arg", ["   ", " explicit batch "])
 def test_analysis_uses_config_when_trace_override_is_blank(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace_arg: str

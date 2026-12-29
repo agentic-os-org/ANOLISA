@@ -63,6 +63,7 @@ from report_formatting import (
     index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    reported_pass_percentage,
     reported_trial_pass,
     same_report_value,
     trace_filename as archived_trace_filename,
@@ -786,10 +787,10 @@ def build_structured_data(
         "summary": {
             "total_tasks": total_tasks,
             "passed_tasks": passed_tasks,
-            "pass_rate": round(passed_tasks / total_tasks * 100, 1) if total_tasks else 0,
+            "pass_rate": reported_pass_percentage(passed_tasks, total_tasks),
             "total_trials": total_trials,
             "passed_trials": passed_trials,
-            "trial_pass_rate": round(passed_trials / total_trials * 100, 1) if total_trials else 0,
+            "trial_pass_rate": reported_pass_percentage(passed_trials, total_trials),
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
             "total_tokens": total_input + total_output,
@@ -1071,15 +1072,12 @@ Examples:
             passed_tasks = count_passed_tasks(data)
             total_trials = sum(len(t.get("trials", [])) for t in data)
             passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
-            # 空/零试次批次（batch_results.json 为 [] 或 trials 全空）不得在报表
-            # 生成后以 ZeroDivisionError 毁掉输出——守卫与 build_structured_data
-            # 及 batch_runner 的既有写法一致
-            task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
-            trial_pct = passed_trials / total_trials * 100 if total_trials else 0.0
+            task_pct = reported_pass_percentage(passed_tasks, total_tasks)
+            trial_pct = reported_pass_percentage(passed_trials, total_trials)
             summary_text = (
                 table_txt
-                + f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
-                + f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
+                + f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct}%)\n"
+                + f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct}%)\n"
             )
             summary_csv = render_csv(rows)
 

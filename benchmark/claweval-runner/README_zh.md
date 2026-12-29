@@ -1411,6 +1411,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。例如，未达标的
 均分 `0.7499` 仍显示为 `0.7499`。耗时列沿用原有格式。
 
+任务和试次的通过率通常保留一位小数。如果舍入会掩盖通过或失败记录，
+两个汇总工具的表格和 `report.json` 会保留更多小数位。例如，2,001 次试验中
+有 2,000 次通过时，表格显示 `99.95%`，`trial_pass_rate` 记为 `99.95`。
+
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
 `scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
