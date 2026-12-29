@@ -93,6 +93,24 @@ def test_resume_finds_saved_namespaced_instance(tmp_path: Path, success: bool) -
     assert resumed.load_attempted_instance_ids(successful_only=True) == ({name} if success else set())
 
 
+@pytest.mark.parametrize("backup_first", [True, False])
+@pytest.mark.parametrize("damaged", ['{"instance_id":"case","success":true,"success":false}', "[]", "{}"])
+def test_unreadable_result_does_not_reinstate_an_old_success(tmp_path: Path, backup_first: bool, damaged: str) -> None:
+    store = RunOutputStore(tmp_path)
+    store.results_dir.mkdir()
+    backup = store.results_dir / "legacy.json"
+    current = store.results_dir / "case.json"
+    backup.write_text('{"instance_id":"case","success":true,"agent_name":"cosh"}', encoding="utf-8")
+    assert store.check_resume("cosh", successful_only=True) == {"case"}
+    current.write_text(damaged, encoding="utf-8")
+    paths = [backup, current] if backup_first else [current, backup]
+    with patch("swe_runner.run.io.output_store._result_files", return_value=paths):
+        assert store.load_attempted_instance_ids() == set()
+        assert store.check_resume("cosh", successful_only=True) == set()
+        with pytest.raises(RunResumeError, match="records agent"):
+            store.check_resume("openclaw")
+
+
 def test_load_attempted_instance_ids_ignores_invalid_result_files(tmp_path: Path) -> None:
     results_dir = tmp_path / "results"
     results_dir.mkdir()
