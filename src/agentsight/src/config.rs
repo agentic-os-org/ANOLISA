@@ -964,7 +964,10 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
     // `storage.max_total_size_mb`). Leaving the original file untouched lets
     // the caller surface the exact semantic/schema rejection instead of
     // self-rejecting a rewritten schema-7 file.
-    if AgentsightConfig::new().load_from_json(&merged).is_err() {
+    if let Err(err) = AgentsightConfig::new().load_from_json(&merged) {
+        log::warn!(
+            "Config schema_version {on_disk_version:?} < {CURRENT_SCHEMA_VERSION}, merged config at {path:?} failed validation ({err}); skipping schema upgrade"
+        );
         return Ok(());
     }
 
