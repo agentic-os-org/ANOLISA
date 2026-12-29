@@ -819,6 +819,11 @@ the runner discards that grade and marks the trial result unavailable
 counts. When `task_score` is valid, non-finite or overflowing dimension scores
 (`completion`, `robustness`, `communication`, `safety`) are coerced to `0.0`.
 
+When the runner reads a grade, a repeated key in the `grading_result`
+object or its `scores` object invalidates that grade. Two `passed` fields
+cannot override one another. A separate, valid grading event for the same
+attempt can still supply a replacement grade.
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if
