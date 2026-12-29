@@ -47,6 +47,9 @@ pub enum SystemdError {
     /// The unit name is empty or typed status evidence reports it missing.
     #[error("service not found: {0}")]
     NotFound(String),
+    /// The unit name would be interpreted as an option, path, or directive.
+    #[error("invalid systemd unit name: {0}")]
+    InvalidUnit(String),
     /// `systemctl` exited unsuccessfully.
     #[error("systemctl command failed: {0}")]
     NonZeroExit(Box<SystemdCommandFailure>),
@@ -110,9 +113,7 @@ impl<R: CommandRunner> Systemd<R> {
     /// Returns [`SystemdError::NotFound`] for an empty or missing unit and a
     /// typed command error when `systemctl` cannot run or exits unsuccessfully.
     pub fn unit_status(&self, unit: &str) -> Result<UnitStatus, SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name(unit)?;
         let out = self.run_systemctl(
             "show",
             &[
@@ -250,9 +251,7 @@ impl<R: CommandRunner> Systemd<R> {
     /// Returns a typed systemd error when the unit is empty, missing, or the
     /// authoritative `disable` command cannot complete.
     pub fn disable_unit_deferred(&self, unit: &str) -> Result<(), SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name(unit)?;
         let _ = self.run_systemctl("stop", &["stop", "--no-block", unit]);
         let result = self.run_unit_operation("disable", &["disable", unit], unit);
         if matches!(&result, Err(SystemdError::NonZeroExit(_)))
@@ -269,9 +268,7 @@ impl<R: CommandRunner> Systemd<R> {
         args: &[&str],
         unit: &str,
     ) -> Result<(), SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name(unit)?;
         let out = self.run_systemctl(operation, args)?;
         if out.code == Some(0) {
             return Ok(());
@@ -286,6 +283,20 @@ impl<R: CommandRunner> Systemd<R> {
         }
         Err(command_failure(operation, None, out))
     }
+}
+
+fn validate_unit_name(unit: &str) -> Result<(), SystemdError> {
+    if unit.trim().is_empty() {
+        return Err(SystemdError::NotFound("<empty>".to_string()));
+    }
+    if unit.starts_with('-')
+        || unit.contains('/')
+        || unit.contains('\\')
+        || unit.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(SystemdError::InvalidUnit(unit.to_string()));
+    }
+    Ok(())
 }
 
 fn command_failure(operation: &str, unit: Option<&str>, out: CommandOutput) -> SystemdError {
@@ -443,6 +454,43 @@ mod tests {
             .disable_unit_file("anolisa.service")
             .expect("disable should succeed");
         assert_finished(&systemd);
+    }
+
+    #[test]
+    fn invalid_unit_names_never_invoke_systemctl() {
+        let bad_units = [
+            "--root=/tmp/evil",
+            "--host=evil",
+            "-M",
+            "/tmp/evil.service",
+            "dir/evil.service",
+            "evil\\x2d.service",
+            "evil\n.service",
+            "evil\r.service",
+            "evil service",
+            "evil\0.service",
+        ];
+        for unit in bad_units {
+            let systemd = systemd(Vec::new());
+            let checks: Vec<Result<(), SystemdError>> = vec![
+                systemd.unit_status(unit).map(|_| ()),
+                systemd.enable_unit_file(unit),
+                systemd.enable_unit_offline(unit),
+                systemd.start_unit(unit),
+                systemd.restart_unit(unit),
+                systemd.stop_unit(unit),
+                systemd.disable_unit_file(unit),
+                systemd.enable_unit(unit),
+                systemd.disable_unit_deferred(unit),
+            ];
+            for result in checks {
+                assert!(
+                    matches!(&result, Err(SystemdError::InvalidUnit(_))),
+                    "unit {unit:?} must be rejected before systemctl, got {result:?}"
+                );
+            }
+            assert_finished(&systemd);
+        }
     }
 
     #[test]
