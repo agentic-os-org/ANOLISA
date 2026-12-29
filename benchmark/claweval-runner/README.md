@@ -1822,6 +1822,11 @@ shared dimension score differs, even when both grades failed. The trial
 keeps its current scores and verdict. Missing scores in older reports do
 not count as mismatches.
 
+If a retry now has `passed: true`, only a saved report with `status: "succ"`
+matches it. An earlier missing-grade message or a classification without a
+status no longer appears beside the pass or in the failure distribution.
+Trials without a verdict can still use those archived diagnostics.
+
 If multiple archived reports name the same trace, both summary tools
 ignore conflicting copies. JSON booleans and numeric scores such as
 `true` and `1` conflict, including in nested fields. Reordering object

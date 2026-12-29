@@ -136,6 +136,43 @@ class ReportFailureTextTests(unittest.TestCase):
             for module in (self.summarize, self.analyze):
                 self.assertEqual(module.load_reports(root), {TRACE: first})
 
+    def test_passing_retry_drops_old_diagnostics(self) -> None:
+        data = deepcopy(DATA)
+        data[0]["avg_passed"] = True
+        data[0]["trials"][0].update(passed=True, task_score=1.0)
+        legacy = failure_report()
+        del legacy["status"]
+        missing = {"status": "error", "failure_reason": [{"message": "Missing grade"}]}
+        for report in (missing, legacy, {**legacy, "status": None}):
+            reports = {TRACE: report}
+            with self.subTest(report=report):
+                for build in (
+                    self.summarize.build_table,
+                    self.analyze.build_summary_table,
+                ):
+                    header, row = build(data, reports)
+                    self.assertEqual(row[header.index("Passed")], "Y")
+                    self.assertEqual(row[header.index("Failure Reason")], "N/A")
+                result = self.analyze.build_structured_data(data, reports, "retry")
+                trial = result["tasks"][0]["trials"][0]
+                self.assertTrue(trial["passed"])
+                self.assertEqual(trial["task_score"], 1.0)
+                self.assertNotIn("failure_reason", trial)
+                self.assertNotIn("failure_category", trial)
+                self.assertEqual(result["failure_distribution"], {})
+
+    def test_legacy_classification_without_a_verdict_is_still_usable(self) -> None:
+        data = deepcopy(DATA)
+        del data[0]["trials"][0]["passed"]
+        legacy = failure_report()
+        del legacy["status"]
+        reports = {TRACE: legacy}
+        result = self.analyze.build_structured_data(data, reports, "legacy")
+        self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+        self.assertEqual(
+            self.summarize.build_table(data, reports)[1][-1], f"tool_error | {REASON}"
+        )
+
     def test_both_csv_reports_preserve_classified_reason(self) -> None:
         for module, builder in (
             (self.summarize, self.summarize.build_table),
