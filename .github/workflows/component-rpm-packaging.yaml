@@ -9,6 +9,7 @@ on:
       - 'src/cosh-ng/tests/test-package-rpm.sh'
       - 'src/os-skills/component.toml'
       - 'src/os-skills/os-skills.spec.in'
+      - 'distribution/anolisa/manifests/components/os-skills/component.toml'
       - 'scripts/rpm-build.sh'
       - 'scripts/check-component-versions.py'
       - 'tests/test-component-*.py'
@@ -24,6 +25,7 @@ on:
       - 'src/cosh-ng/tests/test-package-rpm.sh'
       - 'src/os-skills/component.toml'
       - 'src/os-skills/os-skills.spec.in'
+      - 'distribution/anolisa/manifests/components/os-skills/component.toml'
       - 'scripts/rpm-build.sh'
       - 'scripts/check-component-versions.py'
       - 'tests/test-component-*.py'
@@ -55,6 +57,7 @@ jobs:
           python3 tests/test-root-makefile.py
           python3 tests/test-component-delivery-layout.py
           python3 tests/test-component-contract-sources.py
+          python3 tests/test-component-os-skills-contract.py
 
       - name: Verify RPM package groups and staged file ownership
         run: |
