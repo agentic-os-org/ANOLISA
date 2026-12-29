@@ -46,6 +46,43 @@ class CrawlDocsOrderedListTests(unittest.TestCase):
         content = self.crawler.extract_markdown(page, "/zh/alinux/agentic-os")["content"]
         return [line for line in content.splitlines() if line.strip()]
 
+    def test_table_lists_keep_each_step_in_the_same_cell_on_its_own_line(self) -> None:
+        lines = self.convert(
+            "<table><tr><th>Commands</th><th>Result</th></tr>"
+            '<tr><td><ol start="4"><li>Stop</li><li value="8">Start</li></ol></td>'
+            "<td>OK</td></tr>"
+            "<tr><td><ul><li><code>run</code></li><li>Wait</li></ul></td>"
+            "<td>Done</td></tr></table>"
+        )
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[2], "| 4. Stop<br>8. Start | OK |")
+        self.assertEqual(lines[3], "| - `run`<br>- Wait | Done |")
+
+    def test_nested_cell_list_preserves_breaks_and_rows(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        lines = self.convert(
+            "<table><tr><th>Steps</th><th>Result</th></tr>"
+            "<tr><td><ol><li>Check<ul><li>A</li><li>B</li></ul></li>"
+            "<li>Finish</li></ol></td><td>OK</td></tr></table>"
+        )
+        rendered = MarkdownIt().enable("table").render("\n".join(lines))
+        self.assertEqual(rendered.count("<td>"), 2)
+        self.assertIn("<td>1. Check<br>- A<br>- B<br>2. Finish</td>", rendered)
+        self.assertIn("<td>OK</td>", rendered)
+
+    def test_multiline_code_in_a_step_does_not_gain_literal_break_tags(self) -> None:
+        lines = self.convert(
+            "<table><tr><th>Commands</th></tr>"
+            "<tr><td><ul><li><code>echo test\nok</code></li>"
+            "<li>End</li></ul></td></tr></table>"
+        )
+        self.assertIn("`echo test", lines[2])
+        self.assertNotIn("test<br>ok", lines[2])
+        self.assertIn("ok`<br>- End", lines[2])
+
     def test_explicit_li_value_resets_following_numbers(self) -> None:
         self.assertEqual(
             self.convert(
