@@ -683,6 +683,10 @@ it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
 
+The instance ID, model name and patch of each submitted prediction must
+encode as UTF-8. Evaluation rejects unpaired JSON surrogates in these
+fields before writing prediction files.
+
 Choose a different `--output` if `evaluate/swe-runner.evaluate.log` points to
 `--predictions` or a local `--subset` file. The runner checks this before
 opening the log, including when two paths are hard links to the same file.
