@@ -102,6 +102,12 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
         (target / "Makefile").write_text("# stub kbuild\n", encoding="utf-8")
         (target / "Module.symvers").write_text("", encoding="utf-8")
         build_dir.symlink_to(target, target_is_directory=True)
+    elif build_dir_mode == "symlink_target_with_newline":
+        target = root / "usr" / "src" / "kernels" / f"{KERNEL_VER}\nINJECTED"
+        target.mkdir(parents=True)
+        (target / "Makefile").write_text("# stub kbuild\n", encoding="utf-8")
+        (target / "Module.symvers").write_text("", encoding="utf-8")
+        build_dir.symlink_to(target, target_is_directory=True)
     elif build_dir_mode == "dangling_symlink":
         build_dir.symlink_to(root / "usr" / "src" / "kernels" / KERNEL_VER)
     elif build_dir_mode == "symlink_to_file":

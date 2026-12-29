@@ -229,7 +229,9 @@ elif contains_control_char "$BUILD_DIR"; then
     fail_build_dir "Build directory path must not contain newlines or control characters"
 elif [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
-    if [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
+    if contains_control_char "$REAL_PATH"; then
+        fail_build_dir "Build directory path must not contain newlines or control characters"
+    elif [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
         fail_build_dir "Build directory is not accessible: $REAL_PATH"
     else
         cd_target="$BUILD_DIR"

@@ -93,6 +93,17 @@ class TestKernelDevVerifyEnvControl(unittest.TestCase):
             self.assertFalse(log.exists(), "make invoked for control-char build dir")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_control_char_symlink_target_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_verify_env(
+                root, self.bash, build_dir_mode="symlink_target_with_newline"
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Build directory exists:", proc.stdout)
+        self.assertNotIn("INJECTED", proc.stdout)
+
     def test_c1_control_build_dir_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
