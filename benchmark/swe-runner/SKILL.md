@@ -45,3 +45,18 @@ session ID intact. Valid values retain their original whitespace.
 
 See the [agent lifecycle contract](references/agent-lifecycle-contract.md)
 for merge order, retry behavior and examples of the two output formats.
+
+# SWE-bench Runner Log Destinations
+
+`setup_logging()` resolves the log path, rejects symbolic links and
+non-regular destinations, and only then creates the output directory and
+opens the handler. A FIFO or socket path raises `ValueError` instead of
+blocking or replacing the destination, and a symlink target is never
+truncated.
+
+Handler replacement installs the new `_RunFileHandler` before removing root
+handlers and closes only runner-owned handlers; a failed setup keeps the
+previous handlers intact. Use `log_filename(suffix)` for preflight paths.
+
+See the [log destination contract](references/logging-destinations.md) for
+the full matrix of accepted and rejected destinations.
