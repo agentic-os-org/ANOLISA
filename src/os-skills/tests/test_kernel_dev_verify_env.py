@@ -7,11 +7,14 @@ Drives a path-redirected copy of verify-env.sh under a hermetic mock PATH
 tested without host privileges or kernel-devel packages.
 """
 
+import contextlib
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -230,6 +233,69 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         cls.bash = shutil.which("bash")
         if not cls.bash:
             raise unittest.SkipTest("bash not available")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_interrupted_probe_reaps_make_before_cleanup(self) -> None:
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                self._interrupt_build(sig, ignore_term=False)
+        self._interrupt_build(signal.SIGTERM, ignore_term=True)
+
+    def _interrupt_build(self, sig: signal.Signals, *, ignore_term: bool) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bindir = build_env(root, build_dir_mode="valid_symlink")
+            scratch = root / "scratch"
+            scratch.mkdir()
+            sleep = shutil.which("sleep")
+            if not sleep:
+                self.skipTest("requires sleep")
+            (bindir / "sleep").symlink_to(sleep)
+            handler = "trap '' TERM\n" if ignore_term else ""
+            (bindir / "make").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = --version ]; then echo "GNU Make 4.3"; exit 0; fi\n'
+                f"{handler}"
+                'echo $$ > "$HOME/make.pid"\n'
+                "exec sleep 30\n",
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": str(bindir),
+                "HOME": str(root),
+                "TMPDIR": str(scratch),
+                "LC_ALL": "C",
+                "OS_RELEASE_FILE": str(root / "etc/os-release"),
+                "KERNEL_HEADERS_DIR": str(root / "usr/include/linux"),
+                "KERNEL_BUILD_DIR": str(root / "lib/modules" / KERNEL_VER / "build"),
+            }
+            with subprocess.Popen(
+                [self.bash, str(VERIFY_ENV_SH)],
+                cwd=root,
+                env=env,
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as proc:
+                try:
+                    pidfile = root / "make.pid"
+                    deadline = time.monotonic() + 5
+                    while not pidfile.exists() or not pidfile.stat().st_size:
+                        self.assertIsNone(proc.poll(), "exited before the test build")
+                        self.assertLess(time.monotonic(), deadline, "make not ready")
+                        time.sleep(0.01)
+                    pid = int(pidfile.read_text(encoding="utf-8"))
+                    self.assertEqual(os.getpgid(pid), proc.pid)
+                    proc.send_signal(sig)
+                    self.assertEqual(proc.wait(timeout=5), 128 + sig)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    self.assertEqual(list(scratch.iterdir()), [])
+                except BaseException:
+                    # Clean up only this test session if the assertion fails.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    raise
 
     def test_valid_build_symlink_passes_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
