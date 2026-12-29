@@ -167,6 +167,45 @@ def test_empty_blocks_do_not_hide_selected_session(tmp_path: Path, empty: list, 
     assert selected[0]["total_input_tokens"] == 31
 
 
+@pytest.mark.parametrize("summary_only", [False, True])
+@pytest.mark.parametrize("blank", [" \t\n", [{"type": "text", "text": ""}], [{"type": "text", "text": "　"}]])
+def test_blank_content_does_not_hide_text_in_the_same_prompt(
+    tmp_path: Path, blank: str | list, summary_only: bool
+) -> None:
+    path = tmp_path / "agents/general/sessions/case.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = events("first")
+    prompt = "  Issue ID: owner__repo-17\n"
+    rows[1]["message"].update(content=blank, text=prompt)
+    write_events(path, rows)
+
+    selected = iter_openclaw_jsonl_traces(
+        profile_dirs=[tmp_path],
+        instance_ids={"general", "owner__repo-17"},
+        start_ns=0,
+        end_ns=50,
+        summary_only=summary_only,
+    )
+    (trace,) = selected
+    assert trace["issue_id"] == "owner__repo-17"
+    assert trace["initial_user_message"] == prompt
+    assert trace["total_input_tokens"] == 16
+
+
+def test_first_usable_parts_keep_precedence_over_text(tmp_path: Path) -> None:
+    path = tmp_path / "case.jsonl"
+    rows = events("first")
+    rows[1]["parts"] = [{"type": "text", "text": "First prompt"}]
+    rows[1]["message"]["text"] = "Issue ID: unrelated__repo-33"
+    rows[4]["message"].update(content="  ", text="alternate answer")
+    write_events(path, rows)
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace["initial_user_message"] == "First prompt"
+    assert trace["issue_id"] is None
+    assert trace["steps"][1]["assistant_output"] == [{"type": "text", "content": "  "}]
+
+
 @pytest.mark.parametrize("blank", [" \t\n", [{"type": "text", "text": "　"}]])
 def test_blank_user_turn_does_not_hide_selected_session(tmp_path: Path, blank: str | list) -> None:
     path = tmp_path / "agents/general/sessions/case.jsonl"

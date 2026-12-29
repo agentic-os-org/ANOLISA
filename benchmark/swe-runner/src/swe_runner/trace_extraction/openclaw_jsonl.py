@@ -251,31 +251,18 @@ def _normalize_parts(parts: list[Any]) -> list[dict[str, Any]]:
     return [_normalize_part(part) for part in parts if isinstance(part, dict)]
 
 
-def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
-    # Empty placeholders should not mask another representation of the
-    # same message. Stop at the first usable list to avoid repeating calls.
+def _entry_parts(entry: dict[str, Any]) -> Generator[list[dict[str, Any]], None, None]:
+    """Yield alternative representations of one message in priority order."""
     message = _entry_message(entry)
     content = entry.get("content")
     for parts in (entry.get("parts"), message.get("parts"), message.get("content"), content):
         if isinstance(parts, list):
             blocks = _normalize_parts(parts)
             if blocks:
-                return blocks
-    if isinstance(content, str) and content:
-        return [{"type": "text", "content": content}]
-
-    text = entry.get("text")
-    if isinstance(text, str) and text:
-        return [{"type": "text", "content": text}]
-
-    content = message.get("content")
-    if isinstance(content, str) and content:
-        return [{"type": "text", "content": content}]
-    text = message.get("text")
-    if isinstance(text, str) and text:
-        return [{"type": "text", "content": text}]
-
-    return []
+                yield blocks
+    for text in (content, entry.get("text"), message.get("content"), message.get("text")):
+        if isinstance(text, str) and text:
+            yield [{"type": "text", "content": text}]
 
 
 def _text_from_parts(parts: list[dict[str, Any]]) -> str | None:
@@ -283,6 +270,14 @@ def _text_from_parts(parts: list[dict[str, Any]]) -> str | None:
         part.get("content") for part in parts if part.get("type") == "text" and isinstance(part.get("content"), str)
     ]
     return "\n".join(text for text in texts if text) or None
+
+
+def _prompt_text(entry: dict[str, Any]) -> str | None:
+    for parts in _entry_parts(entry):
+        text = _text_from_parts(parts)
+        if text and text.strip():
+            return text
+    return None
 
 
 def _entry_message(entry: dict[str, Any]) -> dict[str, Any]:
@@ -787,16 +782,17 @@ def reconstruct_openclaw_jsonl_session(
             if entry.get("type", "message") != "message":
                 continue
 
-            parts = _entry_parts(entry)
             role = _entry_role(entry)
             # Legacy transcripts can end with extra headers. Only a subsequent
             # message risks associating a prompt, tool result or usage with the wrong run.
             if conflicting_header and (role is not None or _entry_usage(entry)):
                 mixed_sessions = True
-            if role == "user" and first_user_msg is None:
-                text = _text_from_parts(parts)
-                if text and text.strip():
-                    first_user_msg = text
+            if role == "user":
+                if first_user_msg is None:
+                    first_user_msg = _prompt_text(entry)
+                continue
+            # Keep only the first representation of tool and assistant turns.
+            parts = next(_entry_parts(entry), [])
             if role == "toolResult":
                 tool_response = _tool_response_from_entry(entry, parts)
                 if include_steps:

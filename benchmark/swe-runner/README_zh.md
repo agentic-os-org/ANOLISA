@@ -849,6 +849,9 @@ CSV 统计。没有父子关系的会话仍按文件顺序读取。对于带有�
 
 JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
 按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
+如果用户消息的内容为空白，读取器会先检查同一条消息的其他字段，再读取下一轮。
+例如，当 `message.content` 只含空格时，仍可用 `message.text` 中的 `Issue ID`
+识别实例。读取器以首条非空白提示词为准。
 
 差异检查计数支持 `-C`、`-c` 和 `--no-pager` 等 Git 全局选项。
 例如，`git -C src diff` 计入一次检查，`git -C diff status` 中的
