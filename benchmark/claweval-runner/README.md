@@ -1287,9 +1287,10 @@ mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
 lookup can still earn recovery credit. The trace keeps the HTTP response.
 When MCPorter combines stdout and stderr, Node warnings can appear
-before or after the JSON result. Regrade saved traces to apply the same
-lookup check in either order. Extra prose or multiple results remain
-ambiguous and keep their recorded status.
+before or after a JSON result or a single raw text block. Regrading uses
+the same checks for missing records, rejected dates and failed web calls
+in either format. Extra prose, warnings inside the result or multiple
+results remain ambiguous and keep their recorded status.
 For MCPorter `--output raw`, regrading also recognizes a missing record
 when a single literal text block contains the exact error for that ID.
 The trace retains the original output.

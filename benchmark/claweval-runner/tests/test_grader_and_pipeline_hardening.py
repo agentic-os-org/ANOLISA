@@ -326,11 +326,13 @@ def test_raw_mcporter_lookup_uses_only_the_matching_text(
         assert grade(other) is other
 
 
+@pytest.mark.parametrize("uid", ["native", "mcporter_1"])
 @pytest.mark.parametrize("position", ["before", "after", "both"])
 def test_missing_record_with_node_warnings_gets_no_read_credit(
     grader_env: SimpleNamespace,
     sample_trace: Path,
     position: str,
+    uid: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = grader_env.module
@@ -347,6 +349,7 @@ def test_missing_record_with_node_warnings_gets_no_read_credit(
         raw = (raw + "\n\n" + warning).replace("\n", "\r\n")
     lookup = SimpleNamespace(
         tool_name="notes_get",
+        tool_use_id=uid,
         request_body={"note_id": "mem_missing"},
         response_status=200,
         response_body=raw,
@@ -3127,6 +3130,47 @@ def _raw_mcporter_payload(text: str, *, split: bool = False) -> str:
         "{\n  content: [\n    {\n      type: 'text',\n"
         f"      text: {expression}\n    }}\n  ],\n  isError: false\n}}\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "value", "error", "status"),
+    [
+        ("web_search", "query", "rain", "Session search limit reached", 429),
+        (
+            "calendar_list_events",
+            "date",
+            "2026-02-30",
+            "Invalid date format: 2026-02-30",
+            400,
+        ),
+    ],
+)
+def test_mcporter_json_with_node_warning(grader_env, name, key, value, error, status):
+    body = {"error": error}
+    if key == "query":
+        body.update(query=value, results=[], total=0)
+    text = json.dumps(body)
+    warning = "(node:7) ExperimentalWarning: SQLite\n"
+    grade = grader_env.module._grading_dispatch
+
+    def check(raw):
+        dispatch = SimpleNamespace(
+            tool_name=name,
+            tool_use_id="mcporter_exec",
+            request_body={key: value},
+            response_status=200,
+            response_body=raw,
+        )
+        result = grade(dispatch, real_web=True)
+        assert dispatch.response_status == 200 and dispatch.response_body == raw
+        return result.response_status
+
+    for payload in (text, _raw_mcporter_payload(text, split=True)):
+        assert check(warning + payload) == status
+        assert check(payload + "\n" + warning) == status
+    assert check(warning + text + "\n" + text) == 200
+    assert check("{\n" + warning + text[1:]) == 200
+    assert check(warning + text.replace(value, "other")) == 200
 
 
 def test_raw_mcporter_web_search_failure_matches_json(grader_env: SimpleNamespace) -> None:
