@@ -297,16 +297,33 @@ redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsy
 dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"
 ```
 
-`redis_persistence_dir.py` accepts the same connection options as `redis-cli`
-(`-h`, `-p`, `-s`, `-u`) and exits non-zero with a specific diagnostic instead
-of collapsing every failure into "CONFIG unavailable": `2` means `dir` is
-relative to the server's working directory (resolve it on the server host),
-`3` means authentication is required or failed (ask the user for
-`REDISCLI_AUTH`), `4` means `CONFIG` is denied by ACL or renamed (read
-`config_file` from `INFO server` and `aof_enabled` from `INFO persistence`),
-`5` means `redis-cli` is missing, the connection failed, or the reply was
-unexpected, `6` means the connection targets a remote host - the dir is
-printed, but `df -h` must run on that host, not on the client, and `64`
+Pass the same connection options (`-h`, `-p`, `-s`, `-u`) to the helper
+and to `redis-cli`. For TCP connections, the last `-h` or URI with an
+explicit host selects the server. A URI such as `redis:///2` selects a
+database and keeps the current host. A port-only URI such as
+`redis://:6380/2` has an empty host: `redis-cli` fails name resolution and
+the helper exits `5`; use `-p` or a URI with an explicit host to change the
+port. A Unix socket (`-s`) takes precedence.
+
+| Options after `--for-df` | Target | Exit for a valid absolute directory |
+| --- | --- | --- |
+| `-u redis:///2` | Default loopback | `0` |
+| `-h cache.example -u redis:///2` | `cache.example` | `6` |
+| `-h cache.example -p 6380 -u redis:///2` | `cache.example` | `6` |
+| `-u rediss://cache.example:6380 -u rediss:///2` | `cache.example` | `6` |
+| `-h cache.example -u redis://localhost/2` | `localhost` | `0` |
+
+On exit `6`, stdout still contains the directory. Run `df -h` on the
+host named on stderr. Keep the `&&` guard above so only exit `0` runs
+the local check. For other failures, follow the diagnostic on stderr.
+
+- `2` — Resolve a relative directory against the server's working directory.
+- `3` — Authentication failed or is required. Ask the user for `REDISCLI_AUTH`.
+- `4` — For denied or renamed `CONFIG`, read `config_file` from `INFO server`
+  and `aof_enabled` from `INFO persistence`.
+- `5` — Check for a missing `redis-cli`, a connection failure or an unexpected reply.
+
+Check percent escapes in URI userinfo if validation fails. Exit `64`
 means the arguments were rejected before running `redis-cli` (password
 flags such as `-a`/`--pass`/`--askpass`, a password in a `-u` URI
 (including percent-encoded or bare userinfo), an unsupported URI scheme, or an
