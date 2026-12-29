@@ -99,7 +99,9 @@ POSIX 下的 `~\...`）锚定在当前工作目录。同样地，
 `~/.openclaw/openclaw.json`。`ce_runner.pipeline`（`archive_session_alongside_trace`、`phase_convert`）、`ce_runner.mcp_mock_services`（`MockServiceManager` 与 `--task-yaml`）、`ce_runner.mcp_sandbox_tools`（`--task-yaml`）及 `scripts/debug_task.py`（`OPENCLAW_CONFIG` 解析与 `verify_mcp_tools`）在创建归档目录、读取 YAML、探测网关或启动 MCP 桥接进程前同样执行上述路径校验：会先于空/空格回退拒绝 Unicode `Cc` 控制字符；同时保留 `archive_session_alongside_trace` 中 `session_file` 与 `phase_convert` 中 `audit_data_path` 的 `None`/`""` 空回退、`mcp_sandbox_tools` 省略或指向不存在普通文件的 `--task-yaml` 回退为 `"sandbox"`（已存在的损坏符号链接仍被拒绝），以及 `scripts/debug_task.py` 中空或仅含 ASCII 空格的 `OPENCLAW_CONFIG` 环境变量回退到 `~/.openclaw/openclaw.json`。`OPENCLAW_CONFIG` / `OPENCLAW_SESSIONS_DIR` 仅在未设置、为空或仅含 ASCII 空格时回退到 `~/.openclaw/...`（仅含控制空白字符的值如 `\n`、`\r`、`\t` 或 `\x85` 会被直接拒绝而不会静默回退到默认路径），`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 均按 UTF-8 读取解析后的 OpenClaw 配置。清理阶段回收孤儿 Agent 进程时，仅匹配经参数解析确认的
 `openclaw agent` 进程（含 `env` 与 `node` / `--eval ... --` 启动包装）及带有非空标记的调用和
 MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具、编辑器或测试运行器；停止网关
-遇到超时或命令/系统错误时仅记录警告并返回，确保批次 chunk 清理流程继续执行。
+遇到超时或命令/系统错误时仅记录警告并返回，确保批次 chunk 清理流程继续执行；重启网关
+遇到超时或子进程/系统错误时会记录 `[ERROR]` 并立即返回 `False`（不继续轮询 `/health`），
+确保 chunk 启动诊断正常输出且批次收尾阶段仍能写出 `batch_summary.json`。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本

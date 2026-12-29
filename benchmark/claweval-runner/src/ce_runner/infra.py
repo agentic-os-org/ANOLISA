@@ -208,6 +208,14 @@ def check_gateway(config_path: str) -> int:
     return 0
 
 
+def _decode_subprocess_output(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode(errors="replace").strip()
+    if isinstance(output, str):
+        return output.strip()
+    return ""
+
+
 def stop_gateway(config_path: str | Path | None = None):
     """Stop gateway before cleanup to eliminate file-watcher races."""
     env = _gateway_env(config_path)
@@ -259,10 +267,25 @@ def restart_gateway(config_path: str, gateway_port: int):
             ) from None
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
-    result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
+    try:
+        result = subprocess.run(
+            ["openclaw", "gateway", "restart"],
+            capture_output=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired as exc:
+        log(f"[ERROR] gateway restart timed out after {exc.timeout}s: {exc}")
+        stderr = _decode_subprocess_output(exc.stderr)
+        stdout = _decode_subprocess_output(exc.stdout)
+        if stderr:
+            log(f"[ERROR] gateway restart stderr: {stderr}")
+        if stdout:
+            log(f"[ERROR] gateway restart stdout: {stdout}")
+        return False
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"[ERROR] gateway restart failed: {exc}")
+        return False
     if result.returncode != 0:
-        stderr = result.stderr.decode(errors="replace").strip()
-        stdout = result.stdout.decode(errors="replace").strip()
+        stderr = _decode_subprocess_output(result.stderr)
+        stdout = _decode_subprocess_output(result.stdout)
         log(f"[ERROR] gateway restart exited with code {result.returncode}: {stderr}")
         if stdout:
             log(f"[ERROR] gateway restart stdout: {stdout}")
