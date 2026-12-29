@@ -637,6 +637,53 @@ def test_invalid_paths_stop_before_cleanup_or_execution(
     assert error.value.code == 2 and calls == []
 
 
+@pytest.mark.parametrize("kind", ["direct", "relative", "hardlink", "symlink", "separate"])
+def test_pytest_report_preserves_integration_config(tmp_path, monkeypatch, capsys, kind):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    monkeypatch.setattr(integration, "_REPO_ROOT", tmp_path)
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    config = tmp_path / "config.yaml"
+    config.write_bytes(b"defaults: {}")
+    report = tmp_path / "report.json"
+    if kind == "direct":
+        report = config
+    elif kind == "relative":
+        report = Path(config.name)
+    elif kind == "separate":
+        report.write_bytes(config.read_bytes())
+    else:
+        try:
+            if kind == "hardlink":
+                report.hardlink_to(config)
+            else:
+                report.symlink_to(config)
+        except OSError as exc:
+            pytest.skip(str(exc))
+
+    calls = []
+    monkeypatch.setattr(integration, "_select_tasks", lambda *a, **kw: [])
+    monkeypatch.setattr(integration, "_cleanup_old_traces", lambda **kw: calls.append("cleanup"))
+    monkeypatch.setattr(integration, "_run_pytest", lambda **kw: calls.append("pytest") or True)
+    monkeypatch.setattr(sys, "argv", [
+        "integration", "--pytest-only", "--cleanup", "--config", str(config), "--report", str(report)
+    ])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    if kind == "separate":
+        assert error.value.code == 0
+        assert calls == ["cleanup", "pytest"]
+    else:
+        assert error.value.code == 2
+        assert calls == []
+        message = capsys.readouterr().err
+        assert "--report" in message and "--config" in message
+    assert config.read_bytes() == b"defaults: {}"
+
+
 def test_integration_config_and_report_reject_dir_and_blank_home_and_keep_dot_tilde(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
