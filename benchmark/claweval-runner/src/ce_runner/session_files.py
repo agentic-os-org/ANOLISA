@@ -75,9 +75,10 @@ def valid_session_id(session_id: object) -> bool:
     return (
         isinstance(session_id, str)
         and bool(session_id)
+        and session_id not in (".", "..")
         and session_id == session_id.strip()
         and session_id.isprintable()
-        and not any(char in session_id for char in "/\\:")
+        and not any(char in session_id for char in '/\\:<>\"|?*')
         and not session_id.endswith(".trajectory")
     )
 
