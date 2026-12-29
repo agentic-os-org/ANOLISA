@@ -35,6 +35,34 @@ def load_configure_model() -> ModuleType:
     return module
 
 
+def test_deeply_nested_yaml_reports_clean_config_error(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    original = "a: " + ("[" * 5000) + ("]" * 5000)
+    config_path.write_text(original, encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--config-dir",
+            str(tmp_path),
+            "--api-key",
+            "sk-test",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+
+    assert result.returncode == 1
+    assert "Error: Failed to read YAML config" in result.stderr
+    assert "YAML nesting is too deep" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert config_path.read_text(encoding="utf-8") == original
+
+
 @pytest.mark.parametrize(
     "number",
     ["0.1234567890123456789", "9007199254740993.0", "1.0e-400", "1.0e+400"],
