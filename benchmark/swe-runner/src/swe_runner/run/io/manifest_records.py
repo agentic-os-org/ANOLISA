@@ -116,13 +116,52 @@ def text_record(text: str) -> dict[str, int | str]:
 
 def _file_digest_and_size(path: Path) -> tuple[str, int]:
     """Hash raw file bytes with bounded buffers and explicit handle ownership."""
+    expected = _regular_file_stat(path)
+    if expected is None:
+        raise OSError(f"Manifest input is not a regular file: {path}")
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as handle:
-        while chunk := handle.read(128 * 1024):
+        # Validate the opened object as well as the directory entry checked by
+        # the caller. This keeps a replacement entry from turning a file
+        # record into a directory or device read while preserving the bounded
+        # stream.
+        try:
+            opened = os.fstat(handle.fileno())
+        except AttributeError:
+            # Test doubles and stream-like adapters may not expose a file
+            # descriptor. The regular-entry check still protects normal files.
+            opened = None
+        if opened is not None and (
+            not stat.S_ISREG(opened.st_mode) or not _same_regular_file(path, expected)
+        ):
+            raise OSError(f"Manifest input is not a regular file: {path}")
+        while True:
+            chunk = handle.read(128 * 1024)
+            if not chunk:
+                break
             digest.update(chunk)
             size += len(chunk)
     return digest.hexdigest(), size
+
+
+def _regular_file_stat(path: Path) -> os.stat_result | None:
+    """Return an entry's regular-file stat without following symbolic links."""
+    try:
+        entry = path.lstat()
+    except OSError:
+        return None
+    return entry if stat.S_ISREG(entry.st_mode) else None
+
+
+def _same_regular_file(path: Path, expected: os.stat_result) -> bool:
+    """Detect replacement of a regular entry while it is being read."""
+    current = _regular_file_stat(path)
+    return bool(
+        current is not None
+        and current.st_dev == expected.st_dev
+        and current.st_ino == expected.st_ino
+    )
 
 
 def file_record(path: Path | str | None) -> dict[str, Any]:
@@ -130,11 +169,12 @@ def file_record(path: Path | str | None) -> dict[str, Any]:
         return {"path": None, "exists": False}
 
     file_path = resolve_io_path(path, label="file_record path")
+    exists = _regular_file_stat(file_path) is not None
     record: dict[str, Any] = {
         "path": str(file_path),
-        "exists": file_path.is_file(),
+        "exists": exists,
     }
-    if not file_path.is_file():
+    if not exists:
         return record
 
     digest, size = _file_digest_and_size(file_path)
@@ -237,7 +277,8 @@ def redacted_json_file(path: Path | str | None) -> dict[str, Any] | None:
     if path is None:
         return None
     file_path = resolve_io_path(path, label="redacted_json_file path")
-    if not file_path.is_file():
+    expected = _regular_file_stat(file_path)
+    if expected is None:
         return None
     try:
         text = file_path.read_text(encoding="utf-8-sig")
@@ -247,6 +288,8 @@ def redacted_json_file(path: Path | str | None) -> dict[str, Any] | None:
             # OpenClaw also accepts JSON5 comments, unquoted keys and trailing commas.
             parsed = json5.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
         redacted = _redact_sensitive(parsed)
+        if not _same_regular_file(file_path, expected):
+            raise OSError(f"Manifest input changed while reading: {file_path}")
     except (OSError, ValueError, RecursionError):
         logger.warning("INPUT_MANIFEST_JSON_REDACTION_FAILED file=%s", file_path)
         return None
