@@ -552,6 +552,16 @@ mod tests {
     }
 
     #[test]
+    fn balanced_does_not_auto_allow_cargo_forms_that_run_workspace_code() {
+        for cmd in ["cargo check", "cargo tree", "cargo metadata --no-deps"] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in ["cargo --version", "cargo search serde"] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_rejects_uniq_output_operand_across_option_spellings() {
         for cmd in [
             "uniq /etc/hosts /tmp/out",

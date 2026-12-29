@@ -743,7 +743,9 @@ outcome = "Allow"
 [rules.matches]
 subsystem = "shell"
 operation = "cargo"
-target = { one_of = ["--version", "check", "tree", "metadata", "search"] }
+# `check`, `tree` and `metadata` load `.cargo/config.toml` and can run
+# `build.rustc-wrapper`, build scripts or proc macros from the workspace.
+target = { one_of = ["--version", "search"] }
 
 [[rules]]
 name = "shell-allow-rustc-readonly"
