@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
-from swe_runner.run.io.output_store import RunOutputStore, load_run_metadata
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError, load_run_metadata
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
@@ -108,6 +108,21 @@ def _metadata_snapshot(instance_id: str, started_at_ns: int) -> RunMetadataSnaps
         instance_ids=[instance_id],
         succeeded=1,
     )
+
+
+@pytest.mark.parametrize("limit", [ValueError("integer digit limit"), RecursionError("too deep")])
+def test_metadata_decoder_limit_preserves_history(tmp_path: Path, limit: Exception) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_run_metadata(_metadata_snapshot("old", 10))
+    before = store.run_metadata_path.read_bytes()
+    with patch("swe_runner.run.io.output_store.json.loads", side_effect=limit):
+        with pytest.raises(RunResumeError, match="run_metadata.json"):
+            store.check_resume("other")
+        with pytest.raises(RunResumeError, match="run_metadata.json"):
+            store.write_run_metadata(_metadata_snapshot("new", 30))
+    assert store.run_metadata_path.read_bytes() == before
+    store.write_run_metadata(_metadata_snapshot("new", 30))
+    assert load_run_metadata(store.run_metadata_path)["instance_ids"] == ["old", "new"]
 
 
 def test_run_metadata_read_error_preserves_existing_and_allows_retry(tmp_path: Path) -> None:

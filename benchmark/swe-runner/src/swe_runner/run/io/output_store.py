@@ -464,6 +464,8 @@ class RunOutputStore:
             raise RunResumeError(
                 f"{_RUN_METADATA_FILE} has duplicate keys. Restore it or use a new --output directory."
             ) from exc
+        except RunResumeError:
+            raise
         except ValueError as exc:
             logger.warning("RUN_METADATA_LOAD_EXISTING_FAILED file=%s error=%s", self.run_metadata_path, exc)
             return None
@@ -473,7 +475,15 @@ class RunOutputStore:
 def load_run_metadata(path: Path | str) -> dict[str, Any]:
     """Load run metadata JSON from disk."""
     resolved = resolve_file_path(path, label="run_metadata")
-    payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
+    text = resolved.read_text(encoding="utf-8-sig")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise RunResumeError(
+            f"JSON decoder limit reached in {resolved}. Restore the metadata or use a new --output directory."
+        ) from exc
     if not isinstance(payload, dict):
         raise ValueError(f"Run metadata must be a JSON object: {resolved}")
     return payload
