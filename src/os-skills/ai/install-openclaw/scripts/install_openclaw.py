@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import socket
 import stat
 import subprocess
@@ -3404,6 +3405,22 @@ def parse_args():
     return args
 
 
+def _install_signal_handlers():
+    """Turn HUP/TERM into SystemExit so staging cleanup finally blocks run."""
+    def _terminate(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _terminate)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
     harden_output_streams()
     args = parse_args()
@@ -3439,6 +3456,7 @@ def main():
 
 
 if __name__ == "__main__":
+    _install_signal_handlers()
     try:
         main()
     except subprocess.CalledProcessError as exc:

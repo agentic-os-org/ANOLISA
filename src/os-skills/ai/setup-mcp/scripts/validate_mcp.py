@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -1141,6 +1142,22 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
     return ok
 
 
+def _install_signal_handlers():
+    """Turn HUP/TERM into SystemExit so staging cleanup finally blocks run."""
+    def _terminate(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _terminate)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--check":
@@ -1175,6 +1192,7 @@ def _utf8_stream(stream):
 
 
 if __name__ == "__main__":
+    _install_signal_handlers()
     # Callers decode both pipes as UTF-8. Preserve each stream's error policy.
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name)
