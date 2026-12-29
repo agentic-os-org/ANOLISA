@@ -2011,3 +2011,5 @@ output filenames in the write confirmation.
 | Sandbox image build slow / fails on TUNA | already handled — setup patches the Dockerfile to official PyPI; restore via `Dockerfile.agent.bak` if needed |
 | Environment polluted | `uv run python scripts/check_openclaw_env.py --fix` |
 | Mock services port conflict (9100–9116) | `ss -tlnp \| grep 91` to locate, then kill |
+
+Gateway restart subprocess failures (timeout, missing binary, or another `OSError` / `SubprocessError`) are logged as `[ERROR]` and return `False`; batch cleanup still writes `batch_summary.json`, and callers continue to their diagnostics instead of crashing.

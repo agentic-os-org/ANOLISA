@@ -1573,3 +1573,5 @@ JSON 布尔值与数字（如 `true` 和 `1`）也视为冲突。改变对象的
 | Sandbox 镜像构建慢 / 在 TUNA 上失败 | 已处理 —— setup 会把 Dockerfile 修补到官方 PyPI;需要时通过 `Dockerfile.agent.bak` 恢复 |
 | 环境被污染 | `uv run python scripts/check_openclaw_env.py --fix` |
 | Mock 服务端口冲突(9100–9116) | `ss -tlnp \| grep 91` 定位后 kill |
+
+Gateway 重启子进程失败（超时、可执行文件缺失或其他 `OSError` / `SubprocessError`）会记录 `[ERROR]` 并返回 `False`；批处理清理仍会写出 `batch_summary.json`，调用方继续输出诊断信息而不会崩溃。

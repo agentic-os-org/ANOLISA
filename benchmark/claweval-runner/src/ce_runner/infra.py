@@ -227,7 +227,15 @@ def stop_gateway(config_path: str | Path | None = None):
     time.sleep(2)
 
 
-def restart_gateway(config_path: str, gateway_port: int):
+def _decode_command_output(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace").strip()
+    return value.strip()
+
+
+def restart_gateway(config_path: str, gateway_port: int) -> bool:
     """Restart openclaw gateway to pick up new config."""
     _validate_gateway_port(gateway_port, "gateway_port")
     resolved_config = _expand_openclaw_path(config_path, label="config_path")
@@ -259,10 +267,28 @@ def restart_gateway(config_path: str, gateway_port: int):
             ) from None
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
-    result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
+    try:
+        result = subprocess.run(
+            ["openclaw", "gateway", "restart"],
+            capture_output=True,
+            timeout=30,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stderr = _decode_command_output(exc.stderr)
+        stdout = _decode_command_output(exc.stdout)
+        log(f"[ERROR] gateway restart timed out after {exc.timeout}s")
+        if stderr:
+            log(f"[ERROR] gateway restart stderr: {stderr}")
+        if stdout:
+            log(f"[ERROR] gateway restart stdout: {stdout}")
+        return False
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"[ERROR] gateway restart failed: {exc}")
+        return False
     if result.returncode != 0:
-        stderr = result.stderr.decode(errors="replace").strip()
-        stdout = result.stdout.decode(errors="replace").strip()
+        stderr = _decode_command_output(result.stderr)
+        stdout = _decode_command_output(result.stdout)
         log(f"[ERROR] gateway restart exited with code {result.returncode}: {stderr}")
         if stdout:
             log(f"[ERROR] gateway restart stdout: {stdout}")

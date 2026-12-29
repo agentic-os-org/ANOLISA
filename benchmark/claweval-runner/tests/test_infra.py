@@ -74,6 +74,91 @@ class TestGatewayService:
         health_mock.assert_not_called()
 
 
+    @pytest.mark.parametrize(
+        ("stdout", "stderr", "stdout_text", "stderr_text"),
+        [
+            (b"starting gateway", b"systemctl timed out", "starting gateway", "systemctl timed out"),
+            ("starting gateway", "systemctl timed out", "starting gateway", "systemctl timed out"),
+            (None, None, "", ""),
+        ],
+    )
+    def test_restart_gateway_timeout_logs_output_and_returns_false(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        stdout,
+        stderr,
+        stdout_text: str,
+        stderr_text: str,
+    ):
+        import subprocess
+        from ce_runner import infra
+
+        cfg = tmp_path / "openclaw.json"
+        cfg.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
+        monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
+        monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
+        sleep_mock = MagicMock()
+        monkeypatch.setattr(infra.time, "sleep", sleep_mock)
+        health_mock = MagicMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr(infra.httpx, "get", health_mock)
+
+        def timeout_run(*args, **kwargs):
+            raise subprocess.TimeoutExpired(
+                ["openclaw", "gateway", "restart"], 30, stdout, stderr
+            )
+
+        monkeypatch.setattr(infra.subprocess, "run", timeout_run)
+        assert infra.restart_gateway(str(cfg), 18789) is False
+        output = capsys.readouterr().out
+        assert "[ERROR] gateway restart timed out after 30s" in output
+        if stderr_text:
+            assert f"[ERROR] gateway restart stderr: {stderr_text}" in output
+        if stdout_text:
+            assert f"[ERROR] gateway restart stdout: {stdout_text}" in output
+        sleep_mock.assert_not_called()
+        health_mock.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (
+                __import__("subprocess").SubprocessError("spawn failed"),
+                "gateway restart failed: spawn failed",
+            ),
+            (
+                FileNotFoundError(2, "No such file or directory", "openclaw"),
+                "gateway restart failed:",
+            ),
+        ],
+    )
+    def test_restart_gateway_subprocess_error_returns_false_without_polling(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        error: Exception,
+        message: str,
+    ):
+        from ce_runner import infra
+
+        cfg = tmp_path / "openclaw.json"
+        cfg.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
+        monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
+        monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
+        sleep_mock = MagicMock()
+        monkeypatch.setattr(infra.time, "sleep", sleep_mock)
+        health_mock = MagicMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr(infra.httpx, "get", health_mock)
+        monkeypatch.setattr(infra.subprocess, "run", MagicMock(side_effect=error))
+
+        assert infra.restart_gateway(str(cfg), 18789) is False
+        assert message in capsys.readouterr().out
+        sleep_mock.assert_not_called()
+        health_mock.assert_not_called()
+
+
 class TestMockServices:
     """Test mock service management."""
 
