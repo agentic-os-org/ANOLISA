@@ -471,6 +471,40 @@ fn test_validate_sls_path_rejects_tmp_symlink_escape() {
     assert!(validate_sls_path(&escaped).is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn test_validate_sls_path_refuses_in_root_final_component_symlink() {
+    // A final-component symlink inside an allowed root (e.g. /tmp/link ->
+    // /tmp/victim.txt) must be refused rather than canonicalized into its
+    // target before O_NOFOLLOW runs.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, "BASE-CONTENT").unwrap();
+    let link = dir.path().join("tokenless.jsonl");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+    assert!(validate_sls_path(&link).is_none());
+    assert_eq!(
+        resolve_sls_path(link.to_str()),
+        PathBuf::from(DEFAULT_SLS_PATH)
+    );
+
+    // Direct writer construction pointing at the symlink must also refuse to
+    // follow it and leave victim.txt untouched.
+    let writer = SlsWriter::with_path(link);
+    writer.write(&make_record());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "BASE-CONTENT");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_validate_sls_path_refuses_dangling_final_component_symlink() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let link = dir.path().join("dangling.jsonl");
+    std::os::unix::fs::symlink(dir.path().join("nonexistent.txt"), &link).unwrap();
+    assert!(validate_sls_path(&link).is_none());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn test_validate_sls_path_macos_private_prefixes() {
