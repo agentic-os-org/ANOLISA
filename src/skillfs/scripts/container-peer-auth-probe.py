@@ -459,17 +459,77 @@ def server_handshake(
     return nonce
 
 
+def _validate_socket_parent(parent: Path) -> None:
+    """Reject socket parents that are unsafe to create or reuse."""
+    resolved = parent.resolve(strict=False)
+    if resolved == resolved.parent:
+        raise ProbeError(f"socket must not be placed under a filesystem root: {parent}")
+    try:
+        metadata = parent.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(metadata.st_mode):
+        raise ProbeError(f"socket parent must not be a symlink: {parent}")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ProbeError(f"socket parent is not a directory: {parent}")
+
+
+def _chmod_private_directory(parent: Path) -> None:
+    """Make a newly created socket parent private without following a symlink."""
+    if os.name == "nt":
+        os.chmod(parent, 0o700)
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(parent, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise ProbeError(f"socket parent is not a directory: {parent}")
+        os.fchmod(descriptor, 0o700)
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_socket_parent(socket_path: Path) -> None:
+    """Create a private parent directory without changing an existing one."""
+    parent = socket_path.parent
+    _validate_socket_parent(parent)
+    if parent.exists():
+        _validate_socket_parent(parent)
+        return
+    try:
+        parent.mkdir(parents=True, mode=0o700)
+    except FileExistsError:
+        _validate_socket_parent(parent)
+        return
+    _chmod_private_directory(parent)
+
+
+def _remove_stale_socket(socket_path: Path) -> None:
+    """Remove only an existing Unix socket, never a file or symlink."""
+    try:
+        metadata = socket_path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(metadata.st_mode):
+        raise ProbeError(f"socket path exists and is not a Unix socket: {socket_path}")
+    try:
+        socket_path.unlink()
+    except FileNotFoundError:
+        return
+
+
 def command_notify_server(arguments: argparse.Namespace) -> None:
     """Accept and record one mutually authenticated notify v2 request."""
     secret = load_secret(arguments.secret)
     socket_path = Path(arguments.socket)
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(socket_path.parent, 0o700)
-    if socket_path.exists():
-        socket_path.unlink()
+    _prepare_socket_parent(socket_path)
+    _remove_stale_socket(socket_path)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound = False
     try:
         listener.bind(str(socket_path))
+        bound = True
         os.chmod(socket_path, 0o600)
         listener.listen(1)
         listener.settimeout(arguments.timeout)
@@ -520,10 +580,11 @@ def command_notify_server(arguments: argparse.Namespace) -> None:
             print("PASS: authenticated notify v2 recorded")
     finally:
         listener.close()
-        try:
-            socket_path.unlink()
-        except FileNotFoundError:
-            pass
+        if bound:
+            try:
+                socket_path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
