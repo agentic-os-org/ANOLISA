@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the component-owned raw packer without compiling native binaries.
 set -euo pipefail
+umask 022
+
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d /tmp/cosh-ng-raw-package-test.XXXXXX)"
@@ -157,6 +162,8 @@ cmp "$OUT_ONE/$X64_ARTIFACT" "$OUT_TWO/$X64_ARTIFACT"
 
 run_pack linux arm64 "$LINUX_ARM64" "$TMP/out-linux-arm64"
 test -f "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz"
+test -z "$(find "$TMP/out-linux-arm64" -maxdepth 1 -name '.*.tmp.*' -print -quit)"
+test "$(file_mode "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz")" = "644"
 run_pack darwin arm64 "$MACOS_ARM64" "$TMP/out-macos-arm64"
 MACOS_ARTIFACT="cosh-ng-$VERSION-macos-aarch64.tar.gz"
 test -f "$TMP/out-macos-arm64/$MACOS_ARTIFACT"
@@ -413,9 +420,6 @@ fi
 cmp "$ROOT/LICENSE" "$EXTRACTED/share/doc/cosh-ng/LICENSE"
 cmp "$ROOT/README.md" "$EXTRACTED/share/doc/cosh-ng/README.md"
 test -z "$(find "$EXTRACTED" -type l -print -quit)"
-file_mode() {
-    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
-}
 test "$(file_mode "$EXTRACTED/bin/cosh")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-gateway")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-shell")" = 755
