@@ -273,21 +273,47 @@ if [ ! -d "$VENV_DIR" ]; then
         fi
 
         echo "==> Activating conda env '$CONDA_ENV_NAME' ..."
-        conda activate "$CONDA_ENV_NAME"
+        _setup_had_nounset=0
+        _setup_activate_rc=0
+        case "$-" in *u*) _setup_had_nounset=1; set +u ;; esac
+        conda activate "$CONDA_ENV_NAME" || _setup_activate_rc=$?
+        if [ "${_setup_had_nounset:-0}" -eq 1 ]; then
+            set -u
+        fi
+        if [ "$_setup_activate_rc" -ne 0 ]; then
+            exit "$_setup_activate_rc"
+        fi
         python3 -m venv "$VENV_DIR"
     fi
 fi
 
+_fail_invalid_venv() {
+    echo "ERROR: $VENV_DIR needs a working Python with pip. Repair or recreate the virtual environment and retry." >&2
+    exit 1
+}
+
+if [[ ! -f "$VENV_DIR/pyvenv.cfg" || ! -f "$VENV_DIR/bin/activate" ]]; then
+    _fail_invalid_venv
+fi
+
 echo "==> Activating virtual environment ..."
+_setup_had_nounset=0
+_setup_activate_rc=0
+case "$-" in *u*) _setup_had_nounset=1; set +u ;; esac
 # shellcheck disable=SC1091
-source "$VENV_DIR/bin/activate"
+source "$VENV_DIR/bin/activate" || _setup_activate_rc=$?
+if [ "${_setup_had_nounset:-0}" -eq 1 ]; then
+    set -u
+fi
+if [ "$_setup_activate_rc" -ne 0 ]; then
+    exit "$_setup_activate_rc"
+fi
 
 # Activation prepends bin to PATH. If pip is missing, a bare pip can
 # still install Harbor into the caller's environment.
 VENV_PYTHON="$VENV_DIR/bin/python"
-if [[ ! -f "$VENV_DIR/pyvenv.cfg" ]] || ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
-    echo "ERROR: $VENV_DIR needs a working Python with pip. Repair or recreate the virtual environment and retry." >&2
-    exit 1
+if ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
+    _fail_invalid_venv
 fi
 
 # Keep the ref out of Git's option and path modes. A missing ref that names
