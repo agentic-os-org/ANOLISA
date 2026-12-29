@@ -48,6 +48,19 @@ LOG_FILE="${LOG_FILE:-/root/kernel-build.log}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 BOOT_CONFIG_DIR="${BOOT_CONFIG_DIR:-/boot}"
 
+# Quoted overrides such as LOG_FILE="~/build.log" reach the script with a
+# literal tilde; expand it instead of anchoring a "~" directory under $PWD.
+if [[ -n "${HOME:-}" ]]; then
+    for _path_var in OUTPUT_DIR WORK_DIR LOG_FILE OS_RELEASE_FILE BOOT_CONFIG_DIR; do
+        _path_value="${!_path_var}"
+        case "$_path_value" in
+            "~") printf -v "$_path_var" '%s' "$HOME" ;;
+            "~/"*) printf -v "$_path_var" '%s/%s' "$HOME" "${_path_value:2}" ;;
+        esac
+    done
+    unset _path_var _path_value
+fi
+
 # Keep path overrides anchored to the caller when builds enter SPECS or
 # the source tree. The validated log must be the one tee and status use.
 [[ "$OUTPUT_DIR" = /* ]] || OUTPUT_DIR="$PWD/$OUTPUT_DIR"
@@ -711,7 +724,8 @@ Examples:
   $0 status                               # Show build progress
 
 Output:
-  Relative OUTPUT_DIR, WORK_DIR, LOG_FILE and BOOT_CONFIG_DIR paths start at the invocation directory.
+  Relative OUTPUT_DIR, WORK_DIR, LOG_FILE and BOOT_CONFIG_DIR paths start at the invocation directory;
+  a leading ~/ expands to $HOME.
   SRPM builds:    $OUTPUT_DIR/RPMS/x86_64/
   Upstream builds: $WORK_DIR/linux-*/arch/*/boot/ by default.
   KBUILD_OUTPUT selects the build directory relative to the kernel source or by absolute path.
