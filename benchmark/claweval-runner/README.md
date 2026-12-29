@@ -1015,6 +1015,10 @@ such as `"NaN"`, `"Infinity"` or `1e400` cannot replace a saved grade.
 The overall `score` must be between 0 and 1 inclusive. A reply of 2
 for two points out of ten used to produce a perfect score. It now
 leaves the previous grade intact. Return 0.2 for that verdict.
+This check uses the original number or numeric string. Scores such as
+`1.0000000000000001` and `-1e-400` are outside the range even when they
+round to 1 or 0. A nonzero score that rounds to zero, such as `1e-400`,
+also stops grading and leaves the saved grade intact.
 Check the judge response and use `--retry-failed` to retry affected trials.
 A score without a reason keeps its full numeric value. For example,
 `{"score":1e-2}` means 0.01. A boolean or a repeated `score` field stops
