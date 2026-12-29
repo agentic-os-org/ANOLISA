@@ -789,6 +789,24 @@ mod tests {
     }
 
     #[test]
+    fn git_grep_open_files_in_pager_is_denied() {
+        let strict = builtin::strict();
+        for cmd in [
+            "git grep -Oid TODO",
+            "git grep -O TODO",
+            "git grep -iOid TODO",
+            "git grep --open-files-in-pager=id TODO",
+            "git grep --open TODO",
+        ] {
+            assert_outcome(cmd, Outcome::Deny);
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(evaluate(&action, &strict).outcome, Outcome::Deny, "{cmd:?}");
+        }
+        assert_outcome("git grep -o TODO", Outcome::Allow);
+        assert_outcome("git diff -Oorderfile", Outcome::Allow);
+    }
+
+    #[test]
     fn balanced_denies_git_branch_mutating() {
         for cmd in [
             "git branch -D feature",
