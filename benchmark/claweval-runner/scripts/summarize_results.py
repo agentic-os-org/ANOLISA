@@ -296,8 +296,11 @@ def main():
     print(f"Reading: {input_file}", file=sys.stderr)
 
     sources = [input_file]
-    if args.config is not None and args.input is None:
-        sources.append(Path(args.config))
+    if args.config is not None and args.output is not None:
+        # --input overrides batch discovery, not protection of a named config.
+        config = Path(args.config)
+        if args.input is None or config.exists():
+            sources.append(config)
     reports = load_reports(args.report_dir, sources=sources)
     if reports:
         print(f"Loaded {len(reports)} trial reports from: {args.report_dir}", file=sys.stderr)

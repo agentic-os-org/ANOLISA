@@ -133,6 +133,22 @@ def test_explicit_input_remains_authoritative(
     )
 
 
+def test_summary_explicit_input_allows_missing_config_and_existing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    output = tmp_path / "summary.txt"
+    output.write_bytes(b"previous")
+    missing = tmp_path / "missing.yaml"
+    monkeypatch.setattr(
+        sys, "argv", ["summary", "-i", str(batch), "-c", str(missing), "-o", str(output)]
+    )
+    module.main()
+    assert "Summary: 0 tasks" in output.read_text(encoding="utf-8")
+    assert not missing.exists()
+
+
 def test_no_completed_batch_reports_no_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -662,7 +678,11 @@ def test_analysis_without_batch_stops_before_reports(
 
 
 @pytest.mark.parametrize(
-    "target", ["batch", "config", "selected-batch", "report", "hardlink", "symlink"]
+    "target",
+    [
+        "batch", "config", "selected-batch", "report", "hardlink", "symlink",
+        "explicit-config", "config-symlink", "config-hardlink",
+    ],
 )
 def test_summary_refuses_to_overwrite_inputs(
     tmp_path: Path,
@@ -680,14 +700,17 @@ def test_summary_refuses_to_overwrite_inputs(
     args = ["--input", str(batch), "--format", "csv"]
     if target in ("config", "selected-batch"):
         args = ["--config", str(config)]
-    output = {"config": config, "report": report}.get(target, batch)
-    if target in ("hardlink", "symlink"):
+    if target in ("explicit-config", "config-symlink", "config-hardlink"):
+        args.extend(["--config", str(config)])
+    output = {"config": config, "explicit-config": config, "report": report}.get(target, batch)
+    if target.endswith(("hardlink", "symlink")):
         output = tmp_path / "summary.csv"
+        source = config if target.startswith("config-") else batch
         try:
-            if target == "hardlink":
-                output.hardlink_to(batch)
+            if target.endswith("hardlink"):
+                output.hardlink_to(source)
             else:
-                output.symlink_to(batch)
+                output.symlink_to(source)
         except OSError as error:
             pytest.skip(f"{target} unavailable: {error}")
     argv = ["summarize_results.py", *args, "-r", str(tmp_path), "-o", str(output)]
