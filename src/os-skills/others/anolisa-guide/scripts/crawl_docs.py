@@ -925,6 +925,7 @@ def _convert_guide(html: str) -> str:
         is not None
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    has_link_punctuation = "!" in html and ("<a " in html or "<video" in html)
     has_emphasis_in_alt = "<img" in html and re.search(
         r"""<img\b[^>]*\balt=(?:"[^"]*[*_]|'[^']*[*_]|[^\s"'>]*[*_])""", html
     )
@@ -944,7 +945,8 @@ def _convert_guide(html: str) -> str:
         and not ("<p" in html and re.search(r">\s*[~=]", html))
         and "<code" not in html
         and "<kbd" not in html and "<samp" not in html and not heading_images
-        and not has_labels and not table_markup and not has_scripts
+        and not has_labels and not has_link_punctuation
+        and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
         and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
         and "`" not in html and not has_emphasis_in_alt
@@ -971,7 +973,22 @@ def _convert_guide(html: str) -> str:
                 and any(tag in parent_tags for tag in _INLINE_CODE_TAGS)
             ):
                 parent_tags = parent_tags | {"pre"}
-            return super().process_text(el, parent_tags)
+            text = super().process_text(el, parent_tags)
+            if not has_link_punctuation or not text.endswith("!"):
+                return text
+            if parent_tags and ("_noformat" in parent_tags or "a" in parent_tags):
+                return text
+            # A literal ! can turn the following [label](url) into an image.
+            # Protect it before the converter adds real image markers.
+            following = _next_visible_sibling(el)
+            name = getattr(following, "name", None)
+            if name in ("a", "video") or (
+                (_is_transparent_container(following) or name == "picture")
+                and following.find(["a", "video"]) is not None
+            ):
+                # escape() already protected the authored backslashes.
+                return text[:-1] + r"\!"
+            return text
 
         def convert_p(self, el: Any, text: str, parent_tags: Any) -> str:
             paragraph = super().convert_p(el, text, parent_tags)
