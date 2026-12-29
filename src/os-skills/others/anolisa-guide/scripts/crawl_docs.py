@@ -1444,6 +1444,11 @@ def _write_text_atomic(output_path, content):
         raise
 
 
+def _local_crawl_time() -> datetime:
+    """Start from UTC to distinguish both occurrences of a repeated local hour."""
+    return datetime.now(timezone.utc).astimezone()
+
+
 def _escape_heading_literal(text: str) -> str:
     """Keep decoded page text literal through Markdown's inline parser."""
     # HTML parsing has already decoded the title. Protect both <PATH> and
@@ -1472,9 +1477,7 @@ def save_markdown_file(data, output_path):
         raise ValueError("Markdown content is empty")
     heading = _format_cache_heading(data.get("title"))
 
-    # Keep the offset: hosts and containers in other zones may read this cache.
-    # Starting from UTC also keeps a repeated daylight-saving hour unambiguous.
-    crawl_time = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    crawl_time = _local_crawl_time().isoformat(timespec="seconds")
     
     # 构建文件内容
     file_content = f"""{heading}
@@ -1567,7 +1570,7 @@ def crawl_all_docs(reference_dir):
             'title': data['title'],
             'content_length': len(data['content']),
             'last_modified': data['last_modified'],
-            'crawl_time': datetime.now().isoformat()
+            'crawl_time': _local_crawl_time().isoformat()
         })
         
         success_count += 1
@@ -1575,7 +1578,7 @@ def crawl_all_docs(reference_dir):
     
     # 生成摘要
     summary = {
-        'crawl_time': datetime.now().isoformat(),
+        'crawl_time': _local_crawl_time().isoformat(),
         'total_docs': len(DOC_URLS),
         'success_count': success_count,
         'failed_count': len(DOC_URLS) - success_count,
