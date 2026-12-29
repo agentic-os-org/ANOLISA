@@ -59,14 +59,30 @@ const npmDir = join(__dirname, '..');
 const workspaceRoot = join(npmDir, '..');
 const distDir = join(npmDir, 'dist');
 
-// Read version from Cargo.toml
-const cargoToml = readFileSync(join(workspaceRoot, 'Cargo.toml'), 'utf-8');
-const versionMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
-if (!versionMatch) {
-  console.error('Error: Could not parse version from Cargo.toml');
+// Dependency tables can declare their own version on either side of the
+// workspace package. Keep --validate independent of the Rust toolchain.
+function workspaceVersion(manifest) {
+  let inPackage = false;
+  for (const raw of manifest.split('\n')) {
+    const line = raw.trim();
+    if (line.startsWith('[')) {
+      inPackage = /^\[\s*workspace\s*\.\s*package\s*\]\s*(?:#|$)/.test(line);
+    } else if (inPackage) {
+      const match = line.match(/^version\s*=\s*(["'])([^"']+)\1\s*(?:#|$)/);
+      if (match) return match[2];
+    }
+  }
+}
+
+const version = workspaceVersion(
+  readFileSync(join(workspaceRoot, 'Cargo.toml'), 'utf8'),
+);
+if (!version) {
+  console.error(
+    'Error: Could not parse workspace.package.version from Cargo.toml',
+  );
   process.exit(1);
 }
-const version = versionMatch[1];
 
 function packageTemplate(path, expectedName) {
   if (!existsSync(path)) {

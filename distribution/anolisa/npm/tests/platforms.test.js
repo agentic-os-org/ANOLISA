@@ -110,6 +110,8 @@ assert.deepEqual(
   { tool: 'cargo', passTarget: true },
 );
 
+await import('./workspace-version.test.js');
+
 // Run native launcher fixtures on the package's supported operating systems.
 if (process.platform === 'linux' || process.platform === 'darwin') {
   await import('./postinstall.test.js');
