@@ -528,13 +528,21 @@ impl CapabilityCell {
                         "Sight-only capability cell cannot claim control mode",
                     )?;
                 }
+                // Sight can contribute observations to a cell whose control
+                // authority comes from another source, regardless of priority.
+                let authority = self
+                    .sources
+                    .iter()
+                    .copied()
+                    .find(|kind| *kind != SourceKind::Sight)
+                    .unwrap_or(SourceKind::Sight);
                 HookPointCapability {
                     post_permission: false,
                     mode,
                     effects: self.effects.clone(),
                     failure_actions: self.failure_actions.clone(),
                 }
-                .validate_for_event(self.sources[0], &self.event)
+                .validate_for_event(authority, &self.event)
             }
         }
     }
