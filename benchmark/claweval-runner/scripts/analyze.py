@@ -62,6 +62,7 @@ from report_formatting import (
     fmt as fmt,
     index_trial_report,
     pass_count_bounds,
+    pass_estimate_bounds,
     render_csv as render_csv,
     render_table as render_table,
     reported_pass_percentage,
@@ -477,47 +478,7 @@ def _task_pass_bounds(task: dict, n: int, *, check_estimates: bool) -> tuple[int
         # The runner sets a task error only when every attempt errored.
         high = 0
 
-    def compare(field: str, value: float, count: int) -> int:
-        # Match aggregate_trials, including pass_at_k(n, count, 1).
-        if field == "pass_at_1":
-            estimate = 1 - (n - count) / n
-        elif n > sys.float_info.max:
-            # Any representable base below one underflows at this exponent.
-            estimate = float(count / n == 1)
-        else:
-            estimate = (count / n) ** n
-        if math.isclose(value, estimate):
-            return 0
-        return -1 if estimate < value else 1
-
-    # Both estimates are monotone. Search the entire matching interval,
-    # including ties, without walking a potentially huge declared count.
-    for field in ("pass_at_1", "pass_hat_k"):
-        value = task.get(field)
-        if value is None:
-            continue
-        if type(value) not in (int, float) or not 0 <= value <= 1:
-            raise ValueError(f"invalid {field} for task {task['task_id']!r}")
-
-        end = high
-        while low < end:
-            mid = (low + end) // 2
-            if compare(field, value, mid) < 0:
-                low = mid + 1
-            else:
-                end = mid
-        if compare(field, value, low) != 0:
-            raise ValueError(
-                f"{field} disagrees with pass evidence for task {task['task_id']!r}"
-            )
-        start = low
-        while start < high:
-            mid = (start + high + 1) // 2
-            if compare(field, value, mid) > 0:
-                high = mid - 1
-            else:
-                start = mid
-    return low, high
+    return pass_estimate_bounds(task, n, low, high)
 
 
 def _missing_trial_bounds(

@@ -1562,6 +1562,11 @@ one pass and one failure counts toward `pass_at_2` only. If the counts
 contradict the trial results, the command exits with status 1. Check that
 both batch files come from the same run.
 
+For ce-runner output marked with `"trial_score_sum": "fsum"`, Phase 2
+also checks each requested task's `pass_at_1` and `pass_hat_k` when
+present. One pass in two attempts gives `0.5` and `0.25`, respectively.
+Even if a verdict is missing, those estimates rule out an all-pass task.
+
 For ce-runner batches, Phase 2 also checks `errored` when present. Each
 requested task with at least one trial error counts once, even if another
 attempt passed. A failed verdict alone does not count as a trial error.

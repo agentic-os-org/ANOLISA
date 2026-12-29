@@ -438,6 +438,51 @@ def validate_pass_rate(
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
 
 
+def pass_estimate_bounds(task: dict, n: int, low: int, high: int) -> tuple[int, int]:
+    """Narrow the possible pass counts using ce-runner's saved estimates."""
+    def compare(field: str, value: float, count: int) -> int:
+        # Match aggregate_trials, including pass_at_k(n, count, 1).
+        if field == "pass_at_1":
+            estimate = 1 - (n - count) / n
+        elif n > sys.float_info.max:
+            # Any representable base below one underflows at this exponent.
+            estimate = float(count / n == 1)
+        else:
+            estimate = (count / n) ** n
+        if math.isclose(value, estimate):
+            return 0
+        return -1 if estimate < value else 1
+
+    # Both estimates are monotone. Search the entire matching interval,
+    # including ties, without walking a potentially huge declared count.
+    for field in ("pass_at_1", "pass_hat_k"):
+        value = task.get(field)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise ValueError(f"invalid {field} for task {task['task_id']!r}")
+
+        end = high
+        while low < end:
+            mid = (low + end) // 2
+            if compare(field, value, mid) < 0:
+                low = mid + 1
+            else:
+                end = mid
+        if compare(field, value, low) != 0:
+            raise ValueError(
+                f"{field} disagrees with pass evidence for task {task['task_id']!r}"
+            )
+        start = low
+        while start < high:
+            mid = (start + high + 1) // 2
+            if compare(field, value, mid) > 0:
+                high = mid - 1
+            else:
+                start = mid
+    return low, high
+
+
 def count_passed_trials(trials: list[dict[str, Any]]) -> int:
     """Match the runner even when a retained error still carries a pass."""
     return sum(1 for t in trials if not t.get("error") and t.get("passed"))

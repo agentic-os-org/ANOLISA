@@ -70,6 +70,7 @@ sys.path.insert(0, str(_SCRIPT_DIR))
 
 from report_formatting import (
     pass_count_bounds,
+    pass_estimate_bounds,
     unique_batch_fields,
     validate_batch_average,
     validate_pass_flags,
@@ -387,27 +388,6 @@ def _check_batch_artifacts(
                     conflict = all(t.get("error") for t in entries)
                 if conflict:
                     raise ValueError(f"{task_id}: task error disagrees with trials")
-        # Extra native tasks and missing verdicts can still pass or fail.
-        min_any = min_all = 0
-        max_any = max_all = task_count - len(by_id)
-        pass_ranges = [(0, trials)] * (task_count - len(by_id))
-        for row in by_id.values():
-            if row.get("error"):
-                pass_ranges.append((0, 0))
-                continue
-            confirmed = possible = 0
-            for entry in row["trials"]:
-                if not entry.get("error"):
-                    confirmed += entry.get("passed") is True
-                    possible += entry.get("passed") is not False
-            pass_ranges.append((confirmed, possible))
-            min_any += confirmed > 0
-            max_any += possible > 0
-            min_all += confirmed == trials
-            max_all += possible == trials
-            mixed += confirmed > 0 and possible < trials
-        bounds[all_key] = (min_all, max_all)
-        bounds[any_key] = (min_any, max_any)
         if not native:
             # A task error covers every attempt, even if the trial rows omit it.
             errors = sum(
@@ -432,6 +412,30 @@ def _check_batch_artifacts(
         for key, expected in (("tasks", task_count), ("total_tasks", task_count), ("trials_per_task", trials)):
             if key in data and expected is not None and (type(data[key]) is not int or data[key] != expected):
                 raise ValueError(f"{key} must match the expected count of {expected}")
+        if ok:
+            # Only current ce-runner batches use the runner's pass estimators.
+            check_estimates = not native and data.get("trial_score_sum") == "fsum"
+            # Extra native tasks and missing verdicts can still pass or fail.
+            min_any = min_all = 0
+            max_any = max_all = task_count - len(by_id)
+            pass_ranges = [(0, trials)] * (task_count - len(by_id))
+            for row in by_id.values():
+                confirmed = possible = 0
+                if not row.get("error"):
+                    for entry in row["trials"]:
+                        if not entry.get("error"):
+                            confirmed += entry.get("passed") is True
+                            possible += entry.get("passed") is not False
+                if check_estimates:
+                    confirmed, possible = pass_estimate_bounds(row, trials, confirmed, possible)
+                pass_ranges.append((confirmed, possible))
+                min_any += confirmed > 0
+                max_any += possible > 0
+                min_all += confirmed == trials
+                max_all += possible == trials
+                mixed += confirmed > 0 and possible < trials
+            bounds[all_key] = (min_all, max_all)
+            bounds[any_key] = (min_any, max_any)
         keys = [all_key, any_key] if any_key in data else [all_key]
         if not native and "errored" in data:
             keys.append("errored")
