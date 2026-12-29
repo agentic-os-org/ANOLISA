@@ -705,11 +705,36 @@ class OpenClawAdapter(AgentAdapter):
 
             return diag_metadata, err_log
 
-        client = OpenClawClient(
-            profile=profile_name,
-            agent_id=effective_agent_id,
-            cli_path=self._cli_path,
-        )
+        config_file_path = prepared_openclaw_artifacts.config_file_path
+        profile_dir_path = prepared_openclaw_artifacts.profile_dir_path
+        if config_file_path is not None and profile_dir_path is not None:
+            client = OpenClawClient(
+                profile=profile_name,
+                agent_id=effective_agent_id,
+                cli_path=self._cli_path,
+                config_path=config_file_path,
+                state_dir=profile_dir_path,
+            )
+        elif config_file_path is not None:
+            client = OpenClawClient(
+                profile=profile_name,
+                agent_id=effective_agent_id,
+                cli_path=self._cli_path,
+                config_path=config_file_path,
+            )
+        elif profile_dir_path is not None:
+            client = OpenClawClient(
+                profile=profile_name,
+                agent_id=effective_agent_id,
+                cli_path=self._cli_path,
+                state_dir=profile_dir_path,
+            )
+        else:
+            client = OpenClawClient(
+                profile=profile_name,
+                agent_id=effective_agent_id,
+                cli_path=self._cli_path,
+            )
         try:
             outcome = client.run_prompt(
                 prompt,

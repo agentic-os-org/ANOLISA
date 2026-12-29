@@ -635,6 +635,14 @@ Base OpenClaw config resolution order:
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`, `$OPENCLAW_HOME/openclaw.json`, or `~/.openclaw/openclaw.json`
 
+While those host environment variables select the base config template and host
+plugin discovery roots, every per-instance `openclaw` CLI subprocess
+(`sandbox recreate`, `sandbox explain`, and `agent --local`) runs with an
+isolated child environment that removes inherited `OPENCLAW_CONFIG_PATH`,
+`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, and `OPENCLAW_CONFIG`, and pins
+`OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` to the instance's per-case
+profile config and directory without mutating the parent environment.
+
 Leading `~` paths and default `~/.openclaw` or home profile-link roots require a
 non-blank available home directory (failing before workspace preparation instead
 of falling back to `/`), reject Unicode control characters, and keep relative

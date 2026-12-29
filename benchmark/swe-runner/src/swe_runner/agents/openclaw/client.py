@@ -24,8 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swe_runner.agents import AgentNotFoundError, AgentTimeoutError
+from swe_runner.agents.openclaw.config import build_openclaw_profile_env
 from swe_runner.common.commands import run_command
-from swe_runner.common.path_validation import has_control_chars, resolve_file_path
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 # The OpenClaw CLI enforces its own ``--timeout`` budget and exits gracefully
 # when the budget is exhausted. The subprocess watchdog must be strictly
@@ -86,10 +87,22 @@ class OpenClawClient:
         profile: str,
         agent_id: str,
         cli_path: str | Path = "openclaw",
+        config_path: Path | str | None = None,
+        state_dir: Path | str | None = None,
     ) -> None:
         self._profile = _require_non_blank("profile", profile)
         self._agent_id = _require_non_blank("agent_id", agent_id)
         self._cli_path = _resolve_cli_executable(cli_path)
+        self._config_path = (
+            Path(os.path.abspath(resolve_file_path(config_path, label="config_path")))
+            if config_path is not None
+            else None
+        )
+        self._state_dir = (
+            Path(os.path.abspath(resolve_directory_path(state_dir, label="state_dir")))
+            if state_dir is not None
+            else None
+        )
 
     def run_prompt(
         self,
@@ -123,6 +136,10 @@ class OpenClawClient:
         try:
             result = run_command(
                 cmd,
+                env=build_openclaw_profile_env(
+                    config_path=self._config_path,
+                    state_dir=self._state_dir,
+                ),
                 # Watchdog = CLI budget + grace so the CLI's own timeout handling
                 # wins the race and its output is preserved (see constant above).
                 timeout=validated_timeout + _TIMEOUT_GRACE_SECONDS,

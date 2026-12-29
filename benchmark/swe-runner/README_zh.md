@@ -567,6 +567,12 @@ Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完�
 2. `OPENCLAW_CONFIG_PATH`
 3. `$OPENCLAW_STATE_DIR/openclaw.json`、`$OPENCLAW_HOME/openclaw.json` 或 `~/.openclaw/openclaw.json`
 
+上述宿主机环境变量仅用于定位基础配置模板与宿主机插件目录；每个实例启动的
+`openclaw` CLI 子进程（`sandbox recreate`、`sandbox explain` 与 `agent --local`）
+都会使用隔离的子进程环境，移除继承的 `OPENCLAW_CONFIG_PATH`、`OPENCLAW_STATE_DIR`、
+`OPENCLAW_HOME` 和 `OPENCLAW_CONFIG`，并将 `OPENCLAW_CONFIG_PATH` 与
+`OPENCLAW_STATE_DIR` 固定到该实例生成的独立 profile 配置文件和目录，同时不修改父进程环境。
+
 以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
 
 直接调用 OpenClaw 辅助接口与 `RunReport` 时，也会在磁盘写入、子进程启动或结果汇总前
