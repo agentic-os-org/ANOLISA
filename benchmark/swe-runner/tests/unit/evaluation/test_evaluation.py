@@ -489,6 +489,43 @@ def test_run_evaluation_skips_empty_patches(tmp_path: Path, mocker: MockerFixtur
     }
 
 
+@pytest.mark.parametrize(
+    ("path_kind", "report", "status"),
+    [
+        ("relative", {"error_ids": ["i2", "i1"], "resolved_ids": [], "unresolved_ids": []}, 1),
+        ("absolute", {"error_ids": ["i1", "i2"]}, 1),
+        ("absolute", {"error_ids": [], "resolved_ids": [], "unresolved_ids": ["i1", "i2"]}, 0),
+        ("relative", {"error_ids": ["i1"], "unresolved_ids": ["i2"]}, 0),
+        ("absolute", {"error_ids": ["i1"], "resolved_ids": ["i2"]}, 0),
+        ("absolute", {"error_ids": ["i1", "other"]}, 0),
+        ("absolute", {"resolved_ids": [], "unresolved_ids": []}, 0),
+        ("none", {"error_ids": ["i1", "i2"]}, 0),
+    ],
+)
+def test_evaluate_reports_wholly_ungraded_batches(
+    tmp_path: Path, mocker: MockerFixture, path_kind: str, report: dict[str, list[str]], status: int
+) -> None:
+    """Use only the report returned by this invocation and the nonempty submissions."""
+    source = tmp_path / "preds.json"
+    rows = [_PRED_I1, _PRED_I2, dict(_PRED_I1, instance_id="skipped", model_patch=" ")]
+    source.write_text(json.dumps(rows), encoding="utf-8")
+    saved = tmp_path / "evaluate/cosh.batch.json"
+    saved.parent.mkdir()
+    saved.write_text(json.dumps(report), encoding="utf-8")
+    # A backend returning None may leave an older report at the expected name.
+    returned = {"relative": Path(saved.name), "absolute": saved, "none": None}[path_kind]
+    backend = mocker.patch("swebench.run_evaluation", return_value=returned)
+
+    result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(tmp_path), "--run-id", "batch"])
+
+    assert backend.call_args.kwargs["instance_ids"] == ["i1", "i2"]
+    assert result.exit_code == status, result.exception
+    assert json.loads(saved.read_text(encoding="utf-8")) == report
+    if status:
+        assert "returned no verdicts for this batch (2 submitted)" in result.output
+        assert str(saved) in result.output
+
+
 def test_run_evaluation_handles_swebench_error(tmp_path: Path, mocker: MockerFixture) -> None:
     """Verify run_evaluation handles swebench exceptions gracefully."""
     preds_file = tmp_path / "preds.json"

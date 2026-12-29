@@ -735,6 +735,12 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+If the report returned by SWE-bench lists every submitted instance ID
+in `error_ids` and contains no verdicts, `evaluate` prints the report
+path and exits with status 1. Check the evaluation logs before retrying.
+A batch with at least one verdict still exits with status 0, even if
+all graded patches are unresolved or other instances had errors.
+
 SWE-bench lowercases instance IDs in container names. When two submitted
 IDs differ only in case, use `--workers 1` or evaluate them with separate
 run IDs. Parallel evaluation rejects the pair before starting Docker

@@ -883,6 +883,10 @@ def _run_evaluation(
         _dispatch_evaluation(swebench_run_evaluation, config, output_dir, dataset_name, instance_ids, normalized_path)
 
 
+class EvaluationError(RuntimeError):
+    """SWE-bench could not grade any of the submitted patches."""
+
+
 def _dispatch_evaluation(
     swebench_run_evaluation: Callable[..., Any],
     config: EvaluationConfig,
@@ -933,7 +937,25 @@ def _dispatch_evaluation(
         candidate_kwargs = {k: v for k, v in candidate_kwargs.items() if k in accepted}
 
     with _pushd(output_dir):
-        swebench_run_evaluation(**candidate_kwargs)
+        report = swebench_run_evaluation(**candidate_kwargs)
+        # SWE-bench 4 returns a relative path. Check it before restoring
+        # the caller's directory. Never infer a filename from a previous run.
+        if isinstance(report, Path):
+            _check_evaluation_outcome(report.absolute(), instance_ids)
+
+
+def _check_evaluation_outcome(report: Path, instance_ids: list[str]) -> None:
+    """Distinguish an ungraded batch from a valid zero-resolution score."""
+    data = _read_saved_json(report, f"Cannot read SWE-bench report {report}.")
+    if not isinstance(data, dict) or data.get("resolved_ids") or data.get("unresolved_ids"):
+        return
+    errors = data.get("error_ids")
+    if not isinstance(errors, list) or not errors or not all(isinstance(case, str) for case in errors):
+        return
+    if set(errors) == set(instance_ids):
+        raise EvaluationError(
+            f"SWE-bench returned no verdicts for this batch ({len(instance_ids)} submitted). Check {report}."
+        )
 
 
 # ---------------------------------------------------------------------------

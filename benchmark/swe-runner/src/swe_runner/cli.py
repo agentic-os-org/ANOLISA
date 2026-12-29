@@ -34,7 +34,7 @@ from swe_runner.cli_commands import (
     run_instances_command,
     validate_token_report_inputs,
 )
-from swe_runner.evaluation import PredictionInputError
+from swe_runner.evaluation import EvaluationError, PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
 from swe_runner.run.io.output_store import ResultScanError, RunResumeError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
@@ -231,7 +231,7 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
-    except (CommandUsageError, PredictionInputError) as e:
+    except (CommandUsageError, EvaluationError, PredictionInputError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
