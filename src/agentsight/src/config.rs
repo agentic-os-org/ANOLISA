@@ -958,6 +958,16 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
     let merged =
         serde_json::to_string_pretty(&base).context("Failed to serialize merged agents config")?;
 
+    // Do not overwrite an outdated config with a bumped schema_version that
+    // `load_from_json` would immediately reject (for example a schema-5 file
+    // carrying removed `check_interval_inserts` or an out-of-range
+    // `storage.max_total_size_mb`). Leaving the original file untouched lets
+    // the caller surface the exact semantic/schema rejection instead of
+    // self-rejecting a rewritten schema-7 file.
+    if AgentsightConfig::new().load_from_json(&merged).is_err() {
+        return Ok(());
+    }
+
     let backup = {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3256,6 +3266,46 @@ mod tests {
             })
             .collect();
         assert!(backups.is_empty());
+    }
+
+    #[test]
+    fn ensure_default_agents_config_leaves_semantically_invalid_stale_config_untouched() {
+        // Regression for issue #17692: an outdated config containing a removed
+        // nested key (such as `check_interval_inserts`) or an out-of-range
+        // setting must not be backed up and rewritten to CURRENT_SCHEMA_VERSION
+        // only to be immediately rejected by `load_from_file`.
+        let dir = unique_temp_dir();
+        let path = dir.join("agentsight.json");
+        let stale_obsolete = r#"{
+            "schema_version": 5,
+            "storage": {
+                "primary": {
+                    "retention_days": 7,
+                    "check_interval_inserts": 5
+                }
+            },
+            "server": {
+                "auth": { "enabled": false }
+            }
+        }"#;
+        std::fs::write(&path, stale_obsolete).unwrap();
+        ensure_default_agents_config(&path).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale_obsolete);
+        let parent = path.parent().unwrap();
+        let backups: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("agentsight.json.bak.")
+            })
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "semantically invalid stale config must not trigger backup+overwrite"
+        );
     }
 
     #[test]

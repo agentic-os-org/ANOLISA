@@ -49,27 +49,65 @@ pub fn print_json<T: serde::Serialize>(value: &T) {
 #[cfg(all(feature = "server", target_os = "linux"))]
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/agentsight/config.json";
 
-/// Loads the server configuration, falling back to safe defaults.
-///
-/// Not Linux-only: every function it calls is platform-independent, and the
-/// macOS viewer needs the same flags to decide what it may switch on.
 #[cfg(feature = "server")]
-pub fn load_server_config(config_path: &str) -> agentsight::config::AgentsightConfig {
+fn is_malformed_json_file(path: &std::path::Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let normalized = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    serde_json::from_str::<serde_json::Value>(normalized).is_err()
+}
+
+/// Loads the server configuration for `serve`, failing on semantically invalid
+/// JSON configs while preserving the documented malformed-JSON fallback.
+///
+/// Standalone `serve` loads configuration before initializing the logger, so
+/// fallback warnings are written to stderr in addition to `log::warn!` to avoid
+/// silently dropping diagnostics.
+#[cfg(feature = "server")]
+pub fn try_load_server_config(
+    config_path: &str,
+) -> anyhow::Result<agentsight::config::AgentsightConfig> {
     use agentsight::config::{AgentsightConfig, ensure_default_agents_config};
 
     let path = std::path::Path::new(config_path);
     let mut config = AgentsightConfig::new().set_config_path(path.to_path_buf());
 
     if let Err(e) = ensure_default_agents_config(path) {
+        eprintln!(
+            "Warning: Failed to ensure default config at {config_path:?}: {e}, using defaults"
+        );
         log::warn!("Failed to ensure default config at {config_path:?}: {e}, using defaults");
-        return config;
+        return Ok(config);
     }
 
     if let Err(e) = config.load_from_file(path) {
-        log::warn!("Failed to load config from {config_path:?}: {e}, using defaults");
+        if is_malformed_json_file(path) {
+            eprintln!("Warning: Failed to load config from {config_path:?}: {e}, using defaults");
+            log::warn!("Failed to load config from {config_path:?}: {e}, using defaults");
+            return Ok(config);
+        }
+        return Err(e);
     }
 
-    config
+    Ok(config)
+}
+
+/// Loads the server configuration, falling back to safe defaults.
+///
+/// Not Linux-only: every function it calls is platform-independent, and the
+/// macOS viewer needs the same flags to decide what it may switch on.
+#[cfg(feature = "server")]
+pub fn load_server_config(config_path: &str) -> agentsight::config::AgentsightConfig {
+    match try_load_server_config(config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Warning: Failed to load config from {config_path:?}: {e}, using defaults");
+            log::warn!("Failed to load config from {config_path:?}: {e}, using defaults");
+            agentsight::config::AgentsightConfig::new()
+                .set_config_path(std::path::PathBuf::from(config_path))
+        }
+    }
 }
 
 /// Parse period string into TimePeriod
@@ -128,5 +166,99 @@ mod tests {
         // A normal window still starts in the past, and stays ordered.
         assert!(hours_ago_ns(24) > 0);
         assert!(hours_ago_ns(48) < hours_ago_ns(24));
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod server_config_tests {
+    use super::try_load_server_config;
+
+    #[test]
+    fn try_load_server_config_rejects_semantically_invalid_json_with_setting_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let content = serde_json::json!({
+            "schema_version": agentsight::config::CURRENT_SCHEMA_VERSION,
+            "storage": {
+                "base_path": dir.path(),
+                "max_total_size_mb": 8,
+                "primary": { "retention_days": 7 }
+            },
+            "server": {
+                "auth": { "enabled": false }
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
+
+        let err = try_load_server_config(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("max_total_size_mb"),
+            "expected diagnostic to name max_total_size_mb, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn try_load_server_config_rejects_obsolete_schema_5_key_without_rewriting_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = serde_json::json!({
+            "schema_version": 5,
+            "storage": {
+                "base_path": dir.path(),
+                "primary": {
+                    "retention_days": 7,
+                    "check_interval_inserts": 5
+                }
+            },
+            "server": {
+                "auth": { "enabled": false }
+            }
+        });
+        let raw = serde_json::to_string_pretty(&original).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        let err = try_load_server_config(path.to_str().unwrap()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("check_interval_inserts"),
+            "expected diagnostic to name check_interval_inserts, got: {msg}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn try_load_server_config_keeps_documented_malformed_json_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let malformed = "{ not valid json";
+        std::fs::write(&path, malformed).unwrap();
+
+        let config = try_load_server_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.config_path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn try_load_server_config_preserves_valid_retention_and_auth_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let content = serde_json::json!({
+            "schema_version": agentsight::config::CURRENT_SCHEMA_VERSION,
+            "storage": {
+                "base_path": dir.path(),
+                "max_total_size_mb": 100,
+                "primary": { "retention_days": 7 }
+            },
+            "server": {
+                "auth": { "enabled": false }
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&content).unwrap()).unwrap();
+
+        let config = try_load_server_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.storage.primary.retention_days, 7);
+        assert!(!config.server_auth.enabled);
+        assert_eq!(config.storage.max_total_size_mb, 100);
     }
 }
