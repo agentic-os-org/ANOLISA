@@ -216,6 +216,22 @@ def _validate_task_id(task_id: str, *, label: str = "task") -> str:
     return task_id
 
 
+_RANGE_SELECTOR_RE = re.compile(r"([1-9]\d*)-([1-9]\d*)(?::([1-9]\d*))?")
+
+
+def _validate_range_selector(range_str: str) -> str:
+    """Validate the documented ``L-R`` / ``L-R:STEP`` range syntax."""
+    match = _RANGE_SELECTOR_RE.fullmatch(range_str)
+    if not match:
+        raise ValueError(
+            f"invalid --range {range_str!r}: expected L-R or L-R:STEP using positive integers"
+        )
+    low, high = int(match.group(1)), int(match.group(2))
+    if low > high:
+        raise ValueError(f"invalid --range {range_str!r}: lower bound exceeds upper bound")
+    return range_str
+
+
 def _validate_batch_selectors(
     task_ids: list[str], filter_str: str | None = None, tag: str | None = None,
     prefix: str | None = None, range_str: str | None = None, sandbox_image: str | None = None,
@@ -225,6 +241,8 @@ def _validate_batch_selectors(
     for label, val in (("--filter", filter_str), ("--tag", tag), ("--prefix", prefix),
                        ("--range", range_str), ("--sandbox-image", sandbox_image)):
         _require_nonblank(val, label=label)
+    if range_str is not None:
+        _validate_range_selector(range_str)
 
 
 def find_task_dir(task_id: str) -> Path | None:
