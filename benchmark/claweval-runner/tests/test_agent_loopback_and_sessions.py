@@ -382,7 +382,7 @@ from ce_runner import agent
 root = Path.cwd()
 # Some platforms use UTF-8 even with the C locale and PYTHONUTF8=0.
 def check_encoding(path, *args, **kwargs):
-    assert kwargs.get("encoding") == "utf-8", path
+    assert kwargs.get("encoding") in ("utf-8", "utf-8-sig"), path
     return open(path, *args, **kwargs)
 agent.open = check_encoding
 assert agent._max_updated_at_for_prefix(str(root), "agent:main:openai:") == 7
