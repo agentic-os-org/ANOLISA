@@ -975,6 +975,7 @@ def test_regrade_cannot_substitute_a_preview_for_a_lost_frame(
     [
         "playwright not installed",
         "BrowserType.launch: Executable doesn't exist at /tmp/chromium\nInstall it.",
+        "[Errno 28] No space left on device: '/workspace/grading_frames/frame_000.png'",
     ],
 )
 def test_recorder_setup_failure_preserves_grade(grader_env, sample_trace, error):
@@ -995,12 +996,43 @@ def test_recorder_setup_failure_preserves_grade(grader_env, sample_trace, error)
 
 
 @pytest.mark.parametrize(
+    ("code", "stdout"),
+    [
+        (127, ""),  # No interpreter.
+        (2, ""),  # Python could not open the recorder script.
+        (1, ""),  # Creating the frame directory raised before the report.
+        (1, "playwright not installed"),
+        (1, "[]"),
+        (1, '{"ok":false}'),
+        (1, '{"ok":true,"frames":2,"output_dir":"/workspace/grading_frames/"}'),
+        (137, '{"ok":false,"error":"Page.goto: timeout"}'),
+    ],
+)
+def test_recorder_exit_needs_failure_report(
+    grader_env: SimpleNamespace, sample_trace: Path, code: int, stdout: str
+) -> None:
+    snapshot = recording_snapshot(grader_env.task)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+
+    key = "cmd:" + grader_env.task.env_snapshot_commands[0]
+    snapshot[key] = {"exit_code": code, "stdout": stdout}
+    original = json.dumps(snapshot)
+    with pytest.raises(RuntimeError, match="recorder"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+    assert json.dumps(snapshot) == original
+
+
+@pytest.mark.parametrize(
     "stdout",
     [
         '{"ok":false,"error":"no page"}',
         '{"ok":false,"error":"Page.goto: playwright not installed"}',
-        "playwright not installed",
-        "[]",
+        '{"ok":false,"error":"Page.goto: net::ERR_FILE_NOT_FOUND"}',
     ],
 )
 def test_failed_recording_cannot_supply_previews(grader_env, sample_trace, stdout):

@@ -358,24 +358,36 @@ def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
         try:
             report = json.loads(result.get("stdout", ""))
         except (TypeError, ValueError, RecursionError) as exc:
-            if code > 0:
-                return selected
+            if code:
+                raise RuntimeError(
+                    "Page recorder exited without a readable report. "
+                    "Check stderr in env_snapshot.json and retry the trial."
+                ) from exc
             raise ValueError(
                 "Unreadable recording report in env_snapshot.json"
             ) from exc
 
-        if code > 0:
-            # The recorder uses exit 1 both before it can open the page and
-            # when the agent's page fails to load. Only the latter is gradable.
-            if isinstance(report, dict) and report.get("ok") is False:
-                error = report.get("error")
-                if error == "playwright not installed" or (
-                    isinstance(error, str) and error.startswith("BrowserType.launch:")
-                ):
-                    raise RuntimeError(
-                        "Page recorder could not start. Check Playwright and "
-                        "Chromium in the sandbox and retry the trial."
-                    )
+        if code:
+            # The pinned script reports page errors with exit 1. A shell
+            # failure or an exception creating the frame directory can
+            # terminate it before the browser has even opened the page.
+            error = report.get("error") if isinstance(report, dict) else None
+            if (
+                code != 1
+                or not isinstance(error, str)
+                or not error.strip()
+                or report.get("ok") is not False
+            ):
+                raise RuntimeError(
+                    "Invalid page recorder failure report in env_snapshot.json"
+                )
+            if error == "playwright not installed" or error.startswith(
+                ("BrowserType.launch:", "[Errno ")
+            ):
+                raise RuntimeError(
+                    "Page recorder failed. Check Playwright, Chromium and "
+                    "the frame output directory in the sandbox and retry the trial."
+                )
             return selected
 
         count = report.get("frames") if isinstance(report, dict) else None

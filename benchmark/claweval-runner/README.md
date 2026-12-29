@@ -496,10 +496,12 @@ outputs still go to the task grader.
 
 For webpage tasks using `take_recording.py`, only the numbered frames
 reported by the recorder go to the visual judge. Preview images stay in
-the saved snapshot. If the recorder reports that Playwright is missing or the
-browser cannot launch, grading stops and preserves the previous grade.
-Check Playwright and Chromium in the sandbox, then retry the trial.
-A page that fails to load still reaches the grader without frames.
+the saved snapshot. A page that fails to load still reaches the grader
+without frames when the recorder exits with code 1 and reports the page
+error. If the recorder cannot start, cannot write frames or exits without
+a valid failure report, grading stops and keeps the previous grade.
+Check the command's stderr in `env_snapshot.json`, the Python and
+Playwright installation, Chromium and the frame directory before retrying.
 If a successful recording lacks a readable report or a reported frame,
 restore the complete snapshot or retry the trial. The previous grade is kept.
 
