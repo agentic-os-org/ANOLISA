@@ -109,3 +109,31 @@ def test_duplicate_session_binding_leaves_no_new_numbered_traces(tmp_path: Path)
         )
 
     assert not list(trace_root.rglob("trace*.json"))
+
+
+def test_transcript_changed_between_preflight_and_reconstruction_keeps_new_issue_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profiles = tmp_path / "profiles"
+    session = _write_session(
+        profiles, "profile-a", "changed", prompt="Issue ID: owner__repo-old"
+    )
+    recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
+    trace_root = tmp_path / "traces"
+
+    from swe_runner.trace_extraction import recording as recording_module
+
+    original = recording_module.reconstruct_openclaw_jsonl_session
+
+    def reconstruct_after_edit(path, **kwargs):
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("owner__repo-old", "owner__repo-new"),
+            encoding="utf-8",
+        )
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(recording_module, "reconstruct_openclaw_jsonl_session", reconstruct_after_edit)
+    recorded = recorder.record_window(start_ns=0, end_ns=10**20, trace_root=trace_root)
+    assert len(recorded) == 1
+    assert recorded[0].parent.name == "owner__repo-new"
+    assert json.loads(recorded[0].read_text(encoding="utf-8"))["issue_id"] == "owner__repo-new"
