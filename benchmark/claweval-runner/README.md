@@ -1804,14 +1804,16 @@ counts toward the batch's `errored` total. The task's own `error` must
 be clear because at least one attempt ran without an error. If a trial
 records `"error": null` or an empty string, the analyzer rejects a
 task error before replacing reports, even when another trial omits
-`error`. A missing field leaves that attempt unknown. If the task
-explicitly reports no error, the analyzer rejects that value only
-when every trial records an error.
+`error`. If the task explicitly reports no error, the analyzer rejects
+that value only when every trial records an error.
 
-If the archive retains the task error but omits the trial rows, that task
-still counts once toward `errored` and has zero passes. Its attempts stay
-in the pass rate denominator. The task contributes no score to the batch
-average. A batch error count alone does not imply that every attempt failed.
+A retained task error means every attempt failed, even if the archive
+omits trial rows or their `error` fields. The task counts once toward
+`errored` and has zero passes. Its attempts stay in the pass rate
+denominator, but the task contributes no score to the batch average.
+If a trial with no `error` field claims a pass, resolve the conflict with
+the task error before exporting. A batch error count alone does not
+imply that every attempt failed.
 
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still

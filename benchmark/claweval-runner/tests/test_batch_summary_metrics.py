@@ -359,7 +359,15 @@ def test_archived_errors_need_a_nonpass_in_a_distinct_task(tmp_path, monkeypatch
         _check(tmp_path, module, data, dict(summary, errored=2))
 
 
-@pytest.mark.parametrize("rows", [{}, {"trials": []}])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {},
+        {"trials": []},
+        {"trials": [{}, {}]},
+        {"trials": [{"error": "timeout"}, {}]},
+    ],
+)
 def test_archived_task_error_uses_one_error_slot_and_no_passes(tmp_path, monkeypatch, rows):
     module = _analyze(monkeypatch)
     failed = {"task_id": "A", "error": "timeout", **rows}
@@ -375,6 +383,49 @@ def test_archived_task_error_uses_one_error_slot_and_no_passes(tmp_path, monkeyp
             _check(tmp_path, module, [dict(failed, **{field: True if field == "avg_passed" else 1})], summary)
     # A native worker error does not carry the runner's all-attempts guarantee.
     _check(tmp_path, module, [failed], {"trials_per_task": 2, "pass_at_2": 1})
+
+
+def test_retained_task_error_excludes_a_trial_with_no_error_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _analyze(monkeypatch)
+    trial = {"task_score": 0.0, "passed": False, "wall_time_s": 2}
+    data = [
+        {"task_id": "A", "error": "timeout", "trials": [trial]},
+        {
+            "task_id": "B",
+            "trials": [{"task_score": 1, "passed": True, "wall_time_s": 3}],
+        },
+    ]
+    summary = {
+        "trials_per_task": 1,
+        "trial_score_sum": "fsum",
+        "errored": 1,
+        "avg_score": 1.0,
+        "mean_pass_at_1": 0.5,
+        "total_wall_time_s": 5,
+    }
+    with pytest.raises(ValueError, match="errored"):
+        _check(tmp_path, module, data, dict(summary, errored=0, avg_score=0.5))
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, dict(summary, avg_score=0.5))
+    payload, duration = _check(tmp_path, module, data, summary)
+    assert json.loads(payload) == summary
+    assert duration == 5
+    assert "error" not in data[0]["trials"][0]
+
+
+def test_task_error_cannot_hide_a_pass_without_a_trial_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 1, "trial_score_sum": "fsum"}
+    task = {"task_id": "A", "error": "timeout", "trials": [{"passed": True}]}
+    _check(tmp_path, module, [task], {"trials_per_task": 1})
+    with pytest.raises(ValueError, match="error.*task 'A'"):
+        _check(tmp_path, module, [task], summary)
+    task["trials"][0]["error"] = "timeout"
+    _check(tmp_path, module, [task], dict(summary, errored=1, pass_at_1=0))
 
 
 def test_omitted_failed_trials_stay_out_of_the_score_denominator(tmp_path, monkeypatch):

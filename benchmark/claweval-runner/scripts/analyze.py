@@ -582,6 +582,25 @@ def _missing_trial_bounds(
     return bounds
 
 
+def _with_inferred_trial_errors(task: dict) -> dict:
+    """Use the runner's all-attempts error only for summary validation."""
+    trials = task.get("trials") or []
+    if not task.get("error") or all("error" in trial for trial in trials):
+        return task
+    # The report would still show a pass if its trial has no recorded error.
+    if count_passed_trials(trials):
+        raise ValueError(f"error disagrees with trials for task {task['task_id']!r}")
+    # Keep explicit null and empty errors for the contradiction check. Never
+    # copy the task's diagnostic into the original rows used for reporting.
+    return {
+        **task,
+        "trials": [
+            trial if "error" in trial else dict(trial, error=task["error"])
+            for trial in trials
+        ],
+    }
+
+
 def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
     """Return the checked summary bytes and the verified wall time, if known."""
     try:
@@ -603,6 +622,10 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
 
     check("tasks", len(data))
     check("total_tasks", len(data))
+    check_estimates = summary.get("trial_score_sum") == "fsum"
+    if check_estimates and "trials_per_task" in summary:
+        data = [_with_inferred_trial_errors(task) for task in data]
+
     # A legacy worker failure can have no trials. It cannot erase the
     # lower bound established by other tasks or prove an exact total.
     groups = [task["trials"] for task in data if task.get("trials")]
@@ -617,7 +640,6 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
-        check_estimates = summary.get("trial_score_sum") == "fsum"
         marked = check_estimates or summary.get("task_mean_sum") == "fsum"
         if check_estimates:
             _check_task_grades(data)
