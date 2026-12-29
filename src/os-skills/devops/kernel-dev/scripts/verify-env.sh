@@ -220,6 +220,10 @@ printf '%bStep 4: Kernel Build Directory%b\n' "$BLUE" "$NC"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
+    case "$BUILD_DIR" in
+        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
+        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+    esac
 fi
 ABS_BUILD_DIR="$BUILD_DIR"
 BUILD_DIR_VALID=1

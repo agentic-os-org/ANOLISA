@@ -145,6 +145,10 @@ print_step "Step 5: Verification"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
+    case "$BUILD_DIR" in
+        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
+        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+    esac
 fi
 if contains_control_char "$BUILD_DIR"; then
     printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC" >&2
