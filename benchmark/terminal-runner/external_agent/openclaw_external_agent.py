@@ -127,7 +127,9 @@ _FALSE_TASK_COMPLETE_RE = re.compile(
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _STRIKETHROUGH_RE = re.compile(
-    r"(?<![\\~])~~(?![\s~])(?:(?!~~).)+?(?<![\\\s])~~(?!~)", re.DOTALL
+    # Inline-code blanking can introduce whitespace just inside the markers;
+    # accept it so a withdrawn marker remains recognized as strikethrough.
+    r"(?<![\\~])~~(?!~)(?:(?!~~).)+?(?<![\\~])~~(?!~)", re.DOTALL
 )
 _PROSE_MARKUP_RE = re.compile(
     _INLINE_CODE_RE.pattern + r"|<!--.*?(?P<end>-->|$)", re.DOTALL
