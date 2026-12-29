@@ -165,6 +165,39 @@ class ScriptTest(PersistenceDirTestBase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn(message, result.stderr)
 
+    def test_resp3_map_preserves_directory_bytes(self):
+        for options in (("-3",), ("--for-df", "-3", "-h", "localhost")):
+            with self.subTest(options=options):
+                result = self.run_script(*options, stdout="dir /data/cache files  \n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "/data/cache files  \n")
+                self.assertIn("-3", self.argv_file.read_text().splitlines())
+
+    def test_resp3_map_still_checks_target_and_errors(self):
+        for reply, options, error, status, expected in (
+            ("dir /data\n", ("-h", "db.example"), "", 0, 6),
+            ("dir relative\n", (), "", 0, 2),
+            ("dir /data\n", (), "NOAUTH Authentication required.\n", 0, 3),
+            ("dir /data\n", (), "", 1, 5),
+            ("dir /data\nextra\n", (), "", 0, 5),
+            ("dir /data", (), "", 0, 5),
+            ("dir  /data\n", (), "", 0, 2),
+            ("dirname /data\n", (), "", 0, 5),
+        ):
+            with self.subTest(reply=reply, options=options, error=error, status=status):
+                result = self.run_script(
+                    "--for-df", "-3", *options, stdout=reply, stderr=error, exit_code=status
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stdout, "/data\n" if expected == 6 else "")
+
+    def test_resp2_does_not_accept_inline_values(self):
+        for options in ((), ("-2",), ("--name", "-3")):
+            with self.subTest(options=options):
+                result = self.run_script("--for-df", *options, stdout="dir /data\n")
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_absolute_dir_prints_path_and_exits_zero(self):
         result = self.run_script(stdout="dir\n/var/lib/redis\n")
         self.assertEqual(result.returncode, 0, result.stderr)
