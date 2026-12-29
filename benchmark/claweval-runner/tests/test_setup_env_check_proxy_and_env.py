@@ -231,15 +231,31 @@ def test_gateway_env_env_var_and_default_home_pin_state_dir_and_clear_openclaw_h
     assert os.environ["OPENCLAW_HOME"] == "/stale/home"
 
 
-def test_check_openclaw_plugins_forwards_env_only_when_provided() -> None:
+def test_check_openclaw_plugins_pins_default_env_and_forwards_explicit_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ok = subprocess.CompletedProcess(
         ["openclaw", "plugins", "doctor"], 0, stdout="No plugin issues detected.", stderr=""
     )
-    # Default call: preserves exact subprocess.run kwargs without injecting env=None.
+    cfg_path = tmp_path / "default-profile" / "openclaw.json"
+    expected_cfg = os.path.abspath(cfg_path)
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(cfg_path))
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "/stale/openclaw.json")
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", "/stale/state")
+    monkeypatch.setenv("OPENCLAW_HOME", "/stale/home")
+    monkeypatch.setenv("OPENCLAW_PROFILE", "stale-profile")
+
+    # Default call (env=None): pins resolved OpenClaw config/state and strips profile overrides.
     with patch.object(preflight.subprocess, "run", return_value=ok) as mock_default:
         assert preflight.check_openclaw_plugins() == []
     mock_default.assert_called_once()
-    assert "env" not in mock_default.call_args.kwargs
+    default_env = mock_default.call_args.kwargs["env"]
+    assert type(default_env) is dict
+    assert default_env["OPENCLAW_CONFIG"] == expected_cfg
+    assert default_env["OPENCLAW_CONFIG_PATH"] == expected_cfg
+    assert default_env["OPENCLAW_STATE_DIR"] == os.path.dirname(expected_cfg)
+    assert "OPENCLAW_HOME" not in default_env
+    assert "OPENCLAW_PROFILE" not in default_env
 
     # Explicit Mapping env: forwards a fresh dict copy without mutating caller mapping.
     caller_env = MappingProxyType(
