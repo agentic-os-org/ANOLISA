@@ -69,7 +69,7 @@ status status-after-unload:
 	fi
 	@echo ""
 	@echo "=== Recent dmesg logs ==="
-	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 10 | grep . || echo "No recent logs found"
+	@bash "$(MODULE_DIR)/../dmesg_filter.sh" "$(MODULE_NAME)" 10 "No recent logs found"
 
 info:
 	@echo "=== Module Information ==="
@@ -80,7 +80,7 @@ info:
 
 log:
 	@echo "=== Kernel Logs ==="
-	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 20 | grep . || echo "No logs found"
+	@bash "$(MODULE_DIR)/../dmesg_filter.sh" "$(MODULE_NAME)" 20 "No logs found"
 
 test: all install status unload status-after-unload
 
