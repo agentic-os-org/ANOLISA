@@ -3054,3 +3054,115 @@ def test_grade_trace_accepts_bom_prefixed_trace(
     module.grade_trace(str(bom_trace), "task.yaml")
 
     assert grader_env.grade_calls
+
+def _raw_mcporter_payload(text: str, *, split: bool = False) -> str:
+    def escape(part: str) -> str:
+        return (
+            part.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+
+    if split:
+        lines = text.split("\n")
+        pieces = []
+        for index, line in enumerate(lines):
+            piece = line + ("\n" if index < len(lines) - 1 else "")
+            pieces.append("'" + escape(piece) + "'")
+        expression = " +\n      ".join(pieces)
+    else:
+        expression = "'" + escape(text) + "'"
+    return (
+        "{\n  content: [\n    {\n      type: 'text',\n"
+        f"      text: {expression}\n    }}\n  ],\n  isError: false\n}}\n"
+    )
+
+
+def test_raw_mcporter_web_search_failure_matches_json(grader_env: SimpleNamespace) -> None:
+    module = grader_env.module
+    body = {
+        "query": "weather",
+        "error": "Session search limit reached",
+        "total": 0,
+        "results": [],
+    }
+    text = json.dumps(body)
+    for split in (False, True):
+        raw = _raw_mcporter_payload(text, split=split)
+        dispatch = SimpleNamespace(
+            tool_name="web_search",
+            tool_use_id="mcporter_1",
+            request_body={"query": "weather"},
+            response_status=200,
+            response_body=raw,
+        )
+        graded = module._grading_dispatch(dispatch, real_web=True)
+        assert graded.response_status == 429
+        assert dispatch.response_status == 200
+        assert dispatch.response_body == raw
+
+
+def test_raw_mcporter_web_fetch_failure_matches_json(grader_env: SimpleNamespace) -> None:
+    module = grader_env.module
+    body = {
+        "url": "https://example.test",
+        "status_code": 429,
+        "content": None,
+        "error": "HTTP 429",
+    }
+    raw = _raw_mcporter_payload(json.dumps(body), split=True)
+    dispatch = SimpleNamespace(
+        tool_name="web_fetch",
+        tool_use_id="mcporter_1",
+        request_body={"url": "https://example.test"},
+        response_status=200,
+        response_body=raw,
+    )
+    graded = module._grading_dispatch(dispatch, real_web=True)
+    assert graded.response_status == 429
+    assert dispatch.response_status == 200
+    assert dispatch.response_body == raw
+
+
+def test_raw_mcporter_invalid_calendar_date_matches_json(
+    grader_env: SimpleNamespace,
+) -> None:
+    module = grader_env.module
+    raw = _raw_mcporter_payload(
+        json.dumps({"error": "Invalid date format: 2026-02-30"}), split=True
+    )
+    dispatch = SimpleNamespace(
+        tool_name="calendar_list_events",
+        tool_use_id="mcporter_1",
+        request_body={"date": "2026-02-30"},
+        response_status=200,
+        response_body=raw,
+    )
+    graded = module._grading_dispatch(dispatch)
+    assert graded.response_status == 400
+    assert dispatch.response_status == 200
+    assert dispatch.response_body == raw
+
+
+def test_raw_mcporter_web_rejects_expressions_and_multiple_blocks(
+    grader_env: SimpleNamespace,
+) -> None:
+    module = grader_env.module
+    body = {"query": "weather", "error": "Session search limit reached", "total": 0, "results": []}
+    raw = _raw_mcporter_payload(json.dumps(body))
+    variants = [
+        raw + raw,
+        raw.replace("  ],", "    , { type: 'text', text: 'ok' }\n  ],"),
+        raw.replace("text: '", "text: 'prefix' + other + '"),
+        raw.replace("type: 'text'", "type: 'text', extra: 1"),
+    ]
+    for variant in variants:
+        dispatch = SimpleNamespace(
+            tool_name="web_search",
+            tool_use_id="mcporter_1",
+            request_body={"query": "weather"},
+            response_status=200,
+            response_body=variant,
+        )
+        assert module._grading_dispatch(dispatch, real_web=True) is dispatch
