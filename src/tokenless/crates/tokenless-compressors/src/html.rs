@@ -1730,6 +1730,32 @@ impl<'a> Renderer<'a> {
                         out.push(' ');
                     }
                 }
+                tag @ ("sup" | "sub") if !is_fragment => {
+                    // Keep signs inline and distinguish 2<sup>16</sup> from 216.
+                    let mut text = format!("<{tag}>");
+                    let start = text.len();
+                    self.inline_children(
+                        id,
+                        &mut text,
+                        in_sectioning,
+                        &mut InlineCodeBoundaries::default(),
+                    );
+                    let inner = &text[start..];
+                    let inner = if out.ends_with([' ', '\n']) {
+                        inner.strip_prefix(' ').unwrap_or(inner)
+                    } else {
+                        inner
+                    };
+                    // An isolated tag can start a CommonMark HTML block. Keep edge
+                    // whitespace outside the tags, including breaks next to spaces.
+                    let from_start = inner.trim_start();
+                    let trimmed = from_start.trim_end();
+                    out.push_str(&inner[..inner.len() - from_start.len()]);
+                    if !trimmed.is_empty() {
+                        let _ = write!(out, "<{tag}>{trimmed}</{tag}>");
+                        out.push_str(&from_start[trimmed.len()..]);
+                    }
+                }
                 "strong" | "b" => self.wrapped(id, out, "**", in_sectioning),
                 "em" | "i" => self.wrapped(id, out, "*", in_sectioning),
                 _ if is_block(node) => {

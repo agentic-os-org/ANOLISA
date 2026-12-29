@@ -242,6 +242,10 @@ quadratically with nesting depth, so such pages are not parsed at all.
 It only adopts output when both characters decrease and the heuristic token estimate
 saves at least 16 tokens, including the notice and recovery instruction.
 
+The page view keeps `<sup>` and `<sub>` tags around inline superscripts and
+subscripts. For example, `2<sup>16</sup>` stays distinct from `216`. Plain-text
+readers see the tags.
+
 Inline code whose text starts or ends with a backtick gets one padding space at each
 end inside its delimiters; CommonMark removes those spaces when rendering. Adjacent
 code spans are separated by an empty HTML comment (`<!-- -->`) to prevent their
