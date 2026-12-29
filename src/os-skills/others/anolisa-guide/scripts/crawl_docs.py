@@ -941,6 +941,7 @@ def _convert_guide(html: str) -> str:
     if (
         "\\" not in html
         and "<pre" not in html
+        and not ("<p" in html and re.search(r">\s*[~=]", html))
         and "<code" not in html
         and "<kbd" not in html and "<samp" not in html and not heading_images
         and not has_labels and not table_markup and not has_scripts
@@ -981,8 +982,13 @@ def _convert_guide(html: str) -> str:
             paragraph = re.sub(
                 r"(?m)^([ \t]*[0-9]{1,9})([.)])(?=[ \t]|$)", r"\1\\\2", paragraph
             )
+            # Literal tildes can start a fence that consumes the rest of
+            # the page. Dashes and equals signs can turn text into a
+            # Setext heading, even after an explicit line break.
             return re.sub(
-                r"(?m)^([ \t]*)(>|(?:#{1,6}|[+-])(?=[ \t]|$))", r"\1\\\2", paragraph
+                r"(?m)^([ \t]*)(~{3,}|=+(?=[ \t]*$)|-(?=[- \t]*$)"
+                r"|>|(?:#{1,6}|[+-])(?=[ \t]|$))",
+                r"\1\\\2", paragraph,
             )
 
         def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:

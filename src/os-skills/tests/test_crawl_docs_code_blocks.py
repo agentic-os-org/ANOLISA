@@ -145,6 +145,44 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
                 self.assertIn("bullet_list_open", [t.type for t in tokens])
 
 
+    def test_paragraph_markers_do_not_consume_following_steps(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+            for package in ("markdownify", "requests"):
+                importlib.import_module(package)
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        markdown = MarkdownIt("commonmark")
+        for text in ("~~~", "~~~~sh", "---", "-- -", "~~", "--flag"):
+            with self.subTest(text=text):
+                html = f'<div class="markdown-body"><p>{text}</p><h2>Next</h2></div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                view = BeautifulSoup(markdown.render(content), "html.parser")
+                self.assertEqual([tag.name for tag in view.find_all()], ["p", "h2"])
+                self.assertEqual(view.p.get_text(), text)
+                self.assertEqual(view.h2.get_text(), "Next")
+
+        for line in ("--", "=", "===", "== value"):
+            with self.subTest(line=line):
+                html = f'<div class="markdown-body"><p>Enter<br>{line}</p></div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                view = BeautifulSoup(markdown.render(content), "html.parser")
+                self.assertIsNotNone(view.p)
+                self.assertEqual(view.p.get_text(), "Enter\n" + line)
+
+        html = (
+            '<div class="markdown-body"><p>Enter<br>~~~sh<br>---</p>'
+            '<hr><pre><code>~~~sh\n---\n</code></pre></div>'
+        )
+        content = crawler.extract_markdown(html, "/guide")["content"]
+        view = BeautifulSoup(markdown.render(content), "html.parser")
+        self.assertEqual(view.p.get_text(), "Enter\n~~~sh\n---")
+        self.assertEqual(len(view.find_all("hr")), 1)
+        self.assertEqual(view.pre.code.get_text(), "~~~sh\n---\n")
+
     def test_fenced_shell_and_json_brackets_and_spacing_stay_intact(self) -> None:
         doc = (
             "## **示例**\n\n"
