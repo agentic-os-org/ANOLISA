@@ -982,6 +982,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 名单存成了文本或缺少 `job_id` 等字段，请先重新转换原始会话，再评分。
 转换过程不会执行命令或读取参数文件。
 
+如果工具的第一个参数是字符串 `query`，`mcporter call claw-eval-demo.lookup outlook`
+与 `query:outlook` 会记录相同的输入。位置参数按声明顺序填入尚未指定的字段，
+`--` 后的参数按原文处理。位置参数过多或对应字段不全是字符串时，只保留具名输入。
+请重新转换旧会话再评分，让评分器能把服务错误对应到原始请求。
+
 `--config` 等全局选项可放在 `call` 前后。例如，
 `mcporter --config run.json call lookup` 和
 `mcporter call --config run.json lookup` 现在生成相同的工具记录，

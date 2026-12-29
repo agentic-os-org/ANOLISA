@@ -429,8 +429,43 @@ def test_bridge_status_without_a_tool_exit(
     assert tool["response_status"] == expected
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("claw-eval-demo.lookup outlook", {"query": "outlook"}),
+        ("claw-eval-demo lookup --output json 'new mail'", {"query": "new mail"}),
+        (
+            "--server claw-eval-demo --tool lookup -- https://a.test/?q=x",
+            {"query": "https://a.test/?q=x"},
+        ),
+        (
+            "claw-eval-demo.lookup --query fixed second",
+            {"query": "fixed", "folder": "second"},
+        ),
+        (
+            "claw-eval-demo.lookup first folder:sent",
+            {"query": "first", "folder": "sent"},
+        ),
+        (
+            "claw-eval-demo.lookup -- help query:literal",
+            {"query": "help", "folder": "query:literal"},
+        ),
+        ("claw-eval-demo.lookup query:fixed extra fields", {"query": "fixed"}),
+        ("--server claw-eval-demo lookup --timeout 3", {}),
+    ],
+)
+def test_mcporter_positional_requests(
+    tmp_path: Path, args: str, expected: dict[str, str]
+) -> None:
+    command = f"mcporter call {args}"
+    fields = {"query": {"type": "string"}, "folder": {"type": "string"}}
+    raw, virtual = _dispatches(tmp_path, command, fields=fields)
+    assert raw["request_body"] == {"command": command}
+    assert virtual["request_body"] == expected
+
+
 def _dispatches(
-    tmp_path: Path, command: str, *, details=None, text="found"
+    tmp_path: Path, command: str, *, details=None, text="found", fields=None
 ) -> list[dict]:
     session = tmp_path / "session.jsonl"
     events = [
@@ -471,7 +506,8 @@ def _dispatches(
                 "name": "lookup",
                 "input_schema": {
                     "type": "object",
-                    "properties": {
+                    "properties": fields
+                    or {
                         "recipients": {"type": "array", "items": {"type": "string"}},
                         "title": {"type": "string"},
                         "ids": {"type": "array"},

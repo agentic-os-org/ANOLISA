@@ -1267,6 +1267,13 @@ the original session before regrading if a trace stored a list as text
 or lost a field such as `job_id`. Conversion does not run commands or
 read argument files.
 
+For declared text fields, `mcporter call claw-eval-demo.lookup outlook`
+records the same input as `query:outlook` when `query` comes first.
+Positional values fill unassigned fields in schema order. Values after
+`--` stay literal. If there are too many values or the target fields are
+not all strings, only named inputs are retained. Reconvert older sessions
+before grading so service errors can be matched to the original request.
+
 Global options such as `--config` can appear before or after `call`.
 For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record

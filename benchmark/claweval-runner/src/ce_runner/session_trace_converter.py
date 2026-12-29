@@ -734,13 +734,17 @@ def _mcporter_expression_args(text: str) -> str:
     return payload
 
 
-def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
+def _mcporter_arguments(
+    parameters: list[str], targets: int, schema: Any
+) -> dict[str, Any]:
     """Reconstruct inline fields without executing the command or reading files."""
     payload: dict[str, Any] = {}
     named: dict[str, str] = {}
+    values = []
     tokens = iter(parameters)
     for part in tokens:
         if part == "--":
+            values.extend(tokens)
             break
         flag, equals, value = part.partition("=")
         if flag in ("--args", "--params", "--json"):
@@ -762,6 +766,9 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
             if flag not in _MCPORTER_CALL_OPTIONS:
                 payload[flag[2:]] = value
             continue
+        if targets:
+            targets -= 1
+            continue
         # The first delimiter owns the rest, including a URL's query string.
         pair = re.fullmatch(r"([^:=]+)(:=|:|=)(.*)", part, re.DOTALL)
         if pair:
@@ -769,8 +776,22 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
             if delimiter == ":" and not value:
                 value = next(tokens, "")
             named[key] = value
-    # MCPorter applies positional pairs after all flags in either order.
-    return {**payload, **named}
+        else:
+            values.append(part)
+    # MCPorter reserves named fields before binding positional values in
+    # the order advertised by the FastMCP handler. Never guess a field
+    # from the response or shift a value past a non-text parameter.
+    payload.update(named)
+    fields = schema.get("properties") if isinstance(schema, dict) else None
+    if values and isinstance(fields, dict):
+        remaining = [key for key in fields if key not in payload]
+        slots = remaining[: len(values)]
+        if len(slots) == len(values) and all(
+            isinstance(fields[key], dict) and fields[key].get("type") == "string"
+            for key in slots
+        ):
+            payload.update(zip(slots, values))
+    return payload
 
 
 def _fastmcp_request(params: dict[str, Any], schema: Any) -> dict[str, Any]:
@@ -872,8 +893,8 @@ def _mcporter_call_args(argv: list[str]) -> list[str]:
     return remaining
 
 
-def _mcporter_tool(arguments: list[str]) -> str | None:
-    """Resolve call selectors without treating option values as targets."""
+def _mcporter_tool(arguments: list[str]) -> tuple[str, int] | None:
+    """Return the tool and the number of positional tokens used to select it."""
     server = tool = None
     positional = []
     tokens = iter(arguments)
@@ -896,20 +917,24 @@ def _mcporter_tool(arguments: list[str]) -> str | None:
             tool = value
 
     names = iter(positional)
+    targets = int(server is None)
     if server is None:
         selector = next(names, "")
         if not selector.startswith("claw-eval-"):
-            return selector if tool is None else None
+            return (selector, targets) if tool is None else None
         server, _, dotted = selector.partition(".")
         if tool is None and dotted:
             tool = dotted
     if not server.startswith("claw-eval-") or server == "claw-eval-":
         return None
-    return tool if tool is not None else next(names, None)
+    if tool is None:
+        tool = next(names, "")
+        targets += 1
+    return tool, targets
 
 
 def _parse_mcporter_call(
-    command: str, task_tools: set[str]
+    command: str, schemas: dict[str, Any]
 ) -> tuple[str, dict[str, Any], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
@@ -939,11 +964,12 @@ def _parse_mcporter_call(
     else:
         return None
 
-    tool_name = _mcporter_tool(arguments)
-    if not tool_name or tool_name not in task_tools:
+    target = _mcporter_tool(arguments)
+    if target is None or not target[0] or target[0] not in schemas:
         return None
 
-    input_params = _mcporter_arguments(arguments)
+    tool_name, targets = target
+    input_params = _mcporter_arguments(arguments, targets, schemas[tool_name])
     # A compound command reports the shell's exit code, which may belong
     # to a different process. Redirection alone still runs a single command.
     # shlex groups adjacent operators such as "&&(" into one token.
@@ -1069,7 +1095,7 @@ def _branch_calls(
                 continue
             mcporter = name == "exec"
             if mcporter:
-                parsed = _parse_mcporter_call(args.get("command", ""), tools)
+                parsed = _parse_mcporter_call(args.get("command", ""), schemas)
                 if not parsed:
                     continue
                 name, args, _ = parsed
@@ -1538,7 +1564,7 @@ def convert_session_to_trace(
                     if tool_name == "exec" and isinstance(tool_input, dict):
                         # Parse once so matching polls can use the same link.
                         cmd = tool_input.get("command", "")
-                        parsed = _parse_mcporter_call(cmd, task_tools)
+                        parsed = _parse_mcporter_call(cmd, tool_schemas)
                         call["mcporter"] = parsed
                         if parsed and parsed[2]:  # Standalone command.
                             call["mcporter_transport_for"] = f"mcporter_{tool_id}"
