@@ -356,7 +356,7 @@ def _isolated_venv_env(strip_pip_overrides: bool = False) -> Dict[str, str]:
 
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if not _has_safe_venv_dirs():
+    if not _has_safe_venv_dirs() or _has_unsafe_venv_subdirs(VENV_DIR):
         return False
 
     venv_python = get_venv_python()
@@ -429,7 +429,7 @@ def create_venv() -> bool:
 
 def install_dependencies() -> bool:
     """安装依赖"""
-    if not _has_safe_venv_dirs():
+    if not _has_safe_venv_dirs() or _has_unsafe_venv_subdirs(VENV_DIR):
         return False
 
     venv_python = get_venv_python()
