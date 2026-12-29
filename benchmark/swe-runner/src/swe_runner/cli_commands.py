@@ -165,10 +165,8 @@ def run_instances_command(
         temperature=temperature,
         seed=seed,
     )
-    # File logging truncates the previous log before the batch can check its output.
-    RunOutputStore(settings.output.output_dir).check_resume(settings.agent.name)
-    _check_log_inputs(
-        settings.output.output_dir / log_filename(RUN_OUTPUT_SUBDIR),
+    store = RunOutputStore(settings.output.output_dir)
+    inputs = (
         (
             "--instances-file",
             _resolve_cli_path(instances_file, option="--instances-file") if instances_file is not None else None,
@@ -176,6 +174,11 @@ def run_instances_command(
         ("--base-config", settings.agent.base_config),
         ("--subset", _local_dataset(settings.dataset.subset)),
     )
+    # Check before resume interprets an input as a previous run's output.
+    log = settings.output.output_dir / log_filename(RUN_OUTPUT_SUBDIR)
+    for target in (log, store.predictions_path, store.run_metadata_path):
+        _check_output_inputs(target, *inputs)
+    store.check_resume(settings.agent.name)
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
     return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
@@ -313,19 +316,19 @@ def _local_dataset(subset: str) -> Path | None:
     return dataset if dataset.is_absolute() else None
 
 
-def _check_log_inputs(log: Path, *inputs: tuple[str, Path | None]) -> None:
+def _check_output_inputs(target: Path, *inputs: tuple[str, Path | None]) -> None:
     for option, source in inputs:
         if source is None:
             continue
         try:
-            collision = log.samefile(source)
+            collision = target.samefile(source)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise CommandUsageError(f"Cannot check {option} against {log}: {exc}") from exc
+            raise CommandUsageError(f"Cannot check {option} against {target}: {exc}") from exc
         if collision:
             raise CommandUsageError(
-                f"{log.name} would overwrite {option}. Choose a different --output. Log path: {log}"
+                f"{target.name} would overwrite {option}. Choose a different --output. Output path: {target}"
             )
 
 
@@ -362,7 +365,7 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
     resolved_predictions = expanded_predictions.resolve()
-    _check_log_inputs(
+    _check_output_inputs(
         evaluate_output / log_filename(EVALUATE_OUTPUT_SUBDIR),
         ("--predictions", resolved_predictions),
         ("--subset", _local_dataset(config.subset)),
@@ -437,7 +440,7 @@ def analyze_traces_command(
     if dry_run:
         return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
 
-    _check_log_inputs(
+    _check_output_inputs(
         analyze_output / log_filename(ANALYZE_TRACES_OUTPUT_SUBDIR),
         ("--run-metadata", expanded_run_metadata),
     )
