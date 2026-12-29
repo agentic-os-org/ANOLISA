@@ -355,11 +355,20 @@ const UNSAFE_DESERIALIZATION_CASES: &[(&str, bool)] = &[
     ("dill.loads(blob)", true),
     ("cPickle.load(f)", true),
     ("cPickle.loads(data)", true),
+    ("yaml.load(doc)", true),
     ("yaml.unsafe_load(doc)", true),
+    ("yaml.full_load(doc)", true),
+    ("yaml.load(doc, Loader=SafeLoader)", false),
+    ("yaml.load(\"a)b\", Loader=yaml.SafeLoader)", false),
+    ("yaml.load(\"a # )\", Loader=yaml.SafeLoader)", false),
+    ("yaml.load(str(doc), Loader=yaml.SafeLoader)", false),
+    ("yaml.load(\"Loader=fake\")", true),
+    ("yaml.load(doc, comment=\"Loader=fake\")", true),
+    ("yaml.load(\"a)b\")", true),
+    ("yaml.load(doc, other(Loader=yaml.SafeLoader))", true),
     ("json.load(f)", false),
     ("pickle.dumps(obj)", false),
     ("dill.dumps(obj)", false),
-    ("yaml.load(doc, Loader=SafeLoader)", false),
 ];
 
 #[test]
@@ -369,12 +378,24 @@ fn unsafe_deserialization_covers_sibling_entry_points() {
         .into_iter()
         .find(|rule| rule.rule_id == "py-unsafe-deserialization")
         .expect("py-unsafe-deserialization is shipped");
-    let regex = Regex::new(&rule.regex).expect("pattern compiles");
+    let _regex = Regex::new(&rule.regex).expect("pattern compiles");
     for (case, expected) in UNSAFE_DESERIALIZATION_CASES {
-        let matched = regex
-            .is_match(case)
-            .expect("match does not exhaust backtracking");
-        assert_eq!(matched, *expected, "py-unsafe-deserialization on: {case}");
+        let matched = crate::scan(
+            case,
+            Language::Python,
+            Some(&["py-unsafe-deserialization".to_owned()]),
+            "regex",
+        );
+        assert!(
+            matched.ok,
+            "scan must succeed on: {case}: {}",
+            matched.summary
+        );
+        assert_eq!(
+            !matched.findings.is_empty(),
+            *expected,
+            "py-unsafe-deserialization on: {case}"
+        );
     }
 }
 

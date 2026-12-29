@@ -44,7 +44,7 @@
     "code_scanner/rules/python/py-reverse-shell.yaml": "01a2f397c7eeca583271a8e1752375fafae3cf2e8dcb8b99bddb21717e3a3643",
     "code_scanner/rules/python/py-sensitive-file-access.yaml": "1706218652435bc2c471e17b303048e49d1975daa0ed52fb644486d38e7a9a27",
     "code_scanner/rules/python/py-tls-bypass.yaml": "46077129f56be373629fcbe80a33ebe688c461293eb438fbf50dbff8c641d902",
-    "code_scanner/rules/python/py-unsafe-deserialization.yaml": "c6fa0a2cef3c31f22675fc77bd4dba45e6ba3cc3d2a4f0e33e28511c6975f355",
+    "code_scanner/rules/python/py-unsafe-deserialization.yaml": "8f3fcf9003b8d6cf36e6da3953d0126689bc032c64dbcd971640b32f5bbaf71d",
     "code_scanner/rules/python/py-weak-crypto.yaml": "77e216ea71b3665f58830d29d6a2ae71352d0d80fec5c0d40690f54f145e6ddb",
     "code_scanner/rules/rule_loader.py": "5e5064b77a59f98bba6f4db9c6eaaf8185971b11aa239837c951c5998c0d24c6",
     "code_scanner/scanner.py": "4f59668e408a57c27d350a88fb3e1edc1edd88d4e766140a069eb57ef0cdab1c",

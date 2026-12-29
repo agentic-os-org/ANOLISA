@@ -313,6 +313,33 @@ def test_scan_leading_whitespace_runs_stay_linear() -> None:
         assert commented.findings == []
 
 
+def test_scan_large_yaml_load_arguments_do_not_exhaust_or_drop_findings() -> None:
+    """Large (~1.1 MB) yaml.load quoted arguments must scan linearly without errors."""
+    literal = "a" * 1_100_000
+    unsafe_code = (
+        f'yaml.load("{literal}")\n'
+        "import pickle; pickle.loads(raw)\n"
+        "import shutil; shutil.rmtree(p)\n"
+    )
+    unsafe_res = scan(unsafe_code, Language.PYTHON)
+    assert unsafe_res.ok is True
+    assert unsafe_res.verdict == Verdict.WARN
+    rule_ids = {f.rule_id for f in unsafe_res.findings}
+    assert "py-unsafe-deserialization" in rule_ids
+    assert "py-recursive-delete" in rule_ids
+
+    for benign_code in (
+        f'yaml.load("{literal}", Loader=yaml.SafeLoader)\n',
+        f'yaml.load("a){literal}", Loader=yaml.SafeLoader)\n',
+        f'yaml.load(str("{literal}"), Loader=yaml.SafeLoader)\n',
+    ):
+        benign_res = scan(benign_code, Language.PYTHON)
+        assert benign_res.ok is True
+        assert benign_res.verdict == Verdict.PASS
+        assert benign_res.findings == []
+        assert benign_res.elapsed_ms < 2_000
+
+
 def test_scan_with_long_uv_options_still_checks_bash() -> None:
     flags = "--with=pkg " * 2_000
     result = scan(f"rm -rf /tmp/fixture # uv run {flags}script.py", Language.BASH)

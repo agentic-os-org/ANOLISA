@@ -1,5 +1,5 @@
 import re
-from typing import List
+from typing import List, Optional
 
 from agent_sec_cli.code_scanner.errors import ErrRegexCompile
 from agent_sec_cli.code_scanner.models import Finding, Language, RuleDefinition
@@ -127,6 +127,97 @@ def _match_with_targets(
     return evidence
 
 
+def _is_python_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_" or ord(ch) >= 0x80
+
+
+def _python_string_delim(code: str, i: int) -> Optional[tuple[int, str]]:
+    """If *code* at *i* starts a Python string literal, return ``(quote_pos, delim)``."""
+    if i > 0 and _is_python_ident_char(code[i - 1]):
+        return None
+    n = len(code)
+    j = i
+    while j < n and j - i < 2 and code[j] in "rRuUbBfF":
+        j += 1
+    if j < n and code[j] in ("'", '"'):
+        q = code[j]
+        delim = q * 3 if code.startswith(q * 3, j) else q
+        return j, delim
+    return None
+
+
+def _python_yaml_load_has_loader_kwarg(code: str, open_paren: int) -> bool:
+    """Return True iff ``yaml.load(...)`` starting at *open_paren* has a top-level ``Loader=`` kwarg.
+
+    Scans arguments in linear time, skipping string literals (including triple
+    quotes and escapes), ``#`` comments, and nested parentheses.
+    """
+    n = len(code)
+    if open_paren >= n or code[open_paren] != "(":
+        return False
+    i = open_paren + 1
+    depth = 0
+    at_arg_start = True
+    while i < n:
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            nl = code.find("\n", i + 1)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        sdelim = _python_string_delim(code, i)
+        if sdelim is not None:
+            quote_pos, delim = sdelim
+            j = quote_pos + len(delim)
+            dlen = len(delim)
+            while j < n:
+                if code[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif code.startswith(delim, j):
+                    j += dlen
+                    break
+                else:
+                    j += 1
+            i = j
+            at_arg_start = False
+            continue
+        if ch == "(":
+            depth += 1
+            at_arg_start = False
+            i += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                return False
+            depth -= 1
+            at_arg_start = False
+            i += 1
+            continue
+        if ch == "," and depth == 0:
+            at_arg_start = True
+            i += 1
+            continue
+        if depth == 0 and at_arg_start:
+            if code.startswith("Loader", i):
+                k = i + 6
+                while k < n and code[k].isspace():
+                    k += 1
+                if k < n and code[k] == "=" and (k + 1 >= n or code[k + 1] != "="):
+                    return True
+            if _is_python_ident_char(ch):
+                while i < n and _is_python_ident_char(code[i]):
+                    i += 1
+                at_arg_start = False
+                continue
+        at_arg_start = False
+        i += 1
+    return False
+
+
 def run_regex_rules(
     code: str, rules: List[RuleDefinition], language: Language
 ) -> List[Finding]:
@@ -156,6 +247,15 @@ def run_regex_rules(
             except re.error:
                 raise ErrRegexCompile(rule.rule_id)
             matches = list(pattern.finditer(code))
+            if language == Language.PYTHON and rule.rule_id == "py-unsafe-deserialization":
+                matches = [
+                    m
+                    for m in matches
+                    if not (
+                        m.group().startswith("yaml.load")
+                        and _python_yaml_load_has_loader_kwarg(code, m.end() - 1)
+                    )
+                ]
             if not matches:
                 continue
             findings.append(
