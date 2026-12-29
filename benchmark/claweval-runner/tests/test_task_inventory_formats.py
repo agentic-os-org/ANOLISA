@@ -44,6 +44,54 @@ def tasks(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.mark.parametrize("options", [[], ["--format", "grouped"]])
+def test_grouped_inventory_completes_with_ascii_stdout(
+    tasks: Path, tmp_path: Path, options: list[str]
+) -> None:
+    (tasks / "directory-alpha" / "task.yaml").write_text(
+        "task_id: T_演示😀\ndifficulty: hard\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--tasks-dir",
+            str(tasks),
+            "--prefix",
+            "T",
+            *options,
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONIOENCODING": "ascii"},
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("ascii", errors="replace")
+    output = result.stdout.decode("utf-8")
+    assert "T_演示😀" in output and "T001" in output
+    assert "M001" not in output
+    assert "Grand total: 2 tasks" in output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a byte-valued directory name")
+def test_grouped_fallback_id_escapes_undecodable_bytes(tmp_path: Path) -> None:
+    directory = tmp_path / os.fsdecode(b"T_\xff")
+    if "\udcff" not in directory.name:
+        pytest.skip("filesystem encoding decodes the test byte")
+    directory.mkdir()
+    (directory / "task.yaml").write_text("difficulty: easy\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--tasks-dir", str(tmp_path)],
+        env={**os.environ, "PYTHONIOENCODING": "ascii"},
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    output = result.stdout.decode("utf-8")
+    assert r"T_\udcff" in output
+    assert "Grand total: 1 tasks" in output
+
+
 def test_default_grouped_output_stays_available(
     tasks: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

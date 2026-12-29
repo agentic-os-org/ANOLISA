@@ -272,8 +272,10 @@ def main() -> None:
                            tag_filter=args.tag, tasks_dir=args.tasks_dir)
     except (RuntimeError, ValueError) as error:
         parser.error(str(error))
-    if args.format in ("json", "names") and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        # A grouped ID can fall back to a surrogate-escaped directory name.
+        errors = "backslashreplace" if args.format == "grouped" else "strict"
+        sys.stdout.reconfigure(encoding="utf-8", errors=errors)
     if args.format == "json":
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
