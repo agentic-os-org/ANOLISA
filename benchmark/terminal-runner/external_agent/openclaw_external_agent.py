@@ -717,7 +717,11 @@ def _routing_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
     payloads = reply.get("payloads")
     if not isinstance(payloads, list):
         return reply
-    usable = [item for item in payloads if _dict_or_empty(item).get("isError") is not True]
+    usable = [
+        item
+        for item in payloads
+        if not any(value is True for value in _status_values(item, "isError"))
+    ]
     if len(usable) == len(payloads):
         return reply
     # Aggregate metadata can mirror failed text or tool calls without

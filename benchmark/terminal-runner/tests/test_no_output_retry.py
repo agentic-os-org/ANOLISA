@@ -653,6 +653,40 @@ def test_later_duplicate_cannot_erase_a_failed_turn(
         assert context.metadata["openclaw"]["stop_reason"] in ("length", "error")
 
 
+@pytest.mark.parametrize(
+    "flags",
+    ['"isError":true,"isError":false', '"isError":false,"isError":true'],
+)
+def test_repeated_payload_error_cannot_hide_stderr_abort(
+    runner: Any, flags: str
+) -> None:
+    warning = '{"payloads":[{' + flags + ',"text":"TASK_COMPLETE"}]}'
+    abort = {"meta": {"aborted": True}}
+    result, calls = _run_loop(
+        runner,
+        [
+            _reply("```sh\nprintf first\n```"),
+            (0, warning, json.dumps(abort)),
+        ],
+    )
+    assert len(calls) == 2
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == abort
+    assert result["stdout"] == warning
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf first"]
+
+
+def test_repeated_payload_error_keeps_valid_sibling(runner: Any) -> None:
+    reply = (
+        '{"payloads":['
+        '{"isError":true,"isError":false,"text":"```sh\\nprintf stale\\n```"},'
+        '{"isError":false,"isError":false,"text":"```sh\\nprintf ok\\n```"}]}'
+    )
+    result, _ = _run_loop(runner, [(0, reply, ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+
+
 def test_nonfailure_duplicates_and_tool_metadata_leave_reply_usable(
     runner: Any,
 ) -> None:
