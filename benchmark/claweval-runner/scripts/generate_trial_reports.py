@@ -505,6 +505,18 @@ def main():
     sources = [Path(trace) for trace in trace_files]
     planned = [trial_report_path(output_dir_path, trace) for trace in sources]
     try:
+        task_info_by_id = index_report_tasks(
+            settings["tasks_dir"],
+            {resolve_task_id(os.path.basename(p)) for p in trace_files},
+            inputs=sources,
+        )
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
+        print(
+            f"Error: failed to read task metadata from {settings['tasks_dir']}: {error}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
         if args.config is not None:
             sources.append(expand_script_path(args.config, label="Report configuration path"))
         check_report_inputs(sources, planned)
@@ -525,17 +537,6 @@ def main():
     llm_ok = 0
     llm_err = 0
 
-    try:
-        task_info_by_id = index_report_tasks(
-            settings["tasks_dir"],
-            {resolve_task_id(os.path.basename(p)) for p in trace_files},
-        )
-    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
-        print(
-            f"Error: failed to read task metadata from {settings['tasks_dir']}: {error}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
     for i, (trace_path, out_path) in enumerate(zip(trace_files, planned, strict=True), 1):
         try:
             _, report = process_one_trace(trace_path, settings, task_info_by_id)
