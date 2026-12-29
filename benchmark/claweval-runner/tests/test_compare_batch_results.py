@@ -66,6 +66,31 @@ def run_comparison(
     )
 
 
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_deep_metadata_names_the_input_and_preserves_output(
+    tmp_path, comparison, monkeypatch, capsys, side
+):
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    bad, good = (before, after) if side == "baseline" else (after, before)
+    good.write_text("[]", encoding="utf-8")
+    bad.write_text('[{"task_id":"a","metadata":[]}]', encoding="utf-8")
+    output = tmp_path / "results.csv"
+    output.write_bytes(b"previous")
+    # Simulate the decoder limit without relying on a platform-specific depth.
+    monkeypatch.setattr(
+        json.JSONDecoder, "raw_decode", Mock(side_effect=RecursionError)
+    )
+
+    for flags in ([], ["-o", str(output)]):
+        args = ["--baseline", str(before), "--candidate", str(after), *flags]
+        assert comparison.main(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert bad.name in captured.err
+        assert "nesting" in captured.err
+        assert output.read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize(
     "record",
     [

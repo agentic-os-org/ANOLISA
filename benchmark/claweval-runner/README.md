@@ -990,6 +990,7 @@ in sorted order without building a second table in memory.
 
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
+If JSON nesting exceeds the decoder limit, the error names the affected file.
 Nonzero scores must fit the range of a Python float without rounding to zero.
 All three paths must name files, expand leading `~` only when a usable home
 directory is available (keeping literal spaces and `./~/...`), and reject blank,
