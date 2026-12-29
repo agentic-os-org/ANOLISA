@@ -648,7 +648,257 @@ def _command_scopes(command: str) -> Iterable[str]:
     yield command if parents else "".join(parts) + command[start:]
 
 
-def _matches_command(command: str, pattern: str) -> bool:
+_MAX_SHELL_UNWRAP_DEPTH = 4
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_NICE_NUMERIC_FLAG_RE = re.compile(r"-[+-]?\d+")
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_SHELL_LONG_VALUE_FLAGS = frozenset({"--rcfile", "--init-file"})
+_SHELL_LONG_NONEXEC_FLAGS = frozenset(
+    {"--help", "--version", "--dump-strings", "--dump-po-strings", "--pretty-print"}
+)
+_ENV_BOOL_LONG = frozenset({"--ignore-environment", "--null", "--debug"})
+_ENV_VALUE_LONG = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
+_NICE_VALUE_LONG = frozenset({"--adjustment"})
+_STDBUF_VALUE_LONG = frozenset({"--input", "--output", "--error"})
+_SUDO_BOOL_LONG = frozenset(
+    {
+        "--askpass",
+        "--background",
+        "--set-home",
+        "--reset-timestamp",
+        "--remove-timestamp",
+        "--non-interactive",
+        "--preserve-groups",
+        "--stdin",
+        "--bell",
+        "--no-update",
+    }
+)
+_SUDO_VALUE_LONG = frozenset(
+    {
+        "--user",
+        "--group",
+        "--close-from",
+        "--host",
+        "--prompt",
+        "--role",
+        "--type",
+        "--other-user",
+        "--chdir",
+        "--command-timeout",
+        "--chroot",
+    }
+)
+_SUDO_OPTIONAL_VALUE_LONG = frozenset({"--preserve-env"})
+_TIMEOUT_BOOL_LONG = frozenset({"--foreground", "--preserve-status", "--verbose"})
+_TIMEOUT_VALUE_LONG = frozenset({"--kill-after", "--signal"})
+_CONDA_RUN_BOOL_LONG = frozenset({"--no-capture-output", "--live-stream", "--dev", "--verbose", "--debug"})
+_CONDA_RUN_VALUE_LONG = frozenset({"--name", "--prefix", "--cwd"})
+_DOCKER_EXEC_BOOL_LONG = frozenset({"--interactive", "--tty", "--detach", "--privileged"})
+_DOCKER_EXEC_VALUE_LONG = frozenset({"--workdir", "--env", "--env-file", "--user", "--detach-keys"})
+
+
+def _skip_wrapper_options(
+    tokens: list[str],
+    index: int,
+    *,
+    bool_short: str = "",
+    value_short: str = "",
+    bool_long: frozenset[str] = frozenset(),
+    value_long: frozenset[str] = frozenset(),
+    optional_value_long: frozenset[str] = frozenset(),
+    allow_single_dash: bool = False,
+    allow_numeric_short: bool = False,
+) -> int | None:
+    """Advance past transparent wrapper options and optional ``--``."""
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok == "--":
+            return index + 1
+        if tok == "-":
+            if allow_single_dash:
+                index += 1
+                continue
+            return index
+        if not tok.startswith("-"):
+            return index
+        if allow_numeric_short and _NICE_NUMERIC_FLAG_RE.fullmatch(tok):
+            index += 1
+            continue
+        if tok.startswith("--"):
+            if tok in bool_long or tok in optional_value_long:
+                index += 1
+                continue
+            if tok in value_long:
+                if index + 1 >= len(tokens):
+                    return None
+                index += 2
+                continue
+            name, sep, _ = tok.partition("=")
+            if sep and (name in value_long or name in optional_value_long):
+                index += 1
+                continue
+            return None
+        flags = tok[1:]
+        pos = 0
+        consumed_next = False
+        while pos < len(flags):
+            ch = flags[pos]
+            if ch in bool_short:
+                pos += 1
+                continue
+            if ch in value_short:
+                if pos + 1 == len(flags):
+                    if index + 1 >= len(tokens):
+                        return None
+                    consumed_next = True
+                break
+            return None
+        index += 2 if consumed_next else 1
+    return index
+
+
+def _peel_wrapper_step(tokens: list[str], index: int) -> int | None:
+    """Peel one leading transparent wrapper from ``tokens[index:]``, or return ``index``."""
+    tok = tokens[index]
+    if _ENV_ASSIGNMENT_RE.match(tok):
+        return index + 1
+    if tok == "command":
+        return _skip_wrapper_options(tokens, index + 1, bool_short="p")
+    cmd = os.path.basename(tok)
+    if cmd == "env":
+        return _skip_wrapper_options(
+            tokens,
+            index + 1,
+            bool_short="i0v",
+            value_short="uCSa",
+            bool_long=_ENV_BOOL_LONG,
+            value_long=_ENV_VALUE_LONG,
+            allow_single_dash=True,
+        )
+    if cmd == "nohup":
+        return _skip_wrapper_options(tokens, index + 1)
+    if cmd == "nice":
+        return _skip_wrapper_options(
+            tokens,
+            index + 1,
+            value_short="n",
+            value_long=_NICE_VALUE_LONG,
+            allow_numeric_short=True,
+        )
+    if cmd == "stdbuf":
+        return _skip_wrapper_options(
+            tokens,
+            index + 1,
+            value_short="ioe",
+            value_long=_STDBUF_VALUE_LONG,
+        )
+    if cmd == "sudo":
+        return _skip_wrapper_options(
+            tokens,
+            index + 1,
+            bool_short="AbEHkKnPSBN",
+            value_short="ugChprtUDTR",
+            bool_long=_SUDO_BOOL_LONG,
+            value_long=_SUDO_VALUE_LONG,
+            optional_value_long=_SUDO_OPTIONAL_VALUE_LONG,
+        )
+    if cmd == "timeout":
+        next_index = _skip_wrapper_options(
+            tokens,
+            index + 1,
+            bool_short="v",
+            value_short="ks",
+            bool_long=_TIMEOUT_BOOL_LONG,
+            value_long=_TIMEOUT_VALUE_LONG,
+        )
+        if next_index is None or next_index >= len(tokens):
+            return None
+        return next_index + 1
+    if cmd == "conda" and index + 1 < len(tokens) and tokens[index + 1] == "run":
+        return _skip_wrapper_options(
+            tokens,
+            index + 2,
+            bool_short="v",
+            value_short="np",
+            bool_long=_CONDA_RUN_BOOL_LONG,
+            value_long=_CONDA_RUN_VALUE_LONG,
+        )
+    if cmd == "docker" and index + 1 < len(tokens) and tokens[index + 1] == "exec":
+        next_index = _skip_wrapper_options(
+            tokens,
+            index + 2,
+            bool_short="itd",
+            value_short="weu",
+            bool_long=_DOCKER_EXEC_BOOL_LONG,
+            value_long=_DOCKER_EXEC_VALUE_LONG,
+        )
+        if next_index is None or next_index >= len(tokens):
+            return None
+        return next_index + 1
+    return index
+
+
+def _unwrap_shell_script(current: str) -> str | None:
+    """Extract the script operand from a direct or transparently wrapped shell ``-c`` command."""
+    try:
+        tokens = shlex.split(current)
+    except ValueError:
+        return None
+
+    index = 0
+    while index < len(tokens):
+        next_index = _peel_wrapper_step(tokens, index)
+        if next_index is None:
+            return None
+        if next_index <= index:
+            break
+        index = next_index
+
+    if index >= len(tokens) or os.path.basename(tokens[index]) not in _SHELL_NAMES:
+        return None
+
+    i = index + 1
+    saw_c = False
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--", "-"):
+            i += 1
+            break
+        if tok.startswith("--"):
+            if tok in _SHELL_LONG_NONEXEC_FLAGS:
+                return None
+            if tok in _SHELL_LONG_VALUE_FLAGS:
+                if i + 1 >= len(tokens):
+                    return None
+                i += 2
+                continue
+            name, sep, _ = tok.partition("=")
+            if sep and name in _SHELL_LONG_VALUE_FLAGS:
+                i += 1
+                continue
+            i += 1
+            continue
+        if len(tok) >= 2 and tok[0] in ("-", "+") and tok[1:].isascii() and tok[1:].isalpha():
+            flags = tok[1:]
+            if tok[0] == "-":
+                if "D" in flags:
+                    return None
+                if "c" in flags:
+                    saw_c = True
+            arg_count = sum(1 for ch in flags if ch in ("o", "O"))
+            if i + arg_count >= len(tokens):
+                return None
+            i += 1 + arg_count
+            continue
+        break
+
+    if not saw_c or i >= len(tokens):
+        return None
+    return tokens[i]
+
+
+def _matches_command(command: str, pattern: str, *, _depth: int = 0) -> bool:
     # A comment starts at a word boundary. Consume quotes and escapes
     # first so a literal hash cannot hide a later command on the line.
     quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
@@ -656,10 +906,10 @@ def _matches_command(command: str, pattern: str) -> bool:
         parameter = r"\$\{[^{}]*\}"
         words = rf"""(?:{quoted}|{parameter}|[^ \t\n;&|()<>'"\\])+"""
         command = re.sub(rf"\\\n|#[^\n]*|({words})", r"\1", command, flags=re.DOTALL)
-    return any(_matches_scope(scope, pattern, quoted) for scope in _command_scopes(command))
+    return any(_matches_scope(scope, pattern, quoted, _depth=_depth) for scope in _command_scopes(command))
 
 
-def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
+def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) -> bool:
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
     parents: list[str] = []
@@ -672,14 +922,21 @@ def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
             return False
         if re.match(r"\s*command\s+(?:-\S+\s+)*-[a-zA-Z]*[vV][a-zA-Z]*(?:\s|$)", current):
             return False
-        shell = re.match(r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+", current)
+        script = _unwrap_shell_script(current)
+        if script is not None:
+            # Only the first operand after -c is a script. The rest is data.
+            if _depth >= _MAX_SHELL_UNWRAP_DEPTH or not script:
+                return False
+            return _matches_command(script, pattern, _depth=_depth + 1)
+        shell = re.match(
+            r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+",
+            current,
+        )
         if shell:
             try:
-                args = shlex.split(current[shell.end():])
+                shlex.split(current[shell.end():])
             except ValueError:
                 return bool(re.search(pattern, current))
-            # Only the first word after -c is a script. The rest is data.
-            return bool(args) and _matches_command(args[0], pattern)
         masked = re.sub(quoted, "_", current, flags=re.DOTALL)
         if "'" in masked or '"' in masked:
             return bool(re.search(pattern, current))

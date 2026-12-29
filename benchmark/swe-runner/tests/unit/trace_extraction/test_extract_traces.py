@@ -1390,3 +1390,189 @@ def test_command_lookups_are_not_tool_invocations(
         trace["git_diff_command_count"],
         trace["search_command_count"],
     ) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("docker exec -w /repo c bash -c 'pytest -q'", "pytest -q"),
+        (
+            "docker exec -it -u root -e PYTHONPATH=. --workdir=/repo -- c /bin/bash -lc 'git diff'",
+            "git diff",
+        ),
+        ('docker exec -w "/my work/dir" -e "FOO=a b" c bash -c \'pytest -q\'', "pytest -q"),
+        ("timeout 120 bash -lc 'pytest -q'", "pytest -q"),
+        ("timeout --signal=KILL -k 5s --foreground 60 sh -c 'grep -rn needle src/'", "grep -rn needle src/"),
+        ("PYTHONPATH=. FOO=bar bash -c 'pytest -q'", "pytest -q"),
+        ("env -i -u FOO --chdir /tmp BAR=1 sh -c 'git diff --stat'", "git diff --stat"),
+        ("env -iu FOO -- BAR=1 dash -ec 'rg TODO'", "rg TODO"),
+        ("conda run -n testbed bash -c 'pytest -q'", "pytest -q"),
+        (
+            "conda run --no-capture-output --live-stream --cwd /repo -p /opt/env -- zsh -ceu 'pytest'",
+            "pytest",
+        ),
+        ("nohup -- bash -c 'pytest -q'", "pytest -q"),
+        ("nice -n 10 bash -c 'pytest -q'", "pytest -q"),
+        ("nice --adjustment=5 ksh -c 'git diff'", "git diff"),
+        ("stdbuf -oL -eL bash -c 'rg needle'", "rg needle"),
+        ("sudo -n -H -u root -E FOO=1 bash -c 'pytest -q'", "pytest -q"),
+        ("command -p bash -c 'pytest -q'", "pytest -q"),
+        ("bash -o errexit -c 'pytest -q'", "pytest -q"),
+        ("bash +o pipefail --login --norc --noprofile --rcfile /tmp/rc -c 'pytest -q'", "pytest -q"),
+        ("bash --init-file=/tmp/init -c -- 'pytest -q'", "pytest -q"),
+        ("env FOO=1 bash -c 'pwd' pytest", "pwd"),
+        ("bash -c '' pytest", ""),
+        ("command -v bash -c 'pytest'", None),
+        ("command -p -V bash -c 'pytest'", None),
+        ("env FOO=1 command -v bash -c 'pytest'", None),
+        ("bash -- -c 'pytest'", None),
+        ("bash +c 'pytest'", None),
+        ("bash -c", None),
+        ("docker exec --help c bash -c 'pytest'", None),
+        ("bash -c 'unterminated", None),
+        ("echo \"docker exec -w /repo c bash -c 'pytest'\"", None),
+    ],
+)
+def test_unwrap_shell_script_handles_wrappers_and_options(command: str, expected: str | None) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import _unwrap_shell_script
+
+    assert _unwrap_shell_script(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("docker exec -w /repo c bash -c 'pytest -q'", (1, 0, 0)),
+        (
+            "docker exec -w /repo c bash -lc "
+            "'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed "
+            "&& python -m pytest tests/test_a.py -x -v'",
+            (1, 0, 0),
+        ),
+        ("docker exec -w /repo c bash -c 'git diff'", (0, 1, 0)),
+        ("docker exec -w /repo c bash -c 'rg TODO src/'", (0, 0, 1)),
+        (
+            'docker exec -it -u root -e PYTHONPATH=. -w "/my work" c '
+            "/bin/bash -lc 'pytest -q && git diff --stat && grep -rn needle src/'",
+            (1, 1, 1),
+        ),
+        ("timeout 120 bash -lc 'pytest -q'", (1, 0, 0)),
+        ("timeout --signal=KILL 60 sh -c 'grep -rn needle src/'", (0, 0, 1)),
+        ("PYTHONPATH=. bash -c 'pytest -q'", (1, 0, 0)),
+        ("env -u FOO BAR=1 sh -c 'git diff --stat'", (0, 1, 0)),
+        ("conda run -n testbed bash -c 'pytest -q'", (1, 0, 0)),
+        ("conda run --no-capture-output --prefix /opt/conda/envs/testbed -- bash -c 'git diff'", (0, 1, 0)),
+        ("nohup nice -n 5 stdbuf -oL -eL bash -c 'rg TODO src/'", (0, 0, 1)),
+        ("sudo -u root -E FOO=1 bash -c 'pytest -q'", (1, 0, 0)),
+        ("command -p bash -c 'git diff'", (0, 1, 0)),
+        ("bash -o errexit -c 'pytest -q'", (1, 0, 0)),
+        ("bash --login --norc --noprofile --rcfile /tmp/rc +o pipefail -c 'rg needle src/'", (0, 0, 1)),
+        ("docker exec -w /repo c bash -c \"timeout 60 sh -c 'pytest -q'\"", (1, 0, 0)),
+        ("docker exec -w /repo c bash -c 'pwd # pytest -q\ngit diff'", (0, 1, 0)),
+        ("echo \"docker exec -w /repo c bash -c 'pytest'\"", (0, 0, 0)),
+        ("timeout 60 bash -c 'echo pytest && printf \"git diff\"'", (0, 0, 0)),
+        ("timeout 60 bash -c 'which rg'", (0, 0, 0)),
+        ("env FOO=1 bash -c 'pwd' pytest", (0, 0, 0)),
+        ("docker exec -w /repo c bash -c 'pwd' pytest", (0, 0, 0)),
+        ("command -v bash -c 'pytest'", (0, 0, 0)),
+        ("env FOO=1 command -v bash -c 'pytest'", (0, 0, 0)),
+        ("docker exec -w /repo c bash -c 'cd /repo && pytest -q", (1, 0, 0)),
+        ("bash -c 'bash -c \"bash -c \\\"bash -c pytest\\\"\"'", (1, 0, 0)),
+        (
+            "bash -c 'bash -c \"bash -c \\\"bash -c \\\\\\\"bash -c pytest\\\\\\\"\\\"\"'",
+            (0, 0, 0),
+        ),
+    ],
+)
+@pytest.mark.parametrize("include_steps", [True, False])
+def test_wrapped_shell_commands_in_trace_metrics(
+    tmp_path: Path, command: str, expected: tuple[int, int, int], include_steps: bool
+) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import (
+        _is_git_diff_command,
+        _is_pytest_command,
+        _is_search_command,
+        reconstruct_openclaw_jsonl_session,
+    )
+
+    assert (
+        int(_is_pytest_command(command)),
+        int(_is_git_diff_command(command)),
+        int(_is_search_command(command)),
+    ) == expected
+
+    path = tmp_path / "wrapped.jsonl"
+    call = {"type": "toolCall", "name": "exec", "arguments": {"command": command}}
+    message = {"role": "assistant", "content": [call], "usage": {"input": 3}}
+    path.write_text(json.dumps({"type": "message", "message": message}) + "\n", encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path, include_steps=include_steps)
+    assert trace is not None
+    assert trace["exec_command_count"] == 1
+    assert (
+        trace["pytest_command_count"],
+        trace["git_diff_command_count"],
+        trace["search_command_count"],
+    ) == expected
+
+
+def test_record_and_analyze_wrapped_docker_exec_trace_metrics(tmp_path: Path) -> None:
+    profiles_root = tmp_path / "openclaw-profiles"
+    sessions_dir = profiles_root / "django__django-12345" / "agents" / "django__django-12345" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    session_file = sessions_dir / "session-wrapped.jsonl"
+    commands = [
+        "docker exec -w /testbed swe-c1 bash -c 'rg TODO src/'",
+        (
+            "docker exec -w /testbed swe-c1 bash -lc "
+            "'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed "
+            "&& python -m pytest tests/test_a.py -x -v'"
+        ),
+        "docker exec -w /testbed swe-c1 bash -c 'git diff --stat'",
+        "docker exec -w /testbed swe-c1 bash -c 'echo pytest && which rg'",
+    ]
+    events = [
+        {"type": "session", "id": "session-wrapped", "timestamp": "2026-04-24T00:00:00+00:00"},
+        {
+            "type": "message",
+            "id": "user-1",
+            "timestamp": "2026-04-24T00:00:01+00:00",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Issue ID: django__django-12345\n"}]},
+        },
+        {
+            "type": "message",
+            "id": "assistant-1",
+            "timestamp": "2026-04-24T00:00:02+00:00",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "id": f"tc-{idx}", "name": "exec", "arguments": {"command": cmd}}
+                    for idx, cmd in enumerate(commands, start=1)
+                ],
+                "usage": {"input": 40, "output": 10},
+                "model": "gpt-5.2",
+                "provider": "openai",
+            },
+        },
+    ]
+    session_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    trace_root = tmp_path / "traces"
+    recorded = record_openclaw_jsonl_traces_in_window(
+        parse_time_value("2026-04-24T00:00:00+00:00"),
+        parse_time_value("2026-04-24T00:00:10+00:00"),
+        profiles_root=profiles_root,
+        trace_root=trace_root,
+    )
+    assert len(recorded) == 1
+    data = json.loads(recorded[0].read_text(encoding="utf-8"))
+    assert data["exec_command_count"] == 4
+    assert data["pytest_command_count"] == 1
+    assert data["git_diff_command_count"] == 1
+    assert data["search_command_count"] == 1
+
+    per_trace_rows, _ = analyze_trace_files(trace_root, include_metrics=True)
+    assert len(per_trace_rows) == 1
+    assert per_trace_rows[0]["exec_command_count"] == 4
+    assert per_trace_rows[0]["pytest_command_count"] == 1
+    assert per_trace_rows[0]["git_diff_command_count"] == 1
+    assert per_trace_rows[0]["search_command_count"] == 1
