@@ -88,6 +88,14 @@ class HeartbeatDocsTests(unittest.TestCase):
         self.assertIn("scripts/check_heartbeat.py", text)
         self.assertTrue(any(e.get("enabled") is True for e in _heartbeat_examples(text)))
 
+    def test_checker_documents_single_component_validation(self):
+        text = _text()
+        self.assertIn("--agent-id", text)
+        self.assertIn("QWENPAW_HEARTBEAT_FILE", text)
+        self.assertIn("workspaces/", text)
+        self.assertIn("单个目录名", text)
+        self.assertIn("路径分隔符", text)
+
     def test_heartbeat_vs_cron_table_lists_inbox_delivery(self):
         tables = [
             table for table in _tables(_text())

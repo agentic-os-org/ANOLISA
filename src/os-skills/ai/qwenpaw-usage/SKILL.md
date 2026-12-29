@@ -88,7 +88,7 @@ tags: ["qwenpaw"]
 qwenpaw daemon reload-config
 ```
 
-可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效。请在与服务相同的用户和环境下运行，并核对输出的 `Workspace`。脚本优先使用显式指定的 `--working-dir`，其次使用当前进程中非空的 `QWENPAW_WORKING_DIR`，再依次选择已存在的旧目录 `~/.copaw` 和默认目录 `~/.qwenpaw`。若服务在容器中或使用了单独的环境配置，请显式指定对应的工作目录。
+可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效。请在与服务相同的用户和环境下运行，并核对输出的 `Workspace`。脚本优先使用显式指定的 `--working-dir`，其次使用当前进程中非空的 `QWENPAW_WORKING_DIR`，再依次选择已存在的旧目录 `~/.copaw` 和默认目录 `~/.qwenpaw`。若服务在容器中或使用了单独的环境配置，请显式指定对应的工作目录。`--agent-id` 必须是 `workspaces/` 下的单个目录名（不能为空、`.`、`..` 或包含 `/`、`\`）；`QWENPAW_HEARTBEAT_FILE` 也必须是该工作区内的单个文件名，不能包含路径分隔符，否则检查器会报错并退出 1。
 
 ```bash
 python3 scripts/check_heartbeat.py --agent-id default

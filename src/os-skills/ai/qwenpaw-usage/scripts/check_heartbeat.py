@@ -225,16 +225,59 @@ def _read_json(path, problems):
         return _UNREADABLE
 
 
+def _is_single_path_component(value):
+    """Return True when value is one safe directory or file name."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        return False
+    if "/" in value or "\\" in value or "\x00" in value:
+        return False
+    if os.path.isabs(value) or os.path.splitdrive(value)[0]:
+        return False
+    return True
+
+
+def _validate_workspace_inputs(agent_id, filename):
+    """Return problems for unsafe agent ids or heartbeat filenames."""
+    problems = []
+    if not _is_single_path_component(agent_id):
+        problems.append(
+            "--agent-id must be a single directory name under workspaces/; got %r"
+            % (agent_id,)
+        )
+    if not _is_single_path_component(filename):
+        problems.append(
+            "QWENPAW_HEARTBEAT_FILE must be a single filename inside the agent workspace; got %r"
+            % (filename,)
+        )
+    return problems
+
+
+def _workspace_paths(root, agent_id, filename):
+    """Build the workspace, heartbeat, and agent config paths."""
+    workspace = os.path.join(root, "workspaces", agent_id)
+    return (
+        workspace,
+        os.path.join(workspace, filename),
+        os.path.join(workspace, "agent.json"),
+    )
+
+
 def check_heartbeat(working_dir, agent_id, environ=None):
     """Return (problems, info) for one agent's heartbeat configuration."""
     env = os.environ if environ is None else environ
     root = os.path.expanduser(working_dir)
-    workspace = os.path.join(root, "workspaces", agent_id)
     filename = env.get("QWENPAW_HEARTBEAT_FILE", "HEARTBEAT.md")
-    heartbeat_file = os.path.join(workspace, filename)
-    agent_json = os.path.join(workspace, "agent.json")
-    problems = []
     warnings = []
+    problems = _validate_workspace_inputs(agent_id, filename)
+    if problems:
+        return problems, {
+            "workspace": None,
+            "heartbeat_file": None,
+            "agent_json": None,
+            "heartbeat": None,
+            "warnings": warnings,
+        }
+    workspace, heartbeat_file, agent_json = _workspace_paths(root, agent_id, filename)
     info = {"workspace": workspace, "heartbeat_file": heartbeat_file, "agent_json": agent_json, "heartbeat": None, "warnings": warnings}
     if not os.path.isfile(heartbeat_file):
         problems.append("%s not found; QwenPaw reads it from the agent workspace" % heartbeat_file)
