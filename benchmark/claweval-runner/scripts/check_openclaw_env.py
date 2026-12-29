@@ -56,7 +56,7 @@ from config_paths import (  # noqa: E402
     validate_file_target as _validate_file_target,
 )
 
-_DEFAULT_OPENCLAW_CONFIG = (Path.home() / ".openclaw" / "openclaw.json") if _has_available_home() else None
+_DEFAULT_OPENCLAW_CONFIG = _expand_path("~/.openclaw/openclaw.json") if _has_available_home() else None
 
 
 def _initial_openclaw_config() -> Path | None:
@@ -103,9 +103,7 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"), label="OPENCLAW_CONFIG")
     if env_config is not None:
         return env_config
-    if not _has_available_home():
-        raise ValueError("Cannot resolve default openclaw config path: home directory is unavailable or blank")
-    return Path.home() / ".openclaw" / "openclaw.json"
+    return _expand_path("~/.openclaw/openclaw.json", label="default config path")
 
 
 def _is_claweval_agent(agent: object) -> bool:
