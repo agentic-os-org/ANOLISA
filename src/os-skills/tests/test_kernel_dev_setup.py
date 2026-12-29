@@ -124,6 +124,11 @@ def build_env(
         target.mkdir(parents=True)
         (target / "Makefile").write_text("# stub kernel build tree\n")
         build_dir.symlink_to(target, target_is_directory=True)
+    elif build_dir_mode == "symlink_target_with_newline":
+        target = root / "usr" / "src" / "kernels" / f"{KERNEL_VER}\nINJECTED"
+        target.mkdir(parents=True)
+        (target / "Makefile").write_text("# stub kernel build tree\n")
+        build_dir.symlink_to(target, target_is_directory=True)
     elif build_dir_mode == "dangling_symlink":
         build_dir.symlink_to(root / "usr" / "src" / "kernels" / KERNEL_VER)
     elif build_dir_mode == "symlink_to_file":
@@ -438,6 +443,22 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, output)
         self.assertIn(str(root / "usr" / "src" / "kernels" / KERNEL_VER), proc.stdout)
         self.assertIn("Setup Complete", proc.stdout)
+
+    def test_symlink_target_with_newline_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_setup(
+                root,
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="symlink_target_with_newline",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, output)
+        self.assertIn("must not contain newlines or control characters", proc.stderr)
+        self.assertNotIn("INJECTED", output)
+        self.assertNotIn("Setup Complete", proc.stdout)
 
     def test_failing_gcc_version_probe_fails_setup(self) -> None:
         """A gcc binary on PATH whose --version exits non-zero must fail setup."""

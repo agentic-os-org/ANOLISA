@@ -105,7 +105,13 @@ if contains_control_char "$BUILD_DIR"; then
     BUILD_DIR_INVALID=true
 elif [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
-    printf '  %b✓%b %s -> %s\n' "$GREEN" "$NC" "$BUILD_DIR" "$REAL_PATH"
+    if contains_control_char "$REAL_PATH"; then
+        printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC"
+        BUILD_DIR_MISSING=true
+        BUILD_DIR_INVALID=true
+    else
+        printf '  %b✓%b %s -> %s\n' "$GREEN" "$NC" "$BUILD_DIR" "$REAL_PATH"
+    fi
 else
     if [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
         printf '  %b✗%b %s (not accessible)\n' "$RED" "$NC" "$BUILD_DIR"

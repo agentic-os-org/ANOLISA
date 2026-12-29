@@ -153,6 +153,10 @@ fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
    && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
+    if contains_control_char "$REAL_PATH"; then
+        printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC" >&2
+        exit 1
+    fi
     printf '  %b✓%b Kernel build directory: %s\n' "$GREEN" "$NC" "$REAL_PATH"
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
     printf '  %b✗%b Kernel build directory symlink is broken: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2

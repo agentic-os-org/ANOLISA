@@ -165,6 +165,21 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("All dependencies are installed!", proc.stdout)
 
+    def test_symlink_target_with_newline_is_rejected(self) -> None:
+        def setup(root: Path, build: Path) -> None:
+            target = root / "kernel-src\nINJECTED"
+            target.mkdir()
+            (target / "Makefile").write_text("all:\n", encoding="utf-8")
+            build.symlink_to(target)
+
+        proc = self._run_check_env(setup)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "must not contain newlines or control characters", proc.stdout
+        )
+        self.assertNotIn("INJECTED", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+
     def test_directory_without_makefile_fails_as_incomplete(self) -> None:
         proc = self._run_check_env(lambda _root, build: build.mkdir())
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
