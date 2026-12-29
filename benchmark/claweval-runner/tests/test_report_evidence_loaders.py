@@ -871,6 +871,9 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
         ([{"type": "trace_end", "failure_modes": ["TimeoutError: private detail"]}], "trace_end.failure_modes"),
         ([{"type": "trace_start", "trace_id": "A"}] * 2, "second trace_start"),
         ([{"type": "trace_start"}] * 2, "second trace_start"),
+        ([{"type": "message"}, {"type": "trace_start"}], "before trace_start"),
+        ([{"type": "grading_result"}, {"type": "trace_start"}], "before trace_start"),
+        ([{"type": "trace_end"}, {"type": "trace_start"}], "before trace_start"),
         (
             [{"type": "trace_end"}, {"type": "message", "message": {"role": "user"}}],
             "message after trace_end",

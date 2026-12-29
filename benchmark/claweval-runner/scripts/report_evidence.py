@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from trace_events import EXECUTION_EVENTS
+from trace_events import EXECUTION_EVENTS, TRIAL_EVIDENCE
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -229,6 +229,7 @@ def load_grading_result(
     missing = object()
     trace_id = missing
     started = False
+    evidence_seen = False
     task_id = resolve_task_id(Path(trace_path).name)
     with open(trace_path, encoding="utf-8-sig") as file:
         for number, line in enumerate(file, 1):
@@ -258,8 +259,12 @@ def load_grading_result(
                 # Match the grader even when both headers carry the same ID.
                 if started:
                     raise InvalidTrialEvidence(f"second trace_start at line {number}")
+                if evidence_seen:
+                    raise InvalidTrialEvidence(f"trial evidence before trace_start at line {number}")
                 started = True
             kind = event.get("type")
+            if kind in TRIAL_EVIDENCE:
+                evidence_seen = True
             if trace_end is not None and kind in EXECUTION_EVENTS:
                 raise InvalidTrialEvidence(f"{kind} after trace_end at line {number}")
             if kind == "grading_result":

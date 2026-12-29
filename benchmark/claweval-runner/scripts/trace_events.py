@@ -17,3 +17,6 @@
 # Regrades and repeated terminal summaries are not new execution.
 # A tuple also tolerates malformed, unhashable event types.
 EXECUTION_EVENTS = ("message", "tool_dispatch", "audit_snapshot", "media_load", "compact")
+
+# Headerless archives are valid, but a later header cannot own earlier evidence.
+TRIAL_EVIDENCE = (*EXECUTION_EVENTS, "trace_end", "grading_result")
