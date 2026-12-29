@@ -283,7 +283,7 @@ ensure_path() {
             return 1
           fi
           case "$word" in
-            then|do|else|elif|if|while|until|'!'|fi|done|esac)
+            then|do|else|elif|if|while|until|'!'|fi|done|'esac')
               _reset_command; return 1 ;;
             export|declare|readonly)
               _declaration=1; return 1 ;;
