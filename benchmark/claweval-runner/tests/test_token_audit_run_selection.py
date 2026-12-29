@@ -41,6 +41,46 @@ def write_pair(root: Path, name: str) -> None:
     (run / "trial.jsonl").write_text(json.dumps(trace) + "\n", encoding="utf-8")
 
 
+@pytest.mark.parametrize("suffix", [".session.jsonl", ".SESSION.JSONL"])
+@pytest.mark.parametrize("tokens", [10, 17])
+def test_trace_case_alias_is_counted_once(tmp_path: Path, suffix: str, tokens: int) -> None:
+    write_pair(tmp_path, "audit")
+    run = tmp_path / "audit"
+    original = run / "sessions" / "trial.session.jsonl"
+    original.rename(original.with_name("trial" + suffix))
+    trace = run / "trial.jsonl"
+    rows = [{"type": "trace_start"}, json.loads(trace.read_text(encoding="utf-8"))]
+    rows[1]["usage"]["input_tokens"] = tokens
+    trace.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    trace.rename(run / "TRIAL.jsonl")
+    if not trace.exists():
+        pytest.skip("requires case-insensitive lookup")
+    if suffix.isupper() and not original.with_name("trial" + suffix).match("*.session.jsonl"):
+        pytest.skip("the host matches session suffixes case-sensitively")
+
+    report = tmp_path / "audit.csv"
+    result = invoke(tmp_path, "--run", "audit", "--detail", "--per-turn", "--csv", str(report))
+    assert result.returncode == 0, result.stderr
+    assert "total_pairs: 1" in result.stdout
+    assert "missing_session: 0" in result.stdout
+    assert "missing_trace: 0" in result.stdout
+    assert f"matched: {int(tokens == 10)}" in result.stdout
+    assert len(report.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_separate_case_variant_is_still_an_orphan(tmp_path: Path) -> None:
+    write_pair(tmp_path, "audit")
+    orphan = tmp_path / "audit" / "TRIAL.jsonl"
+    if orphan.exists():
+        pytest.skip("requires distinct case variants")
+    orphan.write_text('{"type":"trace_start"}\n', encoding="utf-8")
+    result = invoke(tmp_path, "--run", "audit", "--detail")
+    assert result.returncode == 0, result.stderr
+    assert "total_pairs: 2" in result.stdout
+    assert "matched: 1" in result.stdout
+    assert "missing_session: 1" in result.stdout
+
+
 @pytest.mark.parametrize("kind", ["missing", "file", "empty", "empty-sessions"])
 def test_invalid_selected_run_fails_before_export(tmp_path: Path, kind: str) -> None:
     selected = tmp_path / kind
