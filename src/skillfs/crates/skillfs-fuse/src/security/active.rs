@@ -235,6 +235,13 @@ impl From<ActiveMappingError> for ActiveResolverError {
     }
 }
 
+#[derive(Default)]
+struct ResolverState {
+    entries: HashMap<String, (ActiveTarget, u64)>,
+    // Recreating a forgotten entry must not reuse its previous revision.
+    next_revision: u64,
+}
+
 /// Pure in-memory `skill name -> ActiveTarget` mapping.
 ///
 /// Concurrent reads are cheap (`RwLock` read-locked snapshot via
@@ -245,7 +252,7 @@ pub struct ActiveSkillResolver {
     source_root: PathBuf,
     target_root: PathBuf,
     store: Option<SharedSkillStore>,
-    entries: RwLock<HashMap<String, ActiveTarget>>,
+    state: RwLock<ResolverState>,
     /// Test-only counter of [`Self::get`] calls, used to assert the
     /// pinned-resolution boundary consults the resolver exactly once. Compiled
     /// out of production builds so `get` stays a plain read on the hot path.
@@ -300,7 +307,7 @@ impl ActiveSkillResolver {
             target_root: source_root.clone(),
             source_root,
             store: None,
-            entries: RwLock::new(HashMap::new()),
+            state: RwLock::new(ResolverState::default()),
             #[cfg(test)]
             get_calls: AtomicU64::new(0),
             #[cfg(test)]
@@ -390,7 +397,29 @@ impl ActiveSkillResolver {
     /// ledger interpretation. Provided for tests, seeding, and the
     /// future hook handler that already has a typed `ActiveTarget`.
     pub fn set(&self, skill_name: impl Into<String>, target: ActiveTarget) {
-        self.entries.write().insert(skill_name.into(), target);
+        self.set_with_revision(skill_name, target);
+    }
+
+    /// Return the revision of this publication even if another writer follows immediately.
+    pub(super) fn set_with_revision(
+        &self,
+        skill_name: impl Into<String>,
+        target: ActiveTarget,
+    ) -> u64 {
+        let mut state = self.state.write();
+        state.next_revision += 1;
+        let revision = state.next_revision;
+        state.entries.insert(skill_name.into(), (target, revision));
+        revision
+    }
+
+    /// Zero denotes a skill with no active mapping.
+    pub(super) fn revision(&self, skill_name: &str) -> u64 {
+        self.state
+            .read()
+            .entries
+            .get(skill_name)
+            .map_or(0, |(_, revision)| *revision)
     }
 
     /// **Low-level / unchecked**: translate a [`LedgerResolveResult`]
@@ -413,9 +442,7 @@ impl ActiveSkillResolver {
         result: &LedgerResolveResult,
     ) -> Result<ActiveTarget, ActiveMappingError> {
         let target = self.target_from_resolve(result)?;
-        self.entries
-            .write()
-            .insert(result.skill_name.clone(), target.clone());
+        self.set(&result.skill_name, target.clone());
         Ok(target)
     }
 
@@ -533,12 +560,21 @@ impl ActiveSkillResolver {
     /// Remove the entry for `skill_name`. Pure helper; D1.0 does not call
     /// this from the FUSE side.
     pub fn forget(&self, skill_name: &str) -> Option<ActiveTarget> {
-        self.entries.write().remove(skill_name)
+        self.state
+            .write()
+            .entries
+            .remove(skill_name)
+            .map(|(target, _)| target)
     }
 
     /// Snapshot copy of the current mapping. Cheap clone; not a live view.
     pub fn snapshot(&self) -> HashMap<String, ActiveTarget> {
-        self.entries.read().clone()
+        self.state
+            .read()
+            .entries
+            .iter()
+            .map(|(name, (target, _))| (name.clone(), target.clone()))
+            .collect()
     }
 
     /// Look up the active target for `skill_name`, cloned out of the map.
@@ -550,7 +586,11 @@ impl ActiveSkillResolver {
                 self.open_decision_reads.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.entries.read().get(skill_name).cloned()
+        self.state
+            .read()
+            .entries
+            .get(skill_name)
+            .map(|(target, _)| target.clone())
     }
 
     /// Test-only count of [`Self::get`] calls since construction. Used by the
@@ -570,7 +610,7 @@ impl ActiveSkillResolver {
 
     /// Number of entries currently mapped.
     pub fn len(&self) -> usize {
-        self.entries.read().len()
+        self.state.read().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -761,6 +801,21 @@ mod tests {
         r.set_from_resolve(&make_fallback()).unwrap();
         let current = r.get("demo-weather").unwrap();
         assert!(matches!(current, ActiveTarget::Snapshot { .. }));
+    }
+
+    #[test]
+    fn revisions_track_each_skill_across_forget_and_republication() {
+        let resolver = ActiveSkillResolver::new("/srv/skills");
+        let target = resolver.set_from_resolve(&make_current()).unwrap();
+        let first = resolver.revision("demo-weather");
+        assert_ne!(first, 0);
+        resolver.set("other", target);
+        assert_eq!(resolver.revision("demo-weather"), first);
+
+        resolver.forget("demo-weather");
+        assert_eq!(resolver.revision("demo-weather"), 0);
+        resolver.set_from_resolve(&make_current()).unwrap();
+        assert!(resolver.revision("demo-weather") > first);
     }
 
     #[test]
