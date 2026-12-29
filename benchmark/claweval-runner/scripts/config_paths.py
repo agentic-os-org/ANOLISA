@@ -41,6 +41,11 @@ def _is_bare_home_target(raw: str) -> bool:
     )
 
 
+def _usable_home(value: str) -> bool:
+    # A relative home would redirect cleanup into the working directory.
+    return not has_control_chars(value) and Path(value).is_absolute()
+
+
 def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
     is_current = _is_current_user_tilde(raw)
@@ -52,15 +57,16 @@ def has_available_home(raw: str = "~") -> bool:
                 val = os.environ[key]
                 if not val.strip() or has_control_chars(val):
                     return False
-                if key == "HOMEPATH" and has_control_chars(os.environ.get("HOMEDRIVE", "")):
-                    return False
-                return True
+                if key == "HOMEPATH":
+                    drive = os.environ.get("HOMEDRIVE", "")
+                    if has_control_chars(drive):
+                        return False
+                    val = os.path.join(drive, val)
+                return _usable_home(val)
         if "HOME" in os.environ:
-            val = os.environ["HOME"]
-            return bool(val.strip()) and not has_control_chars(val)
+            return _usable_home(os.environ["HOME"])
     elif is_current and "HOME" in os.environ:
-        val = os.environ["HOME"]
-        return bool(val.strip()) and not has_control_chars(val)
+        return _usable_home(os.environ["HOME"])
     elif not is_current:
         username = raw[1:].split("/", 1)[0]
         try:
@@ -70,14 +76,14 @@ def has_available_home(raw: str = "~") -> bool:
             if not callable(getpwnam):
                 return False
             pw_dir = getpwnam(username).pw_dir
-            return bool(pw_dir.strip()) and not has_control_chars(pw_dir)
+            return _usable_home(pw_dir)
         except (ImportError, KeyError, AttributeError):
             return False
     try:
         home_str = str(Path.home())
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and not has_control_chars(home_str)
+    return _usable_home(home_str)
 
 
 def expand_config_path(path: str | Path, *, label: str = "config path") -> Path:
