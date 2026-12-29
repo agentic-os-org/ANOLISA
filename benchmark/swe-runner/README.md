@@ -476,8 +476,12 @@ When collecting tokenless session evidence, the runner prefers
 when no readable session JSONL is present (such as on OpenClaw 2026.8.2). The
 SQLite fallback matches only rows with the exact text `session_id`, applies
 optional `agent_id` and `instance_id` checks across ordinary and generated
-columns, and reports `observation_status: "partial"` when malformed rows appear
-alongside valid `exec` and RTK calls.
+columns, prefers non-NULL `event_json`, and decodes packed `event_zstd` rows
+(bounded to 4 MiB compressed and uncompressed, verified against
+`event_utf8_bytes`) on Python 3.14+ with `compression.zstd`. Malformed,
+oversized, or undecodable packed rows (including when `compression.zstd` is
+unavailable on Python <3.14) degrade to `observation_status: "partial"` while
+preserving valid neighboring `exec` and RTK calls.
 
 Tokenless and Headroom use the session header (`type: session`, `id`) to
 exclude another session's turns until the requested session resumes. A

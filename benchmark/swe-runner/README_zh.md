@@ -431,8 +431,12 @@ swe-runner run \
 （`session.source: "jsonl"`）；缺少可读会话 JSONL 时（例如 OpenClaw
 2026.8.2），会以只读方式回退到 `agents/<agent_id>/agent/openclaw-agent.sqlite`
 （`session.source: "sqlite"`）。SQLite 回退仅匹配文本完全一致的 `session_id`，
-对普通列与生成列均校验可选的 `agent_id` 与 `instance_id`；遇到损坏的事件行时将
-`observation_status` 标记为 `"partial"`，同时继续统计有效的 `exec` 与 RTK 调用。
+对普通列与生成列均校验可选的 `agent_id` 与 `instance_id`，优先读取非 NULL 的
+`event_json`，并在带有标准库模块 `compression.zstd` 的 Python 3.14+ 上解码压缩的
+`event_zstd` 行（核对 `event_utf8_bytes`，压缩帧与解压后内容均限制在 4 MiB 以内）。
+遇到损坏、超限或无法解码的压缩行（包括 Python <3.14 缺少 `compression.zstd` 时），
+会将 `observation_status` 降级标记为 `"partial"`，同时继续统计同库中其他有效的
+`exec` 与 RTK 调用。
 
 Tokenless 和 Headroom 根据会话头（`type: session` 中的 `id`）跳过其他会话的记录，
 直到再次读到目标会话头。单条事件的会话、代理或实例 ID 与本次运行不符时，只跳过该事件。
