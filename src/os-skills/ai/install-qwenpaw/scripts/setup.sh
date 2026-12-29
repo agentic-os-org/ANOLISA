@@ -177,6 +177,20 @@ SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
+# Staged temp files are registered here so HUP/INT/TERM remove them on exit.
+TMP_PATHS=(); tmp_pid=""
+cleanup_temp_paths() {
+  local status=$? path
+  trap - EXIT
+  trap '' HUP INT TERM
+  for path in ${TMP_PATHS[@]+"${TMP_PATHS[@]}"} ${tmp_pid:+"$tmp_pid"}; do
+    rm -f -- "$path" 2>/dev/null || true
+  done
+  exit "$status"
+}
+trap cleanup_temp_paths EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
 _has_control_chars() {
   local value="$1" LC_ALL=C
   case "$value" in
@@ -419,11 +433,26 @@ import json
 import math
 import os
 import shutil
+import signal
 import stat
 import sys
 import tempfile
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+
+def _terminate(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+for _name in ("SIGHUP", "SIGTERM"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        try:
+            signal.signal(_sig, _terminate)
+        except (OSError, ValueError):
+            pass
 
 
 def _validate_utf8_strings(data, template: Path) -> None:
@@ -648,6 +677,7 @@ for md_file in "${REQUIRED_MD_FILES[@]}"; do
   fi
   if [ -f "$src" ]; then
     tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
+    TMP_PATHS+=("$tmp_md")
     if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
       :
     else

@@ -41,6 +41,20 @@ SKIP_TOKENLESS=false
 # the exit code, and "configured" must not be reported for a failed write.
 CONFIG_WRITE_FAILED=false
 
+# Staged temp files are registered here so HUP/INT/TERM remove them on exit.
+TMP_PATHS=()
+cleanup_temp_paths() {
+  local status=$? path
+  trap - EXIT
+  trap '' HUP INT TERM
+  for path in ${TMP_PATHS[@]+"${TMP_PATHS[@]}"}; do
+    rm -f -- "$path" 2>/dev/null || true
+  done
+  exit "$status"
+}
+trap cleanup_temp_paths EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
 usage() {
   printf '%s\n' \
     'Usage: bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]' \
@@ -763,6 +777,7 @@ clear_nvm_conflicting_npm_prefix() {
       return 0
     fi
   fi
+  TMP_PATHS+=("$tmp_npmrc")
 
   local grep_rc=0
   (
@@ -1029,6 +1044,7 @@ write_config() {
       err "Failed to update $settings_file"
       return 0
     fi
+    TMP_PATHS+=("$tmp_settings")
     if ! (
       umask 077
       cat > "$tmp_settings" <<JSONEOF
@@ -1071,10 +1087,26 @@ JSONEOF
 import json
 import math
 import os
+import signal
 import stat
 import sys
 import tempfile
 from decimal import Decimal, InvalidOperation
+
+
+def _terminate(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+for _name in ("SIGHUP", "SIGTERM"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        try:
+            signal.signal(_sig, _terminate)
+        except (OSError, ValueError):
+            pass
+
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""

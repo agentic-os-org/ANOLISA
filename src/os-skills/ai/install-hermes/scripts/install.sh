@@ -3,6 +3,20 @@
 
 set -e
 
+# Staged temp paths are registered here so HUP/INT/TERM remove them on exit.
+TMP_PATHS=(); staged=""
+cleanup_temp_paths() {
+    local status=$? path
+    trap - EXIT
+    trap '' HUP INT TERM
+    for path in ${TMP_PATHS[@]+"${TMP_PATHS[@]}"} ${staged:+"$staged"}; do
+        rm -rf -- "$path" 2>/dev/null || true
+    done
+    exit "$status"
+}
+trap cleanup_temp_paths EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
 # Colors
 RED=$'\033[0;31m'
 GREEN=$'\033[0;32m'
@@ -816,6 +830,7 @@ install_node() {
         HAS_NODE=false
         return 0
     fi
+    TMP_PATHS+=("$tmp_dir")
 
     log_info "Downloading $tarball_name..."
     if ! curl -fsSL "$download_url" -o "$tmp_dir/$tarball_name"; then
@@ -1383,7 +1398,7 @@ setup_venv() {
 install_deps() {
     local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
     local recorded="$INSTALL_DIR/venv/.hermes-deps-inputs"
-    local input_ids="" staged=""
+    local input_ids=""
     # The update compares commits before restoring local changes. Check the
     # actual files as well, including reversions of earlier local edits.
     if [ "$USE_VENV" = true ] && [ -f "$INSTALL_DIR/pyproject.toml" ]; then
@@ -1967,6 +1982,7 @@ copy_config_templates() {
             log_error "Could not stage a private .env file in $HERMES_HOME"
             return 1
         fi
+        TMP_PATHS+=("$env_tmp")
         if [ -f "$INSTALL_DIR/.env.example" ]; then
             if ! cat "$INSTALL_DIR/.env.example" > "$env_tmp"; then
                 rm -f "$env_tmp"
@@ -1999,6 +2015,7 @@ copy_config_templates() {
                 log_error "Could not stage a private config.yaml file in $HERMES_HOME"
                 return 1
             fi
+            TMP_PATHS+=("$config_tmp")
             if ! cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp"; then
                 rm -f "$config_tmp"
                 return 1
@@ -2029,6 +2046,7 @@ copy_config_templates() {
             log_error "Could not stage a private SOUL.md file in $HERMES_HOME"
             return 1
         fi
+        TMP_PATHS+=("$soul_tmp")
         cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
