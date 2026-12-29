@@ -31,6 +31,49 @@ ADAPTER_DETECT = re.compile(
 )
 
 
+def table_key_path(header: str) -> tuple:
+    """Parse a TOML table header into its decoded dotted key path."""
+    text = header.lstrip()
+    if text.startswith("[["):
+        body, closing = text[2:], "]]"
+    elif text.startswith("["):
+        body, closing = text[1:], "]"
+    else:
+        return ()
+    keys = []
+    current = []
+    quote = None
+    escape = False
+    for index, char in enumerate(body):
+        if quote:
+            if quote == '"' and escape:
+                current.append(char)
+                escape = False
+            elif quote == '"' and char == "\\":
+                escape = True
+            elif char == quote:
+                quote = None
+            else:
+                current.append(char)
+        elif char in ('"', "'"):
+            quote = char
+        elif char == ".":
+            keys.append("".join(current).strip())
+            current = []
+        elif char == closing[0] and (
+            len(closing) == 1
+            or (index + 1 < len(body) and body[index + 1] == closing[1])
+        ):
+            keys.append("".join(current).strip())
+            return tuple(keys)
+        elif char == "#":
+            break
+        else:
+            current.append(char)
+    keys.append("".join(current).strip())
+    return tuple(keys)
+
+
 def read_catalog(source: Path) -> List[Path]:
     """Read the release list and verify every entry names a real Skill."""
     result = []
@@ -72,6 +115,8 @@ def release_manifest(text: str, released: List[Path]) -> str:
     for start, end in zip(starts, starts[1:] + [len(text)]):
         section = text[start:end]
         header, _, contents = section.lstrip().partition("\n")
+        path = table_key_path(header)
+        in_adapters = bool(path) and path[0] == "adapters"
         lines = [
             line.strip()
             for line in contents.splitlines()
@@ -113,7 +158,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
             seen.add(key)
             if entry_names[0] not in names:
                 continue
-        elif "adapters" in header or SKILLS_KEY.search(contents):
+        elif in_adapters:
             raise ValueError(f"unsupported OS Skills adapter declaration in {header}")
         output.append(section)
     return "".join(output)

@@ -82,6 +82,40 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             source = (ROOT / "packaging" / name).read_text(encoding="utf-8")
             ast.parse(source, filename=name, feature_version=(3, 6))
 
+    def test_unrelated_tables_and_keys_are_preserved(self) -> None:
+        contract = self.source / "component.toml"
+        contract.write_text(
+            contract.read_text(encoding="utf-8")
+            + '[metadata]\nskills = ["alpha"]\n'
+            + '[my-adapters]\nfoo = "bar"\n'
+            + '[other.adapters]\nskills = ["beta"]\n',
+            encoding="utf-8",
+        )
+        output = self.source / "filtered.toml"
+        result = self.run_catalog("manifest", str(self.source), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        filtered = output.read_text(encoding="utf-8")
+        self.assertIn('[metadata]\nskills = ["alpha"]', filtered)
+        self.assertIn('[my-adapters]\nfoo = "bar"', filtered)
+        self.assertIn('[other.adapters]\nskills = ["beta"]', filtered)
+        self.assertIn('name = "released"', filtered)
+        self.assertNotIn("incubating", filtered)
+
+    def test_unsupported_declarations_inside_adapters_still_fail(self) -> None:
+        contract = self.source / "component.toml"
+        original = contract.read_text(encoding="utf-8")
+        for extra in (
+            '[adapters]\nskills = ["released"]\n',
+            '[adapters.extra]\nname = "bad"\n',
+            '["adapters".extra]\nname = "bad"\n',
+        ):
+            with self.subTest(extra=extra):
+                contract.write_text(original + extra, encoding="utf-8")
+                output = self.source / "filtered.toml"
+                result = self.run_catalog("manifest", str(self.source), str(output))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported OS Skills adapter declaration", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
