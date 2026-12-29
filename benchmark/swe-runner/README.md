@@ -1220,6 +1220,12 @@ scans that directory instead of the `openclaw_profile_dirs` paths recorded in
 `run_metadata.json`, while keeping the recorded `session_ids` and instance
 bindings.
 
+If a redo records a new session ID without its profile path and other
+instances retain their paths, `analyze-traces` looks up the run-local
+profile by its instance marker. This keeps the new session in the report
+even when two IDs such as `org/repo` and `org-repo` share a directory name
+before the runner adds a suffix. Recorded paths still take precedence.
+
 With `--run-metadata`, keep one transcript per bound session ID in the
 selected profiles. If two files match the same binding, collection reports
 both paths before writing any numbered traces or replacing CSVs. Move

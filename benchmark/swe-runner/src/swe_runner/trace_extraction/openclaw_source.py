@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from swe_runner.agents.openclaw.identifiers import safe_session_component
+from swe_runner.agents.openclaw.profile import redo_profile_dirs
 from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path
 from swe_runner.trace_extraction.recording import record_openclaw_jsonl_traces_in_window
 from swe_runner.trace_extraction.sources import (
@@ -156,9 +156,16 @@ def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Pat
     # supplies only its session ID. Look in that case's run-local profile.
     sessions = metadata.get("session_ids")
     if profiles_root is not None and isinstance(sessions, dict):
-        for case, session in sessions.items():
-            if case not in paths and isinstance(case, str) and isinstance(session, str) and session:
-                paths[case] = profiles_root / safe_session_component(case)
+        missing = [
+            case
+            for case, session in sessions.items()
+            if case not in paths and isinstance(case, str) and isinstance(session, str) and session
+        ]
+        if missing:
+            try:
+                paths.update(redo_profile_dirs(profiles_root, missing))
+            except (OSError, ValueError) as exc:
+                raise ExtractionError(f"Cannot resolve OpenClaw profiles in {profiles_root}: {exc}") from exc
     return list(dict.fromkeys(paths.values()))
 
 
