@@ -53,7 +53,8 @@ def _write_session(
     return path
 
 
-def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bound", [False, True])
+def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path, bound: bool) -> None:
     profiles = tmp_path / "profiles"
     for index in range(80):
         _write_session(
@@ -65,9 +66,16 @@ def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path) -> Non
         )
     recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
     trace_root = tmp_path / "traces"
+    bindings = {f"s{i:03d}": f"case-{i:03d}" for i in range(80)} if bound else None
     tracemalloc.start()
     try:
-        recorded = recorder.record_window(start_ns=0, end_ns=10**20, trace_root=trace_root)
+        recorded = recorder.record_window(
+            start_ns=0,
+            end_ns=10**20,
+            trace_root=trace_root,
+            session_ids=set(bindings) if bindings else None,
+            session_instances=bindings,
+        )
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -115,9 +123,7 @@ def test_transcript_changed_between_preflight_and_reconstruction_keeps_new_issue
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profiles = tmp_path / "profiles"
-    session = _write_session(
-        profiles, "profile-a", "changed", prompt="Issue ID: owner__repo-old"
-    )
+    session = _write_session(profiles, "profile-a", "changed", prompt="Issue ID: owner__repo-old")
     recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
     trace_root = tmp_path / "traces"
 
@@ -136,4 +142,6 @@ def test_transcript_changed_between_preflight_and_reconstruction_keeps_new_issue
     recorded = recorder.record_window(start_ns=0, end_ns=10**20, trace_root=trace_root)
     assert len(recorded) == 1
     assert recorded[0].parent.name == "owner__repo-new"
-    assert json.loads(recorded[0].read_text(encoding="utf-8"))["issue_id"] == "owner__repo-new"
+    data = json.loads(recorded[0].read_text(encoding="utf-8"))
+    assert data["issue_id"] == "owner__repo-new"
+    assert data["session_file"] == str(session)

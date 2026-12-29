@@ -19,11 +19,13 @@ import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 from swe_runner.cli import app
+from swe_runner.trace_extraction import recording
 from swe_runner.trace_extraction.helpers import ExtractionError
 from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
 
@@ -187,6 +189,40 @@ def test_one_bound_session_cannot_publish_two_executions(tmp_path: Path, other_p
     selected = runner.invoke(app, args)
     assert selected.exit_code == 0, selected.output
     assert len([p for p in _artifacts(output) if p.suffix == ".json"]) == 3
+
+
+@pytest.mark.parametrize("replaced", ["case-a", "case-b"])
+def test_session_replacement_cannot_double_count_a_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: str
+) -> None:
+    profiles = tmp_path / "openclaw-profiles"
+    sessions = {
+        name: _jsonl_profile(profiles, name) / "agents" / name / "sessions/session.jsonl"
+        for name in ("case-a", "case-b")
+    }
+    metadata = tmp_path / "run_metadata.json"
+    run = {"started_at_ns": 0, "ended_at_ns": 2, "session_ids": {"first": "case-a", "second": "case-b"}}
+    metadata.write_text(json.dumps(run), encoding="utf-8")
+    output = tmp_path / "output"
+    args = ["analyze-traces", "--run-metadata", str(metadata), "--output", str(output)]
+    runner = CliRunner()
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    saved = _artifacts(output)
+    select = recording.iter_openclaw_jsonl_traces
+
+    def refresh_profiles(**kwargs: Any) -> list[dict[str, Any]]:
+        summaries = select(**kwargs)
+        sibling = "case-b" if replaced == "case-a" else "case-a"
+        shutil.copyfile(sessions[sibling], sessions[replaced])
+        return summaries
+
+    monkeypatch.setattr(recording, "iter_openclaw_jsonl_traces", refresh_profiles)
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 1, rerun.output
+    assert "session changed" in rerun.output and replaced in rerun.output
+    assert _artifacts(output) == saved
+    assert not list(output.rglob(".recording-*"))
 
 
 @pytest.mark.parametrize("selected", ["case-a", "other"])

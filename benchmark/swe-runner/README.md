@@ -1097,6 +1097,11 @@ both paths before writing any numbered traces or replacing CSVs. Move
 backup copies outside the scanned profiles and retry. Time-window scans
 without metadata still count distinct profiles separately.
 
+The recorder reads each selected transcript again to build its trace.
+If a session ID changes between these reads during a run-metadata scan,
+the recorder stops before publishing numbered traces or replacing CSVs.
+Wait for profile updates to finish and retry with a stable copy.
+
 `--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
 Both normal and `--dry-run` invocations reject invalid collection options before
 creating output directories, writing logs, or analyzing existing traces.

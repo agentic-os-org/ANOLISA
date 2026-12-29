@@ -21,6 +21,7 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -77,29 +78,38 @@ def _publish_trace(staged: Path, target: Path) -> None:
         reservation.rmdir()
 
 
+def _stage_trace(stack: ExitStack, issue_dir: Path, session_data: dict[str, Any]) -> Path:
+    issue_dir.mkdir(parents=True, exist_ok=True)
+    # An analyzer may enumerate trace*.json while serialization is in flight.
+    # Close the complete document before it acquires a numbered name.
+    scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-"))
+    staged = Path(scratch) / "session"
+    with open(staged, "x", encoding="utf-8") as handle:
+        json.dump(session_data, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return staged
+
+
+def _publish_numbered_trace(issue_dir: Path, staged: Path) -> Path:
+    trace_file = _next_trace_file(issue_dir)
+    index = int(trace_file.stem.removeprefix("trace"))
+    while True:
+        try:
+            _publish_trace(staged, trace_file)
+        except FileExistsError:
+            index += 1
+            trace_file = issue_dir / f"trace{index}.json"
+            continue
+        return trace_file
+
+
 def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
     """Write one session trace under the instance trace directory."""
     resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
     issue_dir = resolved_root / trace_directory_name(instance_id)
-    issue_dir.mkdir(parents=True, exist_ok=True)
-    # An analyzer may enumerate trace*.json while serialization is in flight.
-    # Close the complete document before it acquires a numbered name.
-    with tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-") as scratch:
-        staged = Path(scratch) / "session"
-        with open(staged, "x", encoding="utf-8") as handle:
-            json.dump(session_data, handle, indent=2, ensure_ascii=False, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        trace_file = _next_trace_file(issue_dir)
-        index = int(trace_file.stem.removeprefix("trace"))
-        while True:
-            try:
-                _publish_trace(staged, trace_file)
-            except FileExistsError:
-                index += 1
-                trace_file = issue_dir / f"trace{index}.json"
-                continue
-            return trace_file
+    with ExitStack() as stack:
+        return _publish_numbered_trace(issue_dir, _stage_trace(stack, issue_dir, session_data))
 
 
 # ---------------------------------------------------------------------------
@@ -159,31 +169,42 @@ class OpenClawJsonlTraceRecorder:
                     bound_files[session_id] = trace_data["session_file"]
                     trace_data["issue_id"] = bound_instance
 
+        def reconstruct(summary: dict[str, Any]) -> dict[str, Any]:
+            if not summary.get("_recording_summary"):
+                return summary
+            session_file = summary.get("session_file")
+            if not isinstance(session_file, str):
+                raise ExtractionError("OpenClaw session reference is missing its session_file")
+            data = reconstruct_openclaw_jsonl_session(
+                Path(session_file),
+                session_ids=session_ids,
+                instance_ids=instance_ids,
+                window=(start_ns, end_ns),
+            )
+            # A replacement file can still match the selection under a sibling's ID.
+            session_id = summary.get("session_id")
+            if data is None or (session_instances and data.get("session_id") != session_id):
+                raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
+            if isinstance(session_id, str) and session_id in bound_files:
+                data["issue_id"] = summary["issue_id"]
+            return data
+
+        # Keep only staged paths until even the last session has passed the
+        # binding check. A failed retry must not add executions to a later scan.
         recorded: list[Path] = []
-        for trace_data in traces:
-            if trace_data.get("_recording_summary"):
-                session_file = trace_data.get("session_file")
-                if not isinstance(session_file, str):
-                    raise ExtractionError("OpenClaw session reference is missing its session_file")
-                reconstructed = reconstruct_openclaw_jsonl_session(
-                    Path(session_file),
-                    session_ids=session_ids,
-                    instance_ids=instance_ids,
-                    window=(start_ns, end_ns),
-                )
-                if reconstructed is None:
-                    raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
-                if session_instances:
-                    session_id = reconstructed.get("session_id")
-                    if isinstance(session_id, str) and session_id in session_instances:
-                        bound_instance = session_instances[session_id]
-                        if isinstance(bound_instance, str) and bound_instance.strip():
-                            reconstructed["issue_id"] = bound_instance
-                trace_data = reconstructed
-            instance_id = trace_data.get("issue_id")
-            if not isinstance(instance_id, str) or not instance_id.strip():
-                continue
-            recorded.append(_write_trace_file(instance_id, resolved_trace_root, trace_data))
+        pending: list[tuple[Path, Path]] = []
+        with ExitStack() as stack:
+            for summary in traces:
+                data = reconstruct(summary)
+                instance_id = data.get("issue_id")
+                if not isinstance(instance_id, str) or not instance_id.strip():
+                    continue
+                if not bound_files:
+                    recorded.append(_write_trace_file(instance_id, resolved_trace_root, data))
+                    continue
+                issue_dir = resolved_trace_root / trace_directory_name(instance_id)
+                pending.append((issue_dir, _stage_trace(stack, issue_dir, data)))
+            recorded.extend(_publish_numbered_trace(directory, path) for directory, path in pending)
         return recorded
 
 
