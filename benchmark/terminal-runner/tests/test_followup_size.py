@@ -209,3 +209,69 @@ def test_unrelated_prompt_text_cannot_select_the_wrong_stream(runner: Any) -> No
     stderr = json.dumps(reply)
     overhead = len(stderr.encode()) - len("collect")
     assert agent._echo_budget(reply, stdout, stderr) == ((4096 - overhead) * 7 // 8, True)
+
+
+def test_escaped_non_bmp_unicode_followup_stays_within_echo_budget(
+    runner: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-BMP characters serialize as 12-byte JSON surrogate pairs under ensure_ascii."""
+    agent = runner.OpenClawExternalAgent(logs_dir=tmp_path / "logs")
+    results = [
+        {
+            "command": f"echo {i}",
+            "returncode": 0,
+            "stdout": "🟢" * 200,
+            "stderr": "🚀" * 200,
+        }
+        for i in range(58)
+    ]
+    feedback = agent._build_followup_instruction(results, echo_budget=(6160, True))
+    escaped_len = len(json.dumps(feedback, ensure_ascii=True).encode()) - 2
+    assert escaped_len <= 6160
+    assert "[truncated]" in feedback
+    assert feedback.endswith("or say TASK_COMPLETE if done.")
+
+    # End-to-end echo cap check: Turn 1 ASCII prompt forces conservative ensure_ascii=True
+    # echo budgeting, and Turn 2 echoes finalPromptText with ensure_ascii=True.
+    cap = 8192
+    agent2 = runner.OpenClawExternalAgent(
+        logs_dir=tmp_path / "logs-e2e",
+        extra_env={"OPENCLAW_MAX_STDOUT_BYTES": str(cap)},
+    )
+    agent2._profile_name = "emoji-echo"
+    agent2._harbor_container_id = "trial"
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "2")
+    commands = [f"echo {i}" for i in range(58)]
+    prompts: list[str] = []
+
+    def invoke(argv: list[str], *_: object) -> tuple[int, str, str]:
+        prompts.append(argv[argv.index("--message") + 1])
+        reply = (
+            "\n".join(f"```bash\n{cmd}\n```" for cmd in commands)
+            if len(prompts) == 1
+            else "TASK_COMPLETE"
+        )
+        data = json.dumps(
+            {
+                "payloads": [{"text": reply}],
+                "meta": {"finalPromptText": prompts[-1]},
+            },
+            ensure_ascii=True,
+        )
+        assert len(data.encode()) <= cap
+        return 0, data, ""
+
+    monkeypatch.setattr(agent2, "_sync_run_openclaw", invoke)
+    execute = AsyncMock(
+        return_value=SimpleNamespace(
+            return_code=0,
+            stdout="🟢" * 200,
+            stderr="🚀" * 200,
+        )
+    )
+    context = SimpleNamespace()
+    asyncio.run(agent2.run("Task: check", SimpleNamespace(exec=execute), context))
+    assert len(prompts) == 2
+    assert prompts[1].endswith("or say TASK_COMPLETE if done.")

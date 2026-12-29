@@ -1814,8 +1814,11 @@ class OpenClawExternalAgent(BaseAgent):
             ceiling = min(ceiling, echo_budget[0])
 
         # A tiny configured cap may not even fit the next reply. Keep the
-        # instructions and room for one escaped character at each end.
-        minimum = size(marker) + 12
+        # instructions and room for one escaped character at each end
+        # (non-BMP characters serialize as 12-byte surrogate pairs when
+        # ensure_ascii is enabled).
+        char_room = 24 if echo_budget is not None and echo_budget[1] else 12
+        minimum = size(marker) + char_room
         budget = max(minimum, ceiling - size(prefix + suffix))
         template = "Command: {}\nExit code: {}\nOutput:\n{}\nErrors:\n{}"
         # argv cannot carry NUL. Keep record boundaries visible in the prompt
@@ -1853,7 +1856,7 @@ class OpenClawExternalAgent(BaseAgent):
             room = limit - size(marker)
 
             def end(space: int, tail: bool) -> str:
-                low, high = 1, min(len(text), space)
+                low, high = 0, min(len(text), space)
                 # With uneven UTF-8 widths one side might otherwise include
                 # the earlier omission marker in a second, shorter excerpt.
                 if chars is not None and len(text) == chars:
@@ -1866,6 +1869,8 @@ class OpenClawExternalAgent(BaseAgent):
                         low = mid
                     else:
                         high = mid - 1
+                if low == 0:
+                    return ""
                 return text[-low:] if tail else text[:low]
 
             return end(room // 2, False) + marker + end(room - room // 2, True)
