@@ -96,6 +96,10 @@ echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
+    case "$BUILD_DIR" in
+        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
+        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+    esac
 fi
 BUILD_DIR_MISSING=false
 BUILD_DIR_INVALID=false
