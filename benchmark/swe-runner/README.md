@@ -721,6 +721,10 @@ Before checking a previous run, `run` verifies that `--instances-file`,
 `--base-config` and local `--subset` files are separate from the run log,
 `run/preds.json` and `run/run_metadata.json`. This includes symbolic and
 hard links. A file with the same name elsewhere is fine.
+For OpenClaw, the check covers the selected base config even when you omit
+`--base-config`. The runner uses `OPENCLAW_CONFIG_PATH` if set to a nonblank
+path. Otherwise it checks `openclaw.json` in the active state directory.
+If the paths overlap, choose a different `--output`.
 The `analyze-traces` log check protects `--run-metadata`.
 Trace analysis with `--dry-run` does not open the log.
 

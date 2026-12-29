@@ -160,6 +160,68 @@ def test_run_preserves_inputs_that_alias_saved_outputs(tmp_path: Path, name: str
     assert log.read_bytes() == b"previous log"
 
 
+@pytest.mark.parametrize("name", ["swe-runner.run.log", "preds.json", "run_metadata.json"])
+@pytest.mark.parametrize("source", ["env", "state", "home", "default"])
+def test_run_protects_implicit_openclaw_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, source: str
+) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    log = run / "swe-runner.run.log"
+    log.write_bytes(b"previous log")
+    target = run / name
+    target.write_bytes(b"{}")
+    for key in ("OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    if source == "env":
+        monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(target))
+    else:
+        state = tmp_path / ".openclaw"
+        state.mkdir()
+        config = state / "openclaw.json"
+        if source == "default":
+            monkeypatch.setenv("HOME", str(tmp_path))
+            monkeypatch.setenv("USERPROFILE", str(tmp_path))
+            config.hardlink_to(target)
+        else:
+            monkeypatch.setenv("OPENCLAW_STATE_DIR" if source == "state" else "OPENCLAW_HOME", str(state))
+            config.symlink_to(target)
+
+    before = log.read_bytes()
+    with patch.object(cli_commands.RunOutputStore, "check_resume") as resume:
+        result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "OpenClaw" in result.output and name in result.output
+    resume.assert_not_called()
+    assert target.read_bytes() == b"{}"
+    assert log.read_bytes() == before
+
+
+@pytest.mark.parametrize("agent", ["openclaw", "cosh"])
+def test_run_ignores_unselected_openclaw_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str) -> None:
+    log = tmp_path / "run" / "swe-runner.run.log"
+    log.parent.mkdir()
+    log.write_bytes(b"previous log")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(log))
+    args = ["run", "--agent", agent, "--output", str(tmp_path)]
+    if agent == "openclaw":
+        selected = tmp_path / "config.json"
+        selected.write_bytes(b"{}")
+        args.extend(["--base-config", str(selected)])
+    with patch.object(cli_commands, "setup_logging"), patch.object(cli_commands, "RunSession") as session:
+        result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    session.return_value.execute.assert_called_once()
+
+
+def test_run_reports_invalid_implicit_config_before_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "bad\npath")
+    result = _invoke_guarded(["run", "--agent", "openclaw", "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "OPENCLAW_CONFIG_PATH" in result.output and "control characters" in result.output
+    assert not (tmp_path / "run").exists()
+
+
 def test_run_allows_an_instance_list_with_a_reserved_basename_elsewhere(tmp_path: Path) -> None:
     source = tmp_path / "preds.json"
     source.write_bytes(b"case-1\n")
