@@ -52,6 +52,50 @@ die() {
 	exit "$code"
 }
 
+# Reject parent-directory components before the probe path is built. Leading
+# slashes are stripped for compatibility, so check the normalized relative path
+# rather than only the raw value. Wrapping the path with slashes avoids `read`,
+# which would stop at a newline and skip later components.
+probe_file_stays_inside_mountpoint() {
+	local relative="$1"
+
+	[[ "/$relative/" != *"/../"* ]]
+}
+
+validate_probe_file() {
+	local path="$1"
+	local relative="${path#/}"
+
+	[[ -n "$relative" ]] ||
+		die "$EX_CONFIG" "invalid probe file '$path': expected a path relative to the mountpoint"
+	if ! probe_file_stays_inside_mountpoint "$relative"; then
+		die "$EX_CONFIG" "invalid probe file '$path': path must stay within the mountpoint (remove '..' components)"
+	fi
+}
+
+# Normalize trailing slashes once so both the mountinfo lookup and the probe
+# path use the same mountpoint spelling. A mountpoint of "/" keeps its root.
+normalize_mountpoint() {
+	local mountpoint="$1"
+
+	while [[ "$mountpoint" == */ && "$mountpoint" != "/" ]]; do
+		mountpoint="${mountpoint%/}"
+	done
+	printf '%s\n' "$mountpoint"
+}
+
+# Build the probe path under the already-normalized mountpoint.
+probe_path_for() {
+	local mountpoint="$1"
+	local relative="${2#/}"
+
+	if [[ "$mountpoint" == "/" ]]; then
+		printf '/%s\n' "$relative"
+	else
+		printf '%s/%s\n' "$mountpoint" "$relative"
+	fi
+}
+
 while (($# > 0)); do
 	case "$1" in
 	--mode)
@@ -95,6 +139,8 @@ esac
 	die "$EX_CONFIG" "no probe file: set SKILLFS_PROBE_FILE or pass --file (a path relative to the mountpoint)"
 [[ "$PROBE_TIMEOUT" =~ ^[0-9]+$ && "$PROBE_TIMEOUT" -gt 0 ]] ||
 	die "$EX_CONFIG" "invalid timeout '$PROBE_TIMEOUT' (expected a positive integer number of seconds)"
+validate_probe_file "$PROBE_FILE"
+MOUNTPOINT="$(normalize_mountpoint "$MOUNTPOINT")"
 
 # --- 1. the mountpoint must be a live fuse mount -----------------------------
 #
@@ -124,7 +170,7 @@ if [[ "$mount_fstype" != fuse* ]]; then
 fi
 
 # --- 2. the probe file must be readable through the FUSE view ----------------
-probe_path="$MOUNTPOINT/${PROBE_FILE#/}"
+probe_path="$(probe_path_for "$MOUNTPOINT" "$PROBE_FILE")"
 
 read_output="$(timeout "$PROBE_TIMEOUT" cat -- "$probe_path" 2>&1 >/dev/null)"
 read_status=$?

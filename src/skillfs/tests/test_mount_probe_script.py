@@ -88,3 +88,21 @@ timeout() {
     )
     assert proc.returncode == 0, proc.stderr
     assert f"ok: fuse.skillfs on {mountpoint}, read 5 bytes" in proc.stderr
+
+
+def test_probe_file_environment_rejects_parent_directory(
+    probe_command: list[str],
+) -> None:
+    proc = subprocess.run(
+        probe_command,
+        env={
+            **os.environ,
+            "SKILLFS_MOUNTPOINT": "/mnt/skillfs",
+            "SKILLFS_PROBE_FILE": "../secret.txt",
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == 1
+    assert "path must stay within the mountpoint" in proc.stderr
