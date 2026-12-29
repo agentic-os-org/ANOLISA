@@ -128,7 +128,6 @@ make menuconfig
 # 方式 5: 服务器优化配置
 make defconfig
 if [ "$ARCH" = "x86_64" ]; then
-    scripts/config --enable HIGHMEM64G
     scripts/config --enable HUGETLBFS
     scripts/config --enable NUMA
     scripts/config --disable CFG80211  # 禁用无线
@@ -420,11 +419,11 @@ tail -100 /tmp/upstream-kernel-build.log
 ### 配置问题
 
 ```bash
-# 重新生成配置
+# 重新生成配置（Kbuild 会调用 scripts/kconfig/conf 处理 Kconfig）
 make olddefconfig
 
-# 检查配置冲突
-scripts/kconfig/conf --olddefconfig .config
+# 检查配置冲突：重新运行并查看告警
+make olddefconfig 2>&1 | grep -iE 'warning|error' || true
 ```
 
 ---
