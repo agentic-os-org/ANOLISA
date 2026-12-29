@@ -196,8 +196,31 @@ def _read_predictions(source: TextIO) -> Any:
     if peek():
         raise ValueError("Trailing data after predictions")
     # Finish parsing first so truncated files still follow the recovery path.
-    if duplicates and isinstance(result, dict):
+    if duplicates and isinstance(result, (dict, list)):
         raise RunResumeError(f"{_PREDICTIONS_FILE} has duplicate keys. Restore it or use a new --output directory.")
+    # Evaluation also accepts a list of prediction records. Never recover
+    # from that shape by discarding every other case on the next write.
+    if isinstance(result, list) and any(isinstance(row, dict) for row in result):
+        indexed = {}
+        for number, row in enumerate(result, 1):
+            iid = row.get("instance_id") if isinstance(row, dict) else None
+            if not isinstance(iid, str) or not iid.strip():
+                raise RunResumeError(
+                    f"{_PREDICTIONS_FILE} item {number} needs an instance_id. Restore it or use a new --output directory."
+                )
+            if iid in indexed:
+                raise RunResumeError(
+                    f"{_PREDICTIONS_FILE} has duplicate instance_id {iid!r}. Restore it or use a new --output directory."
+                )
+            indexed[iid] = row
+        return indexed
+    if isinstance(result, dict):
+        for key, row in result.items():
+            if isinstance(row, dict) and "instance_id" in row and row["instance_id"] != key:
+                raise RunResumeError(
+                    f"{_PREDICTIONS_FILE} has a conflicting instance_id for {key!r}. "
+                    "Restore it or use a new --output directory."
+                )
     return result
 
 

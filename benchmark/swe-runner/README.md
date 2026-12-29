@@ -552,6 +552,12 @@ starting the batch—even when a prior run aborted before writing
 predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
 
+If `run/preds.json` contains an array of prediction records, resume checks
+their agent names just as it does for a map. The next update writes a map
+keyed by `instance_id`, keeping the other records. Each array entry must
+have a unique nonblank ID. In a map, a recorded ID must match its key.
+Resolve conflicts before resuming or choose a different `--output`.
+
 If `run/preds.json` repeats an instance ID or a field within a prediction,
 the runner stops before replacing the log or the predictions. It also stops
 if `run/run_metadata.json` contains duplicate keys, such as two entries for
