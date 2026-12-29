@@ -530,6 +530,11 @@ row check. This includes IDs such as `team/project/case`. After a failed
 runner still checks both files for agent conflicts and leaves legacy
 files in place.
 
+If `results/<instance_id>.json` exists but cannot be read or decoded as
+a result with an instance ID, resume and `--retry-failed` retry that case.
+An older success in a top-level copy cannot suppress the retry. Runs
+with only a legacy summary still resume as before.
+
 If the runner cannot list the results directory or one of its subdirectories,
 resume stops before preparing the agent. Restore access and retry rather than
 rerunning a saved success. A missing results directory is normal on the first

@@ -141,6 +141,47 @@ def test_cli_retry_failed_reaches_session(tmp_path: Path) -> None:
     assert session.call_args.kwargs["retry_failed"] is True
 
 
+@pytest.mark.parametrize("case", ["task", "team/project/task"])
+@pytest.mark.parametrize("damaged", [b'{"instance_id":', b"\xff"])
+def test_cli_retries_damaged_current_result_despite_legacy_success(
+    tmp_path: Path, sample_instance: SWEInstance, case: str, damaged: bytes
+) -> None:
+    instance = sample_instance.model_copy(update={"instance_id": case})
+    store = RunOutputStore(tmp_path / "run")
+    current = store.results_dir / f"{case}.json"
+    current.parent.mkdir(parents=True)
+    current.write_bytes(damaged)
+    backup = store.results_dir / "old.json"
+    backup.write_text(json.dumps({"instance_id": case, "success": True, "agent_name": "cosh"}), encoding="utf-8")
+    original = backup.read_bytes()
+    agent = Mock()
+    agent.name = "cosh"
+
+    def run_once(selected: SWEInstance, output_dir: Path) -> InstanceResult:
+        result = InstanceResult(
+            instance=selected,
+            prediction=Prediction(instance_id=case, model_name_or_path="cosh", model_patch="replacement"),
+            agent_result=AgentResult(raw_output="", patch="replacement", success=True, duration_seconds=1),
+            success=True,
+        )
+        RunOutputStore(output_dir).save_instance_result(result)
+        return result
+
+    with (
+        patch("swe_runner.run.session.check_agent_environment"),
+        patch("swe_runner.run.session.get_agent", return_value=agent),
+        patch("swe_runner.run.session.load_dataset", return_value=[instance]),
+        patch.object(Orchestrator, "run_single", side_effect=run_once) as worker,
+    ):
+        result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(tmp_path), "--retry-failed"])
+
+    assert result.exit_code == 0, result.output
+    worker.assert_called_once_with(instance, store.output_dir)
+    assert json.loads(store.predictions_path.read_bytes())[case]["model_patch"] == "replacement"
+    assert json.loads(current.read_bytes())["success"] is True
+    assert backup.read_bytes() == original
+
+
 def test_cli_rejects_conflicting_resume_modes_before_session(tmp_path: Path) -> None:
     with patch("swe_runner.cli_commands.RunSession") as session:
         result = CliRunner().invoke(

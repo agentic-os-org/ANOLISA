@@ -426,12 +426,14 @@ class RunOutputStore:
 
     def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
         current_ids: set[str] = set()
+        damaged: set[Path] = set()
         legacy: list[tuple[str, dict[str, Any]]] = []
         for result_file in _result_files(self.results_dir):
             try:
                 text = result_file.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError):
                 logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                damaged.add(result_file)
                 continue
             try:
                 data = json.loads(text)
@@ -439,11 +441,11 @@ class RunOutputStore:
                 # Decoder limits can raise plain ValueError or RecursionError.
                 # Keep agent validation outside this guard: RunResumeError is a ValueError.
                 logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                damaged.add(result_file)
                 continue
-            if not isinstance(data, dict):
-                continue
-            instance_id = data.get("instance_id")
+            instance_id = data.get("instance_id") if isinstance(data, dict) else None
             if not isinstance(instance_id, str) or not instance_id:
+                damaged.add(result_file)
                 continue
             # Namespaced IDs are written under their own subdirectories.
             # Only count nested files at the exact path the writer uses.
@@ -467,7 +469,9 @@ class RunOutputStore:
                 legacy.append((instance_id, row))
 
         for instance_id, row in legacy:
-            if instance_id not in current_ids:
+            # A damaged summary cannot supply its ID, but its path still
+            # distinguishes a broken current attempt from a legacy-only run.
+            if instance_id not in current_ids and self.results_dir / f"{instance_id}.json" not in damaged:
                 yield instance_id, row
 
     def save_instance_result(self, result: InstanceResult) -> None:
