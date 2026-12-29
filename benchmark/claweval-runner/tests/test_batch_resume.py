@@ -821,7 +821,7 @@ def _patch_batch_env(
     monkeypatch.setattr(batch_runner, "kill_mcp_bridges", lambda *a, **kw: None)
     monkeypatch.setattr(batch_runner, "cleanup_parallel_workers", lambda *a, **kw: None)
     monkeypatch.setattr(batch_runner, "reap_orphan_agent_processes", lambda *a, **kw: None)
-    monkeypatch.setattr(batch_runner, "stop_gateway", lambda: None)
+    monkeypatch.setattr(batch_runner, "stop_gateway", lambda *a, **kw: None)
     monkeypatch.setattr(batch_runner, "start_mock_services_with_offset", lambda *a, **kw: None)
     monkeypatch.setattr(batch_runner, "reset_services_with_offset", lambda *a, **kw: None)
     monkeypatch.setattr(batch_runner, "restart_gateway", lambda *a, **kw: True)

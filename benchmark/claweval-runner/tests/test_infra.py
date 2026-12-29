@@ -54,7 +54,7 @@ class TestGatewayService:
         cfg = tmp_path / "openclaw.json"
         cfg.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
 
-        monkeypatch.setattr(infra, "_gateway_env", lambda: {})
+        monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
         monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
         monkeypatch.setattr(infra.time, "sleep", lambda _s: None)
         monkeypatch.setattr(

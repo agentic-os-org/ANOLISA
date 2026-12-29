@@ -113,7 +113,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Workspace:
     _stub_claw_eval(monkeypatch)
     monkeypatch.setattr(tool_injector, "init_config_defaults", lambda _config_path=None: None)
     monkeypatch.setattr(infra, "_check_user_bus", lambda _env: None)
-    monkeypatch.setattr(infra, "_gateway_env", dict)
+    monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
     monkeypatch.setattr(infra.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         infra.httpx, "get", lambda *_args, **_kwargs: type("Response", (), {"status_code": 200})

@@ -87,7 +87,13 @@ invokes the `openclaw` CLI (`openclaw agents add` and its MCP CLI helpers), it
 pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the
 absolute resolved config path and its parent state directory so custom-profile
 runs do not inherit stale profile environment variables or write into
-`~/.openclaw`. When resolving runtime OpenClaw
+`~/.openclaw`. Similarly, `ce_runner.infra` (`stop_gateway()` and
+`restart_gateway()`, with `ce_runner.batch_runner` forwarding the resolved
+config path to `stop_gateway()`) and `ce_runner.agent` (`_agent_cli()`,
+including its `E2BIG` fallback paths) pin `OPENCLAW_CONFIG`,
+`OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the absolute resolved
+config path and parent state directory while clearing inherited `OPENCLAW_HOME`
+without mutating the parent process environment. When resolving runtime OpenClaw
 config, session, or shared CLI paths in `ce_runner._common`, `ce_runner.infra`,
 and `ce_runner.skill_generator`, explicit blank paths, Unicode `Cc` control
 characters (including tabs, newlines, and `U+0085`, checked before blank

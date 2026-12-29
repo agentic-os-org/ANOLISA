@@ -123,9 +123,15 @@ def ensure_user_session_persistent() -> None:
             "session cleanup during long batch runs.")
 
 
-def _gateway_env() -> dict[str, str]:
-    """Build env dict ensuring user-bus access for openclaw gateway commands."""
+def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Build env dict ensuring user-bus access and pinned OpenClaw paths."""
+    resolved = _resolve_config_path(config_path)
+    abs_config = os.path.abspath(os.path.expanduser(resolved))
     env = os.environ.copy()
+    env.pop("OPENCLAW_HOME", None)
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
     env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
@@ -202,9 +208,9 @@ def check_gateway(config_path: str) -> int:
     return 0
 
 
-def stop_gateway():
+def stop_gateway(config_path: str | Path | None = None):
     """Stop gateway before cleanup to eliminate file-watcher races."""
-    env = _gateway_env()
+    env = _gateway_env(config_path)
     try:
         result = subprocess.run(
             ["openclaw", "gateway", "stop"],
@@ -237,7 +243,7 @@ def restart_gateway(config_path: str, gateway_port: int):
             f"OpenClaw config is nested too deeply to restart: {config_path_str}"
         ) from None
     gateway = _gateway_settings(config)
-    env = _gateway_env()
+    env = _gateway_env(config_path_str)
     _check_user_bus(env)
     if "mode" not in gateway:
         # Only a rewrite needs exact numbers; a plain restart does not.

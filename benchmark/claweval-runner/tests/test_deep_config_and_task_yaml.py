@@ -190,7 +190,7 @@ def test_restart_gateway_wraps_rewrite_errors_as_runtime_error(
 ) -> None:
     config_path = tmp_path / "openclaw.json"
     config_path.write_text(json.dumps({"gateway": {"port": 18789}}), encoding="utf-8")
-    monkeypatch.setattr(infra, "_gateway_env", dict)
+    monkeypatch.setattr(infra, "_gateway_env", lambda *_a, **_kw: {})
     monkeypatch.setattr(infra, "_check_user_bus", lambda env: None)
 
     def _raise_value_error(*args, **kwargs):

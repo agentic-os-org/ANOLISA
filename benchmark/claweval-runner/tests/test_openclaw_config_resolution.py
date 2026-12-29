@@ -105,7 +105,7 @@ def test_batch_runner_uses_dynamically_resolved_tilde_openclaw_config(
     monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _p: str(trace_dir))
     monkeypatch.setattr(batch_runner, "ensure_user_session_persistent", lambda: None)
     monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _d: {})
-    monkeypatch.setattr(batch_runner, "stop_gateway", lambda: None)
+    monkeypatch.setattr(batch_runner, "stop_gateway", lambda *_a, **_kw: None)
     monkeypatch.setattr(batch_runner, "cleanup_mock_services", lambda: 0)
     monkeypatch.setattr(batch_runner, "kill_mcp_bridges", lambda *_a, **_kw: 0)
     monkeypatch.setattr(batch_runner, "reap_orphan_agent_processes", lambda **_kw: None)
