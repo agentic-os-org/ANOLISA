@@ -9,7 +9,7 @@ daemon and the scope of any privileged checks first.
 |---------|---------|
 | `docker info` | Daemon version, storage driver, data-root, permissions |
 | `docker system df` | Totals and reclaimable space per object type |
-| `docker system df -v \| head -80` | Per-image / per-container / per-volume detail (bound it - the longest listing) |
+| `bash -o pipefail -c 'docker system df -v \| sed -n 1,80p'` | Per-image / per-container / per-volume detail (bound it - the longest listing; `pipefail` keeps Docker's failure status and `sed` drains output so Docker does not hit SIGPIPE) |
 | `docker ps` | Running containers |
 | `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'` | All containers with exit status |
 

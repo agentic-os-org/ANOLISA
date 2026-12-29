@@ -41,9 +41,9 @@ UNIX_RE = re.compile(r"^([0-9]{9,})(?:\.[0-9]{1,9})?\Z")
 
 INVENTORY_COMMANDS = [
     "docker system df",
-    "docker system df -v | head -80",
+    "bash -o pipefail -c 'docker system df -v | sed -n 1,80p'",
     "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
-    "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50",
+    "bash -o pipefail -c 'docker image ls --format \"{{.Repository}}:{{.Tag}} {{.Size}}\" | sed -n 1,50p'",
 ]
 _VOLUME_FORMAT = "'{{.Name}}\\t{{.Driver}}'"
 VOLUME_INVENTORY = "docker volume ls --format " + _VOLUME_FORMAT

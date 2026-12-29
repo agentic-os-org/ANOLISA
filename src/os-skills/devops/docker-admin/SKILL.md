@@ -165,13 +165,19 @@ Safety rules:
 
 ```bash
 docker system df                 # totals and reclaimable per object type
-docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
-docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
+bash -o pipefail -c 'docker system df -v | sed -n 1,80p'   # per-object detail - the longest listing, keep it bounded
+bash -o pipefail -c 'docker image ls --format "{{.Repository}}:{{.Tag}} {{.Size}}" | sed -n 1,50p'   # bounded on busy hosts
 docker network ls --filter type=custom --format 'table {{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}'
 docker network inspect <network-id> --format 'name={{.Name}} created={{.Created}} driver={{.Driver}} scope={{.Scope}} internal={{.Internal}} attachable={{.Attachable}} endpoints={{len .Containers}}'
 docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
 docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
 ```
+
+The two bounded listings keep Docker's failure status: `bash -o pipefail`
+makes a failing `docker system df -v` or `docker image ls` fail the command
+instead of hiding behind the last pipeline stage, and `sed -n` drains long
+output so Docker does not die from SIGPIPE. A plain `| head` exits 0 after a
+failed listing and leaves an `sh -e` inventory with partial output.
 
 An empty `docker volume ls` result is a successful inventory. The
 `dangling=true` result is a candidate list, not proof that a volume is
