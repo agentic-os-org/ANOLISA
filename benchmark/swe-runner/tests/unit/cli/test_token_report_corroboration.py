@@ -277,3 +277,25 @@ def test_missing_turns_do_not_hide_nonzero_session_usage(tmp_path: Path) -> None
     assert result.exit_code == 1, result.output
     report = json.loads(target.read_bytes())
     assert report["totals"]["instances_with_disagreeing_aggregate"] == ["case-a"]
+
+def test_invalid_packed_turn_preserves_report_and_store(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    target = tmp_path / "report.json"
+    store = make_profile(root, "case", [])
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_zstd BLOB")
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_utf8_bytes INTEGER")
+        db.execute("INSERT INTO transcript_events VALUES ('sample', 3, NULL, ?, 30)", (b"truncated",))
+    before = store.read_bytes()
+    target.write_bytes(b"previous")
+
+    result = token_report(root, target)
+    assert result.exit_code == 1
+    assert "event_zstd" in result.output
+    assert target.read_bytes() == b"previous"
+    assert store.read_bytes() == before
+
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 3", ('{"message":{"role":"user"}}',))
+    assert token_report(root, target).exit_code == 0
+    assert json.loads(target.read_bytes())["totals"]["requests"] == 2

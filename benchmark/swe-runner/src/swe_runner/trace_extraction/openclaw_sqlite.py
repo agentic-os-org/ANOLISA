@@ -48,7 +48,8 @@ logger = logging.getLogger(__name__)
 _STORE_PATH = "agent/openclaw-agent.sqlite"
 AGENT_STORE_GLOB = f"agents/*/{_STORE_PATH}"
 
-_TURN_TABLE = "transcript_events"
+# OpenClaw bounds both the stored frame and its original UTF-8 payload.
+_MAX_EVENT_BYTES = 4 * 1024 * 1024
 # Both events carry an identical session total; either alone is enough to
 # cross-check the per-turn sum, and reading both guards against one being absent
 # on an aborted run.
@@ -207,11 +208,47 @@ class SessionUsage:
         }
 
 
+def _unpack_turn(frame: object, size: object, store: Path) -> str:
+    error = f"invalid event_zstd in OpenClaw agent store {store}"
+    if not isinstance(frame, bytes) or not 0 < len(frame) <= _MAX_EVENT_BYTES:
+        raise SqliteUsageError(error)
+    if type(size) is not int or not 0 < size <= _MAX_EVENT_BYTES:
+        raise SqliteUsageError(error)
+    try:
+        from compression import zstd
+    except ImportError as exc:
+        raise SqliteUsageError(f"event_zstd in {store} requires Python 3.14+ with compression.zstd") from exc
+
+    try:
+        options = {zstd.DecompressionParameter.window_log_max: _MAX_EVENT_BYTES.bit_length() - 1}
+        decoder = zstd.ZstdDecompressor(options=options)
+        raw = decoder.decompress(frame, max_length=size + 1)
+        if len(raw) != size or not decoder.eof or decoder.unused_data:
+            raise SqliteUsageError(error)
+        return raw.decode("utf-8")
+    except (zstd.ZstdError, UnicodeDecodeError) as exc:
+        raise SqliteUsageError(error) from exc
+
+
 def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, list[TurnUsage]]:
     session_id: object = None
     turns: list[TurnUsage] = []
-    query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
-    for raw_session_id, seq, event_json in connection.execute(query):
+    description = connection.execute("SELECT * FROM transcript_events LIMIT 0").description or ()
+    columns = {col[0].lower() for col in description}
+    # Prefer plain JSON. Return an empty blob for invalid frames so they
+    # fail validation without copying an oversized value into Python.
+    packed = "NULL, NULL"
+    if "event_zstd" in columns:
+        size = "event_utf8_bytes" if "event_utf8_bytes" in columns else "NULL"
+        packed = (
+            "CASE WHEN event_json IS NOT NULL OR event_zstd IS NULL THEN NULL "
+            f"WHEN typeof(event_zstd) = 'blob' AND length(event_zstd) <= {_MAX_EVENT_BYTES} "
+            f"THEN event_zstd ELSE X'' END, {size}"
+        )
+    query = f"SELECT session_id, seq, event_json, {packed} FROM transcript_events ORDER BY seq"  # noqa: S608
+    for raw_session_id, seq, event_json, frame, size in connection.execute(query):
+        if frame is not None:
+            event_json = _unpack_turn(frame, size, store_path)
         event = _load_event_json(event_json)
         if event is None:
             continue

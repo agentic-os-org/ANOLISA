@@ -1167,6 +1167,14 @@ directory, even when the files are absent.
 Save reports outside the profiles directory or directly in its root.
 Creating a visible subdirectory there would add an empty profile to the next scan.
 
+For OpenClaw transcripts with compressed turns (`event_json` is NULL and
+`event_zstd` holds the payload), run `token-report` on Python 3.14 or later
+with the standard `compression.zstd` module. The reader checks the recorded
+UTF-8 byte count and limits both the frame and decoded event to 4 MiB.
+If the decoder is unavailable or the frame fails validation, the command
+stops before replacing the report. Retry with a supported interpreter or
+restore the original store. Plain JSON rows still work on Python 3.12+.
+
 If a SQLite event repeats a field used to select a billed message or read
 its usage, `token-report` stops and identifies the store and field. The
 same check applies to the session aggregate. Repeated fields in unrelated

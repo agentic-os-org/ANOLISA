@@ -976,6 +976,12 @@ swe-runner analyze-traces \
 文件或其父目录。请将报告保存在 profile 根目录之外或直接放在
 根目录下。在根目录新建非隐藏子目录会让下次统计多出一个空 profile。
 
+如果 OpenClaw 将压缩记录写入 `event_zstd` 且 `event_json` 为 NULL，请用带有
+标准库模块 `compression.zstd` 的 Python 3.14 或更高版本运行 `token-report`。
+读取器会核对记录的 UTF-8 字节数，压缩帧与解压后的事件均不得超过 4 MiB。
+缺少解码器或压缩帧校验失败时，命令会停止并保留原报告。请换用支持的解释器或
+恢复原始数据库后重试。普通 JSON 记录仍可使用 Python 3.12 或更高版本读取。
+
 如果 SQLite 事件中用于识别计量消息或读取用量的字段重复，`token-report` 会停止并
 指出数据库路径和字段名。会话汇总也遵循这一规则。无关工具数据中的重复字段不影响计量。
 
