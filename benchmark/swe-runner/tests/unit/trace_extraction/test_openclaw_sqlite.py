@@ -599,3 +599,40 @@ def test_undecodable_billed_session_id_is_still_an_error(tmp_path: Path) -> None
 
     with pytest.raises(SqliteUsageError, match="session_id"):
         read_store_usage(store)
+
+
+def test_mixed_compressed_transcript_matches_the_aggregate(tmp_path: Path) -> None:
+    zstd = pytest.importorskip("compression.zstd")
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 3, "output": 1, "cacheRead": 2}],
+        aggregate={"input": 100, "output": 2, "cacheRead": 2},
+    )
+    message = {"role": "assistant", "content": "example " * 512, "usage": {"input": 97, "output": 1, "cacheRead": 0}}
+    raw = json.dumps({"message": message}).encode()
+    frame = zstd.compress(raw)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_zstd BLOB")
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_utf8_bytes INTEGER")
+        db.execute("INSERT INTO transcript_events VALUES ('session-1', 2, NULL, NULL, ?, ?)", (frame, len(raw)))
+    usage = read_store_usage(store)
+    assert usage.requests == 2
+    assert usage.prompt_tokens == 102
+    assert usage.aggregate_agrees is True
+
+    for data, size in [(frame[:-1], len(raw)), (frame + frame, len(raw)), (frame, len(raw) - 1), (frame, len(raw) + 1)]:
+        with closing(sqlite3.connect(store)) as db, db:
+            db.execute("UPDATE transcript_events SET event_zstd = ?, event_utf8_bytes = ? WHERE seq = 2", (data, size))
+        with pytest.raises(SqliteUsageError, match="event_zstd"):
+            read_store_usage(store)
+
+
+@pytest.mark.parametrize("size", [None, 0, 4194305])
+def test_packed_turn_requires_bounded_original_size(tmp_path: Path, size: int | None) -> None:
+    store = _write_store(tmp_path / "openclaw-agent.sqlite", turns=[], aggregate=None)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_zstd BLOB")
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_utf8_bytes INTEGER")
+        db.execute("INSERT INTO transcript_events VALUES ('session-1', 1, NULL, NULL, ?, ?)", (b"frame", size))
+    with pytest.raises(SqliteUsageError, match="event_zstd"):
+        read_store_usage(store)
