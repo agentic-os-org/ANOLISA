@@ -952,9 +952,14 @@ pub(super) fn wrapped_preview_rows(text: &str, width: usize, max_rows: usize) ->
     for raw_line in sanitize_preview_text(text).lines() {
         let mut current = String::new();
         let mut current_width = 0;
-        for ch in raw_line.chars() {
-            let ch_width = char_width(ch);
-            if current_width + ch_width > width && !current.is_empty() {
+        let mut chars = raw_line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            // U+FE0F widens the character before it, so measure them together;
+            // the panel clips a row that is wider than counted here.
+            let mut cell = String::from(ch);
+            cell.extend(chars.next_if_eq(&'\u{fe0f}'));
+            let cell_width = display_width(&cell);
+            if current_width + cell_width > width && !current.is_empty() {
                 rows.push(current);
                 if rows.len() == max_rows {
                     return ellipsize_last_row(rows, width);
@@ -962,8 +967,8 @@ pub(super) fn wrapped_preview_rows(text: &str, width: usize, max_rows: usize) ->
                 current = String::new();
                 current_width = 0;
             }
-            current.push(ch);
-            current_width += ch_width;
+            current.push_str(&cell);
+            current_width += cell_width;
         }
         if !current.is_empty() || raw_line.is_empty() {
             rows.push(current);

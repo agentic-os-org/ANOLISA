@@ -2544,6 +2544,33 @@ fn approval_card_preview_tab_becomes_visible_space() {
     );
 }
 
+/// An emoji presentation sequence is drawn wider than the sum of its
+/// characters. A row that ignores this overflows the card, which clips the
+/// end of the command the user is asked to approve.
+#[test]
+fn approval_card_shows_whole_command_after_emoji_presentation_sequences() {
+    let command = format!(
+        "echo {} && touch ./last-word",
+        "\u{26a0}\u{fe0f}".repeat(40)
+    );
+    for expanded in [false, true] {
+        let mut model = control_byte_model();
+        model.preview = &command;
+        model.subject = "shell command";
+        model.expanded = expanded;
+        let lines = RatatuiInlineRenderer::with_width(80).approval_panel_lines(model);
+        let text: String = lines
+            .concat()
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '│')
+            .collect();
+        assert!(
+            text.contains("&&touch./last-word"),
+            "expanded={expanded}: {lines:#?}"
+        );
+    }
+}
+
 /// The plain details and journal panels do not go through
 /// `wrapped_preview_rows`, so they must run the preview through the same
 /// sanitizer themselves. Otherwise an ESC/C1/BEL/CR byte authored by the
