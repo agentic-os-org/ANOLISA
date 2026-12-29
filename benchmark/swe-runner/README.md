@@ -1287,8 +1287,12 @@ A quoted search term such as `grep "run pytest here" notes.md` counts as a
 search. Shell comments such as `pwd # pytest -q` do not count as tests.
 Commands on the next line still count. Outside quotes, an unescaped backslash
 immediately followed by a newline joins the lines without adding a space. For
-example, splitting `git diff` after the space preserves the diff count. These
-heuristics do not establish that a test passed.
+example, splitting `git diff` after the space preserves the diff count.
+
+A redirect can follow a command without a space. For example, `pytest>log`,
+`git diff>patch` and `rg<log FAIL` count once each, while `echo>log pytest`
+and `cat > pytest` do not count as test runs. These heuristics do not
+establish that a test passed.
 
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.

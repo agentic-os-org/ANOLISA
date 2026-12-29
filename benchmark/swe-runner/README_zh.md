@@ -1061,6 +1061,9 @@ Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。�
 在 `pwd # pytest -q` 中，`pytest` 位于 Shell 注释中，不计入测试次数。下一行的命令仍会计入。
 引号外未被转义的反斜杠紧接换行符时，两行会直接拼接，不会额外插入空格。
 例如，在 `git diff` 的空格后使用反斜杠续行，仍会计入一次差异检查。
+重定向符可以紧跟命令。例如，`pytest>log`、`git diff>patch` 和 `rg<log FAIL`
+分别计入一次测试、差异检查和搜索。`echo>log pytest` 和 `cat > pytest`
+都不会计入测试次数。
 这些统计依据命令文本，无法证明测试通过。
 
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面

@@ -974,9 +974,16 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
             return bool(re.search(pattern, current))
         return bool(re.search(pattern, masked))
 
-    for part in re.split(rf"({quoted}|[;&|\n()])", command, flags=re.DOTALL):
+    # A redirect ends the preceding word. Keep its operand attached to the
+    # operator so a filename like "pytest" cannot count as another command.
+    # Leave <(...) and >(...) to the existing process substitution handling.
+    redirect = r"(?:&>>?|>&|>\||>>|<&|<>|<<<|<<|[<>](?!\())[ \t]*"
+    for part in re.split(rf"({quoted}|{redirect}|[;&|\n()])", command, flags=re.DOTALL):
         # An escaped newline outside quotes joins the next line without adding a space.
         if not part or part == "\\\n":
+            continue
+        if part.startswith(("<", ">", "&>")):
+            current += " " + part.rstrip(" \t")
             continue
         if part not in (";", "&", "|", "\n", "(", ")"):
             current += part
