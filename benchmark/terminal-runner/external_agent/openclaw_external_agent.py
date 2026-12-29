@@ -1301,7 +1301,10 @@ class OpenClawExternalAgent(BaseAgent):
                     result_stderr = self._result_stderr(result)
                     self.logger.info(
                         "%s: exec[%d] exit=%d stdout=%s",
-                        _LOG_PREFIX, i, result_code, result_stdout[:300],
+                        _LOG_PREFIX,
+                        i,
+                        result_code,
+                        result_stdout[:300].replace("\x00", "␀"),
                     )
 
                     # History keeps its original prefixes. Prepare the next
@@ -1564,12 +1567,14 @@ class OpenClawExternalAgent(BaseAgent):
         minimum = size(marker) + 12
         budget = max(minimum, ceiling - size(prefix + suffix))
         template = "Command: {}\nExit code: {}\nOutput:\n{}\nErrors:\n{}"
+        # argv cannot carry NUL. Keep record boundaries visible in the prompt
+        # and budget their encoded size without changing the saved streams.
         rows = [
             (
                 r["command"],
                 r["returncode"],
-                r["stdout"],
-                r["stderr"],
+                r["stdout"].replace("\x00", "␀"),
+                r["stderr"].replace("\x00", "␀"),
             )
             for r in results
         ]
@@ -2255,15 +2260,11 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _result_stdout(result: Any) -> str:
-        raw = getattr(result, "stdout", "") or ""
-        # Strip null bytes – they cause ValueError in subprocess.Popen and
-        # are meaningless in text output from container commands.
-        return raw.replace("\x00", "")
+        return getattr(result, "stdout", "") or ""
 
     @staticmethod
     def _result_stderr(result: Any) -> str:
-        raw = getattr(result, "stderr", "") or ""
-        return raw.replace("\x00", "")
+        return getattr(result, "stderr", "") or ""
 
     @staticmethod
     def _result_exit_code(result: Any) -> int:
