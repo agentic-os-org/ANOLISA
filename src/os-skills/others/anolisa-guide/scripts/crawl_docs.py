@@ -1115,6 +1115,13 @@ def _convert_guide(html: str) -> str:
             return super().convert_img(el, text, parent_tags)
 
         def convert_list(self, el: Any, text: str, parent_tags: Any) -> str:
+            if parent_tags.intersection({"td", "th"}):
+                # The cell converter flattens physical newlines. Preserve
+                # item boundaries without inserting HTML into code spans.
+                steps = _transform_inline_prose(
+                    text.strip(), lambda part: re.sub(r"\n\s*", "<br>", part)
+                )
+                return f"\n{steps}\n" if steps else ""
             # A nested list ends with a bare newline, so inline siblings after
             # it would otherwise continue the last nested item.
             result = super().convert_list(el, text, parent_tags)
