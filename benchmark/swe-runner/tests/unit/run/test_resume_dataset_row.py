@@ -151,6 +151,24 @@ def test_legacy_result_still_checks_existing_manifest(tmp_path: Path, sample_ins
     agent.prepare_batch.assert_not_called()
 
 
+@pytest.mark.parametrize("retry_failed", [False, True])
+@pytest.mark.parametrize("damaged", [b'{"dataset":', b"\xff", b"[]"])
+def test_unreadable_manifest_cannot_hide_changed_row(
+    tmp_path: Path, sample_instance: SWEInstance, retry_failed: bool, damaged: bytes
+) -> None:
+    _save_attempt(tmp_path, sample_instance, success=True)
+    result = tmp_path / "results" / f"{sample_instance.instance_id}.json"
+    manifest = next(tmp_path.glob("input-manifests/*/input_manifest.json"))
+    _make_legacy(result, manifest)
+    manifest.write_bytes(damaged)
+    changed = sample_instance.model_copy(update={"base_commit": "revised"})
+    agent = Mock()
+    agent.name = "cosh"
+    with pytest.raises(RunResumeError, match=r"input_manifest\.json.*--output"):
+        Orchestrator(agent, retry_failed=retry_failed).run_batch([changed], tmp_path)
+    agent.prepare_batch.assert_not_called()
+
+
 def test_legacy_result_without_manifest_retains_id_fallback(tmp_path: Path, sample_instance: SWEInstance) -> None:
     _save_attempt(tmp_path, sample_instance, success=True)
     result = tmp_path / "results" / f"{sample_instance.instance_id}.json"
