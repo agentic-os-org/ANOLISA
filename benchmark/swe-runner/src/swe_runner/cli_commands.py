@@ -178,7 +178,6 @@ def run_instances_command(
         temperature=temperature,
         seed=seed,
     )
-    store = RunOutputStore(settings.output.output_dir)
     inputs = (
         (
             "--instances-file",
@@ -188,6 +187,9 @@ def run_instances_command(
         ("--subset", _local_dataset(settings.dataset.subset)),
     )
     # Check before resume interprets an input as a previous run's output.
+    store = RunOutputStore(
+        settings.output.output_dir, check_result_path=lambda path: _check_output_inputs(path, *inputs)
+    )
     log = settings.output.output_dir / log_filename(RUN_OUTPUT_SUBDIR)
     for target in (log, store.predictions_path, store.run_metadata_path):
         _check_output_inputs(target, *inputs)

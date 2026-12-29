@@ -675,6 +675,10 @@ Docker 前拒绝这组输入，避免一个工作线程移除另一个线程正�
 使用 OpenClaw 时，即使省略 `--base-config`，运行器也会检查实际选用的配置文件。
 若 `OPENCLAW_CONFIG_PATH` 指定了非空白路径，就检查该文件，否则检查当前状态目录下的
 `openclaw.json`。路径冲突时，请另选 `--output` 目录。
+
+`run` 读取 `run/results/` 及其子目录中的每个 JSON 文件前，也会检查它是否与上述输入
+指向同一文件，避免把输入误判为已完成的实例，或用结果覆盖输入。
+
 `analyze-traces` 会检查日志与 `--run-metadata` 的冲突，使用 `--dry-run` 时不会打开日志。
 
 SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
