@@ -103,7 +103,7 @@ filesystem. Unknown arguments (including mixed forms such as `--help --bogus`)
 exit with status 2.
 
 `setup.sh` does:
-1. Checks Python version — if < 3.12, auto-detects conda (Miniconda/Anaconda) and creates a 3.12 environment (env name configurable via `CONDA_ENV_NAME`, default `terminal-runner-py312`)
+1. Checks Python version — if < 3.12, auto-detects and initializes conda (an already initialized `conda` shell function, `conda` on `PATH` or `CONDA_EXE` via `conda info --base` / `conda shell.bash hook`, or standard Miniconda/Anaconda/Miniforge/Mambaforge/`/opt/conda` locations) and creates a 3.12 environment if absent (env name configurable via `CONDA_ENV_NAME`, default `terminal-runner-py312`)
 2. Creates a Python virtual environment at `.venv/`
 3. Clones harbor upstream → `harbor/` if needed and selects `HARBOR_REF` (default `v0.15.0`)
 4. Clones the dataset (via Git LFS) from HuggingFace → `dataset/` if needed and selects `DATASET_REF` (default `main`)
