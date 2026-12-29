@@ -1082,6 +1082,68 @@ def test_missing_verifier_report_preserves_grade(grader_env, sample_trace, broke
     assert sample_trace.read_bytes() == saved
 
 
+PROBE = (
+    "ffprobe -v quiet -print_format json -show_format -show_streams /workspace/clip.mp4"
+)
+VIDEO_REPORT = '{"streams":[{"codec_type":"video"}],"format":{"duration":"3.5"}}'
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"exit_code": 127, "stdout": "", "stderr": "ffprobe: command not found"},
+        {"exit_code": 1, "stdout": VIDEO_REPORT},
+        {"exit_code": 0, "stdout": '{"streams":['},
+        {"exit_code": 0, "stdout": "{}"},
+        {"exit_code": 0, "stdout": '{"format":{},"streams":null}'},
+        {"exit_code": 0, "stdout": '{"format":{},"streams":[null]}'},
+        {"exit_code": 0, "stdout": None},
+        {"exit_code": False, "stdout": VIDEO_REPORT},
+        {"stdout": VIDEO_REPORT},
+    ],
+)
+def test_lost_ffprobe_measurement_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, entry: dict
+) -> None:
+    grader_env.task.env_snapshot_commands = [PROBE]
+    grade = grader_env.module.grade_trace
+    snapshot = {f"cmd:{PROBE}": {"exit_code": 0, "stdout": VIDEO_REPORT}}
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    before = sample_trace.read_bytes()
+
+    with pytest.raises(RuntimeError, match="ffprobe"):
+        grade(
+            str(sample_trace), "task.yaml", {"model": "test"}, {f"cmd:{PROBE}": entry}
+        )
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "command, code, stdout",
+    [
+        (PROBE, 1, "{\n\n}\n"),
+        (PROBE, 0, '{"format":{},"streams":[{"duration":"3.5"}]}'),
+        ("ffprobe -version", 1, ""),
+        ("ffprobe -v quiet -show_format /workspace/clip.mp4", 0, "[FORMAT]"),
+    ],
+)
+def test_completed_probes_reach_grader_unchanged(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    command: str,
+    code: int,
+    stdout: str,
+) -> None:
+    grader_env.task.env_snapshot_commands = [command]
+    snapshot = {f"cmd:{command}": {"exit_code": code, "stdout": stdout}}
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
 def test_other_snapshot_scripts_need_no_verifier_report(grader_env, sample_trace):
     task = grader_env.task
     task.sandbox_grader_files = ["fixtures/verify_custom.py"]

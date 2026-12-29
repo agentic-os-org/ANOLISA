@@ -372,6 +372,11 @@ Unicode `Cc` 控制字符、断链、非常规文件与 `ELOOP` 符号链接循�
 停止并保留原分数。请检查 `env_snapshot.json` 中该命令的标准输出和错误输出，
 恢复对应快照后重新评分，或重试该试次。报告有效但正确数为零时仍正常评分。
 
+M097 等视频任务通过 `ffprobe` 获取 JSON 格式的容器和媒体流信息。
+若工具无法运行或报告不完整，评分会停止并保留原成绩。请检查 `env_snapshot.json`
+中的命令结果，恢复沙箱中的 `ffprobe` 后重试。若视频缺失或无效，探测命令
+返回退出码 1 和空 JSON 对象时，仍由任务评分器判断。
+
 采集 `env_snapshot_files` 时，如果 `/glob` 或 `/read` 请求失败或响应无法解析，
 评分器会保留原 trace，跳过本次评分。可在 `env_snapshot.json` 中查看
 `capture_failed` 标记，用 `--resume-from DIR --retry-failed` 重试。
