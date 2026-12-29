@@ -271,6 +271,29 @@ class LedgerInitHardeningTests(unittest.TestCase):
             data = json.loads(utf8_marker.read_text(encoding="utf-8"))
             self.assertIn("技能/SKILL.md", data)
 
+    def test_existing_source_allows_skill_meta_state(self) -> None:
+        MOD.seed(self.package, self.source)
+        meta = self.source / "demo" / ".skill-meta"
+        meta.mkdir()
+        (meta / "activation.json").write_text(
+            '{"schemaVersion": 1}\n', encoding="utf-8"
+        )
+        orig_stat = Path.stat
+
+        def fake_stat(path_self: Path, **kwargs):
+            if path_self == self.source:
+                return mock.Mock(st_uid=1000, st_mode=stat.S_IFDIR | 0o700)
+            return orig_stat(path_self, **kwargs)
+
+        with (
+            mock.patch.object(os, "geteuid", create=True, return_value=1000),
+            mock.patch.object(Path, "stat", fake_stat),
+        ):
+            self.assertEqual(
+                MOD.seed(self.package, self.source),
+                [self.source / "demo"],
+            )
+
     def test_existing_source_wrong_uid_or_mode_is_rejected(self) -> None:
         MOD.seed(self.package, self.source)
         orig_stat = Path.stat

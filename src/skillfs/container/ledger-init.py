@@ -33,6 +33,46 @@ def _is_link(path: Path) -> bool:
     return False
 
 
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _existing_source_matches(
+    source: Path, inventory: dict[str, list[object]]
+) -> bool:
+    seen = set()
+    try:
+        paths = sorted(source.rglob("*"))
+    except OSError:
+        return False
+    for path in paths:
+        relative = path.relative_to(source)
+        if relative == Path(".skillfs-seed.json") or ".skill-meta" in relative.parts:
+            continue
+        key = relative.as_posix()
+        expected = inventory.get(key)
+        if expected is None:
+            return False
+        try:
+            mode = path.lstat().st_mode
+            if _is_link(path) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                return False
+            digest, executable = expected
+            if digest is None:
+                if not stat.S_ISDIR(mode):
+                    return False
+            else:
+                if not stat.S_ISREG(mode) or (mode & 0o111) != executable:
+                    return False
+                if _sha256_file(path) != digest:
+                    return False
+        except (OSError, TypeError, ValueError):
+            return False
+        seen.add(key)
+    return seen == set(inventory)
+
+
 def seed(package: Path, source: Path) -> list[Path]:
     """Publish the complete seed once; never overwrite an existing Ledger tree."""
     package = package.resolve(strict=True)
@@ -85,6 +125,10 @@ def seed(package: Path, source: Path) -> list[Path]:
             )
         if source.stat().st_uid != os.geteuid() or source.stat().st_mode & 0o077:
             raise ValueError("existing source must be owned by this UID with mode 0700")
+        if not _existing_source_matches(source, inventory):
+            raise ValueError(
+                "seed differs or is unrecognized; use a new source volume and rescan"
+            )
     else:
         source.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
