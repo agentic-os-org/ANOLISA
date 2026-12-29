@@ -84,7 +84,10 @@ def _validate_cpu_limit(cpu_limit: object) -> int:
         raise ValueError(f"cpu_limit must be a positive finite number, got {cpu_limit!r}")
     if not math.isfinite(cpu_limit) or cpu_limit <= 0:
         raise ValueError(f"cpu_limit must be a positive finite number, got {cpu_limit!r}")
-    nano_cpus = int(cpu_limit * 1e9)
+    scaled = cpu_limit * 1e9
+    if not math.isfinite(scaled):
+        raise ValueError(f"cpu_limit overflows Docker nano_cpus: {cpu_limit!r}")
+    nano_cpus = int(scaled)
     if nano_cpus < 1:
         raise ValueError(f"cpu_limit is too small for Docker nano_cpus: {cpu_limit!r}")
     return nano_cpus
