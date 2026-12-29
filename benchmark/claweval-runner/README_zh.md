@@ -1645,7 +1645,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 文件系统根目录没有批次名，无法用作批次目录。
 
 生成报告前，脚本会检查输出文件是否会覆盖选定的配置、批次结果、批次摘要
-或单次试验轨迹。若提示冲突，换一个 `--output-dir` 后重试。输入和输出文件
+或单次试验轨迹。`analyze.py` 和 `generate_trial_reports.py` 还会保护读取的任务定义，
+包括通过 `task.yaml` 链接到的同目录 JSON 文件。
+若提示冲突，换一个 `--output-dir` 后重试。输入和输出文件
 互不冲突时，仍可在原目录导出，已有的同一份 `batch_summary.json` 保持不变。
 
 恢复批次或重试后，`scripts/analyze.py` 会在生成报告前核对 `batch_summary.json`

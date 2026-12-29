@@ -505,6 +505,51 @@ def test_analysis_rejects_trial_output_over_batch_before_first_write(
     assert not (batch.parent / "report.json").exists()
 
 
+@pytest.mark.parametrize("destination", ["aggregate", "trial", "standalone"])
+def test_report_export_preserves_linked_task_definition(tmp_path: Path, destination: str) -> None:
+    batch = _batch(tmp_path, "run", 100)
+    for name in ("A_1", "T001_1"):
+        (batch / f"{name}.jsonl").write_bytes(b'{"type":"grading_result","passed":true,"task_score":1}\n')
+    base = tmp_path / "tasks"
+    output = base / "run"
+    directory = output / "reports" if destination == "trial" else output
+    directory.mkdir(parents=True)
+    # The runner uses the declared ID even though the directory name differs.
+    definition = directory / ("report.json" if destination == "aggregate" else "T001_1.json")
+    original = b'{"task_id":"T001","task_name":"calendar","judge_rubric":"check dates"}'
+    definition.write_bytes(original)
+    manifest = directory / "task.yaml"
+    try:
+        manifest.symlink_to(definition.name)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    (directory / "A_1.json").write_bytes(b"prior report")
+    before = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+    if destination == "standalone":
+        command = [sys.executable, str(SCRIPTS / "generate_trial_reports.py"), "--no-llm"]
+        base = output
+    else:
+        command = [
+            sys.executable, str(SCRIPTS / "analyze.py"),
+            "--judge-model", "offline", "--judge-api-key", "fixture",
+        ]
+    command.extend(["--trace-dir", str(batch), "--tasks-dir", str(directory.parent), "--output-dir"])
+    result = subprocess.run([*command, str(base)], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    assert "would overwrite input" in result.stderr and "task.yaml" in result.stderr
+    assert "--output-dir" in result.stderr and "Traceback" not in result.stderr
+    assert {p: p.read_bytes() for p in output.rglob("*") if p.is_file()} == before
+
+    fresh = tmp_path / "fresh"
+    result = subprocess.run([*command, str(fresh)], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    reports = fresh if destination == "standalone" else fresh / "run" / "reports"
+    report = json.loads((reports / "T001_1.json").read_text(encoding="utf-8"))
+    assert report["task_name"] == "calendar"
+    assert manifest.read_bytes() == original
+
+
 def test_analysis_preserves_input_pointing_to_a_regular_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -178,7 +178,7 @@ def _report_metadata(task: dict) -> dict:
 
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str,
-                     *, trace_files: list[Path] | None = None):
+                     *, trace_files: list[Path] | None = None, task_info_by_id: dict | None = None):
     """Generate per-trial JSON reports. Returns count of processed files."""
     if trace_files is None:
         trace_files = sorted(iter_trial_traces(Path(trace_dir)))
@@ -198,7 +198,12 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 f"fail={totals['fail']}, err={totals['error']}"
             )
 
-    task_info_by_id = index_report_tasks(tasks_dir, {resolve_task_id(os.path.basename(p)) for p in trace_files})
+    if task_info_by_id is None:
+        sources = list(trace_files)
+        task_info_by_id = index_report_tasks(
+            tasks_dir, {resolve_task_id(path.name) for path in trace_files}, inputs=sources
+        )
+        check_report_inputs(sources, [trial_report_path(Path(report_dir), path) for path in trace_files])
     for i, trace_path in enumerate(trace_files, 1):
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
@@ -1007,6 +1012,10 @@ Examples:
                     sources.append(batch_summary_src)
                 if copy_summary:
                     planned.append(batch_summary_dst)
+                if trace_files:
+                    task_info_by_id = index_report_tasks(
+                        tasks_dir, {resolve_task_id(path.name) for path in trace_files}, inputs=sources
+                    )
                 check_report_inputs(sources, planned)
             except (OSError, ValueError) as error:
                 sys.exit(f"Error: cannot export reports: {error}. Choose a fresh --output-dir.")
@@ -1021,6 +1030,7 @@ Examples:
                     settings["judge_base_url"],
                     settings["judge_model_id"],
                     trace_files=trace_files,
+                    task_info_by_id=task_info_by_id,
                 )
 
             # Step 3: Load reports and build summary

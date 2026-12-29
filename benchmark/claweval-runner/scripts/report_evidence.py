@@ -112,7 +112,7 @@ def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None
     return project_task(task_id, data)
 
 
-def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
+def index_report_tasks(tasks_dir: str, task_ids: set[str], *, inputs: list[Path] | None = None) -> dict:
     """Index selected task definitions by the same declared ID used by the runner."""
     selected = {}
     root = Path(tasks_dir)
@@ -142,6 +142,10 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
             if manifest_path is None:
                 continue
             with manifest_path.open(encoding="utf-8") as stream:
+                # A directory name need not match the declared task ID. Protect
+                # each definition we read, even if it describes a different task.
+                if inputs is not None:
+                    inputs.append(manifest_path)
                 try:
                     data = load_yaml_unique(stream)
                 except RecursionError:

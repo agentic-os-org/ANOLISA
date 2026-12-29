@@ -2106,6 +2106,8 @@ and is rejected.
 
 Before generating reports, the command checks whether any planned file would
 overwrite the selected config, batch results, batch summary or a trial trace.
+Both `analyze.py` and `generate_trial_reports.py` also protect the task
+definitions they read, including a `task.yaml` linked to a local JSON file.
 If it finds a conflict, choose a different `--output-dir` and retry. You can
 still export alongside the inputs when the paths are distinct. An in-place
 `batch_summary.json` stays where it is.
