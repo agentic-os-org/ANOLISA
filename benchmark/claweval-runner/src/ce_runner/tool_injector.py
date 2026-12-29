@@ -414,6 +414,8 @@ def _openclaw_cli_env(config_path: str | Path | None = None) -> dict[str, str]:
     resolved_config = resolve_openclaw_config_target(config_path, label="config_path")
     abs_config = os.path.abspath(resolved_config)
     env = os.environ.copy()
+    env.pop("OPENCLAW_HOME", None)
+    env.pop("OPENCLAW_PROFILE", None)
     env["OPENCLAW_CONFIG"] = abs_config
     env["OPENCLAW_CONFIG_PATH"] = abs_config
     env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)

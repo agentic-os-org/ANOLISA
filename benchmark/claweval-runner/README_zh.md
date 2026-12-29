@@ -73,12 +73,14 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 在未应用 ClawEval 默认设置的情况下继续。当 `ce_runner.tool_injector` 调用
 `openclaw` CLI（`openclaw agents add` 及 MCP CLI 辅助方法）时，会将
 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH` 和 `OPENCLAW_STATE_DIR` 固定为解析后
-的绝对配置文件路径及其父状态目录，避免自定义配置运行继承陈旧环境变量或写入
+的绝对配置文件路径及其父状态目录，并清除继承的 `OPENCLAW_HOME` 与
+`OPENCLAW_PROFILE`，避免自定义配置运行继承陈旧环境变量或写入
 `~/.openclaw`。同样地，`ce_runner.infra`（`stop_gateway()` 与
 `restart_gateway()`，且 `ce_runner.batch_runner` 会将解析后的配置路径透传给
-`stop_gateway()`）以及 `ce_runner.agent`（`_agent_cli()`，含 `E2BIG` 回退路径）
-也会将 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH` 和 `OPENCLAW_STATE_DIR` 固定为
-解析后的绝对配置文件路径及其父状态目录，并清除继承的 `OPENCLAW_HOME`（不修改父进程
+`stop_gateway()`）也会将 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH` 和
+`OPENCLAW_STATE_DIR` 固定为解析后的绝对配置文件路径及其父状态目录，并清除继承的
+`OPENCLAW_HOME` 与 `OPENCLAW_PROFILE`；`ce_runner.agent`（`_agent_cli()`，含
+`E2BIG` 回退路径）同样会固定这些路径并清除继承的 `OPENCLAW_HOME`（均不修改父进程
 环境），避免自定义配置运行误连或写入其他 OpenClaw 状态目录。同样，`ce_runner.preflight`
 （`check_openclaw_plugins()` 与 `run_preflight_checks()`，均支持可选
 `config_path`）在未显式传入 `env` 时，也会将 `OPENCLAW_CONFIG`、
@@ -127,8 +129,8 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 `scripts/setup_env.py` 调用 `openclaw` 网关命令以及 `--check` 模式下的插件诊断
 （`openclaw plugins doctor`）时，会将 `OPENCLAW_CONFIG`、`OPENCLAW_CONFIG_PATH`
 和 `OPENCLAW_STATE_DIR` 固定为解析后的绝对配置文件路径及其父状态目录，并移除继承
-的 `OPENCLAW_HOME`；同时，`--check` 模式对本地网关 `/health` 的探测会绕过环境中的
-HTTP/SOCKS 代理变量。
+的 `OPENCLAW_HOME` 与 `OPENCLAW_PROFILE`；同时，`--check` 模式对本地网关
+`/health` 的探测会绕过环境中的 HTTP/SOCKS 代理变量。
 
 ### 不启动网关，单独运行单元测试
 

@@ -85,15 +85,17 @@ task; if the script fails for another reason, the log shows a warning and the
 task continues without the ClawEval defaults. When `ce_runner.tool_injector`
 invokes the `openclaw` CLI (`openclaw agents add` and its MCP CLI helpers), it
 pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the
-absolute resolved config path and its parent state directory so custom-profile
-runs do not inherit stale profile environment variables or write into
-`~/.openclaw`. Similarly, `ce_runner.infra` (`stop_gateway()` and
-`restart_gateway()`, with `ce_runner.batch_runner` forwarding the resolved
-config path to `stop_gateway()`) and `ce_runner.agent` (`_agent_cli()`,
-including its `E2BIG` fallback paths) pin `OPENCLAW_CONFIG`,
-`OPENCLAW_CONFIG_PATH`, and `OPENCLAW_STATE_DIR` to the absolute resolved
-config path and parent state directory while clearing inherited `OPENCLAW_HOME`
-without mutating the parent process environment. Likewise, `ce_runner.preflight`
+absolute resolved config path and its parent state directory while clearing
+inherited `OPENCLAW_HOME` and `OPENCLAW_PROFILE` so custom-profile runs do not
+inherit stale profile environment variables or write into `~/.openclaw`.
+Similarly, `ce_runner.infra` (`stop_gateway()` and `restart_gateway()`, with
+`ce_runner.batch_runner` forwarding the resolved config path to
+`stop_gateway()`) pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and
+`OPENCLAW_STATE_DIR` to the absolute resolved config path and parent state
+directory while clearing inherited `OPENCLAW_HOME` and `OPENCLAW_PROFILE`, and
+`ce_runner.agent` (`_agent_cli()`, including its `E2BIG` fallback paths) pins
+those paths while clearing inherited `OPENCLAW_HOME`, without mutating the
+parent process environment. Likewise, `ce_runner.preflight`
 (`check_openclaw_plugins()` and `run_preflight_checks()`, both accepting an
 optional `config_path`) pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`, and
 `OPENCLAW_STATE_DIR` to the absolute resolved config path and parent state
@@ -178,8 +180,9 @@ to the current directory instead of expanding into `$HOME`.
 When `scripts/setup_env.py` invokes `openclaw` gateway or plugin-doctor commands
 (including under `--check`), it pins `OPENCLAW_CONFIG`, `OPENCLAW_CONFIG_PATH`,
 and `OPENCLAW_STATE_DIR` to the absolute resolved config path and its parent
-state directory and clears any inherited `OPENCLAW_HOME`; its localhost gateway
-`/health` probe also bypasses ambient HTTP/SOCKS proxy environment variables.
+state directory and clears any inherited `OPENCLAW_HOME` and `OPENCLAW_PROFILE`;
+its localhost gateway `/health` probe also bypasses ambient HTTP/SOCKS proxy
+environment variables.
 
 ### Running a unit test without a gateway
 
