@@ -746,6 +746,11 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 非对象 JSON 值如 `null`、数组），而不是提前中止整份文件的扫描，从而确保后续
 终端用量与有效评分记录仍可读取（同时仍会继续校验后续替换评分与身份一致性）。
 
+如果读取错误导致扫描中断，尚未读取的记录仍可能改变评分。运行器会丢弃本次评分，
+保留已读取的 token 计数。评分器正常退出时，运行器会报告 `grader_result_unavailable`，
+非零退出时则保留退出码错误。轨迹文件恢复可读后，可用
+`--resume-from DIR --retry-failed` 恢复批次并重试该试次。
+
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
 `--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...`、Windows `~user` 与 POSIX
