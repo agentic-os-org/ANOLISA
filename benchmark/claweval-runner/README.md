@@ -1680,6 +1680,11 @@ It rebuilds inconsistent fields without requesting
 another classification when the trace evidence and judge settings still
 match and the classification is valid.
 
+If a cached report exceeds the JSON decoder's nesting limit, `analyze.py`
+warns on stderr and rebuilds that report from the original trace. For a
+failed trial this can require a new classification. Other valid reports
+remain eligible for reuse.
+
 When reading traces, `generate_trial_reports.py` and `analyze.py` require a JSON
 boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip

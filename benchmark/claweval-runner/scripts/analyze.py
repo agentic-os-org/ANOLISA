@@ -258,6 +258,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                     out_path.read_text(encoding="utf-8-sig"),
                     object_pairs_hook=unique_batch_fields,
                 )
+            except RecursionError as exc:
+                print(f"Skipping {report_path_text(out_path)}: {exc}", file=sys.stderr)
+                cached = None
             except (ValueError, UnicodeError):
                 cached = None
             if isinstance(cached, dict) and cached.get("trace_file") == trace_filename:
