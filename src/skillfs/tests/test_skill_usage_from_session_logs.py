@@ -1079,10 +1079,18 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         try:
             # Mock the filesystem operation, not discovery's return value, so
             # the real discovery-to-parser contract is exercised even as root.
-            for operation in ("iterdir", "is_dir"):
+            for operation in ("scandir", "is_dir"):
                 with self.subTest(operation=operation), mock.patch.object(
-                    Path, operation, side_effect=PermissionError("unreadable skills")
-                ):
+                    os, "scandir"
+                ) as scan:
+                    error = PermissionError("unreadable skills")
+                    if operation == "scandir":
+                        scan.side_effect = error
+                    else:
+                        entry = mock.Mock()
+                        entry.is_symlink.return_value = False
+                        entry.is_dir.side_effect = error
+                        scan.return_value.__enter__.return_value = [entry]
                     self.assertIsNone(skill_usage.get_skill_paths(str(workspace)))
                     found_workspace, by_skill, by_date = skill_usage.analyze_session_file(self.log)
                     self.assertEqual(found_workspace, str(workspace))
@@ -1155,6 +1163,77 @@ class TestCatalogScanAvoidance(SessionLogsTestCase):
                 _, by_skill, _ = skill_usage.analyze_session_file(self.log)
             self.assertEqual(by_skill, {})
             self.assertEqual(references_path.call_count, 0)
+        finally:
+            self.release_script()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks required")
+    def test_discovery_keeps_link_names_and_ignores_unusable_links(self):
+        workspace = self.make_workspace()
+        root = workspace / "skills"
+        (root / "alias").symlink_to("web")
+        (root / "missing").symlink_to("absent")
+        (root / "loop").symlink_to("loop")
+        (root / "LICENSE").write_text("notice", encoding="utf-8")
+        usage = self.import_script()
+        try:
+            self.assertEqual(
+                usage.get_skill_paths(str(workspace)),
+                {name: str(root / name) for name in ("web", "web-search", "alias")},
+            )
+        finally:
+            self.release_script()
+
+    def test_plain_commands_and_native_reads_skip_directory_discovery(self):
+        workspace = self.make_workspace()
+        native = {
+            "type": "toolCall",
+            "name": "read",
+            "arguments": {"path": "skills/web/SKILL.md"},
+        }
+        self.write_log(
+            [
+                json.dumps({"cwd": str(workspace)}),
+                tool_call("pwd"),
+                json.dumps({"timestamp": TS, "message": {"content": [native]}}),
+                tool_call("git status"),
+            ]
+        )
+        usage = self.import_script()
+        try:
+            with mock.patch.object(
+                usage, "get_skill_paths", wraps=usage.get_skill_paths
+            ) as discover, mock.patch.object(
+                usage, "_sorted_skill_paths", wraps=usage._sorted_skill_paths
+            ) as order:
+                cwd, counts, dates = usage.analyze_session_file(self.log)
+            self.assertEqual(cwd, str(workspace))
+            self.assertEqual(counts, {"web": 1})
+            self.assertEqual(dates, {"2026-01-01": {"web": 1}})
+            discover.assert_not_called()
+            order.assert_not_called()
+        finally:
+            self.release_script()
+
+    def test_catalog_is_loaded_once_per_session_even_if_unavailable(self):
+        workspace = self.make_workspace()
+        self.write_log(
+            [
+                tool_call("pwd"),
+                tool_call("ls skills/web"),
+                tool_call("cd skills/web"),
+            ]
+        )
+        usage = self.import_script()
+        try:
+            # An empty directory and unavailable discovery have different
+            # bare-name semantics. Neither result may leak to the next run.
+            with mock.patch.object(
+                usage, "get_skill_paths", side_effect=[{}, None, RuntimeError("stale")]
+            ) as discover:
+                for expected in ({}, {"web": 2}, {"web": 2}):
+                    _, counts, _ = usage.analyze_session_file(self.log, str(workspace))
+                    self.assertEqual(counts, expected)
+            self.assertEqual(discover.call_args_list, [mock.call(str(workspace))] * 3)
         finally:
             self.release_script()
 

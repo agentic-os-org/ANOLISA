@@ -23,6 +23,7 @@ import stat
 import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 
 
@@ -156,13 +157,16 @@ def get_skill_paths(workspace: str) -> dict | None:
     """
     try:
         skill_paths = {}
-        ws_path = Path(workspace)
-        skills_dir = ws_path / "skills"
-
-        for skill_dir in skills_dir.iterdir():
-            if skill_dir.is_dir():
-                skill_paths[skill_dir.name] = str(skill_dir)
-
+        with os.scandir(Path(workspace) / "skills") as entries:
+            for entry in entries:
+                # Reuse directory metadata where available. Keep pathlib's
+                # handling of broken and looping links for linked skills.
+                if entry.is_symlink():
+                    is_dir = Path(entry.path).is_dir()
+                else:
+                    is_dir = entry.is_dir()
+                if is_dir:
+                    skill_paths[entry.name] = entry.path
         return skill_paths
     except OSError:
         # Session headers can point at expired or inaccessible workspaces.
@@ -289,25 +293,44 @@ def _sorted_skill_paths(skill_paths: dict | None) -> list[tuple[str, str]]:
     )
 
 
+class _SessionCatalog:
+    """Discover skills only for sessions with commands that need path matching."""
+
+    def __init__(self, workspace: str | None) -> None:
+        self.workspace = workspace
+
+    @cached_property
+    def paths(self) -> dict | None:
+        # None allows the bare-name fallback. An empty directory does not.
+        if not self.workspace:
+            return None
+        try:
+            return get_skill_paths(self.workspace)
+        except (OSError, RuntimeError, ValueError):
+            # A stale workspace must not discard the rest of the session.
+            return None
+
+    @cached_property
+    def ordered(self) -> list[tuple[str, str]]:
+        return _sorted_skill_paths(self.paths)
+
+
+def _mentions_skill_path(command: str) -> bool:
+    return "skills/" in command or "skills\\" in command
+
+
 def find_skill_in_command(
     command: str,
     skill_paths: dict | None = None,
     sorted_skill_paths: list[tuple[str, str]] | None = None,
 ) -> str | None:
     """Identify which skill (if any) is referenced by a shell command."""
-    if not command:
+    if not command or not _mentions_skill_path(command):
         return None
-    # Every discovered skill directory lives under a skills/ segment; when
-    # the command has no such segment neither the path scan nor the fallback
-    # patterns can match, so avoid walking the whole catalog.
-    if "skills/" not in command and "skills\\" not in command:
-        return None
+    if sorted_skill_paths is None:
+        sorted_skill_paths = _sorted_skill_paths(skill_paths)
 
-    for skill_name, skill_path in (
-        sorted_skill_paths
-        if sorted_skill_paths is not None
-        else _sorted_skill_paths(skill_paths)
-    ):
+    for skill_name, skill_path in sorted_skill_paths:
         if _references_path(command, skill_path):
             return skill_name
 
@@ -323,11 +346,7 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
-def _skill_from_tool_call(
-    item: dict,
-    skill_paths: dict | None,
-    sorted_skill_paths: list[tuple[str, str]] | None = None,
-) -> str | None:
+def _skill_from_tool_call(item: dict, catalog: _SessionCatalog) -> str | None:
     args = item.get("arguments")
     if not isinstance(args, dict):
         return None
@@ -351,10 +370,10 @@ def _skill_from_tool_call(
         return name
 
     command = args.get("command")
-    if not isinstance(command, str):
+    if not isinstance(command, str) or not _mentions_skill_path(command):
         return None
-    skill = find_skill_in_command(command, skill_paths, sorted_skill_paths)
-    return skill or extract_skill_from_command_direct(command, skill_paths)
+    skill = find_skill_in_command(command, catalog.paths, catalog.ordered)
+    return skill or extract_skill_from_command_direct(command, catalog.paths)
 
 
 def parse_timestamp(ts) -> str:
@@ -383,17 +402,7 @@ def analyze_session_file(
     session_date = "unknown"
 
     workspace = get_workspace_from_session(session_file, sources) or configured_workspace
-    # ``None`` means "discovery could not answer"; an empty dict means it
-    # answered and there are no skill directories.  The difference decides
-    # whether a bare ``skills/<name>`` may be taken on shape alone.
-    skill_paths = None
-    if workspace:
-        try:
-            skill_paths = get_skill_paths(workspace)
-        except (OSError, RuntimeError, ValueError):
-            # A stale or malformed workspace must not discard the rest of a session.
-            skill_paths = None
-    sorted_skill_paths = _sorted_skill_paths(skill_paths)
+    catalog = _SessionCatalog(workspace)
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
@@ -435,9 +444,7 @@ def analyze_session_file(
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            skill_name = _skill_from_tool_call(
-                                item, skill_paths, sorted_skill_paths
-                            )
+                            skill_name = _skill_from_tool_call(item, catalog)
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1
