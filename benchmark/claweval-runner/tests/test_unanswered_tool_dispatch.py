@@ -833,3 +833,79 @@ def test_legacy_poll_validation_needs_matching_session_and_body(tmp_path: Path) 
     events, _ = _convert(tmp_path, rows)
     lookups = [e for e in events if e.get("tool_name") == "lookup"]
     assert [e["response_status"] for e in lookups] == [422, 200]
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_legacy_poll_recovers_one_complete_receipt(tmp_path: Path, early: bool) -> None:
+    rows = []
+    receipt = '{"error":"Note mem_missing not found"}'
+    _background_call(rows, "one")
+    _background_call(rows, "other")
+    if early:
+        _background_call(
+            rows,
+            "one",
+            {"status": "running"},
+            text=receipt + "\n\nProcess still running.",
+        )
+    done = {"status": "completed", "exitCode": 0}
+    empty = "(no new output)"
+    notice = "\n\nProcess exited with code 0."
+    display = (empty if early else receipt) + notice
+    _background_call(rows, "one", done, text=display)
+    _background_call(rows, "other", done, text=empty + notice)
+
+    events, _ = _convert(tmp_path, rows)
+    lookups = [e for e in events if e.get("tool_name") == "lookup"]
+    assert [e["response_body"] for e in lookups] == [receipt, empty + notice]
+    assert lookups[0]["response_status"] == 200
+    polls = [e for e in events if e.get("tool_name") == "process"]
+    assert polls[-2]["response_body"] == display
+    if early:
+        assert polls[0]["response_body"] == receipt + "\n\nProcess still running."
+
+
+@pytest.mark.parametrize(
+    "first, last",
+    [
+        ('{"ok":true}', '{"ok":false}'),
+        ('{"ok":true}', "extra"),
+        ("extra", '{"ok":true}'),
+        ('{"ok":true} more', "(no new output)"),
+        ('{"ok":', "true}"),
+    ],
+)
+def test_legacy_poll_keeps_ambiguous_display(
+    tmp_path: Path, first: str, last: str
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    _background_call(
+        rows, "one", {"status": "running"}, text=first + "\n\nProcess still running."
+    )
+    display = last + "\n\nProcess exited with code 0."
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text=display)
+    events, _ = _convert(tmp_path, rows)
+    lookup = next(e for e in events if e.get("tool_name") == "lookup")
+    assert lookup["response_body"] == display
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_legacy_receipt_cannot_override_terminal_evidence(
+    tmp_path: Path, exit_code: int
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    _background_call(
+        rows, "one", {"status": "running"}, text='{"ok":true}\n\nProcess still running.'
+    )
+    display = f"(no new output)\n\nProcess exited with code {exit_code}."
+    done = {"status": "completed", "exitCode": exit_code}
+    if exit_code == 0:
+        done["aggregated"] = '{"ok":false}'
+    _background_call(rows, "one", done, text=display)
+    events, _ = _convert(tmp_path, rows)
+    lookup = next(e for e in events if e.get("tool_name") == "lookup")
+    assert lookup["response_body"] == done.get("aggregated", display)
+    assert lookup["response_status"] == (500 if exit_code else 200)
