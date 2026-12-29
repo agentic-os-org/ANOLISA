@@ -295,6 +295,11 @@ and 500 of stderr, including any omission marker. The runner takes both
 ends from the original output so the final diagnostic can reach the agent
 even if it falls outside the prefix saved in `harbor_executions`.
 
+For NUL-delimited output such as `find . -print0`, the follow-up prompt
+shows each NUL as `␀` (U+2400) so adjacent file names stay separate.
+The saved stdout and stderr prefixes in `harbor_executions` keep the original
+NUL characters.
+
 The runner marks omissions with `[truncated]` and keeps the start and end
 of shortened fields. If even the labels take too much space, it keeps both
 ends of the batch. The records in `harbor_executions` retain their usual limits.

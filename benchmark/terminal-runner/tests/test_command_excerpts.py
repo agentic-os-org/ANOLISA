@@ -16,7 +16,9 @@
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -93,6 +95,39 @@ def test_fitting_results_keep_original_text(runner, tmp_path, monkeypatch, lengt
     assert f"Output:\n{out}\nErrors:\n{err}" in prompts[1]
     assert "[truncated]" not in prompts[1]
     assert records[0]["stdout"] == out and records[0]["stderr"] == err
+
+
+def test_nul_separators_survive_feedback_and_history(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two records must not turn into a single filename or a repair instruction.
+    out, err = "a.txt\x00b.txt\x00", "FAIL:\x00 missing index"
+    prompts, records = _trial(
+        runner,
+        tmp_path,
+        monkeypatch,
+        [SimpleNamespace(return_code=0, stdout=out, stderr=err)],
+    )
+    assert len(prompts) == 2
+    assert "\x00" not in prompts[1]
+    assert "Output:\na.txt␀b.txt␀\nErrors:\nFAIL:␀ missing index" in prompts[1]
+    saved = json.loads(json.dumps(records))
+    assert saved[0]["stdout"] == out
+    assert saved[0]["stderr"] == err
+
+
+@pytest.mark.parametrize("echo", ["STDOUT", "STDERR"])
+def test_nul_rendering_counts_toward_echo_budget(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, echo: str
+) -> None:
+    out = "first\x00" + "\x00" * 5000 + "last\x00"
+    result = SimpleNamespace(return_code=0, stdout=out, stderr="")
+    prompts, records = _trial(runner, tmp_path, monkeypatch, [result] * 2, echo=echo)
+    feedback = prompts[1]
+    assert feedback.count("first␀") == feedback.count("last␀") == 2
+    assert "\x00" not in feedback
+    assert len(json.dumps(feedback, ensure_ascii=False).encode()) < 8192
+    assert records[0]["stdout"] == out[:5000]
 
 
 @pytest.mark.parametrize("echo", ["STDOUT", "STDERR", None])
