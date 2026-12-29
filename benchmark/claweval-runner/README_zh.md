@@ -1370,14 +1370,15 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 如果 `batch_results.json` 是空数组，运行器汇总中含有 `trials_per_task`，
 并且 `trial_score_sum` 或 `task_mean_sum` 为 `"fsum"`，则该批次没有可计算的通过率。
 汇总中如有 `mean_pass_at_1`，其值必须为 `null`，如有 `avg_score`，其值必须为零。
-通过率为 `null` 时，已记录的 `total_wall_time_s` 也必须为零。
+已记录的 `total_wall_time_s` 也必须为零。
 分析工具会在导出报告前拒绝不符合这些条件的汇总。
 
-当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
-且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。
-脚本按文件顺序累加所有试验的耗时，包括出错的试验，最后将总和保留两位小数。
-如果总耗时不一致，脚本会在写入任何文件前退出。核对通过后，脚本会将这个总耗时
-写入 `report.json` 的 `summary.total_time_s`。
+对于非空批次，如果汇总包含 `trials_per_task`，且有 `mean_pass_at_1` 或任一
+`"fsum"` 标记，分析工具会在导出前核对已记录的 `total_wall_time_s`。
+脚本按文件顺序累加已知耗时，包括出错的试验，最后将总和保留两位小数。
+如果某个任务缺少试验记录或部分耗时未知，该总和就是总耗时的下限。
+如果耗时齐全，总耗时必须与该总和相等，核对通过后写入 `report.json` 的
+`summary.total_time_s`。
 
 在 `batch_results.json` 中，任务的 `avg_passed` 和试次的 `passed` 应使用 JSON 布尔值。
 字段缺失或为 `null` 时，结果仍为未知。遇到 `"false"`、`1` 等其他值时，两个汇总工具

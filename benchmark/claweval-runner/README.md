@@ -1752,15 +1752,15 @@ field. Their averages used sequential addition in file order, even when
 If `batch_results.json` is an empty array, a runner summary with
 `trials_per_task` and either summation marker set to `"fsum"` has no pass rate.
 When present, `mean_pass_at_1` must be `null` and `avg_score` must be zero.
-With that null rate, a recorded `total_wall_time_s` must also be zero.
+A recorded `total_wall_time_s` must also be zero.
 The analyzer rejects a conflicting summary before exporting any reports.
 
-For runner summaries with `trials_per_task` and `mean_pass_at_1`, the
-analyzer also checks `total_wall_time_s` when present and every trial
-has a recorded `wall_time_s`. It adds times in file order, including
-failed trials, and rounds the total to two decimal places. A mismatch
-stops export before any files are written. Otherwise, the verified total
-appears in `report.json` as `summary.total_time_s`.
+For nonempty batches with `trials_per_task` and either `mean_pass_at_1`
+or an `"fsum"` marker, the analyzer checks a recorded `total_wall_time_s`
+before export. It adds known trial times in file order, including failed
+trials, and rounds the sum to two decimal places. If a task lacks trials
+or a duration is missing, this sum is a lower bound. With complete times,
+the total must match exactly and appears in `report.json` as `summary.total_time_s`.
 
 Both summary tools reject repeated JSON fields in batch results before
 writing output. The analyzer checks the batch summary too. Keep one value
