@@ -162,12 +162,20 @@ def _extract_event_timestamp_ns(item: dict[str, Any], row_timestamp: object, *, 
 
 
 def _matches_optional_id(actual: object, expected: str | None) -> bool:
-    if not expected or actual is None:
+    expected_normalized = expected.strip() if isinstance(expected, str) else ""
+    if not expected_normalized or actual is None:
         return True
     if not isinstance(actual, str):
         return False
     normalized = actual.strip()
-    return not normalized or normalized == expected
+    return not normalized or normalized == expected_normalized
+
+
+def _decode_sqlite_text(raw: bytes) -> str | bytes:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
 
 
 def _quote_sqlite_ident(name: str) -> str:
@@ -186,6 +194,7 @@ def _read_sqlite_session_events(
     try:
         uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.text_factory = _decode_sqlite_text
             # table_info omits generated identity and timestamp columns.
             columns = connection.execute("SELECT * FROM transcript_events LIMIT 0").description or ()
             col_lookup = {column[0].lower(): column[0] for column in columns}

@@ -662,7 +662,11 @@ from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
 
 When Headroom falls back to SQLite for session evidence, it counts only
 rows with the exact text session ID. Generated agent, instance and timestamp
-columns participate in the same checks as ordinary columns.
+columns participate in the same checks as ordinary columns. Non-UTF-8 `TEXT`
+cells do not abort the query: unreadable `event_json` rows mark the SQLite
+observation `partial` while valid rows are still counted, and non-UTF-8
+identity or timestamp cells are excluded or ignored per row without wiping
+the session.
 
 Base OpenClaw config resolution order:
 

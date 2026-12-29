@@ -24,7 +24,11 @@ from unittest.mock import patch
 
 import pytest
 
-from swe_runner.agents.openclaw.headroom_evidence import write_headroom_evidence
+from swe_runner.agents.openclaw.headroom_evidence import (
+    _matches_optional_id,
+    _summarize_session_jsonl,
+    write_headroom_evidence,
+)
 from swe_runner.agents.openclaw.headroom_proxy import (
     _is_loopback_host,
     fetch_proxy_counters,
@@ -547,3 +551,179 @@ def test_headroom_scopes_sqlite_to_generated_metadata(tmp_path: Path) -> None:
     updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="case-1", metadata=metadata)
     evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_bytes())
     assert evidence["session"]["line_count"] == evidence["reasons"]["headroom_tool_call_count"] == 1
+
+
+def test_headroom_sqlite_tolerates_non_utf8_text_event_json_rows(tmp_path: Path) -> None:
+    metadata = _prepare_profile(tmp_path / "mixed", context_engine="headroom")
+    agent = Path(metadata["openclaw_profile_dir"]) / "agents" / "case-1"
+    (agent / "sessions" / "session-1.jsonl").unlink()
+    store = agent / "agent" / "openclaw-agent.sqlite"
+    store.parent.mkdir(parents=True)
+    valid_event = json.dumps(
+        {
+            "text": "\ufffd",
+            "message": {"role": "assistant", "content": [{"type": "toolCall", "name": "headroom_retrieve"}]},
+        }
+    )
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, seq INTEGER)")
+        connection.execute("INSERT INTO transcript_events VALUES ('session-1', CAST(X'fffe' AS TEXT), 1)")
+        connection.execute(
+            "INSERT INTO transcript_events VALUES ('session-1', CAST(X'7b2274657874223a22ff227d' AS TEXT), 2)"
+        )
+        connection.execute("INSERT INTO transcript_events VALUES ('session-1', ?, 3)", ("\ufeff" + valid_event,))
+
+    updates = write_headroom_evidence(output_dir=tmp_path / "run-mixed", instance_id="case-1", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))
+    assert evidence["session"]["source"] == "sqlite"
+    assert evidence["session"]["observation_status"] == "partial"
+    assert evidence["session"]["exists"] is True
+    assert evidence["session"]["line_count"] == 1
+    assert evidence["session"]["tool_call_count"] == 1
+    assert evidence["reasons"]["headroom_tool_call_count"] == 1
+
+    all_bad_meta = _prepare_profile(tmp_path / "all-bad", context_engine="headroom")
+    all_bad_agent = Path(all_bad_meta["openclaw_profile_dir"]) / "agents" / "case-1"
+    (all_bad_agent / "sessions" / "session-1.jsonl").unlink()
+    all_bad_store = all_bad_agent / "agent" / "openclaw-agent.sqlite"
+    all_bad_store.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(all_bad_store)) as connection, connection:
+        connection.execute("CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, seq INTEGER)")
+        connection.execute("INSERT INTO transcript_events VALUES ('session-1', CAST(X'fffe' AS TEXT), 1)")
+
+    bad_updates = write_headroom_evidence(output_dir=tmp_path / "run-bad", instance_id="case-1", metadata=all_bad_meta)
+    bad_evidence = json.loads(Path(bad_updates["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))
+    assert bad_evidence["session"]["source"] == "sqlite"
+    assert bad_evidence["session"]["observation_status"] == "partial"
+    assert bad_evidence["session"]["exists"] is True
+    assert bad_evidence["session"]["line_count"] is None
+    assert bad_evidence["reasons"]["headroom_tool_call_count"] is None
+
+
+def test_headroom_sqlite_tolerates_non_utf8_text_identity_and_timestamp_columns(tmp_path: Path) -> None:
+    metadata = _prepare_profile(tmp_path / "windowed", context_engine="headroom")
+    agent = Path(metadata["openclaw_profile_dir"]) / "agents" / "case-1"
+    (agent / "sessions" / "session-1.jsonl").unlink()
+    store = agent / "agent" / "openclaw-agent.sqlite"
+    store.parent.mkdir(parents=True)
+    event_no_ts = json.dumps({"message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]}})
+    event_with_ts = json.dumps(
+        {"timestamp_ns": 1500, "message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]}}
+    )
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events "
+            "(session_id TEXT, agent_id TEXT, instance_id TEXT, created_at_ns TEXT, created_at TEXT, timestamp TEXT, "
+            "event_json TEXT, seq INTEGER)"
+        )
+        # Non-UTF-8 agent_id / instance_id rows are excluded cleanly without crashing or wiping valid rows.
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "('session-1', CAST(X'fffe' AS TEXT), 'case-1', NULL, '1970-01-01T00:00:00.000001500Z', NULL, ?, 1)",
+            (event_no_ts,),
+        )
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "('session-1', 'case-1', CAST(X'fffe' AS TEXT), NULL, '1970-01-01T00:00:00.000001500Z', NULL, ?, 2)",
+            (event_no_ts,),
+        )
+        # Non-UTF-8 created_at_ns and created_at with no fallback timestamp are skipped under an active window.
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "('session-1', 'case-1', 'case-1', CAST(X'fffe' AS TEXT), CAST(X'fffe' AS TEXT), NULL, ?, 3)",
+            (event_no_ts,),
+        )
+        # Non-UTF-8 created_at still keeps the row when the JSON event supplies a valid timestamp.
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "('session-1', 'case-1', 'case-1', NULL, CAST(X'fffe' AS TEXT), NULL, ?, 4)",
+            (event_with_ts,),
+        )
+        # Non-UTF-8 created_at_ns and created_at fall through cleanly to a valid secondary timestamp column.
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "('session-1', 'case-1', 'case-1', CAST(X'fffe' AS TEXT), CAST(X'fffe' AS TEXT), "
+            "'1970-01-01T00:00:00.000001500Z', ?, 5)",
+            (event_no_ts,),
+        )
+        # Non-UTF-8 session_id row is excluded by SQLite COLLATE BINARY.
+        connection.execute(
+            "INSERT INTO transcript_events VALUES "
+            "(CAST(X'fffe' AS TEXT), 'case-1', 'case-1', CAST(X'fffe' AS TEXT), CAST(X'fffe' AS TEXT), "
+            "CAST(X'fffe' AS TEXT), CAST(X'fffe' AS TEXT), 6)"
+        )
+
+    metadata.update({"started_at_ns": "1000", "ended_at_ns": "2000"})
+    updates = write_headroom_evidence(output_dir=tmp_path / "run-windowed", instance_id="case-1", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))
+    assert evidence["session"]["source"] == "sqlite"
+    assert evidence["session"]["observation_status"] == "observed"
+    assert evidence["session"]["line_count"] == 2
+    assert evidence["reasons"]["headroom_tool_call_count"] == 2
+
+    # Without a time window or agent/instance filter, non-UTF-8 text in optional columns still preserves the row.
+    unscoped_store = tmp_path / "unscoped.sqlite"
+    with closing(sqlite3.connect(unscoped_store)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events "
+            "(session_id TEXT, agent_id TEXT, created_at TEXT, event_json TEXT, seq INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO transcript_events VALUES ('session-1', CAST(X'fffe' AS TEXT), CAST(X'fffe' AS TEXT), ?, 1)",
+            (event_no_ts,),
+        )
+    summary = _summarize_session_jsonl(None, unscoped_store, "session-1", agent_id="   ", instance_id=None)
+    assert summary["source"] == "sqlite"
+    assert summary["observation_status"] == "observed"
+    assert summary["line_count"] == 1
+    assert summary["headroom_tool_call_count"] == 1
+
+
+def test_headroom_matches_optional_id_strips_padded_expected_values(tmp_path: Path) -> None:
+    assert _matches_optional_id("case-1", "  case-1  ") is True
+    assert _matches_optional_id("  case-1  ", " case-1 ") is True
+    assert _matches_optional_id("other", " case-1 ") is False
+    assert _matches_optional_id("case-1", "   ") is True
+    assert _matches_optional_id(b"\xff\xfe", " case-1 ") is False
+    assert _matches_optional_id(b"\xff\xfe", "   ") is True
+
+    metadata = _prepare_profile(tmp_path, context_engine="headroom")
+    agent = Path(metadata["openclaw_profile_dir"]) / "agents" / "case-1"
+    (agent / "sessions" / "session-1.jsonl").unlink()
+    store = agent / "agent" / "openclaw-agent.sqlite"
+    store.parent.mkdir(parents=True)
+    matching_event = json.dumps(
+        {
+            "agent_id": "case-1",
+            "instance_id": "case-1",
+            "message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]},
+        }
+    )
+    other_event = json.dumps(
+        {
+            "agent_id": "other-agent",
+            "instance_id": "other-case",
+            "message": {"content": [{"type": "toolCall", "name": "headroom_retrieve"}]},
+        }
+    )
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE transcript_events (session_id TEXT, agent_id TEXT, instance_id TEXT, event_json TEXT, seq INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO transcript_events VALUES ('session-1', 'case-1', 'case-1', ?, 1)",
+            (matching_event,),
+        )
+        connection.execute(
+            "INSERT INTO transcript_events VALUES ('session-1', 'other-agent', 'other-case', ?, 2)",
+            (other_event,),
+        )
+
+    metadata["agent_id"] = "  case-1  "
+    metadata["session_id"] = "  session-1  "
+    updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="  case-1  ", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))
+    assert evidence["session"]["source"] == "sqlite"
+    assert evidence["session"]["observation_status"] == "observed"
+    assert evidence["session"]["line_count"] == 1
+    assert evidence["reasons"]["headroom_tool_call_count"] == 1
