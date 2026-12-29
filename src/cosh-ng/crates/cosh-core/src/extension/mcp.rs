@@ -708,6 +708,22 @@ impl McpClient {
             if response.get("id").is_none() {
                 continue;
             }
+            // The server may send its own requests, such as `ping`, at any time.
+            if let Some(method) = response.get("method").and_then(Value::as_str) {
+                let mut reply = json!({"jsonrpc": "2.0", "id": response["id"]});
+                if method == "ping" {
+                    reply["result"] = json!({});
+                } else {
+                    reply["error"] = json!({"code": -32601, "message": "Method not found"});
+                }
+                let line = format!("{reply}\n");
+                io.stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(mcp_write_error)?;
+                io.stdin.flush().await.map_err(mcp_write_error)?;
+                continue;
+            }
             if response.get("id").and_then(Value::as_u64) != Some(id) {
                 return Err(McpError::new(
                     "extension_mcp_response_id_mismatch",
@@ -899,6 +915,11 @@ for line in sys.stdin:
     elif method == "tools/call":
         if mode == "timeout":
             time.sleep(1)
+        if mode == "ping":
+            print(json.dumps({"jsonrpc":"2.0","id":"srv-1","method":"ping"}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            if reply != {"jsonrpc":"2.0","id":"srv-1","result":{}}:
+                break
         result = {
             "content":[{
                 "type":"text",
@@ -1085,6 +1106,24 @@ for line in sys.stdin:
         tool_error.initialize_and_list().await.unwrap();
         let result = tool_error.call_tool("read_file", json!({})).await.unwrap();
         assert!(result.is_error);
+    }
+
+    #[tokio::test]
+    async fn server_ping_during_a_call_is_answered() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (command, args) = fixture(temporary.path());
+        let client = McpClient::spawn(
+            &command,
+            &args,
+            &BTreeMap::from([("FIXTURE_MODE".to_string(), "ping".to_string())]),
+        )
+        .await
+        .unwrap();
+        client.initialize_and_list().await.unwrap();
+        for _ in 0..2 {
+            let result = client.call_tool("read_file", json!({})).await.unwrap();
+            assert!(!result.is_error);
+        }
     }
 
     #[tokio::test]
