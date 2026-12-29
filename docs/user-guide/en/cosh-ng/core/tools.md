@@ -24,6 +24,9 @@ default the match must be unique: `aba` occurs twice in `ababa`, so `edit`
 leaves the file unchanged. Include more surrounding text to identify one
 occurrence. With `replace_all=true`, `edit` replaces non-overlapping matches
 from left to right: replacing `aba` with `X` in `ababa` produces `Xba`.
+If a multi-line `old_string` uses only LF line endings and has no exact match,
+`edit` tries it again with CRLF and writes `new_string` with CRLF too. An
+`old_string` that contains `\r` is only matched exactly.
 
 ## Persistent memories
 
