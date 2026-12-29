@@ -270,7 +270,7 @@ fn redact_text_patterns(text: &str) -> (String, bool) {
     }
     for (pattern, replacement) in [
         (cookie_header_pattern(), "$prefix<redacted>"),
-        (authorization_pattern(), "$prefix$scheme <redacted>"),
+        (authorization_pattern(), "${prefix}${scheme}<redacted>"),
         (bearer_pattern(), "$prefix<redacted>"),
         (url_password_pattern(), "$prefix<redacted>@"),
         (sensitive_flag_pattern(), "$prefix<redacted>"),
@@ -499,7 +499,7 @@ fn authorization_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         // The pattern is a compile-time constant covered by the tests below.
         Regex::new(
-            r"(?i)(?P<prefix>\bauthorization\s*(?::|=)\s*)(?P<scheme>bearer|basic|token)?\s*(?P<value>[^\s,;&]+)",
+            r"(?i)(?P<prefix>\bauthorization\s*(?::|=)\s*)(?P<scheme>(?:bearer|basic|token)\s+)?(?P<value>[^\s,;&]+)",
         )
         .unwrap_or_else(|_| unreachable!("static authorization pattern must compile"))
     })
@@ -724,5 +724,25 @@ mod tests {
         let redacted = redact_text(input);
 
         assert_eq!(redacted, "<redacted private key block>' --token <redacted>");
+    }
+
+    library_tests! {
+        #[test]
+        fn authorization_redaction_is_idempotent() {
+            // A loaded session is redacted again and must not change.
+            for (input, expected) in [
+                ("authorization: abc123", "authorization: <redacted>"),
+                ("Authorization = header;", "Authorization = <redacted>;"),
+                ("authorization:abc123", "authorization:<redacted>"),
+                (
+                    "authorization: Bearer abc123",
+                    "authorization: Bearer <redacted>",
+                ),
+            ] {
+                let once = redact_text(input);
+                assert_eq!(once, expected);
+                assert_eq!(redact_text(&once), once);
+            }
+        }
     }
 }
