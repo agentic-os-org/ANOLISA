@@ -29,6 +29,80 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
         self.assertIsInstance(data["content"], str)
         return data["content"]
 
+    def test_exclamation_before_link_does_not_make_an_image(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        link = '<a href="/detail">Read this</a>'
+        for body in (
+            f"Important!{link}",
+            f"<span>Important!</span>{link}",
+            f"Important!<!-- -->{link}",
+            f"Important!<span>{link}</span>",
+        ):
+            with self.subTest(body=body):
+                content = self._markdown(f"<p>{body}</p>")
+                rendered = MarkdownIt().render(content)
+                self.assertIn(
+                    'Important!<a href="https://help.aliyun.com/detail">Read this</a>',
+                    rendered,
+                )
+                self.assertNotIn("<img", rendered)
+
+    def test_backslashes_before_links_and_inside_labels(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        for slashes in ("\\", "\\\\"):
+            for inside in (False, True):
+                with self.subTest(slashes=slashes, inside=inside):
+                    warning = f"Important{slashes}!"
+                    first = f'<a href="/a">{warning}</a> ' if inside else warning
+                    content = self._markdown(f'<p>{first}<a href="/b">Other</a></p>')
+                    view = BeautifulSoup(MarkdownIt().render(content), "html.parser")
+                    expected = warning + (" " if inside else "") + "Other"
+                    self.assertEqual(view.p.get_text(), expected)
+                    self.assertEqual(view.p.find_all("a")[-1].get_text(), "Other")
+                    self.assertIsNone(view.find("img"))
+
+    def test_exclamation_before_video_links(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        for video in (
+            '<video src="/v.mp4" poster="/p.png">video</video>',
+            '<video src="/v.mp4">video</video>',
+            '<video><source src="/v.mp4">video</video>',
+        ):
+            for wrapper in ("{}", "<span>{}</span>", "<span><span>{}</span></span>"):
+                with self.subTest(video=video, wrapper=wrapper):
+                    body = f"<p>Important!{wrapper.format(video)}</p>"
+                    content = self._markdown(body)
+                    view = BeautifulSoup(MarkdownIt().render(content), "html.parser")
+                    self.assertEqual(view.p.contents[0], "Important!")
+                    self.assertEqual(view.a["href"], "https://help.aliyun.com/v.mp4")
+                    self.assertEqual(len(view.find_all("img")), int("poster" in video))
+
+    def test_real_image_and_code_keep_their_exclamations(self) -> None:
+        content = self._markdown(
+            '<p><code>Stop!</code><a href="/next">Next</a></p>'
+            '<p><a href="/open"><img alt="Hi!" src="/photo.png"></a></p>'
+        )
+        self.assertIn("`Stop!`[Next]", content)
+        self.assertIn("[![Hi!](https://help.aliyun.com/photo.png)]", content)
+        picture = self._markdown(
+            '<p>Look!<picture><img src="/p.png" alt="pic"></picture></p>'
+        )
+        self.assertIn("Look!![pic](https://help.aliyun.com/p.png)", picture)
+
     def test_quoted_link_and_image_titles_keep_original_text(self) -> None:
         markdown = self._markdown(
             '<a href="https://example.com/page" '
