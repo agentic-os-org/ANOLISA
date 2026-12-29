@@ -13,16 +13,16 @@ def reject_constant(token: str):
 
 def configure_streams():
     """Force UTF-8 on inherited stdio so the caller's locale cannot corrupt JSON."""
-    for stream, errors in (
-        (sys.stdin, "strict"),
-        (sys.stdout, "strict"),
-        (sys.stderr, "backslashreplace"),
+    for stream, encoding, errors in (
+        (sys.stdin, "utf-8-sig", "strict"),
+        (sys.stdout, "utf-8", "strict"),
+        (sys.stderr, "utf-8", "backslashreplace"),
     ):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
         try:
-            reconfigure(encoding="utf-8", errors=errors)
+            reconfigure(encoding=encoding, errors=errors)
         except (ValueError, OSError, AttributeError):
             continue
 

@@ -176,6 +176,13 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
         self.assertIn(b"json_get: invalid JSON", result.stderr)
         self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_bom_prefixed_stdin_is_accepted(self) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        payload = b"\xef\xbb\xbf" + json.dumps({"SnapshotId": "s-123"}).encode("utf-8")
+        result = self._run_raw(payload, ".SnapshotId", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout, b"s-123\n")
+
 
 if __name__ == "__main__":
     unittest.main()
