@@ -237,8 +237,15 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         # Reasons come from the grade. A valid cached classification does
         # not establish that the saved explanation still matches it.
         reasons = None
+        task_name = task_info.get("task_name", "")
+        failure_metadata = {}
         if not error and not grading["passed"]:
             reasons = infer_failure_reason(grading, scores, task_info.get("primary_dimensions"))
+            failure_metadata = {
+                "task_scoring_components": task_info.get("scoring_components", []),
+                "task_judge_rubric": task_info.get("judge_rubric", "")[:500],
+                "task_primary_dimensions": task_info.get("primary_dimensions", []),
+            }
         migrated_classification = None
         if not error and out_path.is_file():
             try:
@@ -265,6 +272,11 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                     if (
                         reasons_match
                         and cached.get("task_id") == task_id
+                        and cached.get("task_name") == task_name
+                        and all(
+                            same_report_value(cached.get(key), value)
+                            for key, value in failure_metadata.items()
+                        )
                         and cached.get("trial_id") == trial_id
                         and _finite_number(cached.get("task_score"))
                         and cached["task_score"] == projected_score
@@ -290,7 +302,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             "trace_file": trace_filename,
             "evidence_sha256": cache_key,
             "task_id": task_id,
-            "task_name": task_info.get("task_name", ""),
+            "task_name": task_name,
             "trial_id": trial_id,
             "status": "succ" if passed else "fail",
             "task_score": projected_score,
@@ -302,9 +314,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             report["failure_reason"] = [{"message": error}]
         elif not passed:
             report["failure_reason"] = reasons
-            report["task_scoring_components"] = task_info.get("scoring_components", [])
-            report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
-            report["task_primary_dimensions"] = task_info.get("primary_dimensions", [])
+            report.update(failure_metadata)
             if trace_end:
                 report["total_turns"] = trace_end.get("total_turns")
                 report["wall_time_s"] = trace_end.get("wall_time_s")
