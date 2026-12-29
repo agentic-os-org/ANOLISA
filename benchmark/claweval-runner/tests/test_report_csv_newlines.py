@@ -343,6 +343,33 @@ class TestReportCsvNewlines(unittest.TestCase):
             (self.run_output / summary.name).read_bytes(), summary.read_bytes()
         )
 
+    def test_stale_task_error_cannot_erase_a_passing_retry(self) -> None:
+        data = json.loads(self.input_file.read_text(encoding="utf-8"))
+        task = data[0]
+        task.update(error="old timeout", avg_score=1.0)
+        task["trials"][0]["error"] = None
+        task["trials"][1].update(error="timeout", task_score=0)
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = {"trials_per_task": 2, "trial_score_sum": "fsum", "errored": 1}
+        (self.trace_dir / "batch_summary.json").write_text(
+            json.dumps(summary), encoding="utf-8"
+        )
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        previous.write_bytes(b"prior report")
+        result = self.run_cli(
+            "analyze.py",
+            "-t",
+            str(self.trace_dir),
+            "-o",
+            str(self.output_base),
+            expected_returncode=1,
+        )
+        self.assertIn(b"error", result.stderr)
+        self.assertIn(b"T001", result.stderr)
+        self.assertEqual(previous.read_bytes(), b"prior report")
+        self.assertFalse((self.run_output / "summary.csv").exists())
+
     def test_analyze_rejects_stale_retry_metrics_with_matching_counts(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         trials = data[0]["trials"]
