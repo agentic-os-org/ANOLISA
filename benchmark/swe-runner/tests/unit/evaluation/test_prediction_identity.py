@@ -144,6 +144,29 @@ def test_bad_patch_type_after_duplicate_keeps_its_diagnostic(tmp_path: Path, suf
         _load_normalized_predictions(source)
 
 
+@pytest.mark.parametrize("suffix", ["json", "jsonl"])
+@pytest.mark.parametrize("number", ["1e400", "NaN", "-Infinity"])
+def test_nonfinite_metadata_keeps_previous_snapshot(tmp_path: Path, suffix: str, number: str) -> None:
+    source = tmp_path / f"preds.{suffix}"
+    row = json.dumps({**FIRST, "usage": {"cost": "value"}}).replace('"value"', number)
+    source.write_text(f"[{row}]" if suffix == "json" else row, encoding="utf-8")
+    latest = tmp_path / "evaluate" / "predictions.normalized.json"
+    latest.parent.mkdir()
+    latest.write_bytes(b"previous")
+    with (
+        patch("swe_runner.evaluation.service._check_local_dataset") as bind,
+        patch("swe_runner.evaluation.service._dispatch_evaluation") as dispatch,
+        patch("swe_runner.evaluation.service._ensure_docker_host_for_rootless_context"),
+    ):
+        result = CliRunner().invoke(app, ["evaluate", "--predictions", str(source), "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "finite" in result.output
+    bind.assert_not_called()
+    dispatch.assert_not_called()
+    assert latest.read_bytes() == b"previous"
+    assert not (latest.parent / "prediction-inputs").exists()
+
+
 @pytest.mark.parametrize("key", ["A", "A[/]", "A:rocket:"])
 def test_cli_rejects_swapped_ids_before_replacing_evaluation_input(tmp_path: Path, key: str) -> None:
     source = tmp_path / "preds.json"

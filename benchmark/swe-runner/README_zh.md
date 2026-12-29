@@ -699,6 +699,8 @@ swe-runner evaluate \
 `evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
+保留的预测及其嵌套元数据中的数值必须有限。若数值溢出，评估会在替换规范化预测前停止。
+
 `evaluate` 也会在创建评估日志和预测快照之前校验参数：`--workers`（`>= 1`）、
 `--timeout`（`> 0`）、`--cache-level`（`none`/`base`/`env`/`instance`）、
 非空 `--subset`/`--split`、单层路径形式的 `--run-id`（不含路径分隔符、
