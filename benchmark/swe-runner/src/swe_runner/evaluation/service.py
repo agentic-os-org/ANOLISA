@@ -483,8 +483,14 @@ def _directory_split(source: Path, name: str) -> tuple[Iterable[str], list[Path]
 def _check_selected_ids(ids: Iterable[str], selected: set[str]) -> None:
     """SWE-bench keys each worker's output and resume check by instance ID."""
     seen: set[str] = set()
-    for iid in ids:
-        if not isinstance(iid, str) or iid not in selected:
+    for row, iid in enumerate(ids, start=1):
+        if not isinstance(iid, str):
+            raise PredictionInputError(
+                f"Local dataset row {row} has a non-string instance_id {iid!r} "
+                f"({type(iid).__name__}). SWE-bench requires every instance_id to be a string; "
+                "fix the dataset before using a fresh --run-id."
+            )
+        if iid not in selected:
             continue
         if iid in seen:
             raise PredictionInputError(

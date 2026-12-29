@@ -779,3 +779,44 @@ def test_array_validates_tail_before_binding_run(tmp_path: Path, tail: str) -> N
     with pytest.raises(PredictionInputError):
         service._check_local_dataset(tmp_path / "grading.json", "check", str(source), "test", {"selected"})
     assert not list(tmp_path.rglob("local-dataset.sha256"))
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_unselected_non_string_instance_id_rejected_before_binding_run(
+    tmp_path: Path, suffix: str
+) -> None:
+    source = tmp_path / f"tasks{suffix}"
+    rows = [{"instance_id": "case-1"}, {"instance_id": ["case-2"]}]
+    if suffix == ".json":
+        source.write_text(json.dumps(rows), encoding="utf-8")
+    else:
+        source.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    with pytest.raises(
+        PredictionInputError, match=r"row 2 has a non-string instance_id.*list"
+    ):
+        service._check_local_dataset(
+            tmp_path / "grading.json", "check", str(source), "test", {"case-1"}
+        )
+    assert not list(tmp_path.rglob("local-dataset.sha256"))
+
+
+def test_unselected_non_string_instance_id_preserves_predictions(
+    tmp_path: Path,
+) -> None:
+    predictions = _predictions(tmp_path)
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    dataset = tmp_path / "data.json"
+    dataset.write_text(
+        json.dumps([{"instance_id": "case-1"}, {"instance_id": ["case-2"]}]),
+        encoding="utf-8",
+    )
+    with patch("swebench.run_evaluation") as backend:
+        with pytest.raises(
+            PredictionInputError, match=r"row 2 has a non-string instance_id.*list"
+        ):
+            run_evaluation(predictions, output, subset=str(dataset))
+        backend.assert_not_called()
+    assert latest.read_bytes() == b"previous"
+    assert not list(output.rglob("local-dataset.sha256"))
