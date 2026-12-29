@@ -14,6 +14,7 @@
 
 """Exercise config redaction and profile provenance at the manifest boundary."""
 
+import errno
 import json
 import sys
 from pathlib import Path
@@ -190,3 +191,27 @@ def test_symlinked_tree_root_does_not_expose_target(tmp_path: Path) -> None:
     with patch.object(records, "_file_digest_and_size", wraps=records._file_digest_and_size) as digest:
         assert records.directory_tree_record(link) == {"path": str(link), "exists": False}
     digest.assert_not_called()
+
+
+def test_tree_rejects_disappearing_entries(tmp_path: Path) -> None:
+    child = tmp_path / "input"
+    child.write_bytes(b"content")
+    original_lstat = Path.lstat
+
+    def lose_entry(path):
+        if path == child:
+            raise FileNotFoundError(errno.ENOENT, "input disappeared", path)
+        return original_lstat(path)
+
+    with patch.object(Path, "lstat", lose_entry), pytest.raises(FileNotFoundError, match="input disappeared"):
+        records.directory_tree_record(tmp_path)
+
+
+def test_tree_distinguishes_a_missing_root_from_an_empty_directory(tmp_path: Path) -> None:
+    root = tmp_path / "profile"
+    assert records.directory_tree_record(root) == {"path": str(root), "exists": False}
+    root.mkdir()
+    record = records.directory_tree_record(root)
+    assert record["exists"] is True
+    assert record["file_count"] == 0
+    assert record["files"] == []
