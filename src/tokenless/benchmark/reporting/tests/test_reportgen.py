@@ -72,6 +72,48 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     assert "| 10.0% | 2 | 0/7 |" in comparison
 
 
+def test_l2_aggregate_input_asymmetry_stays_with_the_category(tmp_path):
+    source = save(
+        tmp_path / "report.json",
+        {
+            "categories": [
+                {
+                    "category": "code",
+                    "input_asymmetry": "private-reason",
+                    "compression_gap": None,
+                    "tokenless": {"compression_mean": 0.4, "n": 3},
+                    "headroom": {"compression_mean": 0.1, "n": 3},
+                },
+                {
+                    "category": "json",
+                    "input_asymmetry": None,
+                    "compression_gap": None,
+                    "tokenless": {"compression_mean": 0.25, "n": 1},
+                },
+            ]
+        },
+    )
+    rows = combine(l2(source))
+    warning = "两侧输入不同，节省率不可直接比较"
+    for comparison in (False, True):
+        text = report(rows, comparison=comparison)
+        assert "private-reason" not in text
+        flagged = [line for line in text.splitlines() if warning in line]
+        assert len(flagged) == (2 if comparison else 1)
+        assert any("| 40.0% | 3 |" in line for line in flagged)
+        assert any("| 10.0% | 3 |" in line for line in flagged) == comparison
+        assert "| 25.0% | 1 |" in text
+    assert not any(line.startswith("| L2 |") for line in comparisons(rows))
+
+
+@pytest.mark.parametrize("reason", [False, 1, [], " ", ""])
+def test_l2_aggregate_rejects_invalid_input_asymmetry(tmp_path, reason):
+    category = {"category": "code", "input_asymmetry": reason, "tokenless": {}}
+    path = save(tmp_path / "report.json", {"categories": [category]})
+    with pytest.raises(ReportError, match="input_asymmetry"):
+        l2(path)
+
+
 @pytest.mark.parametrize(
     ("marker", "label"),
     [
