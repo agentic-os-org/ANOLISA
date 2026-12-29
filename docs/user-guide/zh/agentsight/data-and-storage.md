@@ -86,8 +86,11 @@ Tokenless 的 `stats.db` 会在状态 API 中列为外部存储。AgentSight 只
 `0` 可关闭总量限制；启用时必须至少为 `9` MiB，确保每个数据库至少保留可执行治理的 1 MiB 配额。
 
 每项值为 `0` 时分别关闭按时间清理、按容量清理或定时检查。因而检查间隔为零时，即使保留天数和容量上限
-非零，也不会自动治理该存储。旧 `check_interval_inserts` 字段已不支持；v4 之前的配置会按既有 schema
-升级机制先备份再替换。
+非零，也不会自动治理该存储。旧 `check_interval_inserts` 字段已不支持。启动时，旧版本配置会先将顶层键
+浅合并到当前默认配置、更新到当前 `schema_version` 并做校验：校验通过后，才会将原文件备份为
+`config.json.bak.<unix秒>` 并写入合并后的配置；若仍保留 `check_interval_inserts` 等已移除键导致校验
+失败，启动升级会跳过备份与重写（若已注册日志器则同时输出 `log::warn!`）并保持原文件不动，随后由
+`serve` 向 `stderr` 输出包含被拒绝配置项的报错并以非零退出码终止。
 
 每个现有的长期运行 `trace`、`serve`、本地 trace 或本地 serve 进程最多启动一个轻量
 `sqlite-maintenance` 线程，不会另起维护进程。该线程顺序执行本进程负责的所有数据库任务。`trace` 与

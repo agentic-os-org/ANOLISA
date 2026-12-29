@@ -551,9 +551,15 @@ These budgets cover retained payloads; process RSS also includes the ring buffer
 memory and allocator overhead. See the [configuration reference](../../docs/user-guide/en/agentsight/configuration.md#runtime-limits)
 for timeout, raw capture and overload behavior.
 
-Configuration schema v5 ships these defaults. Startup upgrades back up and replace older config
-files; reapply custom rules and settings from the backup. The implementation is described in
-[HTTP payload ownership and memory limits](docs/design/payload-memory.md).
+Configuration schema v7 ships these defaults. On startup, older config files have their top-level
+keys shallow-merged onto the current defaults, `schema_version` updated, and the merged document
+validated before any write: if valid, the original file is backed up to
+`config.json.bak.<unix-seconds>` and rewritten with the merged config so top-level customisations
+(including custom Agent rules) survive the upgrade; if validation fails (for example, because a
+retained section still carries a removed nested key), startup skips the backup and rewrite
+(emitting a `log::warn!` when a logger is active) and leaves the file untouched, so `serve`
+prints the rejection error naming the rejected setting to `stderr` and exits non-zero. The
+implementation is described in [HTTP payload ownership and memory limits](docs/design/payload-memory.md).
 
 ### Runtime Metrics Export
 

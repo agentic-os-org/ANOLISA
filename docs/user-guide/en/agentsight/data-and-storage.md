@@ -102,8 +102,13 @@ otherwise must be at least `9` MiB so every database can retain the minimum enfo
 
 A zero value disables its corresponding rule: age cleanup, size cleanup, or scheduled checks. An
 interval of zero therefore disables automatic governance for that store even if its age and size
-values are non-zero. The old `check_interval_inserts` key is unsupported; pre-v4 configuration is
-backed up and replaced through the normal schema upgrade mechanism.
+values are non-zero. The old `check_interval_inserts` key is unsupported. On startup, older
+configurations are shallow-merged onto the current defaults, updated to the current
+`schema_version`, and validated before any write: valid merged documents are backed up to
+`config.json.bak.<unix-seconds>` and rewritten, whereas configurations still carrying a removed
+key such as `check_interval_inserts` fail validation, skip the backup and rewrite (emitting a
+`log::warn!` when a logger is active), and leave the original file untouched so `serve` prints
+the rejection error naming the rejected setting to `stderr` and exits non-zero.
 
 Each existing long-running `trace`, `serve`, local trace, or local serve process starts at most one
 lightweight `sqlite-maintenance` thread; no separate maintenance process is launched. That thread
