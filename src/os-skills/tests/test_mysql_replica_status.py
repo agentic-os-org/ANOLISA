@@ -27,12 +27,18 @@ ROWS = (
     "requires Bash and awk",
 )
 class ReplicaStatusTests(unittest.TestCase):
-    def run_check(self, *args, reply="", rc=0):
+    def run_check(
+        self, *args, reply="", rc=0, vertical_reply="", auto_vertical_reply=""
+    ):
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "mysql"
             stub.write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$@" > args\n'
-                'printf "%s" "$REPLY"\n'
+                'for arg in "$@"; do\n'
+                '    if [ "$arg" = "--skip-vertical" ]; then VERTICAL_REPLY=; fi\n'
+                '    if [ "$arg" = "--skip-auto-vertical-output" ]; then AUTO_VERTICAL_REPLY=; fi\n'
+                'done\n'
+                'printf "%s" "${VERTICAL_REPLY:-${AUTO_VERTICAL_REPLY:-$REPLY}}"\n'
                 'if [ "$RC" -ne 0 ]; then echo "query failed" >&2; fi\nexit "$RC"\n',
                 encoding="utf-8",
             )
@@ -48,6 +54,8 @@ class ReplicaStatusTests(unittest.TestCase):
                     "PATH": f"{directory}:/usr/bin:/bin",
                     "REPLY": reply,
                     "RC": str(rc),
+                    "VERTICAL_REPLY": vertical_reply,
+                    "AUTO_VERTICAL_REPLY": auto_vertical_reply,
                 },
             )
             trace = Path(directory) / "args"
@@ -65,6 +73,8 @@ class ReplicaStatusTests(unittest.TestCase):
             [
                 defaults,
                 "--batch",
+                "--skip-vertical",
+                "--skip-auto-vertical-output",
                 "--skip-raw",
                 "--column-names",
                 "-e",
@@ -78,6 +88,62 @@ class ReplicaStatusTests(unittest.TestCase):
                 "west\tConnecting\tNo\tNULL\tread failed\tapply failed",
             ],
         )
+
+    def test_mysql_vertical_default_does_not_override_batch_output(self):
+        result = self.run_check(
+            "mysql",
+            "--defaults-extra-file=/path/to/config.cnf",
+            reply=HEADER + ROWS,
+            vertical_reply=(
+                "*************************** 1. row ***************************\n"
+                "               Source_Host: one\n"
+                "        Replica_IO_Running: Yes\n"
+                "       Replica_SQL_Running: Yes\n"
+                "     Seconds_Behind_Source: 0\n"
+                "             Last_IO_Error: \n"
+                "            Last_SQL_Error: \n"
+                "              Channel_Name: east\n"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[1], "east\tYes\tYes\t0\t\t")
+
+    def test_mysql_auto_vertical_default_does_not_override_batch_output(self):
+        result = self.run_check(
+            "mysql",
+            "--defaults-extra-file=/path/to/config.cnf",
+            reply=HEADER + ROWS,
+            auto_vertical_reply=(
+                "*************************** 1. row ***************************\n"
+                "               Source_Host: one\n"
+                "        Replica_IO_Running: Yes\n"
+                "       Replica_SQL_Running: Yes\n"
+                "     Seconds_Behind_Source: 0\n"
+                "             Last_IO_Error: \n"
+                "            Last_SQL_Error: \n"
+                "              Channel_Name: east\n"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[1], "east\tYes\tYes\t0\t\t")
+
+    def test_mysql_vertical_default_preserves_channel_named_zero(self):
+        result = self.run_check(
+            "mysql",
+            reply=HEADER + "one\tYes\tYes\t0\t\t\t0\n",
+            vertical_reply=(
+                "*************************** 1. row ***************************\n"
+                "               Source_Host: one\n"
+                "        Replica_IO_Running: Yes\n"
+                "       Replica_SQL_Running: Yes\n"
+                "     Seconds_Behind_Source: 0\n"
+                "             Last_IO_Error: \n"
+                "            Last_SQL_Error: \n"
+                "              Channel_Name: 0\n"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[1:], ["0\tYes\tYes\t0\t\t"])
 
     def test_legacy_mysql_default_channel_and_mariadb_named_connections(self):
         fields = "Slave_SQL_Running\tLast_SQL_Error\tSeconds_Behind_Master\tSlave_IO_Running\tLast_IO_Error"
@@ -96,6 +162,53 @@ class ReplicaStatusTests(unittest.TestCase):
                         f"{name or '(default)'}\tNo\tYes\t12\tlost\\nconnection\t",
                     ],
                 )
+
+    def test_legacy_mysql_vertical_default_preserves_option_file_path(self):
+        defaults = "--defaults-extra-file=/path with spaces/client's.cnf"
+        result = self.run_check(
+            "mysql-legacy",
+            defaults,
+            reply=(
+                "Channel_Name\tSlave_IO_Running\tSlave_SQL_Running"
+                "\tSeconds_Behind_Master\tLast_IO_Error\tLast_SQL_Error\n"
+                "west\tYes\tNo\tNULL\t\tapply failed\n"
+            ),
+            vertical_reply=(
+                "*************************** 1. row ***************************\n"
+                "         Channel_Name: west\n"
+                "     Slave_IO_Running: Yes\n"
+                "    Slave_SQL_Running: No\n"
+                "Seconds_Behind_Master: NULL\n"
+                "        Last_IO_Error: \n"
+                "       Last_SQL_Error: apply failed\n"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args[0], defaults)
+        self.assertEqual(self.args[-1], "SHOW SLAVE STATUS")
+        self.assertEqual(result.stdout.splitlines()[1:], ["west\tYes\tNo\tNULL\t\tapply failed"])
+
+    def test_mariadb_vertical_default_preserves_unnamed_connection(self):
+        result = self.run_check(
+            "mariadb",
+            reply=(
+                "Connection_name\tSlave_IO_Running\tSlave_SQL_Running"
+                "\tSeconds_Behind_Master\tLast_IO_Error\tLast_SQL_Error\n"
+                "\tYes\tYes\t0\t\t\n"
+            ),
+            vertical_reply=(
+                "*************************** 1. row ***************************\n"
+                "      Connection_name: \n"
+                "     Slave_IO_Running: Yes\n"
+                "    Slave_SQL_Running: Yes\n"
+                "Seconds_Behind_Master: 0\n"
+                "        Last_IO_Error: \n"
+                "       Last_SQL_Error: \n"
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.args[-1], "SHOW ALL SLAVES STATUS")
+        self.assertEqual(result.stdout.splitlines()[1:], ["(default)\tYes\tYes\t0\t\t"])
 
     def test_escaped_errors_cannot_split_the_next_channel(self):
         reply = (

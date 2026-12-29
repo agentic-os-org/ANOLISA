@@ -19,7 +19,8 @@ fi
 
 # Keep mysql's status and diagnostics. Batch escaping keeps literal tabs
 # and newlines in error messages from splitting fields or rows.
-rows=$(mysql "$@" --batch --skip-raw --column-names -e "$query") || exit "$?"
+# Client defaults can enable vertical or auto-vertical output even in batch mode.
+rows=$(mysql "$@" --batch --skip-vertical --skip-auto-vertical-output --skip-raw --column-names -e "$query") || exit "$?"
 if [[ -z $rows ]]; then
     echo 'No replication status rows returned.'
     exit 0
