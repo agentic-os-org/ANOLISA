@@ -776,7 +776,7 @@ impl SkillFs {
                     None,
                     None,
                 );
-                reply.created(&Duration::from_secs(1), &attr, 0, fh, 0);
+                reply.created(&self.mutation_attr_ttl(&path_type), &attr, 0, fh, 0);
             }
             Err(e) => {
                 warn!(op = "create", path = %path_str, error = %e, "create failed");
@@ -1025,7 +1025,7 @@ impl SkillFs {
             None,
             None,
         );
-        reply.entry(&Duration::from_secs(1), &attr, 0);
+        reply.entry(&self.mutation_attr_ttl(&path_type), &attr, 0);
     }
     /// Apply a setattr request through an open file handle whose inode no
     /// longer has a path mapping (the file was unlinked). The kernel's fd
@@ -1202,7 +1202,7 @@ impl SkillFs {
             PathType::SkillDir { skill_name } => {
                 // Pure stat keeps the virtual directory façade.
                 if !has_mutation {
-                    reply.attr(&Duration::from_secs(1), &self.dir_attr());
+                    reply.attr(&self.mutation_attr_ttl(&path_type), &self.dir_attr());
                     return;
                 }
                 // `cp -a` preserves mode/timestamps on the freshly-created
@@ -1686,7 +1686,7 @@ impl SkillFs {
                         size,
                     );
                 }
-                reply.attr(&Duration::from_secs(1), &attr);
+                reply.attr(&self.mutation_attr_ttl(&path_type), &attr);
             }
             Err(e) => {
                 let err = errno(&e);
