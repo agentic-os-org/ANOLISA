@@ -449,21 +449,33 @@ def find_pairs(run_dir: Path):
     # expected when conversion saved the traces but no session copies.
     try:
         sessions = {
-            path.name.removesuffix(".session.jsonl"): path
+            path.name[: -len(".session.jsonl")]: path
             for path in sess_dir.iterdir()
             if path.match("*.session.jsonl") and path.is_file()
         }
     except FileNotFoundError:
         sessions = {}
     pairs = []
+    traces = {path.name: path for path in run_dir.iterdir() if path.match("*.jsonl")}
+    aliases = {}
     for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
-        pairs.append((stem, session, trace if trace.is_file() else None))
+        if not trace.is_file():
+            pairs.append((stem, session, None))
+            continue
+        pairs.append((stem, session, trace))
+        # A successful lookup without that exact directory entry can be
+        # a case alias. Never collapse two names that both exist on disk.
+        if trace.name not in traces:
+            aliases[trace.name.casefold()] = trace
     header_tasks = {}
     # Conversion writes trace_start first. Other JSONL files at the run
     # root (logs, timers) do not represent trials with a missing archive.
-    for trace in run_dir.iterdir():
-        if trace.match("*.jsonl") and trace.stem not in sessions and trace.is_file():
+    for trace in traces.values():
+        if trace.stem not in sessions and trace.is_file():
+            alias = aliases.get(trace.name.casefold())
+            if alias is not None and trace.samefile(alias):
+                continue
             # Decode errors are signalled by None. Only the first readable
             # object can identify a trace, even if a log mentions one later.
             for record in _iter_jsonl_records(trace):
