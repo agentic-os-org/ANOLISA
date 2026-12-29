@@ -1403,6 +1403,11 @@ For ce-runner batches, Phase 2 also checks `errored` when present. Each
 requested task with at least one trial error counts once, even if another
 attempt passed. A failed verdict alone does not count as a trial error.
 
+For ce-runner, a task-level `error` means every trial reported an error.
+Phase 2 rejects a task error if any trial records `null` or an empty
+string for `error`. It also rejects a null or empty task error when
+all trials report errors. Omitted error fields remain unknown.
+
 If the summary includes `mean_pass_at_1`, Phase 2 checks that a whole
 number of passing trials can produce that rate. In a single task with
 two trials, one pass and one failure give `0.5`. Even if both verdicts

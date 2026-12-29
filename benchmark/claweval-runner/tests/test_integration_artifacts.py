@@ -287,6 +287,39 @@ def test_integration_counts_errored_tasks(tmp_path, monkeypatch, count, last):
     assert status == (0 if type(count) is int and count == 1 else 1)
 
 
+@pytest.mark.parametrize(
+    ("mode", "task_error", "retry", "pass_at", "expected"),
+    [
+        ("ce-runner", "timeout", {"error": None, "passed": True}, 0, 1),
+        ("ce-runner", "timeout", {"error": "", "passed": False}, 0, 1),
+        ("ce-runner", None, {"error": "aborted"}, 0, 1),
+        ("ce-runner", None, {"error": None, "passed": True}, 1, 0),
+        ("ce-runner", "timeout", {"error": "aborted"}, 0, 0),
+        ("ce-runner", None, {}, 0, 0),
+        ("ce-runner", "timeout", {}, 0, 0),
+        ("native", "timeout", {"error": None, "passed": True}, 0, 0),
+    ],
+)
+def test_integration_checks_task_error(
+    tmp_path, monkeypatch, capsys, mode, task_error, retry, pass_at, expected
+):
+    def produce(command):
+        trials = [{"error": "timeout"}, retry]
+        rows = [{"task_id": "T001", "error": task_error, "trials": trials}]
+        summary = {
+            "errored": 1,
+            "pass_hat_2": 0,
+            "pass_at_2": pass_at,
+            "mean_pass_at_1": pass_at / 2,
+        }
+        _write_batch(tmp_path / "traces" / "run", rows, summary)
+
+    status = _run_cli(tmp_path, monkeypatch, mode, produce, trials=2)
+    assert status == expected
+    if expected:
+        assert "T001: task error disagrees with trials" in capsys.readouterr().out
+
+
 def test_integration_rejects_phantom_errors(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": "T001", "trials": [{"passed": False, "error": ""}]}]
