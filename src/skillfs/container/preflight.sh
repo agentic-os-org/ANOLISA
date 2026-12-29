@@ -62,19 +62,36 @@ die() {
 # Mount table helpers
 # ---------------------------------------------------------------------------
 
+# Query /proc/self/mountinfo records for an exact mountpoint. Field 5 escapes
+# spaces, tabs, newlines, and backslashes, so encode the target the same way
+# and pass it through ENVIRON instead of awk -v (which decodes backslashes).
+mountinfo_query() {
+	local target="$1" mode="$2"
+	SKILLFS_MOUNTINFO_TARGET="$target" SKILLFS_MOUNTINFO_MODE="$mode" awk '
+		BEGIN {
+			target = ENVIRON["SKILLFS_MOUNTINFO_TARGET"]
+			mode = ENVIRON["SKILLFS_MOUNTINFO_MODE"]
+			gsub(/\\/, "\\134", target)
+			gsub(/ /, "\\040", target)
+			gsub(/\t/, "\\011", target)
+			gsub(/\n/, "\\012", target)
+		}
+		$5 == target {
+			if (mode == "lines") { print $0; next }
+			for (i = 7; i <= NF; i++) {
+				if ($i == "-") { print $(i + 1); exit }
+			}
+		}
+	' /proc/self/mountinfo 2>/dev/null
+}
+
 # Print the mount table lines whose mount point is exactly $1.
 #
 # /proc/self/mountinfo field 5 is the mount point and field 9 the filesystem
 # type. It is preferred over /proc/mounts because it also lists the propagation
 # flags this deployment depends on.
 mountinfo_lines_for() {
-	local target="$1"
-	awk -v target="$target" '
-		{
-			# Fields: id parent major:minor root mountpoint opts... - fstype src super
-			if ($5 == target) { print $0 }
-		}
-	' /proc/self/mountinfo 2>/dev/null
+	mountinfo_query "$1" lines
 }
 
 is_mounted() {
@@ -87,14 +104,7 @@ is_mounted() {
 # "-" separator, so the filesystem type is the field after that separator rather
 # than a fixed column.
 mount_fstype_for() {
-	local target="$1"
-	awk -v target="$target" '
-		$5 == target {
-			for (i = 7; i <= NF; i++) {
-				if ($i == "-") { print $(i + 1); exit }
-			}
-		}
-	' /proc/self/mountinfo 2>/dev/null
+	mountinfo_query "$1" fstype
 }
 
 # Report whether the mountpoint is a dead FUSE endpoint. `stat` on a mountpoint

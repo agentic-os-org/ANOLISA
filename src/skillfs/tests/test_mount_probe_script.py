@@ -88,3 +88,58 @@ timeout() {
     )
     assert proc.returncode == 0, proc.stderr
     assert f"ok: fuse.skillfs on {mountpoint}, read 5 bytes" in proc.stderr
+
+
+def test_probe_and_preflight_agree_on_escaped_mountpoints(
+    tmp_path: Path, probe_command: list[str]
+) -> None:
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_bytes(
+        b"25 1 0:8 / /mnt/a\\040b rw shared:1 - fuse.skillfs fs rw\n"
+    )
+    probe_file = tmp_path / "probe.txt"
+    probe_file.write_bytes(b"ready")
+    shim = tmp_path / "probe-fixture.sh"
+    shim.write_bytes(
+        b"""\
+awk() {
+    [[ "${@: -1}" == /proc/self/mountinfo ]] || return 97
+    command awk "${@:1:$#-1}" "$TEST_MOUNTINFO"
+}
+timeout() {
+    [[ "$1" =~ ^[0-9]+$ ]] || return 97
+    [[ "${@: -2:1}" == -- && "${@: -1}" == "$SKILLFS_MOUNTPOINT/probe.txt" ]] || return 97
+    shift
+    "${@:1:$#-1}" "$TEST_PROBE_FILE"
+}
+"""
+    )
+    env = {
+        **os.environ,
+        "BASH_ENV": shim.as_posix(),
+        "TEST_MOUNTINFO": mountinfo.as_posix(),
+        "TEST_PROBE_FILE": probe_file.as_posix(),
+        "SKILLFS_MOUNTPOINT": "/mnt/a b",
+        "SKILLFS_SOURCE": "/tmp/source",
+        "SKILLFS_RESIDUAL_UNMOUNT": "0",
+    }
+    probe = subprocess.run(
+        [*probe_command, "--timeout", "2", "--file", probe_file.name],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert probe.returncode == 0, probe.stderr
+    preflight = Path(__file__).resolve().parents[1] / "container" / "preflight.sh"
+    preflight_proc = subprocess.run(
+        [probe_command[0], "--noprofile", "--norc", preflight.as_posix(), "--cleanup-only"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+    assert preflight_proc.returncode == 16, preflight_proc.stderr
+    assert "residual mount detected" in preflight_proc.stderr
