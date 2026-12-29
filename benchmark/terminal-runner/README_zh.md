@@ -292,6 +292,8 @@ Skill 提示按优先级从高到低加载：
 通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。
 
 设置 `SKILL_FROM_SOLUTION=1` 时，自动解析会移除未加引号的行尾 shell 注释，并保留引号内或转义命令文本中的 `#`。
+对于 `size=$((1 << bits))` 和 `(( size = 1 << bits ))` 这样的单行 Bash 算术表达式，
+提示会保留左移运算，并将后续命令列为单独的步骤。表达式之后仍可使用 heredoc。
 仅当整行与结束标记完全匹配时，heredoc 才会结束。使用 `<<-` 时，解析器会移除正文和结束标记行开头的制表符，保留空格。
 简单覆盖写入（`cat > file` 或 `tee file`）时，生成的 Approach 步骤可以用简短的写入提示。
 追加写入（`cat >> file`、`tee -a file`）或转换内容（`sort -u > file`）时，步骤会保留接收输入的命令，说明如何处理 heredoc 正文。
