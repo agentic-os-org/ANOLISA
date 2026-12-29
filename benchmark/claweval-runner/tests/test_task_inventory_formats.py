@@ -112,6 +112,65 @@ def test_names_inventory_selects_exact_directory_names(
     assert capsys.readouterr().out.splitlines() == ["directory-alpha", "directory-beta"]
 
 
+@pytest.mark.parametrize("format_name", ["json", "names"])
+def test_machine_inventory_rejects_unrepresentable_directory_name_before_output(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    format_name: str,
+) -> None:
+    rows = [{"directory_name": "T001"}, {"directory_name": "T002_\udcd6\udcd0"}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", format_name])
+
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"cannot represent directory {rows[1]['directory_name']!r}" in captured.err
+    assert "UTF-8" in captured.err
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or sys.getfilesystemencoding() != "utf-8",
+    reason="requires Linux with a UTF-8 filesystem encoding",
+)
+@pytest.mark.parametrize("format_name", ["json", "names"])
+def test_machine_inventory_can_filter_out_undecodable_directory(
+    tmp_path: Path, format_name: str
+) -> None:
+    invalid = b"T002_\xd6\xd0"
+    os.mkdir(os.path.join(os.fsencode(tmp_path), invalid))
+    valid = tmp_path / "T001"
+    valid.mkdir()
+    (valid / "task.yaml").write_text(
+        "task_id: T001\ndifficulty: easy\n", encoding="utf-8"
+    )
+    (tmp_path / os.fsdecode(invalid) / "task.yaml").write_text(
+        "task_id: T002\ndifficulty: hard\n", encoding="utf-8"
+    )
+
+    command = [
+        sys.executable,
+        str(SCRIPT),
+        "--tasks-dir",
+        str(tmp_path),
+        "--format",
+        format_name,
+    ]
+    failed = subprocess.run(command, capture_output=True, check=False)
+    assert failed.returncode == 2
+    assert failed.stdout == b""
+    assert repr(os.fsdecode(invalid)).encode("ascii") in failed.stderr
+
+    output = subprocess.check_output([*command, "--difficulty", "easy"])
+    if format_name == "json":
+        assert [row["directory_name"] for row in json.loads(output)] == ["T001"]
+    else:
+        assert output == b"T001\n"
+
+
 @pytest.mark.parametrize(
     ("field", "scalar", "expected"),
     [

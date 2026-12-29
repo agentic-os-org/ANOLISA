@@ -271,6 +271,11 @@ and requested run count, using the same selectors as a normal batch. This mode
 needs no model/judge credentials or running gateway and creates no trace outputs.
 Selection errors still fail; runtime preflight and fixture checks run during evaluation.
 
+The `json` and `names` formats of `scripts/list_tasks.py` check all selected
+names before writing to stdout. If a directory name cannot be encoded in UTF-8,
+the script identifies it on stderr and exits with status 2 without emitting a
+partial inventory. Rename the directory or filter it out before exporting again.
+
 ### Task Types
 
 ce-runner supports three task prefixes with different execution modes:
