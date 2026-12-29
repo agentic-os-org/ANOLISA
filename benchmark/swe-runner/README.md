@@ -284,6 +284,11 @@ When a rerun fails to produce a prediction, its previous entry is removed from
 `run/preds.json` so evaluation reflects the latest saved attempt. Predictions
 for other instances are retained.
 
+When calling `RunOutputStore.save_instance_result` directly, use the same
+`instance_id` for the instance and its prediction, including case and namespace.
+A mismatch raises `ValueError` before the store writes the prediction or the
+result used for resume. A failed attempt can still omit the prediction.
+
 When updating the batch, the runner reads and writes the JSON incrementally.
 Memory still needs to fit the decoded predictions and the largest individual
 entry. Escaping non-ASCII patches can make the file much larger than that.

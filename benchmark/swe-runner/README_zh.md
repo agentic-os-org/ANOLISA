@@ -263,6 +263,10 @@ swe-runner run --agent cosh --subset lite --redo
 重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
 条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
 
+直接调用 `RunOutputStore.save_instance_result` 时，实例和预测的 `instance_id`
+必须完全一致，包括大小写和命名空间。若不一致，该方法会在写入预测或续跑所用的
+结果文件前抛出 `ValueError`。失败的尝试仍可不提供预测。
+
 批量更新时，runner 会分段读取和写入 JSON。内存仍需容纳解码后的所有
 prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转义后的文件
 可能比这些数据大得多。
