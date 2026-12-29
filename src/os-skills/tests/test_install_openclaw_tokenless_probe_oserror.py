@@ -55,6 +55,66 @@ class TestOpenClawTokenlessProbeOSError(unittest.TestCase):
         self._create_adapter(adapter_dir)
         return adapter_dir
 
+    def test_incomplete_adapter_does_not_hide_an_installed_plugin(self) -> None:
+        home = self.root / "home"
+        user_adapter = self._create_home_adapter(home)
+        real_is_dir = Path.is_dir
+
+        def without_system(path: Path) -> bool:
+            return path != SYSTEM_ADAPTER and real_is_dir(path)
+
+        for layout in ("complete", "missing", "directory"):
+            with self.subTest(layout=layout):
+                override = self.root / layout
+                script = self._create_adapter(override)
+                if layout != "complete":
+                    script.unlink()
+                if layout == "directory":
+                    script.mkdir()
+                env = {
+                    "HOME": str(home),
+                    "ANOLISA_TOKENLESS_ADAPTER_DIR": str(override),
+                }
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(Path, "is_dir", without_system),
+                    mock.patch.object(self.mod, "run_command") as run,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.mod.install_tokenless_plugin(self.args)
+                selected = override if layout == "complete" else user_adapter
+                run.assert_called_once()
+                expected = selected / "openclaw/scripts/install.sh"
+                self.assertEqual(run.call_args.args[0], ["bash", str(expected)])
+                self.assertEqual(
+                    run.call_args.kwargs["env"]["ANOLISA_ADAPTER_DIR"], str(selected)
+                )
+
+    def test_first_missing_script_is_reported_without_a_fallback(self) -> None:
+        home = self.root / "home"
+        user_adapter = self._create_home_adapter(home)
+        (user_adapter / "openclaw/scripts/install.sh").unlink()
+        override = self.root / "override"
+        script = self._create_adapter(override)
+        script.unlink()
+        env = {"HOME": str(home), "ANOLISA_TOKENLESS_ADAPTER_DIR": str(override)}
+        is_dir = Path.is_dir
+
+        def visible(path: Path) -> bool:
+            return path in (override, user_adapter) and is_dir(path)
+
+        output = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(Path, "is_dir", visible),
+            mock.patch.object(self.mod, "run_command") as run,
+            contextlib.redirect_stdout(output),
+        ):
+            self.mod.install_tokenless_plugin(self.args)
+        run.assert_not_called()
+        message = f"tokenless install script not found: {script}"
+        self.assertIn(message, output.getvalue())
+
     def test_find_adapter_dir_skips_oserror_on_is_dir_and_falls_through(self) -> None:
         home_dir = self.root / "home-isdir"
         home_adapter = self._create_home_adapter(home_dir)
