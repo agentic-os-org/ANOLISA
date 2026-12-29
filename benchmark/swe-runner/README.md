@@ -827,6 +827,11 @@ For OpenClaw, the check covers the selected base config even when you omit
 `--base-config`. The runner uses `OPENCLAW_CONFIG_PATH` if set to a nonblank
 path. Otherwise it checks `openclaw.json` in the active state directory.
 If the paths overlap, choose a different `--output`.
+
+Before reading each JSON file under `run/results/`, including nested paths,
+`run` checks it against the same inputs. This prevents the runner from
+counting an input as a completed case or overwriting it with a result.
+
 The `analyze-traces` log check protects `--run-metadata`.
 Trace analysis with `--dry-run` does not open the log.
 

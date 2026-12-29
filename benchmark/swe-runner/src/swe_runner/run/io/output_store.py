@@ -23,7 +23,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, TextIO
@@ -239,7 +239,7 @@ class ResultScanError(OSError):
     """The resume scan could not establish which instances already ran."""
 
 
-def _result_files(root: Path) -> Iterator[Path]:
+def _result_files(root: Path, check_result_path: Callable[[Path], None] | None = None) -> Iterator[Path]:
     """Do not let a failed directory listing turn a saved case into a new one."""
     pending = [root]
     while pending:
@@ -257,7 +257,12 @@ def _result_files(root: Path) -> Iterator[Path]:
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(path)
                     elif path.match("*.json"):
+                        if check_result_path is not None:
+                            check_result_path(path)
                         yield path
+                    elif check_result_path is not None and path.suffix.lower() == ".json":
+                        # The writer's .json path can name an existing .JSON file on a case-insensitive volume.
+                        check_result_path(path.with_suffix(".json"))
         except OSError as exc:
             raise ResultScanError(f"Cannot scan saved results in {directory}: {exc}") from exc
 
@@ -265,12 +270,13 @@ def _result_files(root: Path) -> Iterator[Path]:
 class RunOutputStore:
     """Filesystem-backed store for one run output directory."""
 
-    def __init__(self, output_dir: Path | str) -> None:
+    def __init__(self, output_dir: Path | str, *, check_result_path: Callable[[Path], None] | None = None) -> None:
         resolved = resolve_directory_path(output_dir, label="output_dir")
         self.output_dir = resolved
         self.predictions_path = resolved / _PREDICTIONS_FILE
         self.results_dir = resolved / _RESULTS_DIR
         self.run_metadata_path = resolved / _RUN_METADATA_FILE
+        self._check_result_path = check_result_path
 
     def write_prediction(self, prediction: Prediction) -> None:
         """Write or replace one SWE-bench prediction in ``preds.json``."""
@@ -460,7 +466,7 @@ class RunOutputStore:
         current_ids: set[str] = set()
         damaged: set[Path] = set()
         legacy: list[tuple[str, dict[str, Any], Path]] = []
-        for result_file in _result_files(self.results_dir):
+        for result_file in _result_files(self.results_dir, self._check_result_path):
             try:
                 text = result_file.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeDecodeError):
