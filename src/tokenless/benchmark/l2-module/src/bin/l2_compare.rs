@@ -169,21 +169,30 @@ struct SideSeries {
 
 impl SideSeries {
     fn record(&mut self, m: Measure, original: &str, compressed: &str) {
-        self.probe_texts
-            .entry(m.sample_id.clone())
-            .or_insert_with(|| (original.to_string(), compressed.to_string()));
-        self.measures.push(m);
+        self.record_with_probe_truth(m, original, compressed, None);
     }
 
-    /// Records a sample's own content ground truth for per-sample probing.
-    /// No-op for empty truth, so categories that probe from an asset are left
-    /// on the category-global path.
-    fn record_probe_ground_truth(&mut self, sample_id: &str, ground_truth: &[GroundTruth]) {
-        if !ground_truth.is_empty() {
-            self.probe_ground_truth
-                .entry(sample_id.to_string())
-                .or_insert_with(|| ground_truth.to_vec());
+    /// The representative text pair and its optional content-specific truth
+    /// must come from the same first successful measurement on this side.
+    /// Some(empty) means that measurement has no diff questions; a later
+    /// repetition must not fill in facts from a different payload.
+    fn record_with_probe_truth(
+        &mut self,
+        m: Measure,
+        original: &str,
+        compressed: &str,
+        ground_truth: Option<&[GroundTruth]>,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.probe_texts.entry(m.sample_id.clone())
+        {
+            entry.insert((original.to_string(), compressed.to_string()));
+            if let Some(truth) = ground_truth {
+                self.probe_ground_truth
+                    .insert(m.sample_id.clone(), truth.to_vec());
+            }
         }
+        self.measures.push(m);
     }
 }
 
@@ -523,25 +532,22 @@ fn collect_dynamic(
                 },
             };
             let ground_truth = samples::extract_dynamic_ground_truth(category, &raw_text)?;
-            // For diff, register each sample's own content facts so the probe
-            // asks about what THIS sample changed. The facts come from the raw
-            // (uncompressed) output, so a sample that loses everything under
-            // compression is scored against the identifiers it should have
-            // kept, not against another sample's. Both sides share the facts;
-            // the map ignores samples a side never probes.
-            if category == Category::Diff {
-                data.tokenless
-                    .record_probe_ground_truth(&spec.id, &ground_truth);
-                data.headroom
-                    .record_probe_ground_truth(&spec.id, &ground_truth);
-            }
+            // Bind diff questions to the raw output that produced each
+            // side's representative text. A failed side may first succeed on
+            // a later repetition with different content.
+            let probe_truth = (category == Category::Diff).then_some(ground_truth.as_slice());
 
             if let Some(pair) = rtk_result {
                 match measure_rtk(&spec.id, &pair, &ground_truth) {
                     Ok(mut m) => {
                         m.rep = rep;
                         rep_latency.push(m.latency_s);
-                        data.tokenless.record(m, &pair.raw_text, &pair.rtk_text);
+                        data.tokenless.record_with_probe_truth(
+                            m,
+                            &pair.raw_text,
+                            &pair.rtk_text,
+                            probe_truth,
+                        );
                     }
                     Err(e) => {
                         degradations.push(format!("rtk {category}/{} rep {rep}: {e}", spec.id))
@@ -552,7 +558,12 @@ fn collect_dynamic(
                 match measure_headroom(w, category, &spec.id, &raw_text, &ground_truth) {
                     Ok((mut m, original, compressed)) => {
                         m.rep = rep;
-                        data.headroom.record(m, &original, &compressed);
+                        data.headroom.record_with_probe_truth(
+                            m,
+                            &original,
+                            &compressed,
+                            probe_truth,
+                        );
                     }
                     Err(e) => {
                         degradations.push(format!("headroom {category}/{} rep {rep}: {e}", spec.id))
@@ -1080,6 +1091,70 @@ mod tests {
             retention_total: 11,
             retention_failures: Vec::new(),
         }
+    }
+
+    #[test]
+    fn diff_probe_uses_the_first_successful_payload_per_side() {
+        let first = "+fn first_widget() {}";
+        let second = "+fn second_widget() {}";
+        let mut tl = SideSeries::default();
+        let mut hr = SideSeries::default();
+        let first_truth = samples::extract_dynamic_ground_truth(Category::Diff, first).unwrap();
+        // Only Headroom succeeded on the first repetition.
+        hr.record_with_probe_truth(
+            measure_with_payload("diff", 0, 0.2, first),
+            first,
+            first,
+            Some(&first_truth),
+        );
+        let second_truth = samples::extract_dynamic_ground_truth(Category::Diff, second).unwrap();
+        tl.record_with_probe_truth(
+            measure_with_payload("diff", 1, 0.5, second),
+            second,
+            "",
+            Some(&second_truth),
+        );
+        hr.record_with_probe_truth(
+            measure_with_payload("diff", 1, 0.2, second),
+            second,
+            second,
+            Some(&second_truth),
+        );
+        for (series, expected) in [(&tl, "second_widget"), (&hr, "first_widget")] {
+            let (original, _) = &series.probe_texts["diff"];
+            let questions = samples::diff_probe_questions(&series.probe_ground_truth["diff"]);
+            assert!(!questions.is_empty());
+            assert!(
+                questions
+                    .iter()
+                    .all(|q| original.contains(&q.expected_contains))
+            );
+            assert_eq!(questions[0].expected_contains, expected);
+        }
+    }
+
+    #[test]
+    fn diff_probe_keeps_an_empty_first_success_unprobed() {
+        let mut series = SideSeries::default();
+        let first = "+{}";
+        let first_truth = samples::extract_dynamic_ground_truth(Category::Diff, first).unwrap();
+        assert!(first_truth.is_empty());
+        series.record_with_probe_truth(
+            measure_with_payload("diff", 0, 0.0, first),
+            first,
+            first,
+            Some(&first_truth),
+        );
+        let second = "+fn later_widget() {}";
+        let second_truth = samples::extract_dynamic_ground_truth(Category::Diff, second).unwrap();
+        series.record_with_probe_truth(
+            measure_with_payload("diff", 1, 0.2, second),
+            second,
+            second,
+            Some(&second_truth),
+        );
+        assert_eq!(series.probe_texts["diff"].0, first);
+        assert!(series.probe_ground_truth["diff"].is_empty());
     }
 
     /// Two samples repeated five times each with identical payloads. Only the 2
