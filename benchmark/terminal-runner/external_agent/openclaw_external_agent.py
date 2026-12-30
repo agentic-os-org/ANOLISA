@@ -1933,12 +1933,14 @@ class OpenClawExternalAgent(BaseAgent):
                         "%s: loaded skill hint from %s (%d chars)",
                         _LOG_PREFIX, skill_path, len(content),
                     )
-                    return content
+                # An empty manual override also suppresses solution hints.
+                return content
             except UnicodeDecodeError:
                 self.logger.warning("%s: ignoring non-UTF-8 skill file %s", _LOG_PREFIX, skill_path)
                 return ""
             except OSError:
-                pass
+                self.logger.warning("%s: could not read skill file %s", _LOG_PREFIX, skill_path)
+                return ""
 
         # 2. Auto-generate from solution/solve.sh (opt-in via SKILL_FROM_SOLUTION=1).
         if extra.get("SKILL_FROM_SOLUTION", os.environ.get("SKILL_FROM_SOLUTION")) != "1":

@@ -381,7 +381,7 @@ Skill hints are loaded per-task (highest priority first):
 
 The dataset directory is resolved via the `DATASET_DIR` env var (default `dataset`, relative to the `harbor run` working directory).
 
-Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take precedence over host settings for that trial. Use `--agent-env SKILL_FROM_SOLUTION=0` to disable solution hints even if the host enables them. Manual hints still take priority.
+Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take precedence over host settings for that trial. Use `--agent-env SKILL_FROM_SOLUTION=0` to disable solution hints even if the host enables them. Manual hints still take priority. If the runner finds a manual `skill.md` but it is blank or cannot be read, the trial proceeds without a hint, even when solution hints are enabled.
 
 When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comments while preserving `#` inside quoted or escaped command text.
 In single-line Bash arithmetic expressions such as `size=$((1 << bits))`
