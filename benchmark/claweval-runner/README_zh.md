@@ -1554,7 +1554,7 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
-`task.yaml` 顶层字段可以统一缩进，嵌套的同名字段不会覆盖清单中的任务元数据。
+`task.yaml` 顶层字段可以统一缩进，嵌套的同名字段不会覆盖清单中的任务元数据。使用 `--tag` 时，YAML 无法加载（例如嵌套重复键）的任务会像其他不可读的任务元数据一样输出警告并跳过。
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
 目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。batch 会拒绝包含 Unicode `Cc`
 控制字符（包括制表符）、反斜杠或以 `T:` 等盘符开头的目录名。遇到这些名称时，names

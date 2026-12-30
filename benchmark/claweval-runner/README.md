@@ -1985,7 +1985,9 @@ classification for that trial.
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
 grouped display stays unchanged. JSON includes task metadata and `directory_name`.
 Top-level fields can share a common indentation in `task.yaml`. Nested fields
-with the same names do not override the inventory metadata.
+with the same names do not override the inventory metadata. With `--tag`, a task
+whose YAML cannot be loaded (for example a nested duplicate key) is skipped with
+a warning, like other unreadable task metadata.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
 `task_id` differs from its directory. If a name contains a Unicode `Cc` control character
 (including a tab), a backslash or a drive prefix such as `T:`, batch rejects the
