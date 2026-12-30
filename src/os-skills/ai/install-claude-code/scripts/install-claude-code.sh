@@ -162,6 +162,14 @@ validate_home_dir() {
   if has_control_chars "$HOME"; then
     printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
   fi
+  local resolved_home
+  resolved_home="$(cd -P -- "$HOME" 2>/dev/null && pwd -P)" || resolved_home=""
+  while [ "${resolved_home#//}" != "$resolved_home" ]; do
+    resolved_home="${resolved_home#/}"
+  done
+  if [ "$resolved_home" = "/" ]; then
+    printf 'Error: HOME must not resolve to /.\n' >&2; exit 1
+  fi
 }
 
 node_version_ok() {

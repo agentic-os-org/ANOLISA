@@ -1896,10 +1896,23 @@ def _has_home_control_chars(value):
     return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in decoded)
 
 
+def _home_resolves_to_root(home):
+    if not home or not Path(home).is_absolute():
+        return False
+    if os.path.normpath(home).strip("/") == "":
+        return True
+    try:
+        return str(Path(home).resolve()) == "/"
+    except (OSError, RuntimeError):
+        return False
+
+
 def _validate_home_control_chars():
     home = os.environ.get("HOME", "")
     if _has_home_control_chars(home):
         raise SystemExit("Error: HOME must not contain control characters.")
+    if _home_resolves_to_root(home):
+        raise SystemExit("Error: HOME must not resolve to /.")
 
 
 def _expand_config_path_text(value) -> str:
