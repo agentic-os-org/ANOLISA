@@ -9,6 +9,26 @@ import tomllib
 from pathlib import Path
 
 
+def verify_lock_version(root: Path, version: str) -> None:
+    """Require exactly one skillfs package in Cargo.lock at the workspace version."""
+    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    packages = lock.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.lock has no package array")
+    matches = [
+        entry
+        for entry in packages
+        if isinstance(entry, dict) and entry.get("name") == "skillfs"
+    ]
+    if len(matches) != 1:
+        raise ValueError("Cargo.lock must contain exactly one skillfs package")
+    if matches[0].get("version") != version:
+        raise ValueError(
+            f"Cargo.lock skillfs version {matches[0].get('version')!r} "
+            f"does not match Cargo.toml version {version!r}"
+        )
+
+
 def verify(root: Path, contract_path: Path, os_name: str, arch: str) -> str:
     """Reject mismatched versions, unsupported targets, or a missing bundled skill."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
@@ -18,6 +38,7 @@ def verify(root: Path, contract_path: Path, os_name: str, arch: str) -> str:
         is None
     ):
         raise ValueError(f"invalid workspace version: {version!r}")
+    verify_lock_version(root, version)
     contract = tomllib.loads(contract_path.read_text())
     component = contract["component"]
     if component["name"] != "skillfs" or component["version"] != version:

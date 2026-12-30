@@ -25,7 +25,7 @@ class SkillfsPackagingTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.source = self.root / "source"
         shutil.copytree(COMPONENT / "docs/skills", self.source / "docs/skills")
-        for name in ("Cargo.toml", "LICENSE", "README.md"):
+        for name in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md"):
             shutil.copyfile(COMPONENT / name, self.source / name)
         shutil.copyfile(COMPONENT / "Makefile", self.source / "Makefile")
         shutil.copytree(
@@ -144,6 +144,15 @@ class SkillfsPackagingTests(unittest.TestCase):
         result = self.pack()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("RPM component identity", result.stderr)
+
+    def test_lockfile_version_mismatch(self) -> None:
+        lock = self.source / "Cargo.lock"
+        original = f'name = "skillfs"\nversion = "{self.version}"'
+        self.assertIn(original, lock.read_text())
+        lock.write_text(lock.read_text().replace(original, 'name = "skillfs"\nversion = "0.0.0"', 1))
+        result = self.pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cargo.lock skillfs version", result.stderr)
 
     def test_missing_skill(self) -> None:
         (self.source / "docs/skills/skillfs-mount/SKILL.md").unlink()

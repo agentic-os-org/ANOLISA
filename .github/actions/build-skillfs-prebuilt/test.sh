@@ -41,6 +41,7 @@ grep -Fq 'profile gnu2.28-x86_64 does not match target linux/aarch64' "$TEMPORAR
 fixture="$TEMPORARY/source"
 install -d "$fixture/src/skillfs/docs" "$fixture/src/skillfs/packaging"
 cp "$REPO_ROOT/src/skillfs/Cargo.toml" "$fixture/src/skillfs/"
+cp "$REPO_ROOT/src/skillfs/Cargo.lock" "$fixture/src/skillfs/"
 cp -r "$REPO_ROOT/src/skillfs/packaging" "$fixture/src/skillfs/"
 cp -r "$REPO_ROOT/src/skillfs/docs/skills" "$fixture/src/skillfs/docs/"
 git -C "$fixture" init -q
