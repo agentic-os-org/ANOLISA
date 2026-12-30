@@ -1075,4 +1075,7 @@ Examples:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
+        sys.exit(f"Error: cannot generate trial reports: {error}")

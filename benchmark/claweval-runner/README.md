@@ -1961,6 +1961,13 @@ If the archive has no `batch_summary.json` but the destination already has
 one, use a fresh `--output-dir`. Analysis stops before writing any reports
 rather than leaving another batch’s metrics beside the new results.
 
+`scripts/analyze.py` reports malformed task metadata that prevents loading a
+selected task YAML (invalid YAML syntax, duplicate keys, or invalid UTF-8) as
+a single diagnostic and exits with status 1 instead of an uncaught traceback.
+`scripts/prompt_task.py` handles those parse errors plus a non-mapping root or
+a missing/blank `task_id` the same way. Validation happens before any trial
+report is written or any gateway request is made.
+
 You can still export in place. If `summary.txt`, `summary.csv` or
 `report.json` already exists, it must be a regular file with no other
 hard links. A symbolic link or a directory at any of these paths also

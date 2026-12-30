@@ -1532,6 +1532,12 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 `--output-dir`。分析命令会在写入任何报告前停止，避免把其他批次的统计数据
 和本次结果放在一起。
 
+`scripts/analyze.py` 遇到无法加载所选任务 YAML 的损坏任务元数据
+（无效 YAML、重复键或无效 UTF-8）时，会输出单条诊断信息并以状态码 1
+退出，不再抛出 traceback。`scripts/prompt_task.py` 对上述解析错误以及
+根节点不是映射、缺少或空白 `task_id` 也采用同样的清晰报错方式，并发生在
+写入任何试验报告或发起网关请求之前。
+
 仍可将报告导出到原批次目录。已有的 `summary.txt`、`summary.csv` 和
 `report.json` 必须是没有其他硬链接的普通文件。如果其中任何一个路径是
 符号链接或目录，分析命令也会在写入报告前停止。请改用新的

@@ -38,6 +38,15 @@ header ID, not only by `<sessionId>.jsonl`.
   Conflicting changed transcripts are not graded; the trial reports
   `session_file_missing` and can be retried.
 
+# ClawEval CLI task metadata errors
+
+`scripts/analyze.py` reports malformed task metadata that prevents loading a
+selected task YAML (invalid YAML syntax, duplicate keys, or invalid UTF-8) as
+a single diagnostic and exits with status 1 instead of an uncaught traceback.
+`scripts/prompt_task.py` handles those parse errors plus a non-mapping root or
+a missing/blank `task_id` the same way. Validation happens before any trial
+report is written or any gateway request is made.
+
 # ClawEval report evidence
 
 Standalone report commands (`scripts/analyze.py` and
