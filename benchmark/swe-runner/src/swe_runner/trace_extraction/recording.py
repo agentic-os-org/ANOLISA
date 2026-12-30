@@ -25,6 +25,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from swe_runner.common.path_validation import has_control_chars
 from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, trace_directory_name
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
@@ -39,6 +40,52 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DEFAULT_TRACE_OUTPUT_DIR = Path("traces")
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+
+
+def _validate_trace_window(start_ns: object, end_ns: object) -> tuple[int, int]:
+    """Validate an explicit nanosecond window before scanning profiles."""
+    for name, value in (("start_ns", start_ns), ("end_ns", end_ns)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer nanosecond timestamp, got {value!r}")
+        if value < 0:
+            raise ValueError(f"{name} must be non-negative, got {value}")
+    if end_ns < start_ns:
+        raise ValueError(f"end_ns must be >= start_ns, got start_ns={start_ns}, end_ns={end_ns}")
+    return start_ns, end_ns
+
+
+def _validate_session_instances(session_instances: dict[str, str] | None) -> None:
+    """Reject unusable session keys and control characters in explicit bindings."""
+    if session_instances is None:
+        return
+    if not isinstance(session_instances, dict):
+        raise ValueError("session_instances must be a mapping of session IDs to instance IDs")
+    for session_id, bound_instance in session_instances.items():
+        if not isinstance(session_id, str) or not session_id.strip() or has_control_chars(session_id):
+            raise ValueError("session_instances keys must be non-empty strings without control characters")
+        if not isinstance(bound_instance, str) or not bound_instance.strip():
+            continue
+        if has_control_chars(bound_instance):
+            raise ValueError(
+                f"session_instances binding for {session_id!r} must not contain control characters"
+            )
+
+
+def _validate_id_sets(instance_ids: set[str] | None, session_ids: set[str] | None) -> None:
+    """Validate optional instance and session selection sets before scanning."""
+    for name, values in (("instance_ids", instance_ids), ("session_ids", session_ids)):
+        if values is None:
+            continue
+        if not isinstance(values, (set, frozenset)):
+            raise ValueError(f"{name} must be a set of strings")
+        for value in values:
+            if not isinstance(value, str) or not value.strip() or has_control_chars(value):
+                raise ValueError(f"{name} entries must be non-empty strings without control characters")
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +190,9 @@ class OpenClawJsonlTraceRecorder:
         session_instances: dict[str, str] | None = None,
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
+        _validate_trace_window(start_ns, end_ns)
+        _validate_session_instances(session_instances)
+        _validate_id_sets(instance_ids, session_ids)
         resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
         traces = iter_openclaw_jsonl_traces(
             profiles_root=self._profiles_root,
@@ -223,8 +273,7 @@ def record_openclaw_jsonl_traces_in_window(
     session_instances: dict[str, str] | None = None,
 ) -> list[Path]:
     """Record OpenClaw session JSONL traces into runner trace JSON files."""
-    if end_ns < start_ns:
-        raise ValueError(f"end_ns must be >= start_ns, got start_ns={start_ns}, end_ns={end_ns}")
+    _validate_trace_window(start_ns, end_ns)
     recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles_root, profile_dirs=profile_dirs)
     return recorder.record_window(
         start_ns=start_ns,
