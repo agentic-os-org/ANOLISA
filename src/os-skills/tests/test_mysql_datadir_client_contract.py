@@ -48,14 +48,31 @@ class MysqlDatadirClientContractTests(unittest.TestCase):
     def test_defaults_first_and_raw_path_preserved(self):
         option = "--defaults-extra-file=dir with spaces/a'$*\\b.cnf"
         client = r"""
-[[ $# == 6 && $1 == "--defaults-extra-file=dir with spaces/a'\$*\\b.cnf" &&
-   $2 == --batch && $3 == --raw && $4 == -N && $5 == -e &&
-   $6 == 'SELECT @@datadir;' ]] || exit 9
+[[ $# == 8 && $1 == "--defaults-extra-file=dir with spaces/a'\$*\\b.cnf" &&
+   $2 == --batch && $3 == --skip-vertical && $4 == --skip-auto-vertical-output &&
+   $5 == --raw && $6 == -N && $7 == -e &&
+   $8 == 'SELECT @@datadir;' ]] || exit 9
 cat"""
         path = "/dir with spaces/数据/$*'\\n\t ".encode()
         result = mysql(self.work, path + b"\r\n", option, client=client)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, path + b"\n")
+
+    def test_vertical_client_defaults_do_not_corrupt_datadir(self):
+        client = r"""
+for arg in "$@"; do
+    [[ $arg == --skip-vertical ]] && skip_vertical=1
+    [[ $arg == --skip-auto-vertical-output ]] && skip_auto_vertical=1
+done
+if [[ ${skip_vertical:-0} == 1 && ${skip_auto_vertical:-0} == 1 ]]; then
+    printf '/srv/db\n'
+else
+    printf '*************************** 1. row ***************************\n'
+    printf '       @@datadir: /srv/db\n'
+fi"""
+        result = mysql(self.work, b"", client=client)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"/srv/db\n")
 
     def test_usage(self):
         for args in (["--defaults-extra-file="], ["--defaults-extra-file", "file"],
