@@ -2198,11 +2198,20 @@ def test_resume_matches_the_selected_grader(tmp_path: Path, by_id: bool) -> None
     assert pending() == [2]
 
 
-def test_resume_tracks_inherited_peer_grader(tmp_path: Path) -> None:
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_resume_tracks_inherited_peer_grader(tmp_path: Path, nested: bool) -> None:
     tasks = tmp_path / "tasks"
     task = _make_task_dir(tasks, "T044", "T044")
     peer = tasks / "T043zh"
     peer.mkdir()
+    if nested:
+        (peer / "grader.py").write_text(
+            "from claw_eval.graders.base import load_peer_grader\n"
+            "Base = load_peer_grader(task_id='T042')\n",
+            encoding="utf-8",
+        )
+        peer = tasks / "T042"
+        peer.mkdir()
     (peer / "grader.py").write_text("denominator = 8\n", encoding="utf-8")
     (task / "grader.py").write_text(
         "from claw_eval.graders.base import load_peer_grader\n"

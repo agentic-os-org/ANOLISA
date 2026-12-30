@@ -528,6 +528,32 @@ def test_cli_legacy_archive_still_checks_failed_end(
     assert trace.read_bytes() == original
 
 
+def test_peer_digest_visits_a_shared_grader_once(tmp_path: Path) -> None:
+    from ce_runner._common import task_grader_digest
+
+    entry = tmp_path / "T001"
+    source = b'load_peer_grader("T002")\nload_peer_grader("T003")'
+    for name in ("T002", "T003", "T004"):
+        (tmp_path / name).mkdir()
+    for name in ("T002", "T003"):
+        (tmp_path / name / "grader.py").write_bytes(b'load_peer_grader("T004")')
+    shared = tmp_path / "T004" / "grader.py"
+    shared.write_bytes(b"credit = 1")
+    selected = task_grader_digest(entry, "T001", source=source)
+    parts = ["selected-peer-root-v1", hashlib.sha256(source).hexdigest()]
+    for name in ("T002", "T003", "T004"):
+        data = (tmp_path / name / "grader.py").read_bytes()
+        parts.append(f"{name}:{hashlib.sha256(data).hexdigest()}")
+    assert selected == hashlib.sha256("\n".join(parts).encode()).hexdigest()
+    shared.write_bytes(b"credit = 0")
+    assert task_grader_digest(entry, "T001", source=source) != selected
+
+    # Discovery must terminate even when an invalid grader refers back to a peer.
+    shared.write_bytes(b'load_peer_grader("T002")')
+    cyclic = task_grader_digest(entry, "T001", source=source)
+    assert cyclic and cyclic != selected
+
+
 def test_old_peer_digest_cannot_certify_the_executed_grader(tmp_path: Path) -> None:
     from ce_runner._common import task_grader_digest
 
@@ -541,6 +567,8 @@ def test_old_peer_digest_cannot_certify_the_executed_grader(tmp_path: Path) -> N
     old = hashlib.sha256(f"{own}\nT002:{sibling}".encode()).hexdigest()
     digest = task_grader_digest(entry, "T001", source=source)
     assert digest and digest != old
+    direct = f"selected-peer-root-v1\n{own}\nT002:{sibling}"
+    assert digest == hashlib.sha256(direct.encode()).hexdigest()
     standalone = b"score = 1"
     assert (
         task_grader_digest(entry, "T001", source=standalone)
