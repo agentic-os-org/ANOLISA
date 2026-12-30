@@ -142,6 +142,11 @@ retires the entries that landed, keeps the rest for a retry and exits `1`, and o
 name the ledger does not record refuses the whole command before anything is written
 (`2`), the same command error a single parameter gets.
 
+`ktuner check` uses running processes to identify `services` and classify the
+`workload`. A process that has exited and is waiting for its parent to collect
+its exit status no longer triggers service-specific recommendations. A process
+with live worker threads still counts even if its main thread has exited.
+
 `check --only <param>` (repeatable) reports only the named recommendations and
 `check --exclude <param>` (repeatable) reports everything but them. The names
 resolve exactly as `fix`/`why` resolve them, and the selection applies after
