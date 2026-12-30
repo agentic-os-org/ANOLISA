@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import stat
 import statistics as st
 import sys
 from datetime import datetime, timezone
@@ -103,12 +104,20 @@ def _allow_missing_report(clean, host, arm) -> bool:
     return clean is not None and not clean[host][arm]
 
 
+def _has_report_file(path: str) -> bool:
+    # Unlike isfile(), keep permission and I/O errors visible to the operator.
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def load_arm(runs, hosts_map, host, arm, *, allow_missing_report=False):
-    """Return the arm's token report (or None if absent and allowed) and its
+    """Return the arm's token report (or None if no file and allowed) and its
     per-instance result documents."""
     d = arm_dir(runs, hosts_map, host, arm)
     report_path = f"{d}/report.json"
-    if allow_missing_report and not os.path.lexists(report_path):
+    if allow_missing_report and not _has_report_file(report_path):
         rep = None
     else:
         with open(report_path, encoding="utf-8") as report_file:

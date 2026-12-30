@@ -664,7 +664,10 @@ PY
     # actually billed for, and the two answer different questions.
     local report_candidate
     local disagreeing=""
-    report_candidate=$(mktemp "$out/.token-report.XXXXXX") || return 1
+    if ! report_candidate=$(mktemp "$out/.token-report.XXXXXX"); then
+        note "  GUARD FAILED: cannot stage token report for arm $arm in $out"
+        return 1
+    fi
     if ! "$RUNNER" token-report \
             --profiles-dir "$out/run/openclaw-profiles" \
             --arm "$arm" \
@@ -687,13 +690,18 @@ print(" ".join(values) if isinstance(values, list) and all(isinstance(value, str
 PY
 )
         if [ -z "$disagreeing" ]; then
-            note "  token-report refused arm $arm; see $out/report.json"
+            note "  token-report refused arm $arm; see $SUMMARY"
             ok=0
             rm -f "$report_candidate"
             return 1
         fi
     fi
-    mv "$report_candidate" "$out/report.json" || return 1
+    # A plain mv into an existing directory succeeds without publishing the file.
+    if [ -d "$out/report.json" ] || ! mv "$report_candidate" "$out/report.json"; then
+        note "  GUARD FAILED: cannot publish token report for arm $arm at $out/report.json"
+        rm -f "$report_candidate"
+        return 1
+    fi
     if [ -n "$disagreeing" ]; then
         note "  token-report instance exclusions (per-turn vs aggregate mismatch): $disagreeing"
     fi
