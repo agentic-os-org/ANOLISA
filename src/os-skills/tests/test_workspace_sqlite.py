@@ -67,6 +67,48 @@ class WorkspaceSQLiteTests(unittest.TestCase):
             stream.write(b"\x00")
         self.assert_previous_kept()
 
+    def test_retry_preserves_an_existing_database_and_its_wal(self):
+        source = sqlite3.connect(self.source)
+        self.addCleanup(source.close)
+        source.execute("CREATE TABLE sample (value INTEGER)")
+        source.execute("INSERT INTO sample VALUES (42)")
+        source.commit()
+
+        # Capture a committed row that is still in the old backup's WAL.
+        old_path = self.root / "old.db"
+        old = sqlite3.connect(old_path)
+        self.addCleanup(old.close)
+        self.assertEqual(old.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        old.execute("CREATE TABLE sample (value INTEGER)")
+        old.execute("INSERT INTO sample VALUES (17)")
+        old.commit()
+        wal = self.archive.with_name(self.archive.name + "-wal")
+        shutil.copyfile(old_path, self.archive)
+        shutil.copyfile(self.root / "old.db-wal", wal)
+        before = {path: path.read_bytes() for path in self.dest.iterdir()}
+
+        result = self.backup(conditional=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual({path: path.read_bytes() for path in self.dest.iterdir()}, before)
+        restored = sqlite3.connect(self.archive.as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.execute("SELECT value FROM sample").fetchall(), [(17,)])
+
+    def test_orphan_sidecar_reserves_the_backup_name(self):
+        source = sqlite3.connect(self.source)
+        self.addCleanup(source.close)
+        source.execute("CREATE TABLE sample (value INTEGER)")
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                self.dest = self.root / f"retry{suffix}"
+                self.dest.mkdir()
+                sidecar = self.dest / (self.archive.name + suffix)
+                sidecar.write_bytes(b"previous")
+                result = self.backup()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(list(self.dest.iterdir()), [sidecar])
+                self.assertEqual(sidecar.read_bytes(), b"previous")
+
     def test_valid_retry_includes_committed_wal_rows(self):
         self.dest = self.dest.rename(self.root / "team's backups")
         self.archive = self.dest / self.archive.name
