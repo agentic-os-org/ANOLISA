@@ -19,6 +19,31 @@ DOC = (
     / "system-admin/backup-restore/references/aliyun-snapshot.md"
 )
 
+
+class EcsResourceIdTests(unittest.TestCase):
+    def test_shell_receives_exact_id_regardless_of_stdout_encoding(self) -> None:
+        scripts = DOC.parents[1] / "scripts"
+        cases = (
+            (["ecs_snapshot_id.py"], "SnapshotId", "s-created"),
+            (["ecs_backup_id.py", "CreateImage"], "ImageId", "m-image"),
+            (["ecs_backup_id.py", "CopySnapshot"], "SnapshotId", "s-copy"),
+        )
+        for args, field, value in cases:
+            for encoding in ("utf-8-sig", "utf-16"):
+                with self.subTest(args=args, encoding=encoding):
+                    result = subprocess.run(
+                        [sys.executable, "-B", *args],
+                        cwd=scripts,
+                        input=json.dumps({field: value}).encode("utf-8"),
+                        capture_output=True,
+                        env={**os.environ, "PYTHONIOENCODING": encoding},
+                        check=False,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, (value + "\n").encode("ascii"))
+
+
 # The CLI returns one page by default. Its pager merges the nested array
 # before the shell can display a plan or request any snapshots.
 STUBS = r"""
@@ -74,6 +99,7 @@ class SnapshotInventoryTests(unittest.TestCase):
         reply: str = '{"SnapshotId":"s-valid"}',
         create_status: int = 0,
         with_reader: bool = True,
+        io_encoding: str = "utf-8",
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         def response(values: list[str]) -> str:
             disks = [{"DiskId": key} for key in values]
@@ -108,6 +134,7 @@ class SnapshotInventoryTests(unittest.TestCase):
                     "TEST_DISK": "" if single else "d-2",
                     "TEST_REPLY": reply,
                     "TEST_STATUS": str(create_status),
+                    "PYTHONIOENCODING": io_encoding,
                 },
             )
             return result, calls.read_text().splitlines()
@@ -134,6 +161,22 @@ class SnapshotInventoryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls), 1)
         self.assertIn("s-valid", result.stdout)
+
+    def test_single_snapshot_id_ignores_stdio_encoding(self) -> None:
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                result, calls = self.run_example(io_encoding=encoding)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("快照 ID：s-valid", result.stdout)
+
+    def test_batch_passes_exact_disk_ids_to_create_snapshot(self) -> None:
+        ids = ["d-1", "d-2"]
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                result, calls = self.run_example(ids, io_encoding=encoding)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ids)
 
     def test_single_requires_success_and_an_unambiguous_id(self) -> None:
         for status, reply in (
@@ -204,6 +247,7 @@ class SnapshotRestoreTests(unittest.TestCase):
         create_status: int = 0,
         attach_status: int = 0,
         answers: str = "y\ny\n",
+        io_encoding: str = "utf-8",
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         section = DOC.read_text(encoding="utf-8").split("### 从快照新建云盘", 1)[1]
         script = section.split("```bash\n", 1)[1].split("```", 1)[0]
@@ -227,6 +271,7 @@ class SnapshotRestoreTests(unittest.TestCase):
                     "TEST_REPLY": reply,
                     "TEST_STATUS": str(create_status),
                     "ATTACH_STATUS": str(attach_status),
+                    "PYTHONIOENCODING": io_encoding,
                 },
             )
             return result, calls.read_text().splitlines()
@@ -265,6 +310,15 @@ class SnapshotRestoreTests(unittest.TestCase):
         self.assertIn("d-restored", result.stderr)
         self.assertNotIn("挂载请求已提交", result.stdout)
         self.assertNotIn("云盘已挂载", result.stdout)
+
+    def test_attach_receives_exact_disk_id_regardless_of_stdio_encoding(self) -> None:
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                result, calls = self.restore(io_encoding=encoding)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(calls), 2)
+                flags = _parse_flags(calls[1].split()[2:])
+                self.assertEqual(flags.get("--DiskId"), ["d-restored"])
 
     def test_attach_only_the_returned_disk(self) -> None:
         result, calls = self.restore()
@@ -434,10 +488,14 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
                     heading,
                     answer="y\n",
                     standalone=True,
-                    extra_env={"TEST_REPLY": "\ufeff" + json.dumps({field: value})},
+                    extra_env={
+                        "TEST_REPLY": "\ufeff" + json.dumps({field: value}),
+                        "PYTHONIOENCODING": "utf-8-sig",
+                    },
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(value, result.stdout)
+                self.assertNotIn("\ufeff", result.stdout)
                 self.assertIn("[OK]", result.stdout)
                 self.assertEqual(calls[0][:2], ["ecs", action])
                 if action == "CreateImage":
@@ -520,7 +578,7 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
 class SnapshotPolicyTests(unittest.TestCase):
     def run_policy(
-        self, reply: str, create: int = 0, apply: int = 0
+        self, reply: str, create: int = 0, apply: int = 0, *, io_encoding: str = "utf-8"
     ) -> subprocess.CompletedProcess[str]:
         steps = [
             _extract_bash_block("创建自动快照策略"),
@@ -548,6 +606,7 @@ aliyun() {
                 "REPLY": reply,
                 "CREATE_RC": str(create),
                 "APPLY_RC": str(apply),
+                "PYTHONIOENCODING": io_encoding,
             },
         )
 
@@ -567,6 +626,22 @@ aliyun() {
                 self.assertNotIn("apply ", result.stdout)
                 self.assertNotIn("[OK]", result.stdout)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def test_apply_receives_exact_policy_id_regardless_of_stdio_encoding(self) -> None:
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                result = self.run_policy(
+                    '{"AutoSnapshotPolicyId":"sp-new"}', io_encoding=encoding
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                applied = [
+                    line
+                    for line in result.stdout.splitlines()
+                    if line.startswith("apply ")
+                ]
+                self.assertEqual(len(applied), 1)
+                flags = _parse_flags(applied[0].split()[3:])
+                self.assertEqual(flags.get("--autoSnapshotPolicyId"), ["sp-new"])
 
     def test_application_reports_cli_result(self) -> None:
         for status in (7, 0):

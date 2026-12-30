@@ -25,6 +25,8 @@ python3 scripts/json_get.py '.SnapshotId' <<< "$JSON"
 
 `json_get.py` 只按点号路径读取对象字段，不使用 `eval`；缺少字段、路径为空或中间值不是对象时会输出错误并以非零状态退出。详细说明见 `references/json-get-helper.md`。
 
+成功时，`ecs_snapshot_id.py` 和 `ecs_backup_id.py` 只向标准输出写入一行 ASCII 资源 ID，不附加 BOM。批量快照、自动快照策略和从快照新建云盘的示例也按此格式逐行输出 ID。即使设置了 `PYTHONIOENCODING`，后续命令也能收到原始 ID。
+
 从 `backup-restore` 技能目录运行下方的快照创建脚本。脚本使用 Python 3 和 `scripts/ecs_snapshot_id.py` 核对 [CreateSnapshot 响应](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createsnapshot)。只有命令成功且响应中有明确的 `s-` 开头的快照 ID 时，脚本才报告已提交；响应开头的 UTF-8 BOM 会被忽略。若无法确认，请先按云盘和快照名称核对状态，避免重复提交。
 
 `ecs_snapshot_id.py` 从 stdin 读取一份 JSON；若 stdin 已关闭或不可读、输入不是合法 JSON（包括重复键或非标准数字），或缺少合法的 `s-` 开头 `SnapshotId`，它会向 stderr 输出一行诊断（`Cannot read an unambiguous CreateSnapshot response` 或 `Missing or invalid SnapshotId in CreateSnapshot response`）并以非零状态退出，不输出 traceback 或快照 ID。若 stdout 管道已关闭，它会向 stderr 输出 `Cannot write the ID to stdout` 并以状态码 `1` 退出。此时请按云盘和快照名称核对状态，避免重复提交。
@@ -173,7 +175,7 @@ DISK_IDS=$(aliyun ecs DescribeDisks \
     --MaxResults 50 --pager path=Disks.Disk \
     | python3 -c '
 import json, re, sys
-disks = json.load(sys.stdin)["Disks"]["Disk"]
+disks = json.load(sys.stdin.buffer)["Disks"]["Disk"]
 if disks is None:  # CLI 聚合后的空列表
     disks = []
 ids = [disk["DiskId"] for disk in disks]
@@ -182,7 +184,7 @@ if any(not isinstance(key, str) or not re.fullmatch(r"d-[A-Za-z0-9-]+", key) for
 if len(ids) != len(set(ids)):
     sys.exit("云盘 ID 重复，请重新核对清单")
 for disk_id in ids:
-    print(disk_id)
+    sys.stdout.buffer.write((disk_id + "\n").encode("ascii"))
 ')
 
 if [[ -z "$DISK_IDS" ]]; then
@@ -269,7 +271,7 @@ except (OSError, ValueError, RecursionError):
 key = data.get("AutoSnapshotPolicyId") if isinstance(data, dict) else None
 if not isinstance(key, str) or not re.fullmatch(r"sp-[A-Za-z0-9][A-Za-z0-9_-]*", key):
     sys.exit(1)
-print(key)
+sys.stdout.buffer.write((key + "\n").encode("ascii"))
 ') || {
     echo "无法确认自动快照策略已创建，请先在 $REGION 核对 daily-backup-policy 的状态" >&2
     exit 1
@@ -372,7 +374,7 @@ except (ValueError, RecursionError, OSError):
 disk = response.get("DiskId") if isinstance(response, dict) else None
 if not isinstance(disk, str) or not re.fullmatch(r"d-[A-Za-z0-9][A-Za-z0-9-]*", disk):
     sys.exit("CreateDisk 响应缺少有效的 DiskId")
-print(disk)
+sys.stdout.buffer.write((disk + "\n").encode("ascii"))
 ') || {
     echo "无法确认创建结果，未请求挂载。请按名称 $DISK_NAME 核对云盘状态" >&2
     exit 1
