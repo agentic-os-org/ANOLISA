@@ -56,6 +56,8 @@ These must be installed **before** running `setup_env.py`:
 
 When `setup_env.py` prints a command in verbose or failure output, embedded URL userinfo and recognized credential query/fragment values are masked (for example, `https://***@api.example.com/v1?token=***`). The child process still receives the original arguments.
 
+`setup_env.py`, `debug_task.py`, and `generate_trial_reports.py` reconfigure stdout and stderr with `errors="replace"` so Unicode status lines and report paths do not abort under legacy console encodings such as cp936 or cp1252. Subprocess text captured by `setup_env.py` and `ce_runner.tool_injector` is decoded as UTF-8 with replacement for invalid bytes instead of using the host locale.
+
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
 `scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`

@@ -97,6 +97,24 @@ FAILURE_CATEGORIES = [
 ]
 
 
+def _configure_stdio_safe() -> None:
+    """Keep Unicode output paths printable under legacy console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            if codecs.lookup(stream.encoding or "").name == "ascii":
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (LookupError, OSError, ValueError):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def load_config(config_path: str | None, args: argparse.Namespace) -> dict:
     """Resolve report settings using the shared configuration precedence."""
     return resolve_report_configuration(
@@ -397,6 +415,7 @@ def write_report_atomically(report: dict, out_path: Path | str) -> None:
 
 
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Generate per-trial JSON reports from batch evaluation results.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -420,11 +439,6 @@ def main():
     parser.add_argument("--no-llm", action="store_true",
                         help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
-    if (
-        hasattr(sys.stdout, "reconfigure")
-        and codecs.lookup(sys.stdout.encoding).name == "ascii"
-    ):
-        sys.stdout.reconfigure(encoding="utf-8")
 
     for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir"), ("output_dir", "--output-dir")):
         raw_dir = getattr(args, attr)
