@@ -28,7 +28,7 @@ import logging
 import os
 import stat
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,13 @@ def _is_current_user_tilde(raw: str) -> bool:
 
 
 def _valid_home(value: str) -> bool:
-    return bool(value.strip()) and not _has_control_chars(value)
+    if not value.strip() or _has_control_chars(value):
+        return False
+    path = PureWindowsPath(value) if os.name == "nt" else PurePosixPath(value)
+    # PureWindowsPath.is_absolute() accepts a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return path.is_absolute()
 
 
 def _is_bare_home_target(raw: str) -> bool:
@@ -70,9 +76,13 @@ def _has_available_home(raw: str = "~") -> bool:
             return False
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
-            if not _valid_home(os.environ[key]):
-                return False
-            if key == "HOMEPATH" and _has_control_chars(os.environ.get("HOMEDRIVE", "")):
+            val = os.environ[key]
+            if key == "HOMEPATH":
+                drive = os.environ.get("HOMEDRIVE", "")
+                if _has_control_chars(drive):
+                    return False
+                val = os.path.join(drive, val)
+            if not _valid_home(val):
                 return False
             break
     try:
