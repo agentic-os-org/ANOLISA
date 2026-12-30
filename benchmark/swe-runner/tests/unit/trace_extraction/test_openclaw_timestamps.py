@@ -47,6 +47,7 @@ def test_invalid_primary_timestamp_uses_valid_fallback() -> None:
         ("timestampNs", True),
         ("created_at_ns", -(10**24)),
         ("createdAtNs", 10**24),
+        ("timestamp", " Now "),
         ("timestamp", "9999-12-31T23:59:59.999999999Z"),
         ("time", "²"),
     ],
@@ -125,6 +126,27 @@ def test_window_collection_preserves_other_sessions(tmp_path: Path) -> None:
 def test_explicit_timestamp_validation_remains_strict() -> None:
     with pytest.raises(ExtractionError, match="Invalid timestamp"):
         parse_time_value("invalid")
+
+
+@pytest.mark.parametrize("summary_only", [True, False])
+def test_recorded_now_cannot_move_a_session_between_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summary_only: bool
+) -> None:
+    path = tmp_path / "profile" / "agents" / "case" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    entries = [
+        {"type": "session", "id": "run", "timestamp": "now", "created_at": 1_700_000_000},
+        {"role": "assistant", "usage": {"input": 7}, "time": " NOW "},
+    ]
+    path.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+    instant = 1_700_000_000_000_000_000
+    monkeypatch.setattr("swe_runner.trace_extraction.helpers.time.time_ns", lambda: instant + 1)
+    assert parse_time_value(" Now ") == instant + 1
+    traces = iter_openclaw_jsonl_traces(
+        profiles_root=tmp_path, start_ns=instant, end_ns=instant, summary_only=summary_only
+    )
+    assert [trace["session_id"] for trace in traces] == ["run"]
+    assert traces[0]["total_input_tokens"] == 7
 
 
 def test_session_header_bounds_undated_steps(tmp_path: Path) -> None:

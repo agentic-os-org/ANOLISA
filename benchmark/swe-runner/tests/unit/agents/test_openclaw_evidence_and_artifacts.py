@@ -373,6 +373,19 @@ def test_headroom_sqlite_preserves_epoch_window_bounds(
     assert evidence["reasons"]["headroom_tool_call_count"] == expected_calls
 
 
+def test_headroom_replay_uses_recorded_times_for_events_and_bounds(tmp_path: Path) -> None:
+    call = {"type": "toolCall", "name": "headroom_retrieve"}
+    rows = [
+        ("session-1", json.dumps({"timestamp": "now", "created_at": at, "message": {"content": [call]}}), i)
+        for i, at in enumerate((1_700_000_000, 1_700_000_001))
+    ]
+    metadata = _write_headroom_session_fixture(tmp_path, session_bytes=None, sqlite_rows=rows)
+    metadata.update({"started_at_ns": "1700000000000000000", "ended_at_ns": " NOW ", "ended_at": "1700000000"})
+    updates = write_headroom_evidence(output_dir=tmp_path / "run", instance_id="case-1", metadata=metadata)
+    evidence = json.loads(Path(updates["openclaw_headroom_evidence_path"]).read_text(encoding="utf-8"))
+    assert evidence["reasons"]["headroom_tool_call_count"] == 1
+
+
 def test_headroom_matches_numeric_and_string_millisecond_timestamps(tmp_path: Path) -> None:
     call = {"type": "toolCall", "name": "headroom_retrieve"}
     rows = [

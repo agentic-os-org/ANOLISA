@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from swe_runner.common.dataset_registry import expand_home_path
-from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_time_value
+from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_recorded_time
 from swe_runner.trace_extraction.token_counting import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -180,9 +180,9 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
                     continue
                 instant = value
             elif isinstance(value, int) and value >= 0:
-                instant = parse_time_value(str(value))
+                instant = parse_recorded_time(str(value))
             elif isinstance(value, str) and value.strip():
-                instant = parse_time_value(value)
+                instant = parse_recorded_time(value)
             else:
                 continue
             # Even a valid ISO fraction can round past year 9999. Check before
