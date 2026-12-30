@@ -153,6 +153,10 @@ sudo restic -r /backups/system-repo \
 可离线执行。备份端和救援环境都需要支持 `--acls` 和 `--xattrs` 的 GNU tar，文件系统也要支持相应属性。
 例如，报表目录通过默认 ACL 限制新文件的访问权限。只保留权限位时，恢复后生成的新报表可能对更多用户可读。
 
+系统运行时，日志等文件常在读取过程中变化。此时 tar 会列出这些文件并返回 1，其余文件已写入归档。
+脚本完整读取归档后仍会发布，并以 `[WARN]` 提示。返回 2 及以上或归档无法读完时不发布。
+请核对列出的文件：日志通常可以接受，数据库和虚拟机镜像等文件可能前后不一致，应停止写入后重试，或另用数据库导出、LVM 快照备份。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
@@ -171,6 +175,7 @@ TMP_BACKUP=$(mktemp "${DEST}/.system_${TIMESTAMP}.XXXXXX")
 trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # 保留访问 ACL、默认 ACL 和应用的 user.* 属性。保留 /proc 等空挂载点。
+tar_rc=0
 sudo tar -czpf "$TMP_BACKUP" \
     --acls --xattrs --xattrs-include='user.*' \
     --exclude='/proc/*' \
@@ -182,16 +187,26 @@ sudo tar -czpf "$TMP_BACKUP" \
     --exclude='/media/*' \
     --exclude=/lost+found \
     --exclude="$DEST" \
-    /
+    / || tar_rc=$?
+if (( tar_rc > 1 )); then
+    echo "[FAIL] tar 退出码 $tar_rc，未发布备份" >&2
+    exit "$tar_rc"
+fi
+
+# 发布前完整读取归档。sudo 失败也会返回 1，空文件不能通过这一步
+if [[ ! -s "$TMP_BACKUP" ]] || ! tar -tzf "$TMP_BACKUP" | tail -5; then
+    echo "[FAIL] 归档校验失败，未发布备份" >&2
+    exit 1
+fi
 
 sudo mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
 TMP_BACKUP=""
 
 echo "系统备份完成：$BACKUP_FILE"
 echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
-
-# 验证归档可读性
-tar -tzf "$BACKUP_FILE" | tail -5
+if (( tar_rc == 1 )); then
+    echo "[WARN] 部分文件在备份期间有变化，请核对上面 tar 列出的文件" >&2
+fi
 ```
 
 ### 从 tar 恢复系统

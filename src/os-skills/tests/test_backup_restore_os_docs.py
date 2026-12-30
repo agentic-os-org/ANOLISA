@@ -77,7 +77,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         script = _block("方法二：tar 全量系统打包")
         script = script.replace("/backups/system", "$SOURCE/backups/system")
         script = re.sub(r"--exclude=('?/)", r'--exclude="$SOURCE"\1', script)
-        script, count = re.subn(r"(?m)^    /$", '    "$SOURCE"', script)
+        script, count = re.subn(r"(?m)^    /( \|\||$)", r'    "$SOURCE"\1', script)
         self.assertEqual(count, 1)
         result = self._run(script, {"SOURCE": str(source)})
         self.assertEqual(result.returncode, 0, result.stderr)
