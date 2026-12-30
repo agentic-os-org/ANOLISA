@@ -536,11 +536,16 @@ def _normalize_inline_code(body: Any) -> None:
     """Join command fragments but keep separately marked keys distinct."""
     if body.find(_INLINE_CODE_TAGS) is None:
         return
-    # Editors often wrap one key or fragment in a span. Markdown drops the
-    # span, so unwrap it first or touching delimiters merge into one span.
+    # Editors wrap keys and command fragments in spans, sometimes empty
+    # ones. Unwrap inside out so the sibling walk sees the entire run.
+    # Keep whitespace nodes in place as real separators.
     for span in reversed(body.find_all("span")):
-        children = [child for child in span.children if str(child).strip()]
-        if len(children) == 1 and getattr(children[0], "name", None) in _INLINE_CODE_TAGS:
+        if all(
+            getattr(child, "name", None) in _INLINE_CODE_TAGS + ("wbr",)
+            or type(child).__name__ in _INVISIBLE_MARKUP_NODES
+            or (_is_text_node(child) and not child.strip())
+            for child in span.children
+        ):
             span.unwrap()
     parents = [body]
     while parents:
