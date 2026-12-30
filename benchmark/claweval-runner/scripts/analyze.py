@@ -75,6 +75,7 @@ from report_formatting import (
     validate_pass_flags,
     validate_pass_rate,
     validate_sum_markers,
+    validate_task_grade,
 )
 
 from report_paths import (
@@ -406,23 +407,7 @@ def _check_task_grades(data: list) -> None:
                 raise ValueError(
                     f"error disagrees with trials for task {task['task_id']!r}"
                 )
-        scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
-        if any(type(score) not in (int, float) for score in scores):
-            continue  # Other tasks may still have complete evidence.
-        # aggregate_trials uses zero when every trial errored and otherwise
-        # applies the pass threshold to the rounded mean.
-        try:
-            expected = round(math.fsum(scores) / len(scores), 4) if scores else 0.0
-        except OverflowError as exc:
-            raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
-        average = task.get("avg_score")
-        if average is not None and (
-            type(average) not in (int, float) or average != expected
-        ):
-            raise ValueError(f"avg_score disagrees with trials for task {task['task_id']!r}")
-        passed = task.get("avg_passed")
-        if passed is not None and passed != (expected >= 0.75):
-            raise ValueError(f"avg_passed disagrees with trials for task {task['task_id']!r}")
+        validate_task_grade(task)
 
 
 def _check_runner_means(

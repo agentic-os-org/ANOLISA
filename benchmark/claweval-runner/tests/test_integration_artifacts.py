@@ -484,6 +484,51 @@ def test_integration_checks_batch_score_even_when_all_trials_pass(
 
 
 @pytest.mark.parametrize(
+    ("field", "partial"),
+    [("avg_score", False), ("avg_passed", False), ("avg_score", True)],
+)
+def test_integration_rejects_swapped_task_grades(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    partial: bool,
+) -> None:
+    def produce(command: str) -> None:
+        first = {"task_id": "T001", "trials": [{"passed": True, "task_score": 0.8}]}
+        second = {"task_id": "T002", "trials": [{"passed": False, "task_score": 0.2}]}
+        first[field], second[field] = (0.2, 0.8) if field == "avg_score" else (False, True)
+        summary = {"pass_hat_1": 1, "pass_at_1": 1, "trial_score_sum": "fsum"}
+        if partial:
+            del first["trials"][0]["task_score"]
+        else:
+            summary["avg_score"] = 0.5
+        run = tmp_path / "traces" / command
+        _write_batch(run, [first, second], summary)
+        (run / "T002_12345678.jsonl").write_bytes(b"{}\n")
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, tasks="T001,T002") == 1
+    task = "T002" if partial else "T001"
+    assert f"{field} disagrees with trials for task '{task}'" in capsys.readouterr().out
+
+
+def test_integration_checks_rounded_task_grade_after_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def produce(command: str) -> None:
+        row = {
+            "task_id": "T001",
+            "trials": [{"task_score": 0.74996}, {"error": "timeout", "task_score": 0}],
+            "avg_score": 0.75,
+            "avg_passed": True,
+        }
+        summary = {"pass_hat_2": 0, "trial_score_sum": "fsum"}
+        _write_batch(tmp_path / "traces" / command, [row], summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2) == 0
+
+
+@pytest.mark.parametrize(
     ("average", "exit_code"), [(0.7501, 0), (0.75, 1), (0.7334, 1)]
 )
 def test_integration_weights_unrounded_task_means_equally(
@@ -532,7 +577,7 @@ def test_integration_skips_unverifiable_batch_score(
     trial: dict,
 ) -> None:
     def produce(command: str) -> None:
-        rows = [{"task_id": "T001", "trials": [trial]}]
+        rows = [{"task_id": "T001", "trials": [trial], "avg_score": 1.0, "avg_passed": True}]
         summary = {"pass_hat_1": 1, "avg_score": 1.0}
         if marked:
             summary["trial_score_sum"] = "fsum"
