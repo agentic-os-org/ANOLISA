@@ -521,6 +521,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 文件且需要保留成绩，旧结果缺少摘要时请新建批次。重试时若没有保留任何
 成绩，可以使用新的文件。
 
+启动内置库存、RSS 或 CRM 服务时，如果所选任务在 `sandbox_files` 中声明了对应的
+`fixtures/inventory/products.json`、`fixtures/rss/articles.json` 或
+`fixtures/crm/customers.json`，运行器会让服务读取该文件。`services[].env`
+显式设置的文件路径和从终端继承的文件路径仍然优先。所选文件缺失会阻止启动。
+已运行的服务不会被重新配置。保留的成绩缺少相应服务文件摘要时，请新建批次。
+
 新检查点也会记录 `local_grader_files` 和 `sandbox_grader_files` 声明的
 文件摘要。参考图或验证脚本有变动时，请恢复原文件或新建批次，避免复用旧分数。
 文件内容相同时可以随任务迁移。如果旧检查点或旧结果缺少这些摘要，而任务声明了

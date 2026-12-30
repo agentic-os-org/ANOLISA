@@ -127,6 +127,79 @@ def test_manager_start_resolves_contained_tasks_env_path(tmp_path: Path) -> None
     assert popen.call_args.kwargs["env"]["DATA"] == os.path.realpath(str(data_file))
 
 
+@pytest.mark.parametrize("launcher", ["manager", "parallel"])
+@pytest.mark.parametrize(
+    "name, filename, source",
+    [
+        ("inventory", "products.json", "selected"),
+        ("crm", "customers.json", "selected"),
+        ("rss", "articles.json", "selected"),
+        ("inventory", "products.json", "explicit"),
+        ("inventory", "products.json", "inherited"),
+        ("inventory", "products.json", "custom"),
+        ("inventory", "products.json", "undeclared"),
+        ("inventory", "products.json", "missing"),
+        ("notes", "meetings.json", "other"),
+    ],
+)
+def test_catalog_service_inputs(
+    tmp_path, monkeypatch, launcher, name, filename, source
+):
+    selected = tmp_path / "tasks" / "relocated"
+    relative = f"fixtures/{name}/{filename}"
+    catalog = selected / relative
+    catalog.parent.mkdir(parents=True)
+    if source != "missing":
+        catalog.write_text("[]", encoding="utf-8")
+    key = f"{name.upper()}_FIXTURES"
+    monkeypatch.delenv(key, raising=False)
+    service = _base_service(name=name, command=f"python mock_services/{name}/server.py")
+    expected = str(catalog.resolve())
+    if source in ("explicit", "inherited"):
+        shared = selected.parent / "shared.json"
+        shared.write_text("[]", encoding="utf-8")
+        expected = str(shared.resolve())
+        if source == "explicit":
+            service["env"] = {key: "tasks/shared.json"}
+            monkeypatch.setenv(key, "ignored")
+        else:
+            monkeypatch.setenv(key, expected)
+    if source == "custom":
+        service["command"] = "python custom.py"
+    if source in ("custom", "undeclared", "other"):
+        expected = None
+
+    task = selected / "task.yaml"
+    task.write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "original",
+                "services": [service],
+                "sandbox_files": [relative] if source != "undeclared" else [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def start():
+        if launcher == "manager":
+            MockServiceManager(task).start_all()
+        else:
+            parallel.start_mock_services_with_offset(str(task), str(selected), 10)
+
+    with patch("subprocess.Popen") as popen:
+        popen.return_value.poll.return_value = None
+        if source == "missing":
+            with pytest.raises(ValueError, match="configured input is unavailable"):
+                start()
+            popen.assert_not_called()
+            return
+        start()
+        actual = popen.call_args.kwargs["env"].get(key)
+        assert actual == expected
+    assert yaml.safe_load(task.read_text(encoding="utf-8"))["services"] == [service]
+
+
 def _write_relocated_task(tmp_path: Path, *, fixtures: bool) -> tuple[Path, Path]:
     tasks = tmp_path / "tasks"
     selected = tasks / "T080_relocated"

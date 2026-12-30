@@ -685,6 +685,14 @@ files before resuming. For a task with service files and retained grades,
 start a fresh batch if older results lack these digests. A retry that
 retains no grades can use different files.
 
+When starting the stock inventory, RSS or CRM service, the runner uses
+the selected task's `fixtures/inventory/products.json`,
+`fixtures/rss/articles.json` or `fixtures/crm/customers.json` if declared in
+`sandbox_files`. A fixture variable set in `services[].env` or inherited
+from the shell still takes precedence. A missing selected catalog stops
+startup. The runner does not reconfigure an already running service.
+Start a fresh batch if retained grades lack the matching service digest.
+
 New checkpoints also track files declared in `local_grader_files` and
 `sandbox_grader_files`. If a reference image or verification script changes,
 restore the original files or start a new batch before reusing grades.

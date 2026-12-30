@@ -58,7 +58,7 @@ from .batch_resume import (
 )
 from .mcp_mock_services import (
     _resolve_task_env_path,
-    _validate_service_env,
+    _task_service_env,
     _validate_service_name,
     _validate_services_list,
 )
@@ -203,7 +203,7 @@ def _service_file_digests(task: dict, task_yaml: str) -> list[str | None]:
         if not isinstance(service, dict):
             continue
         name = _validate_service_name(service)
-        env = _validate_service_env(service, name)
+        env = _task_service_env(task, service, name)
         # The task digest ignores YAML mapping order. Keep file positions
         # stable across key reordering, including directory placeholders.
         for key in sorted(env, key=str):
