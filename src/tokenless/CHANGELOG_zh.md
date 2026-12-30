@@ -12,7 +12,7 @@ Tokenless 的所有重要变更都会记录在此文件中。
 ### 修复
 
 - L4 solve-rate 分析把 selection、metadata、predictions 和评估报告中不可读、嵌套过深或整数超长的 JSON 文档按无效 JSON 处理：在 stderr 告警并回退或跳过（保留清晰的 `invalid predictions document` 诊断），不再以异常堆栈崩溃（[#18626](https://github.com/agentic-os-org/ANOLISA/pull/18626)）。
-- 命令领域分流分类现已识别 npm 和 pnpm 的测试及运行脚本别名（`t`、`tst`、`rum`、`urn`），并在 `npx`、`pnpx`、`npm exec`/`x` 与 `pnpm exec`/`dlx` 之间使用统一的内部运行器解析逻辑，不再将 `--package`/`-p`、`--workspace`/`-w`、`--call`/`-c` 等带值选项的参数误判为运行器（[#18296](https://github.com/agentic-os-org/ANOLISA/pull/18296)）。
+- 命令领域分流分类现已识别 npm 和 pnpm 的测试及运行脚本别名（`t`、`tst`、`rum`、`urn`），并在 `npx`、`pnpx`、`npm exec`/`x` 与 `pnpm exec`/`dlx` 之间共享保守的内部运行器解析逻辑（支持 `--offline`/`--prefer-offline` 等已知无值选项与 `--package`/`-p`、`--workspace`/`-w` 等带值选项，遇到 `--call`/`-c` 或未识别选项时保守停止，避免在领域分类或 `exclude_commands` 中误匹配）（[#18296](https://github.com/agentic-os-org/ANOLISA/pull/18296)）。
 
 ## [0.9.12] - 2026-12-28
 

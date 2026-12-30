@@ -1022,10 +1022,16 @@ fn is_js_linter_name(name: &str) -> bool {
 }
 
 /// Returns the index of the inner runner within `npx` / `pnpx` or
-/// `npm exec` / `npm x` / `pnpm exec` / `pnpm dlx` arguments, consuming
-/// value-bearing selectors (`-p`/`--package`, `-c`/`--call`, `-w`/`--workspace`,
-/// and their `=` forms) and skipping value-less flags so option values are
-/// never mistaken for the runner.
+/// `npm exec` / `npm x` / `pnpm exec` / `pnpm dlx` arguments.
+///
+/// Consumes only explicitly allowlisted value-less flags (`-y`, `--yes`, `-q`,
+/// `--quiet`, `--no`, `--no-install`, `--offline`, `--prefer-offline`) and
+/// known value-bearing selectors (`-p`/`--package`, `-w`/`--workspace`, and
+/// their `=` forms), and honors `--` as end of options. Returns `None` for
+/// `-c`/`--call` (which execute a shell command string rather than a
+/// positional runner) and conservatively returns `None` for any unrecognized
+/// `-` option so unknown value-bearing flags cannot be mistaken for the runner
+/// in either domain classification or `exclude_commands` matching.
 pub(super) fn npx_runner_index(arguments: &[String]) -> Option<usize> {
     let mut index = 0;
     while let Some(arg) = arguments.get(index) {
@@ -1034,8 +1040,18 @@ pub(super) fn npx_runner_index(arguments: &[String]) -> Option<usize> {
         }
         if matches!(
             arg.as_str(),
-            "-p" | "--package" | "-c" | "--call" | "-w" | "--workspace"
+            "-y" | "--yes"
+                | "-q"
+                | "--quiet"
+                | "--no"
+                | "--no-install"
+                | "--offline"
+                | "--prefer-offline"
         ) {
+            index += 1;
+            continue;
+        }
+        if matches!(arg.as_str(), "-p" | "--package" | "-w" | "--workspace") {
             if index + 1 >= arguments.len() {
                 return None;
             }
@@ -1044,17 +1060,17 @@ pub(super) fn npx_runner_index(arguments: &[String]) -> Option<usize> {
         }
         if arg.starts_with("--package=")
             || arg.starts_with("-p=")
-            || arg.starts_with("--call=")
-            || arg.starts_with("-c=")
             || arg.starts_with("--workspace=")
             || arg.starts_with("-w=")
         {
             index += 1;
             continue;
         }
+        // `-c`/`--call` runs a shell command string rather than a positional
+        // runner, and any unrecognized option may consume a following value
+        // (e.g. `--script-shell bash`), so stop conservatively.
         if arg.starts_with('-') {
-            index += 1;
-            continue;
+            return None;
         }
         return Some(index);
     }
@@ -1068,7 +1084,6 @@ fn first_npx_runner(arguments: &[String]) -> Option<&str> {
 fn first_package_script(arguments: &[String]) -> Option<&str> {
     arguments
         .iter()
-        .skip(1)
         .find(|word| !word.starts_with('-'))
         .map(String::as_str)
 }
@@ -1088,7 +1103,7 @@ fn package_command_is_lint_owned(arguments: &[String]) -> bool {
     if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
-    first_package_script(arguments)
+    first_package_script(&arguments[1..])
         .is_some_and(|script| is_js_linter_name(script) || script.starts_with("lint:"))
 }
 
@@ -1107,7 +1122,7 @@ fn package_command_is_build_log_owned(arguments: &[String]) -> bool {
     if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
-    first_package_script(arguments).is_some_and(|script| {
+    first_package_script(&arguments[1..]).is_some_and(|script| {
         matches!(script, "build" | "jest" | "test")
             || script.starts_with("build:")
             || script.starts_with("test:")

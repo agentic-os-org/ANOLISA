@@ -2928,6 +2928,10 @@ fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
         ("npx -c jest", false),
         ("npm exec -c jest", false),
         ("npm exec --call=jest", false),
+        ("npx --script-shell bash jest", false),
+        ("npm exec --script-shell bash jest", false),
+        ("npx --unknown-flag jest", false),
+        ("npm exec --unknown-flag jest", false),
         ("npx -p jest eslint src/", false),
         ("npm exec -p jest -- eslint src/", false),
         ("npm rum lint", false),
@@ -2966,6 +2970,8 @@ fn build_test_rollout_covers_npm_and_pnpm_aliases_and_exec_flags() {
         ("npm exec -w packages/a eslint src/", true),
         ("npm exec -p eslint -- node script.js", false),
         ("npm exec -c eslint", false),
+        ("npx --script-shell bash eslint src/", false),
+        ("npm exec --script-shell bash eslint src/", false),
     ] {
         let req = bash_request(command);
         let pre = pre_tool_with_options_and_rewriter(
@@ -3175,6 +3181,12 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
         ("Bash", "npx eslint src --format json", true),
         ("Bash", "npx -y eslint src --format json", true),
         ("Bash", "npx --yes -- eslint src --format json", true),
+        ("Bash", "npx --offline eslint src --format json", true),
+        (
+            "Bash",
+            "npx --prefer-offline eslint src --format json",
+            true,
+        ),
         (
             "Bash",
             "npx --package=eslint eslint src --format json",
@@ -3195,6 +3207,13 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
         ("Bash", "npx --package eslint node script.js", false),
         ("Bash", "npx --package=eslint node script.js", false),
         ("Bash", "npx -p eslint", false),
+        (
+            "Bash",
+            "npx --script-shell bash eslint src --format json",
+            false,
+        ),
+        ("Bash", "npx --unknown-flag eslint src --format json", false),
+        ("Bash", "npx -c eslint", false),
     ] {
         let pre_req = PreToolRequest {
             tool_name: tool_name.to_string(),
@@ -3295,6 +3314,55 @@ fn exclude_commands_and_rollout_cover_npx_inner_runners_and_windows_cmd_bat_ps1(
             post_resp.response.disposition == Disposition::Passthrough,
             expect_excluded,
             "PostTool npx --package exclusion: {command}"
+        );
+    }
+
+    // Unknown options (such as `--script-shell bash`) conservatively stop
+    // runner resolution so their option values never false-match
+    // `exclude_commands` on either PreTool or PostTool.
+    let mut bash_opts = options();
+    bash_opts.exclude_commands = vec!["bash".to_string()];
+    for command in [
+        "npx --script-shell bash eslint src --format json",
+        "pnpx --script-shell bash eslint src --format json",
+        "npx --script-shell bash jest",
+    ] {
+        let pre_req = bash_request(command);
+        let pre_resp = pre_tool_with_options_and_rewriter(
+            &pre_req,
+            &Attribution::new("test"),
+            Some(Path::new("/opt/tokenless/tokenless")),
+            Some(Path::new("/tmp/tokenless-test")),
+            &RtkRolloutConfig::default(),
+            &bash_opts.exclude_commands,
+            |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+        )
+        .unwrap();
+        assert_eq!(
+            pre_resp.action,
+            PreToolAction::ReplaceArguments,
+            "PreTool unknown option must not false-match exclude_commands: {command}"
+        );
+
+        let post_resp = post_tool_with_store(
+            &PostToolRequest {
+                result_kind: ResultKind::Tool,
+                command: Some(command.into()),
+                capabilities: PostToolCapabilities {
+                    replace_output: true,
+                    recovery: tokenless_protocol::RecoveryMethod::Shell,
+                    replace_with_text: true,
+                },
+                ..post_tool_request(&payload)
+            },
+            &bash_opts,
+            Some(&store),
+        )
+        .unwrap();
+        assert_eq!(
+            post_resp.response.disposition,
+            Disposition::Applied,
+            "PostTool unknown option must not false-match exclude_commands: {command}"
         );
     }
 
