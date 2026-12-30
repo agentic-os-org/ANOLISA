@@ -49,6 +49,45 @@ class ConcurrentMergeTests(unittest.TestCase):
             self.assertEqual(saved["theme"], "day")
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_profile_switch_does_not_mix_settings(self) -> None:
+        merge = runpy.run_path(str(SCRIPT))["merge"]
+        update = '{"mcpServers":{"new":{"command":"echo"}}}'
+        # The lock opens before reading. The staging file syncs after reading.
+        valid = b'{"theme":"day"}'
+        cases = (("open", valid), ("fsync", valid), ("fsync", b'{"mcpServers":null}'))
+        for operation, settings in cases:
+            with self.subTest(operation, settings=settings), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                first, second = root / "first", root / "second"
+                active, pending = root / "active", root / "pending"
+                first.write_bytes(settings)
+                second.write_bytes(b'{"theme":"night"}')
+                try:
+                    active.symlink_to(first)
+                    pending.symlink_to(second)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                original = getattr(os, operation)
+
+                def switch(*args, **kwargs):
+                    if pending.is_symlink():
+                        pending.replace(active)
+                    return original(*args, **kwargs)
+
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(os, operation, side_effect=switch):
+                    with redirect_stdout(out), redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as exit_info:
+                            merge(update, str(active))
+
+                self.assertEqual(exit_info.exception.code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("changed", err.getvalue())
+                self.assertEqual(active.resolve(), second)
+                self.assertEqual(first.read_bytes(), settings)
+                self.assertEqual(second.read_bytes(), b'{"theme":"night"}')
+                self.assertEqual(set(root.iterdir()), {first, second, active})
+
     def test_invalid_existing_data_releases_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

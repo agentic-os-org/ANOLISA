@@ -240,6 +240,20 @@ def _restore_backup_symlink(backup_path: str, link_target: str, published) -> No
             pass
 
 
+def _merge_target(config_path: str) -> str:
+    # Follow an existing dotfile link, but replace a dangling link itself.
+    if os.path.islink(config_path) and not os.path.exists(config_path):
+        parent = os.path.realpath(os.path.dirname(config_path) or ".")
+        return os.path.join(parent, os.path.basename(config_path))
+    return os.path.realpath(config_path)
+
+
+def _check_merge_target(config_path: str, target: str) -> None:
+    # The merge lock does not prevent a profile switch through a symlink.
+    if _merge_target(config_path) != target:
+        raise OSError("config target changed during merge, check the active profile and retry")
+
+
 def _try_merge_lock(target: str) -> int:
     # Replacing the settings changes its inode. Keep the lock on an object
     # that survives publication, even when the destination is initially absent.
@@ -385,12 +399,7 @@ def merge(json_str, config_path):
     if not ok:
         sys.exit(1)
 
-    # Follow an existing dotfile link, but replace a dangling link itself.
-    if os.path.islink(config_path) and not os.path.exists(config_path):
-        parent = os.path.realpath(os.path.dirname(config_path) or ".")
-        target = os.path.join(parent, os.path.basename(config_path))
-    else:
-        target = os.path.realpath(config_path)
+    target = _merge_target(config_path)
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         deadline = time.monotonic() + 2
@@ -425,6 +434,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     existing = {}
     needs_backup = False
     try:
+        _check_merge_target(config_path, target)
         config_stat = os.stat(config_path)
     except OSError as e:
         if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
@@ -558,6 +568,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
         published = None
         previous_backup_symlink = None
         if backup_path is not None:
+            _check_merge_target(config_path, target)
             _, previous_backup_symlink = _inspect_backup_slot(config_path, backup_path)
             try:
                 published = _backup_privately(config_path, backup_path, previous_backup_symlink)
@@ -571,6 +582,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 raise OSError("replacing the backup changed the config path")
             if published is not None and not _matches_backup(backup_path, target, published):
                 raise OSError("backup changed or differs from the original config")
+            _check_merge_target(config_path, target)
             os.replace(staging, target)
             staging = None
         except OSError:
