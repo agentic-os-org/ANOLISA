@@ -149,7 +149,7 @@ def _matches_tag(path: Path, tag: str) -> bool:
             file=sys.stderr,
         )
         return False
-    except (OSError, UnicodeError, yaml.YAMLError) as error:
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as error:
         print(f"WARNING: cannot read tags from {path}: {error}", file=sys.stderr)
         return False
     tags = data.get("tags", []) if isinstance(data, dict) else []
