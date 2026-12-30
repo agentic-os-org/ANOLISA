@@ -189,6 +189,7 @@ python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os linux --arch aarch64 "$LINUX_ARM64/cosh-cli" >/dev/null
 python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os macos --arch aarch64 "$MACOS_ARM64/cosh-cli" >/dev/null
+python3 "$ROOT/tests/test_verify_binaries_headers.py"
 if python3 "$ROOT/packaging/raw/verify-binaries.py" \
     --os linux --arch aarch64 "$LINUX_X64/cosh-cli" >/dev/null 2>&1; then
     echo "ERROR: mislabeled x86_64 binary unexpectedly passed as aarch64" >&2
@@ -208,7 +209,9 @@ import sys
 # Minimal ELF carrying DT_NEEDED libssl.so.1.1, used to verify the
 # packaging validator rejects any OpenSSL-linked binary.
 strings = b"\0libssl.so.1.1\0"
-dynamic = struct.pack("<qQqQqQ", 1, 1, 5, 0x1000, 0, 0)
+dynamic = struct.pack(
+    "<qQqQqQqQ", 1, 1, 5, 0x1000, 10, len(strings), 0, 0
+)
 vaddr = 0x1000
 strtab_offset = 0x1000
 dynamic_offset = strtab_offset + len(strings)
