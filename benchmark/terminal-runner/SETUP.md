@@ -25,10 +25,12 @@ arguments exit with status 2 and print usage on stderr.
 | `DATASET_REF` | `main` | Dataset branch or tag |
 | `CONDA_ENV_NAME` | `terminal-runner-py312` | Conda environment created when Python < 3.12 |
 
-`HARBOR_REF` and `DATASET_REF` must be non-empty, must not start with `-`,
-and must not contain whitespace or control characters. Violations exit with
-status 2 before any clone, checkout, or venv work. The script header and this
-file both record the pinned Harbor default `v0.15.0`.
+Leave a variable unset to use its default. For example, `unset DATASET_REF`
+selects `main`. Setting `DATASET_REF=""` is an error.
+
+All five variables reject empty values, leading dashes, whitespace and
+control characters. Invalid values cause setup to exit with status 2 before
+creating a virtual environment, cloning a repository or selecting a ref.
 
 When Python < 3.12 and `.venv` does not yet exist, `setup.sh` initializes the
 conda bash hook from an existing `conda` shell function, `conda` on `PATH` or

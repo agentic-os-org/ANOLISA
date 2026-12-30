@@ -116,10 +116,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 VENV_DIR="$ROOT_DIR/.venv"
 
-HARBOR_URL="${HARBOR_URL:-https://github.com/harbor-framework/harbor.git}"
-HARBOR_REF="${HARBOR_REF:-v0.15.0}"
-DATASET_URL="${DATASET_URL:-https://huggingface.co/datasets/harborframework/terminal-bench-2.0}"
-DATASET_REF="${DATASET_REF:-main}"
+HARBOR_URL="${HARBOR_URL-https://github.com/harbor-framework/harbor.git}"
+HARBOR_REF="${HARBOR_REF-v0.15.0}"
+DATASET_URL="${DATASET_URL-https://huggingface.co/datasets/harborframework/terminal-bench-2.0}"
+DATASET_REF="${DATASET_REF-main}"
 
 validate_ref HARBOR_REF "$HARBOR_REF"
 validate_ref DATASET_REF "$DATASET_REF"
@@ -146,7 +146,7 @@ _min_python_version() {
     return 1
 }
 
-CONDA_ENV_NAME="${CONDA_ENV_NAME:-terminal-runner-py312}"
+CONDA_ENV_NAME="${CONDA_ENV_NAME-terminal-runner-py312}"
 validate_argument CONDA_ENV_NAME "$CONDA_ENV_NAME"
 
 if [ ! -d "$VENV_DIR" ]; then

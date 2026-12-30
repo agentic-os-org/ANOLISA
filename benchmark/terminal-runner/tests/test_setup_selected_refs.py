@@ -73,6 +73,7 @@ def setup_environment(
         executable.write_text(body, encoding="utf-8")
         executable.chmod(0o755)
     environment = dict(os.environ)
+    environment.pop("CONDA_ENV_NAME", None)
     environment.update(
         {
             "PATH": str(fake_bin) + os.pathsep + environment["PATH"],
@@ -121,6 +122,36 @@ def test_setup_selects_both_requested_refs(setup_environment, repositories, exis
     assert (root / "install.log").read_text(encoding="utf-8").splitlines() == [
         "-m", "pip", "install", "-e", str(root / "harbor")
     ]
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["HARBOR_REF", "DATASET_REF", "HARBOR_URL", "DATASET_URL", "CONDA_ENV_NAME"],
+)
+def test_empty_override_fails_before_clone_or_install(setup_environment, variable):
+    root, environment = setup_environment
+    # Keep the test offline even if an empty URL falls back to a public remote.
+    environment["GIT_ALLOW_PROTOCOL"] = "file"
+    environment[variable] = ""
+    result = run_setup(root, environment)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert f"{variable} must not be empty" in result.stderr
+    assert not (root / "harbor").exists()
+    assert not (root / "dataset").exists()
+    assert not (root / "install.log").exists()
+
+
+def test_unset_refs_select_defaults(setup_environment, repositories):
+    root, environment = setup_environment
+    git(repositories[0], "tag", "v0.15.0", "selected")
+    del environment["HARBOR_REF"]
+    del environment["DATASET_REF"]
+    result = run_setup(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, ref in (("harbor", "v0.15.0"), ("dataset", "main")):
+        assert git(root / name, "rev-parse", "HEAD") == git(
+            root / name, "rev-parse", ref
+        )
 
 
 def test_pipless_venv_never_falls_back_to_path(setup_environment):
