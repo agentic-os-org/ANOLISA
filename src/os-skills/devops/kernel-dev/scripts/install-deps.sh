@@ -37,16 +37,27 @@ echo "  Installing Kernel Development Dependencies"
 echo "========================================"
 echo ""
 
+require_supported_arch() {
+    if [[ ! "$1" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Error: invalid host architecture from uname -m: '$1'" >&2
+        return 1
+    fi
+    case "$1" in
+        x86_64|aarch64) return 0 ;;
+        *)
+            printf 'Unsupported architecture: %s\nSupported: x86_64, aarch64\n' "$1" >&2
+            return 1
+            ;;
+    esac
+}
+
 # Detect architecture and kernel version
 if ! ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
     echo "Error: failed to detect host architecture (uname -m failed)." >&2
     exit 1
 fi
 ARCH="${ARCH%$'\r'}"
-if [[ ! "$ARCH" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "Error: invalid host architecture from uname -m: '$ARCH'" >&2
-    exit 1
-fi
+require_supported_arch "$ARCH" || exit 1
 
 if ! KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
     echo "Error: failed to detect running kernel version (uname -r failed)." >&2
@@ -114,6 +125,11 @@ resolve_build_dir() {
         BUILD_DIR="/lib/modules/$KERNEL_VER/build"
     fi
 }
+usable_build_dir() {
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
+        [ -f "$1/Makefile" ] && [ -r "$1/Makefile" ]
+}
+
 resolve_build_dir
 
 build_dir_ready=1
@@ -128,7 +144,7 @@ else
     if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
         printf '  Using KERNEL_BUILD_DIR override: %s\n' "$BUILD_DIR"
     fi
-    if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
+    if usable_build_dir "$BUILD_DIR"; then
         printf '  %b✓%b Kernel build directory verified\n' "$GREEN" "$NC"
     elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
         build_dir_issue="Kernel build directory symlink is broken"
