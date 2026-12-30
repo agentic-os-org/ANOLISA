@@ -42,10 +42,11 @@ class SkillfsPackagingTests(unittest.TestCase):
         self.metadata = self.binary.parent / "skillfs-build.toml"
         self.prepare_binary("x86_64")
 
-    def prepare_binary(self, arch: str) -> None:
+    def prepare_binary(self, arch: str, elf_type: int = 2) -> None:
         self.arch = arch
         blob = bytearray(64)
         blob[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<H", blob, 16, elf_type)
         struct.pack_into("<H", blob, 18, {"x86_64": 62, "aarch64": 183}[arch])
         self.binary.write_bytes(blob)
         self.binary.chmod(0o755)
@@ -155,6 +156,12 @@ class SkillfsPackagingTests(unittest.TestCase):
         result = self.pack(TARGET_ARCH="aarch64")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ELF architecture", result.stderr)
+
+    def test_non_executable_elf_type(self) -> None:
+        self.prepare_binary("x86_64", elf_type=1)  # ET_REL
+        result = self.pack()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("executable ELF type", result.stderr)
 
     def test_binary_hash_mismatch(self) -> None:
         self.binary.write_bytes(self.binary.read_bytes() + b"changed")
