@@ -1,0 +1,7 @@
+{
+  "name": "anolisa-skills-monitor-perf",
+  "version": "0.1.0",
+  "skills": [
+    "load-triage"
+  ]
+}
