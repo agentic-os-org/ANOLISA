@@ -852,10 +852,10 @@ def extract_markdown(html, url, final_url=None):
 
     _normalize_inline_code(markdown_body)
 
-    # Join bare text such as <span>~</span>~~ before escaping list markers.
+    # Join bare text such as <span>~</span>~~ before escaping block markers.
     # Stop at real formatting, links, code and nested blocks.
-    for item in markdown_body.find_all("li"):
-        if not re.search(r"[~=#>+-]|[0-9][.)]", item.get_text()):
+    for item in markdown_body.find_all(["li", "blockquote"]):
+        if not re.search(r"[\[~=#>+-]|[0-9][.)]", item.get_text()):
             continue
         pending = list(item.children)
         while pending:
@@ -1029,6 +1029,7 @@ def _convert_guide(html: str) -> str:
     if (
         "\\" not in html
         and "<video" not in html
+        and "<blockquote" not in html
         and "<pre" not in html
         and not ("<p" in html and re.search(r">\s*[~=]", html))
         and "<code" not in html
@@ -1062,9 +1063,9 @@ def _convert_guide(html: str) -> str:
             ):
                 parent_tags = parent_tags | {"pre"}
             text = super().process_text(el, parent_tags)
-            # Protect bare list prose before markdownify adds nested list
-            # bullets, rules and code fences.
-            if parent_tags and el.parent.name == "li":
+            # Protect bare prose before markdownify adds nested list
+            # bullets, quote prefixes, rules and code fences.
+            if parent_tags and el.parent.name in ("li", "blockquote"):
                 text = self._escape_block_markers(text, parent_tags)
             if not has_link_punctuation or not text.endswith("!"):
                 return text
