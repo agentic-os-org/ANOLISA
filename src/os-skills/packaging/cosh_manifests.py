@@ -2,11 +2,127 @@
 """Update or verify the checked-in COSH Skill lists against the release catalog."""
 
 import argparse
+from decimal import Decimal
 import json
+from json.decoder import WHITESPACE
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional, Tuple
 
 from release_catalog import read_catalog
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant is not allowed: {token}")
+
+
+def _make_strict_decoder() -> json.JSONDecoder:
+    return json.JSONDecoder(
+        parse_float=Decimal,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _parse_manifest_object(text: str, path: Path) -> Dict[str, Any]:
+    decoder = _make_strict_decoder()
+    try:
+        manifest = decoder.decode(text)
+    except ValueError as error:
+        raise ValueError(f"{path}: invalid JSON manifest: {error}") from error
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return manifest
+
+
+def _line_indent(text: str, offset: int) -> str:
+    line_start = text.rfind("\n", 0, offset) + 1
+    prefix = text[line_start:offset]
+    return prefix if prefix.strip() == "" else ""
+
+
+def _format_skills_value(skills: List[str], indent: str) -> str:
+    rendered = json.dumps(skills, ensure_ascii=False, indent=2)
+    if not indent or "\n" not in rendered:
+        return rendered
+    lines = rendered.splitlines()
+    return "\n".join([lines[0], *(indent + line for line in lines[1:])])
+
+
+def _locate_top_level_skills(
+    text: str, path: Path
+) -> Tuple[Optional[Tuple[int, int, str]], int, Optional[int]]:
+    """Locate the top-level ``skills`` value span using the strict JSON decoder.
+
+    Returns ``(skills_span, close_brace_pos, last_value_end)`` where
+    ``skills_span`` is ``(val_start, val_end, key_indent)`` for the effective
+    (last) top-level ``"skills"`` entry, or ``None`` if the key is absent.
+    """
+    decoder = _make_strict_decoder()
+    pos = WHITESPACE.match(text, 0).end()
+    if pos >= len(text) or text[pos] != "{":
+        raise ValueError(f"{path}: expected a JSON object")
+    pos = WHITESPACE.match(text, pos + 1).end()
+    if pos < len(text) and text[pos] == "}":
+        return None, pos, None
+
+    skills_span: Optional[Tuple[int, int, str]] = None
+    last_value_end: Optional[int] = None
+    while True:
+        key_start = pos
+        key, pos = decoder.raw_decode(text, pos)
+        if not isinstance(key, str):
+            raise ValueError(f"{path}: expected string key in JSON object")
+        pos = WHITESPACE.match(text, pos).end()
+        if pos >= len(text) or text[pos] != ":":
+            raise ValueError(f"{path}: expected ':' after key {key!r}")
+        pos = WHITESPACE.match(text, pos + 1).end()
+        val_start = pos
+        _, val_end = decoder.raw_decode(text, pos)
+        last_value_end = val_end
+        if key == "skills":
+            skills_span = (val_start, val_end, _line_indent(text, key_start))
+        pos = WHITESPACE.match(text, val_end).end()
+        if pos < len(text) and text[pos] == ",":
+            pos = WHITESPACE.match(text, pos + 1).end()
+            continue
+        if pos < len(text) and text[pos] == "}":
+            return skills_span, pos, last_value_end
+        raise ValueError(f"{path}: expected ',' or '}}' in JSON object")
+
+
+def _replace_skills_preserving_metadata(
+    text: str, skills: List[str], original: Dict[str, Any], path: Path
+) -> str:
+    """Replace or insert only the top-level ``skills`` value in *text*."""
+    skills_span, close_brace, last_value_end = _locate_top_level_skills(text, path)
+    if skills_span is not None:
+        val_start, val_end, key_indent = skills_span
+        formatted = _format_skills_value(skills, key_indent)
+        updated = text[:val_start] + formatted + text[val_end:]
+    elif last_value_end is None:
+        formatted = _format_skills_value(skills, "  ")
+        trailing = "\n" if text.endswith("\n") else ""
+        updated = (
+            text[:close_brace]
+            + f'\n  "skills": {formatted}\n'
+            + text[close_brace:]
+        )
+        if trailing and not updated.endswith("\n"):
+            updated += trailing
+    else:
+        entry_indent = "  " if "\n" in text[:close_brace] else ""
+        formatted = _format_skills_value(skills, entry_indent)
+        if "\n" in text[:close_brace]:
+            insertion = f',\n{entry_indent}"skills": {formatted}'
+        else:
+            insertion = f', "skills": {formatted}'
+        updated = text[:last_value_end] + insertion + text[last_value_end:]
+
+    reparsed = _parse_manifest_object(updated, path)
+    expected_other = {k: v for k, v in original.items() if k != "skills"}
+    actual_other = {k: v for k, v in reparsed.items() if k != "skills"}
+    if reparsed.get("skills") != skills or actual_other != expected_other:
+        raise ValueError(f"{path}: failed to update skills without altering metadata")
+    return updated
 
 
 def sync_manifests(source: Path, *, write: bool) -> List[Path]:
@@ -23,15 +139,15 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     changed = []
     for directory, skills in expected.items():
         path = source / directory / "cosh-extension.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = path.read_text(encoding="utf-8")
+        manifest = _parse_manifest_object(raw_text, path)
         if manifest.get("skills") != skills:
             changed.append(path)
             if write:
-                manifest["skills"] = skills
-                path.write_text(
-                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                updated_text = _replace_skills_preserving_metadata(
+                    raw_text, skills, manifest, path
                 )
+                path.write_text(updated_text, encoding="utf-8")
     return changed
 
 
