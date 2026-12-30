@@ -50,6 +50,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **符号链接与联接点拒绝**: `check_docs.py` 在检查静态文档、缓存目录、虚拟环境及脚本路径时同时拒绝符号链接与 Windows NTFS 目录联接点（junction），与 `setup_env.py` 保持一致；命中时按既有优先级回退到静态文档或报错退出，不读取或写入链接目标
 - **HOME 空值锚定**: `check_docs.py` 与 `setup_env.py` 统一用 `_resolve_user_home()` 解析缓存根（`crawl_docs.py` 的默认输出目录仍由 `Path.home()` 决定，本改动未触及）：`HOME` 为空或未设时回退到当前用户的 passwd 家目录，相对 `HOME` 锚定为绝对路径并把解析结果传给子进程，避免空值被当作“当前工作目录”导致父进程与 `cwd=SCRIPT_DIR` 的子进程落在不同缓存/虚拟环境树
 - **输出目录参数校验**: 直接运行 `crawl_docs.py --output-dir <dir>` 时若传入空字符串、纯空白或包含 NUL (`\x00`) 字符，脚本会直接向 stderr 输出错误并返回退出码 `1`，不会静默回退默认缓存目录或在当前目录创建异常路径
+- **输出目录波浪号展开**: `crawl_docs.py --output-dir ~/docs`（以及 `packaging/raw/package.py --source-dir/--output-dir`、`packaging/release_catalog.py` 的路径参数）会把开头的 `~`、`~/`（Windows 上还有 `~\`）展开为当前用户主目录，而不是在当前目录下创建字面量 `~` 目录；主目录不可用时保留原值
 - **嵌套围栏保护**: Markdown 后处理识别块引用（`> `）与列表项（`- `/`1. `）内的围栏代码块，代码块内部不清理链接文字，闭合围栏后继续处理正文
 - **嵌套列表尾部文本分离**: 列表项内嵌套列表（包括被 `<span>` 等行内元素包裹的嵌套列表）之后的文本、行内元素或媒体（如 `<code>`、`<strong>`、链接、图片、视频）会与嵌套列表之间插入空行，避免被并入最后一个子列表项；含列表的页面统一走 `GuideConverter` 转换
 - **帮助信息不依赖爬取库**: `python3 crawl_docs.py --help` 在尚未安装 `requests`、`beautifulsoup4`、`markdownify` 时也会打印用法并退出 0。真正开始爬取时若缺少这些库，脚本向 stderr 说明缺失依赖并返回 1，不再抛出导入回溯

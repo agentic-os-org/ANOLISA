@@ -25,6 +25,23 @@ requests = None
 BeautifulSoup = None
 
 
+def _expand_user_path(text: str) -> str:
+    """Expand a leading current-user ``~``, ``~/`` or Windows backslash tilde when home is known."""
+    if text != "~" and not text.startswith("~/") and not (
+        os.name == "nt" and text.startswith("~\\")
+    ):
+        return text
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return text
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return text
+    if text == "~":
+        return home
+    rest = text[2:].lstrip("/\\") if os.name == "nt" else text[2:].lstrip("/")
+    return os.path.join(home, rest) if rest else home
+
+
 def _load_crawl_dependencies():
     """Import crawl libraries only when a crawl or conversion actually runs."""
     global markdownify, requests, BeautifulSoup
@@ -1957,7 +1974,7 @@ def main(argv=None):
         return 1
     if args.output_dir is not None:
         # 用户指定输出目录
-        reference_dir = Path(args.output_dir)
+        reference_dir = Path(_expand_user_path(args.output_dir))
     else:
         reference_dir = _resolve_default_output_dir()
     

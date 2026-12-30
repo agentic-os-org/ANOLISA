@@ -20,6 +20,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_catalog import check_payload, read_catalog, release_manifest
 
 
+def _expand_user_path(text: str) -> str:
+    """Expand a leading current-user ``~``, ``~/`` or Windows backslash tilde when home is known."""
+    if text != "~" and not text.startswith("~/") and not (
+        os.name == "nt" and text.startswith("~\\")
+    ):
+        return text
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return text
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return text
+    if text == "~":
+        return home
+    rest = text[2:].lstrip("/\\") if os.name == "nt" else text[2:].lstrip("/")
+    return os.path.join(home, rest) if rest else home
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -196,6 +213,8 @@ if __name__ == "__main__":
     parser.add_argument("--target-arch", choices=("x86_64", "aarch64"), required=True)
     parser.add_argument("--epoch", type=int, required=True)
     args = parser.parse_args()
+    args.source_dir = Path(_expand_user_path(os.fspath(args.source_dir)))
+    args.output_dir = Path(_expand_user_path(os.fspath(args.output_dir)))
     if args.epoch < 0:
         parser.error("epoch must be non-negative")
     try:
