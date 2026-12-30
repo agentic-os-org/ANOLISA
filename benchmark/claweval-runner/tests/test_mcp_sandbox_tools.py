@@ -839,9 +839,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
         class FakeResponse:
             status_code = 200
             text = '{"exit_code": 0}'
-
-            def json(self):
-                return {"exit_code": 0}
+            content = text.encode()
 
         class FakeClient:
             def __init__(self, timeout, **kwargs):
@@ -902,9 +900,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
         class FakeResponse:
             status_code = 502
             text = "<html>Bad Gateway</html>"
-
-            def json(self):
-                raise json.JSONDecodeError("Expecting value", self.text, 0)
+            content = text.encode()
 
         class FakeClient:
             def __init__(self, timeout, **kwargs):

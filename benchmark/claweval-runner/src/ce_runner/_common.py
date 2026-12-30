@@ -31,10 +31,10 @@ import sys
 import threading
 import unicodedata
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
+from .json_validation import loads_for_rewrite
 from .mcp_names import mock_mcp_name, sandbox_mcp_name  # noqa: F401 (re-export)
 
 # ── Proxy bypass ─────────────────────────────────────────────────────────────
@@ -879,36 +879,6 @@ def make_trace_dir(prefix: str = "openclaw") -> str:
     return str(created)
 
 
-def _reject_constant(_token: str) -> float:
-    raise ValueError("it contains NaN or Infinity, which standard JSON does not allow")
-
-
-def _parse_exact_float(token: str) -> float:
-    value = float(token)
-    try:
-        # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
-        exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
-    except InvalidOperation:
-        exact = False
-    if not exact:
-        raise ValueError(
-            "it contains a number that cannot be rewritten without changing its value"
-        )
-    return value
-
-
-def _reject_repeated_keys(pairs: list[tuple[str, Any]]) -> dict:
-    """Refuse an object that would lose all but the last value of a key."""
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        # Do not name the key: errors may end up in shared logs.
-        raise ValueError(
-            "it contains an object with a repeated key, "
-            "and rewriting it would keep only the last value"
-        )
-    return fields
-
-
 def load_config_for_update(config_path: str | Path) -> Any:
     """Read an OpenClaw config that will be written back.
 
@@ -919,12 +889,7 @@ def load_config_for_update(config_path: str | Path) -> Any:
     """
     with open(config_path, encoding="utf-8-sig") as f:
         try:
-            return json.load(
-                f,
-                object_pairs_hook=_reject_repeated_keys,
-                parse_float=_parse_exact_float,
-                parse_constant=_reject_constant,
-            )
+            return loads_for_rewrite(f.read())
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise
         except RecursionError:

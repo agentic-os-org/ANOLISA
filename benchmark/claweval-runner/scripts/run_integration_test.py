@@ -52,6 +52,7 @@ Examples:
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -321,6 +322,14 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     return result.returncode == 0
 
 
+def _finite_batch_number(token: str) -> float:
+    """Check even unscored fields for non-finite constants and float overflow."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number in batch artifact")
+    return value
+
+
 def _check_batch_artifacts(
     run_dir: Path, task_ids: list[str], trials: int, *, native: bool = False
 ) -> bool:
@@ -337,6 +346,8 @@ def _check_batch_artifacts(
         data = json.loads(
             results.read_text(encoding="utf-8-sig"),
             object_pairs_hook=unique_batch_fields,
+            parse_constant=_finite_batch_number,
+            parse_float=_finite_batch_number,
         )
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
@@ -397,7 +408,7 @@ def _check_batch_artifacts(
             )
             bounds["errored"] = (errors, errors + task_count - len(by_id))
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         print(f"   ❌ {results}: {error}")
         ok = False
 
@@ -406,6 +417,8 @@ def _check_batch_artifacts(
         data = json.loads(
             summary.read_text(encoding="utf-8-sig"),
             object_pairs_hook=unique_batch_fields,
+            parse_constant=_finite_batch_number,
+            parse_float=_finite_batch_number,
         )
         if not isinstance(data, dict) or all_key not in data:
             raise ValueError(f"expected a summary object containing {all_key}")
@@ -481,7 +494,7 @@ def _check_batch_artifacts(
             if validate_batch_average(data, groups, len(groups) * trials):
                 keys.append("avg_score")
         print(f"   ✅ {summary.name}: {', '.join(keys)}")
-    except (OSError, OverflowError, ValueError) as error:
+    except (OSError, OverflowError, ValueError, RecursionError) as error:
         print(f"   ❌ {summary}: {error}")
         ok = False
     return ok

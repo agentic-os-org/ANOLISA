@@ -34,9 +34,7 @@ def test_call_container_handles_oversized_bash_timeout(monkeypatch) -> None:
     class FakeResponse:
         status_code = 200
         text = '{"exit_code": 0}'
-
-        def json(self):
-            return {"exit_code": 0}
+        content = text.encode()
 
     class FakeClient:
         def __init__(self, timeout, **kwargs):
