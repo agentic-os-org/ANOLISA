@@ -329,6 +329,47 @@ def _validate_service_env(svc: dict, name: str) -> dict:
     return raw_env
 
 
+# These stock graders match names and titles from the task's own catalog.
+# The matching service scripts otherwise load a different task by default.
+_CATALOG_FILES = {
+    "inventory": "products.json",
+    "rss": "articles.json",
+    "crm": "customers.json",
+}
+
+
+def _task_service_env(task: dict, svc: dict, name: str) -> dict:
+    """Use the same catalog declaration for both launchers and batch resume."""
+    env = _validate_service_env(svc, name)
+    filename = _CATALOG_FILES.get(name)
+    key = f"{name.upper()}_FIXTURES"
+    if not filename or key in env or key in os.environ:
+        return env
+
+    task_id = task.get("task_id")
+    files = task.get("sandbox_files")
+    catalog = f"fixtures/{name}/{filename}"
+    if not isinstance(task_id, str) or not task_id:
+        return env
+    if not isinstance(files, list) or catalog not in files:
+        return env
+
+    # Custom service commands may interpret the same variable differently.
+    command = svc.get("command")
+    if not isinstance(command, (str, list)):
+        return env
+    argv = _parse_command(command)
+    if (
+        len(argv) != 2
+        or argv[0] not in ("python", "python3")
+        or argv[1] != f"mock_services/{name}/server.py"
+    ):
+        return env
+    # Leave resolution, relocation and missing-input checks to the same
+    # path as an explicit task-local override. Do not mutate task.yaml.
+    return {**env, key: f"tasks/{task_id}/{catalog}"}
+
+
 def _resolve_task_env_path(
     project_root: str,
     raw_value: str,
@@ -466,7 +507,7 @@ class MockServiceManager:
         health_method = str(svc.get("health_check_method") or "POST").upper()
 
         cmd = _validate_service_command(svc, name)
-        raw_env = _validate_service_env(svc, name)
+        raw_env = _task_service_env(self.task, svc, name)
         timeout = _validate_ready_timeout(svc, name)
         env = os.environ.copy()
         for k, v in raw_env.items():

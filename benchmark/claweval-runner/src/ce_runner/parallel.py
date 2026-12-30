@@ -31,11 +31,11 @@ from .mcp_mock_services import (
     _probe_health,
     _resolve_task_env_path,
     _shift_url,
+    _task_service_env,
     _validate_optional_url,
     _validate_port_offset,
     _validate_ready_timeout,
     _validate_service_command,
-    _validate_service_env,
     _validate_service_name,
     _validate_services_list,
     _validate_shifted_port,
@@ -124,7 +124,7 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
 
             # Start service
             cmd = _validate_service_command(svc, name)
-            raw_env = _validate_service_env(svc, name)
+            raw_env = _task_service_env(task, svc, name)
             env = os.environ.copy()
             for k, v in raw_env.items():
                 if v is None:

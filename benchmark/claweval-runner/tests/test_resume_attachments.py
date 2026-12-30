@@ -476,6 +476,37 @@ def test_sandbox_inputs_change_before_upload(batch, monkeypatch):
     assert "Sandbox inputs changed" in result["trials"][0]["error"]
 
 
+def test_resume_requires_evidence_of_the_selected_catalog(batch, monkeypatch):
+    monkeypatch.delenv("INVENTORY_FIXTURES", raising=False)
+    task, traces, work, gateway, _, run = batch
+    catalog = task / "fixtures/inventory/products.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text("[]", encoding="utf-8")
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(
+            "sandbox_files: [fixtures/inventory/products.json]\n"
+            "services:\n"
+            "  - name: inventory\n"
+            "    command: python mock_services/inventory/server.py\n"
+            "    port: 9108\n"
+        )
+    run()
+    task.rename(task.with_name("relocated"))
+    run(resume=True)
+    checkpoint = traces / "batch_checkpoint.json"
+    data = json.loads(checkpoint.read_bytes())
+    # Older checkpoints hashed the upload but served a different catalog.
+    data["task_service_files_sha256"]["T001"] = []
+    checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    before = snapshot(traces)
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run(resume=True)
+    assert not gateway
+    assert work == [("T001", 1)]
+    assert snapshot(traces) == before
+
+
 def service_inputs(task):
     with (task / "task.yaml").open("a", encoding="utf-8") as stream:
         stream.write(
