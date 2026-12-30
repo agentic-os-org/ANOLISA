@@ -1229,10 +1229,14 @@ reconvert the session to recover an explicit HTTP error. The call and
 reply must name the same declared tool on the task's mock server. The
 details must still report an error and its 4xx or 5xx status, and any
 remaining names must agree.
-For `helpdesk_update_ticket`, `todo_update_task` and `scheduler_job_history`,
-the mock can return HTTP 200 when the requested ID does not exist. If the
-only result is a “not found” error for that ID, grading counts the call
-as failed. Regrade saved traces to correct earlier scores.
+The mock services can return HTTP 200 for an operation on a missing ID.
+For example, `scheduler_update_job` can return only `Job JOB-03 not found`
+without changing a job. Grading treats that exact error for the requested
+ID as a failed attempt. The same check covers `scheduler_job_history`,
+`helpdesk_update_ticket`, `todo_update_task`, article and integration
+updates, ticket closure, and deletion of events, tasks and jobs.
+The grader still sees attempted actions and can credit a successful retry.
+Regrade saved traces to update scores.
 For record lookups such as `gmail_get_message` and `notes_get`, the pinned
 mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
