@@ -54,7 +54,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
 )
 from swe_runner.common.path_validation import resolve_io_path
 from swe_runner.run.io.artifacts import RunArtifacts
-from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
+from swe_runner.trace_extraction.helpers import ExtractionError, parse_recorded_time
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ def _parse_time_ns(value: object, *, assume_ns: bool = False) -> int | None:
     try:
         if assume_ns and normalized.removeprefix("-").isdigit():
             return int(normalized)
-        return parse_time_value(normalized)
+        return parse_recorded_time(normalized)
     except (ExtractionError, ValueError):
         return None
 

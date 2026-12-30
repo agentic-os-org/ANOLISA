@@ -1243,8 +1243,11 @@ the metadata path. Boolean values in numeric usage or metric fields are
 excluded from integer summaries rather than counted as `0` or `1`.
 
 Malformed timestamps in session entries emit a warning and use another supported
-timestamp field when available. Messages and token usage are retained even when
-an entry has no usable timestamp; explicit analysis time bounds remain validated.
+timestamp field when available. The CLI accepts `now` as a window bound.
+OpenClaw traces and Headroom SQLite evidence treat a saved `now` as an
+invalid time and try the next recorded field. Entries without a usable time
+keep their messages and token usage. Explicit analysis bounds are still
+validated.
 Window selection uses the first timestamped assistant step. If no step has a
 usable time, the first valid timestamp on a matching session header is used
 instead. Both endpoints are inclusive. Sessions without either clock remain

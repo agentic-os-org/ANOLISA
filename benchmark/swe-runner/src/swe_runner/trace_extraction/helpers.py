@@ -71,13 +71,17 @@ def ns_to_iso(ns: int) -> str:
 
 
 def parse_time_value(value: str) -> int:
-    """Parse a timestamp string into nanoseconds since the Unix epoch."""
+    """Resolve a CLI time bound, including the live clock shorthand."""
+    if value.strip().lower() == "now":
+        return time.time_ns()
+    return parse_recorded_time(value)
+
+
+def parse_recorded_time(value: str) -> int:
+    """Parse a fixed instant without consulting the clock during replay."""
     normalized = value.strip()
     if not normalized:
         raise ExtractionError("timestamp value cannot be empty")
-
-    if normalized.lower() == "now":
-        return time.time_ns()
 
     if normalized.isascii() and normalized.isdigit():
         try:
