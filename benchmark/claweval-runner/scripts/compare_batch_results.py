@@ -86,13 +86,17 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _has_error(value: object, task_id: str, field: str = "error") -> bool:
     if value is not None and not isinstance(value, str):
         raise ValueError(f"{field} must be a string or null: {task_id}")
-    return bool(value)
+    return bool(value and value.strip())
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number: {value}")
 
 
 def _task_records(stream: TextIO) -> Iterator[dict[str, Any]]:
     """Decode one task at a time, leaving nested JSON to the standard decoder."""
     decoder = json.JSONDecoder(
-        object_pairs_hook=_unique_fields, parse_float=Decimal, parse_constant=Decimal
+        object_pairs_hook=_unique_fields, parse_float=Decimal, parse_constant=_invalid_constant
     )
     chunk = 64 * 1024
     buffer = ""
@@ -356,7 +360,7 @@ def _file_path(value: str) -> Path:
         return resolve_file_path(
             value, label="path", reject_windows_trailing_dot_space=True
         )
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         raise argparse.ArgumentTypeError(str(error)) from None
 
 

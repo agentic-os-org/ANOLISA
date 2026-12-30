@@ -28,6 +28,11 @@ Both readers therefore accept the same BOM-prefixed records.
   is not blank, so a leading BOM-only line gives `read_trace_header()` no trace
   identity (`_read_grading_scores()` skips it).
 - Blank lines are skipped.
+- Non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`) are not valid
+  JSON and are rejected by `parse_trace_event()`, `decode_event()` and
+  `decode_session_event()`: a trace line that uses one is treated as malformed
+  (no trace identity for a header, skipped or rejected as invalid history for a
+  later record) instead of yielding a non-finite number.
 - `_read_grading_scores()` skips a line that is not valid UTF-8, is not valid
   JSON, or decodes to something other than a JSON object, so later `trace_end`
   and `grading_result` records remain reachable.
