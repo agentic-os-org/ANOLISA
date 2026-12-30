@@ -329,6 +329,44 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertNotIn(raw, proc.stdout + proc.stderr)
         self.assertNotIn(chr(0x9B), proc.stdout + proc.stderr)
 
+    def test_control_char_build_dir_is_rejected_before_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom = root / "custom-kbuild"
+            custom.mkdir()
+            (custom / "Makefile").write_text("# stub kbuild\n", encoding="utf-8")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="missing",
+                extra_env={"KERNEL_BUILD_DIR": str(custom) + chr(10) + "INJECTED"},
+            )
+            yum_called = (root / "yum.called").exists()
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(yum_called, proc.stdout)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertNotIn("Using KERNEL_BUILD_DIR override", proc.stdout)
+        self.assertNotIn("INJECTED", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_raw_c1_build_dir_is_rejected_before_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            raw = os.fsdecode(b"missing\x9b[31m")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                extra_env={"KERNEL_BUILD_DIR": raw},
+            )
+            yum_called = (root / "yum.called").exists()
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(yum_called, proc.stdout)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Using KERNEL_BUILD_DIR override", proc.stdout)
+        self.assertNotIn(chr(0x9B), proc.stdout + proc.stderr)
+
     def test_kernel_build_dir_override_backslash_escape_is_printed_verbatim(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

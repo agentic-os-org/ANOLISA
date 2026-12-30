@@ -51,6 +51,39 @@ require_supported_arch() {
     esac
 }
 
+resolve_build_dir() {
+    if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+        BUILD_DIR="$KERNEL_BUILD_DIR"
+        if [ -n "${HOME:-}" ]; then
+            case "$BUILD_DIR" in
+                "~") BUILD_DIR="$HOME" ;;
+                "~/"*) BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+            esac
+        fi
+    else
+        BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+    fi
+}
+
+usable_build_dir() {
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
+        [ -f "$1/Makefile" ] && [ -r "$1/Makefile" ]
+}
+
+print_incomplete_summary() {
+    echo "========================================"
+    echo "  Installation Incomplete"
+    echo "========================================"
+    echo ""
+    printf '%s:\n' "$build_dir_issue"
+    if [ "$build_dir_control" -eq 0 ]; then
+        printf '  %s\n' "$BUILD_DIR"
+    fi
+    echo ""
+    echo "Install the matching kernel packages (${KERNEL_PACKAGES[*]}),"
+    printf 'then run %q to verify the environment.\n' "$script_dir/check-env.sh"
+}
+
 # Detect architecture and kernel version
 if ! ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
     echo "Error: failed to detect host architecture (uname -m failed)." >&2
@@ -87,6 +120,19 @@ if [ "$PKG_MGR" != apt-get ] && ! is_alinux_os_release "$OS_RELEASE_FILE"; then
     echo -e "${YELLOW}Warning: Not an Alinux4 system. Proceeding anyway...${NC}"
 fi
 
+# Reject a control-character build directory path before the package manager
+# runs; setup.sh validates the same override before prompting or installing.
+resolve_build_dir
+build_dir_control=0
+if contains_control_char "$BUILD_DIR"; then
+    build_dir_issue="Kernel build directory path must not contain newlines or control characters"
+    printf '  %b⚠%b %s\n' "$YELLOW" "$NC" "$build_dir_issue"
+    build_dir_control=1
+    echo ""
+    print_incomplete_summary
+    exit 1
+fi
+
 update_package_index || exit $?
 echo "Installing common dependencies..."
 rc=0
@@ -112,69 +158,41 @@ echo ""
 
 # Verify installation
 echo "Verifying installation..."
-resolve_build_dir() {
-    if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
-        BUILD_DIR="$KERNEL_BUILD_DIR"
-        if [ -n "${HOME:-}" ]; then
-            case "$BUILD_DIR" in
-                "~") BUILD_DIR="$HOME" ;;
-                "~/"*) BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
-            esac
-        fi
-    else
-        BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-    fi
-}
-usable_build_dir() {
-    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
-        [ -f "$1/Makefile" ] && [ -r "$1/Makefile" ]
-}
-
-resolve_build_dir
-
 build_dir_ready=1
 build_dir_issue=""
-build_dir_control=0
-if contains_control_char "$BUILD_DIR"; then
-    build_dir_issue="Kernel build directory path must not contain newlines or control characters"
-    printf '  %b⚠%b %s\n' "$YELLOW" "$NC" "$build_dir_issue"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    printf '  Using KERNEL_BUILD_DIR override: %s\n' "$BUILD_DIR"
+fi
+if usable_build_dir "$BUILD_DIR"; then
+    printf '  %b✓%b Kernel build directory verified\n' "$GREEN" "$NC"
+elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
+    build_dir_issue="Kernel build directory symlink is broken"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
     build_dir_ready=0
-    build_dir_control=1
+elif [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
+    build_dir_issue="Kernel build directory is not accessible"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
+elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+    build_dir_issue="Kernel build directory has a broken Kbuild Makefile symlink"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
+elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
+    build_dir_issue="Kernel build directory Kbuild Makefile is not readable"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
+elif [ -d "$BUILD_DIR" ]; then
+    build_dir_issue="Kernel build directory is missing Kbuild Makefile"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
+elif [ -e "$BUILD_DIR" ]; then
+    build_dir_issue="Kernel build path is not a directory"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
 else
-    if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
-        printf '  Using KERNEL_BUILD_DIR override: %s\n' "$BUILD_DIR"
-    fi
-    if usable_build_dir "$BUILD_DIR"; then
-        printf '  %b✓%b Kernel build directory verified\n' "$GREEN" "$NC"
-    elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
-        build_dir_issue="Kernel build directory symlink is broken"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    elif [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
-        build_dir_issue="Kernel build directory is not accessible"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
-        build_dir_issue="Kernel build directory has a broken Kbuild Makefile symlink"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
-        build_dir_issue="Kernel build directory Kbuild Makefile is not readable"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    elif [ -d "$BUILD_DIR" ]; then
-        build_dir_issue="Kernel build directory is missing Kbuild Makefile"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    elif [ -e "$BUILD_DIR" ]; then
-        build_dir_issue="Kernel build path is not a directory"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    else
-        build_dir_issue="Kernel build directory not found"
-        printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
-        build_dir_ready=0
-    fi
+    build_dir_issue="Kernel build directory not found"
+    printf '  %b⚠%b %s: %s\n' "$YELLOW" "$NC" "$build_dir_issue" "$BUILD_DIR"
+    build_dir_ready=0
 fi
 
 echo ""
@@ -183,17 +201,7 @@ if [ "$build_dir_ready" -ne 1 ]; then
     # directory is still absent (no matching package, a custom kernel, or a
     # container without /lib/modules). Claiming completion here sends the user
     # to a build that cannot work, so fail the way check-env/setup/verify-env do.
-    echo "========================================"
-    echo "  Installation Incomplete"
-    echo "========================================"
-    echo ""
-    printf '%s:\n' "$build_dir_issue"
-    if [ "$build_dir_control" -eq 0 ]; then
-        printf '  %s\n' "$BUILD_DIR"
-    fi
-    echo ""
-    echo "Install the matching kernel packages (${KERNEL_PACKAGES[*]}),"
-    printf 'then run %q to verify the environment.\n' "$script_dir/check-env.sh"
+    print_incomplete_summary
     exit 1
 fi
 echo "========================================"
