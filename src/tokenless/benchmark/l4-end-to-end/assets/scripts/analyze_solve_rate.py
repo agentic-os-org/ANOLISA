@@ -131,6 +131,49 @@ def submitted_task_ids(run_dir):
     return None
 
 
+def unscored_submissions(selected, submitted, error, verdicted):
+    """Unsubmitted timeouts remain model failures, not missing harness verdicts."""
+    if selected is None or submitted is None:
+        return set(error)
+    expected = submitted & selected
+    return (error & expected) | (expected - verdicted)
+
+
+def evaluation_complete(run_dir, cell_root, run_id):
+    """Check only the report bound to the current prediction marker."""
+    directory = os.path.join(cell_root, "evaluate")
+    try:
+        reports = [
+            name for name in os.listdir(directory) if name.endswith(f".{run_id}.json")
+        ]
+        if len(reports) != 1:
+            return False
+        with open(os.path.join(directory, reports[0]), encoding="utf-8") as report:
+            doc = json.load(report)
+        selected, _ = selected_tasks(run_dir)
+        submitted = submitted_task_ids(run_dir)
+    except (OSError, ValueError, RecursionError):
+        return False
+    if selected is None or submitted is None or not isinstance(doc, dict):
+        return False
+    outcomes = {}
+    for field in ("resolved_ids", "unresolved_ids", "empty_patch_ids", "error_ids"):
+        ids = doc.get(field) or []
+        if not isinstance(ids, list) or not all(
+            isinstance(i, str) and i in selected for i in ids
+        ):
+            return False
+        outcomes[field] = set(ids)
+    verdicted = (
+        outcomes["resolved_ids"]
+        | outcomes["unresolved_ids"]
+        | outcomes["empty_patch_ids"]
+    )
+    return not unscored_submissions(
+        selected, submitted, outcomes["error_ids"], verdicted
+    )
+
+
 def unscored_cells(evals, runs, seen_runs):
     """保留没有评分报告的选定任务；尚未完成的尝试不能发布解决率。"""
     roots = {runs or evals}
@@ -302,20 +345,12 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "evaluation report marks the same ID as both resolved and error: "
                 f"{sorted(resolved & error)} in {path}"
             )
-        if selected is not None:
-            submitted_ids = submitted_task_ids(run_dir)
-            if submitted_ids is not None:
-                # Only submitted predictions can lack a harness verdict; unsubmitted
-                # timeouts remain unresolved model failures.
-                submitted_selected = submitted_ids & selected
-                verdicted = resolved | reported_unresolved | empty_patch
-                unscored = (error & submitted_selected) | (
-                    submitted_selected - verdicted
-                )
-            else:
-                unscored = set(error)
-        else:
-            unscored = set(error)
+        unscored = unscored_submissions(
+            selected,
+            submitted_task_ids(run_dir) if selected is not None else None,
+            error,
+            resolved | reported_unresolved | empty_patch,
+        )
         unresolved = (
             selected - resolved - unscored
             if selected is not None

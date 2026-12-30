@@ -621,6 +621,93 @@ exit "${STUB_EVAL_RC:-0}"
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
 
 
+@pytest.mark.parametrize(
+    ("verdict", "retry"),
+    [
+        ("error_ids", True),
+        ("omitted", True),
+        ("missing", True),
+        ("malformed", True),
+        ("unresolved_ids", False),
+        ("empty_patch_ids", False),
+        ("resolved_ids", False),
+    ],
+)
+def test_evaluation_retry_checks_the_marked_report(
+    tmp_path: Path, verdict: str, retry: bool
+) -> None:
+    work = tmp_path / "work"
+    arm = work / "out" / "repeat-1" / "arm-a"
+    (arm / "run").mkdir(parents=True)
+    # An unsubmitted timeout must not keep a complete evaluation retrying.
+    (arm / "selection.json").write_text('{"instance_ids":["case","timeout"]}')
+    (arm / "run" / "preds.json").write_text('[{"instance_id":"case"}]')
+    runner = work / "venv-swe" / "bin" / "swe-runner"
+    runner.parent.mkdir(parents=True)
+    runner.write_text("""#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) output=$2; shift 2 ;;
+        --run-id) run_id=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$output/evaluate"
+echo '{"resolved_ids":["case"]}' > "$output/evaluate/fixture.$run_id.json"
+echo "$run_id" >> "$output/calls"
+""")
+    runner.chmod(0o755)
+    env = dict(os.environ, L4_REMOTE_WORK=str(work), L4_EVAL_REPEATS="1", L4_EVAL_ARMS="a")
+    cell = work / "eval" / "repeat-1-arm-a"
+
+    def evaluate() -> list[str]:
+        subprocess.run(["bash", SCRIPTS / "evaluate_all.sh"], env=env, check=True)
+        return (cell / "calls").read_text().splitlines()
+
+    (first,) = evaluate()
+    report = cell / "evaluate" / f"fixture.{first}.json"
+    # Only a report matching the marker can authorize the skip.
+    (report.parent / "fixture.stale.json").write_text('{"resolved_ids":["case"]}')
+    if verdict == "missing":
+        report.unlink()
+    elif verdict == "malformed":
+        report.write_text("{")
+    else:
+        report.write_text(json.dumps({} if verdict == "omitted" else {verdict: ["case"]}))
+
+    calls = evaluate()
+    assert len(calls) == (2 if retry else 1)
+    assert (cell / ".eval-complete").read_text().split()[1] == calls[-1]
+    assert evaluate() == calls
+
+
+def test_evaluation_complete_treats_null_outcome_lists_as_empty(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "out" / "repeat-1" / "arm-a" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir.parent / "selection.json").write_text(
+        '{"instance_ids":["case"],"attempt_complete":true}'
+    )
+    (run_dir / "preds.json").write_text('[{"instance_id":"case"}]')
+    cell_root = tmp_path / "eval" / "repeat-1-arm-a"
+    evaluate = cell_root / "evaluate"
+    evaluate.mkdir(parents=True)
+    (evaluate / "fixture.run-1.json").write_text(
+        json.dumps(
+            {
+                "resolved_ids": ["case"],
+                "unresolved_ids": None,
+                "empty_patch_ids": None,
+                "error_ids": None,
+            }
+        )
+    )
+
+    solve = load_analysis("analyze_solve_rate")
+    assert solve.evaluation_complete(str(run_dir), str(cell_root), "run-1")
+
+
 @pytest.mark.parametrize("mode", ["unreadable", "mismatch", "success", "mv-failed"])
 def test_report_retry_cannot_reuse_old_report(tmp_path: Path, mode: str) -> None:
     out = tmp_path / "arm-b"

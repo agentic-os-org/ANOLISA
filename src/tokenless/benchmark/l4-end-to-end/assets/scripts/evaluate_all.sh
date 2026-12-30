@@ -21,8 +21,22 @@ WORKERS=${L4_EVAL_WORKERS:-4}
 # The dataset is fetched through the mirror; the harness also needs it for the
 # gold test lists, not just for images.
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
+scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 1
 # shellcheck source=l4_env.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/l4_env.sh" "$W"
+. "$scripts_dir/l4_env.sh" "$W"
+
+# A zero exit can still leave submitted patches without a verdict. Keep that
+# report visible to the analyzer, but re-evaluate the arm on the next request.
+has_verdicts() {
+    python3 -B - "$scripts_dir" "$@" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from analyze_solve_rate import evaluation_complete
+
+sys.exit(0 if evaluation_complete(*sys.argv[2:]) else 1)
+PY
+}
 
 fails=0
 for rep in $REPEATS; do
@@ -73,7 +87,8 @@ for rep in $REPEATS; do
         if [ -f "$out/.eval-complete" ]; then
             read -r completed_digest completed_run_id < "$out/.eval-complete" || true
         fi
-        if [ "$completed_digest" = "$preds_digest" ] && [ -n "$completed_run_id" ]; then
+        if [ "$completed_digest" = "$preds_digest" ] && [ -n "$completed_run_id" ] \
+            && has_verdicts "${preds%/*}" "$out" "$completed_run_id"; then
             echo "[eval] done already repeat-$rep arm-$arm"
             continue
         fi
