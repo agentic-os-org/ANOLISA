@@ -185,6 +185,9 @@ def get_skill_paths(workspace: str) -> dict | None:
 #: either side exactly like whitespace.
 _SHELL_WORD_DELIMITERS = " \t\n\r&|;()<>'\"`"
 
+_SKILL_ROOT = re.compile(r"skills[/\\]")
+_PATH_BOUNDARIES = "/" + _SHELL_WORD_DELIMITERS
+
 #: The two fallback patterns differ only in how tightly they anchor ``skills/``
 #: at the start of the match; ``find_skill_in_command`` has always accepted a
 #: bare ``skills/``, ``extract_skill_from_command_direct`` has always required
@@ -311,8 +314,32 @@ class _SessionCatalog:
             return None
 
     @cached_property
-    def ordered(self) -> list[tuple[str, str]]:
-        return _sorted_skill_paths(self.paths)
+    def max_name_length(self) -> int:
+        return max(map(len, self.paths or ()), default=0)
+
+    def candidates(self, command: str) -> list[tuple[str, str]]:
+        """Narrow full-path checks to installed names present in the command."""
+        if not self.paths:
+            return []
+
+        matches = {}
+        for root in _SKILL_ROOT.finditer(command):
+            start = root.end()
+            limit = min(len(command), start + self.max_name_length)
+            # A shell delimiter can also be part of a quoted directory
+            # name. Try each possible ending until the next path component.
+            for end in range(start + 1, limit + 1):
+                if end < len(command) and command[end] not in _PATH_BOUNDARIES:
+                    continue
+                name = command[start:end]
+                if name in self.paths:
+                    matches[name] = self.paths[name]
+                if end == len(command) or command[end] == "/":
+                    break
+
+        if len(matches) < 2:
+            return list(matches.items())
+        return _sorted_skill_paths(matches)
 
 
 def _mentions_skill_path(command: str) -> bool:
@@ -372,7 +399,7 @@ def _skill_from_tool_call(item: dict, catalog: _SessionCatalog) -> str | None:
     command = args.get("command")
     if not isinstance(command, str) or not _mentions_skill_path(command):
         return None
-    skill = find_skill_in_command(command, catalog.paths, catalog.ordered)
+    skill = find_skill_in_command(command, catalog.paths, catalog.candidates(command))
     return skill or extract_skill_from_command_direct(command, catalog.paths)
 
 

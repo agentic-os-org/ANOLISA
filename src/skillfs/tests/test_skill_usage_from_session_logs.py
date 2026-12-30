@@ -1237,7 +1237,56 @@ class TestCatalogScanAvoidance(SessionLogsTestCase):
         finally:
             self.release_script()
 
-    def test_mixed_session_scans_only_skill_commands_and_sorts_once(self):
+    def test_skill_commands_check_only_named_paths(self) -> None:
+        paths = {f"topic-{i:04}": f"/ws/skills/topic-{i:04}" for i in range(200)}
+        self.write_log(
+            [
+                tool_call("cat skills/topic-0199/SKILL.md"),
+                tool_call("cat /ws/skills/topic-0198/SKILL.md"),
+                tool_call("cat skills/uninstalled/SKILL.md"),
+            ]
+        )
+        usage = self.import_script()
+        try:
+            with (
+                mock.patch.object(usage, "get_skill_paths", return_value=paths),
+                mock.patch.object(
+                    usage, "_references_path", wraps=usage._references_path
+                ) as check,
+            ):
+                _, counts, _ = usage.analyze_session_file(self.log, "/ws")
+            self.assertEqual(
+                counts, {"topic-0199": 1, "topic-0198": 1, "uninstalled": 1}
+            )
+            self.assertLessEqual(check.call_count, 2)
+        finally:
+            self.release_script()
+
+    def test_candidate_paths_preserve_full_path_priority(self) -> None:
+        paths = {
+            "web": "/ws/skills/web",
+            "web tools": "/ws/skills/web tools",
+            "foo": "/ws/skills/foo",
+            "bar": "/ws/skills/bar",
+            "other": r"C:\ws\skills\other",
+        }
+        self.write_log(
+            [
+                tool_call('cat skills/first/run "/ws/skills/web tools/run"'),
+                tool_call("ls /ws/skills/foo && ls /ws/skills/bar"),
+                tool_call(r"cat skills/first/run && cd C:\ws\skills\other"),
+                tool_call("cat skills/first/run && ls /ws/skills/website"),
+            ]
+        )
+        usage = self.import_script()
+        try:
+            with mock.patch.object(usage, "get_skill_paths", return_value=paths):
+                _, counts, _ = usage.analyze_session_file(self.log, "/ws")
+            self.assertEqual(counts, {"web tools": 1, "bar": 1, "other": 1, "first": 1})
+        finally:
+            self.release_script()
+
+    def test_mixed_session_sorts_only_competing_paths(self):
         workspace = self.make_workspace()
         skill_root = workspace / "skills"
         web = (skill_root / "web" / "run.py").as_posix()
@@ -1275,10 +1324,9 @@ class TestCatalogScanAvoidance(SessionLogsTestCase):
                 _, by_skill, _ = skill_usage.analyze_session_file(self.log)
             self.assertEqual(by_skill, {"web": 1, "web-search": 2})
             self.assertEqual(sorted_paths.call_count, 1)
-            # 20 unrelated commands would have caused 40 scans before; only the
-            # three skill-bearing commands may touch the sorted catalog.
-            self.assertGreaterEqual(references_path.call_count, 3)
-            self.assertLessEqual(references_path.call_count, 6)
+            # Each command checks its best candidate first. The unrelated
+            # commands never touch the catalog.
+            self.assertEqual(references_path.call_count, 3)
         finally:
             self.release_script()
 
