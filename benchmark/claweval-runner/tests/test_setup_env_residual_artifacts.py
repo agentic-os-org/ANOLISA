@@ -43,12 +43,15 @@ def _load_script(name: str, path: Path) -> ModuleType:
 
 
 def _write_openclaw_config(
-    path: Path, *, mcp_servers: dict[str, dict[str, str]] | None = None
+    path: Path,
+    *,
+    token: object = "fixture",
+    mcp_servers: dict[str, dict[str, str]] | None = None,
 ) -> None:
     payload: dict[str, object] = {
         "gateway": {
             "port": 18789,
-            "auth": {"token": "fixture"},
+            "auth": {"token": token},
             "http": {"endpoints": {"chatCompletions": {"enabled": True}}},
         }
     }
@@ -105,6 +108,42 @@ def _run_check_mode(
         patch("importlib.import_module", return_value=MagicMock()),
     ):
         setup_env.run_check_mode(config_path=config)
+
+
+@pytest.mark.parametrize(
+    ("token", "valid"),
+    [
+        ("!fixture-0_~", True),
+        ("  ", False),
+        ("example token", False),
+        ("example\n", False),
+        ("example\x7f", False),
+        ("example中文", False),
+        (True, False),
+        (42, False),
+        (["example"], False),
+        ({"key": "example"}, False),
+    ],
+)
+def test_setup_check_gateway_token(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], token: object, valid: bool
+) -> None:
+    setup_env = _load_script("setup_env_gateway_token", SETUP_ENV_SCRIPT)
+    config = tmp_path / "custom.json"
+    _write_openclaw_config(config, token=token)
+    original = config.read_bytes()
+
+    with pytest.raises(SystemExit) as exit_info:
+        _run_check_mode(setup_env, config, _prepare_claw_eval(tmp_path))
+
+    captured = capsys.readouterr()
+    assert exit_info.value.code == (0 if valid else 1)
+    assert ("All checks passed" in captured.out) == valid
+    assert ("openclaw config well-formed" in captured.out) == valid
+    assert config.read_bytes() == original
+    if not valid:
+        assert "gateway.auth.token must be a nonempty visible ASCII token" in captured.out
+        assert "example" not in captured.out + captured.err
 
 
 @pytest.mark.parametrize(
