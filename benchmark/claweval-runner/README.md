@@ -1721,6 +1721,11 @@ When `analyze.py` reads archived reports without a classification, the trial's
 to two messages of 80 characters each). These messages do not add a failure
 category. If no explanation is available, the field stays absent.
 
+Report configuration files for `generate_trial_reports.py` and `analyze.py`
+require string keys, including in YAML merge sources. Errors for invalid YAML
+identify the file. When calling `resolve_report_configuration()` directly,
+pass directory and judge overrides as strings or `None`.
+
 When `--config` is passed to `generate_trial_reports.py` or `analyze.py`,
 leading `~` is expanded when a home directory is available (and rejected if
 home is unavailable, blank, or contains Unicode `Cc` control characters) while
@@ -1835,8 +1840,9 @@ non-blank, control-free home directory is available (preserving literal spaces
 and anchoring `./~/...` to the current directory), exit with status 2 on blank,
 NUL-byte, or Unicode `Cc` control-character `--tasks-dir` values instead of
 scanning the current working directory, and reject non-directory `--tasks-dir`
-targets or ancestors; `scripts/task_index_map.py` also rejects blank `--prefix`
-values with status 2 instead of emitting an unfiltered index.
+targets or ancestors. `scripts/task_index_map.py` also exits with status 2
+without printing an index if `--prefix` is blank or contains Unicode `Cc`
+control characters.
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json

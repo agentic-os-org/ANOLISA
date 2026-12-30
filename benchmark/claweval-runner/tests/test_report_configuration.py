@@ -165,6 +165,24 @@ def test_empty_cli_overrides_do_not_erase_yaml_settings(reporter, tmp_path):
     assert result["tasks_dir"] == str(tmp_path / "tasks")
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("judge_model", 0),
+        ("judge_base_url", False),
+        ("judge_api_key", []),
+        ("trace_dir", 1),
+        ("tasks_dir", {}),
+    ],
+)
+def test_nonstring_overrides_are_rejected(reporter, tmp_path, name, value):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text("judge:\n  model_id: from-file\n", encoding="utf-8")
+    with pytest.raises(TypeError, match=name):
+        module.load_config(str(path), overrides(**{name: value}))
+
+
 def test_judge_whitespace_is_normalized_in_yaml_and_overrides(reporter, tmp_path):
     _, module = reporter
     path = tmp_path / "config.yaml"
@@ -274,6 +292,28 @@ def test_null_judge_fields_fall_back_to_empty_strings(reporter, tmp_path):
     assert result["judge_api_key"] == ""
     assert result["judge_base_url"] == ""
     assert result["judge_model_id"] == ""
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "1: x\n",
+        "judge:\n  false: x\n",
+        "defaults: {<<: {1: x}}\n",
+        "a: !!bool maybe\n",
+        "a: !!int abc\n",
+        "a: !!int ''\n",
+        "a: !!timestamp invalid\n",
+        "a: [1\n",
+    ],
+)
+def test_invalid_yaml_is_rejected_with_filename(reporter, tmp_path, content):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        module.load_config(str(path), overrides())
+    assert str(path) in str(error.value)
 
 
 @pytest.mark.parametrize("content", ["[]", "- item", "false", "0", "a string"])
