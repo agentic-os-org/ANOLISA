@@ -413,7 +413,7 @@ substring-search fallback.
 | `mem_snapshot` | — | `name` | `{id, name, created_at, size, backend}` |
 | `mem_snapshot_list` | — | — | array sorted by `created_at` |
 | `mem_snapshot_restore` | `id` | — | `restored <id>` |
-| `mem_log` | — | `limit` (default 20), `path` | `{hash, summary, author, time}` array (requires git) |
+| `mem_log` | — | `limit` (default 20; `0` returns `[]`), `path` | `{hash, summary, author, time}` array (requires git) |
 | `mem_revert` | `path` | — | `reverted <path> (from commit <hash>)` (requires git) |
 | `mem_consolidate` | — | — | `consolidation complete: N facts written` |
 | `mem_compact` | — | — | `compacted N files to cold storage` |

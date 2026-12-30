@@ -19,7 +19,12 @@ pub fn mem_log(svc: &MemoryService, limit: usize, path: Option<&str>) -> Result<
         }
     };
 
-    match crate::git_repo::log(&git.root, limit.max(1), path) {
+    if limit == 0 {
+        svc.audit_log(AuditEntry::new(TOOL).bytes(0));
+        return Ok(Vec::new());
+    }
+
+    match crate::git_repo::log(&git.root, limit, path) {
         Ok(entries) => {
             svc.audit_log(AuditEntry::new(TOOL).bytes(entries.len() as u64));
             Ok(entries)
