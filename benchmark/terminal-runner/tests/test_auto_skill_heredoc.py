@@ -259,3 +259,14 @@ def test_append_and_tee_options_keep_the_command(tmp_path: Path) -> None:
 def test_plain_tee_keeps_write_hint(tmp_path: Path) -> None:
     skill = _skill("tee names.txt <<'DATA'\nada\nDATA\n", tmp_path)
     assert "1. Write names.txt with heredoc:\nada" in skill
+
+
+def test_punctuated_delimiters_keep_body_and_following_steps(tmp_path: Path) -> None:
+    for marker in ("END.sql", "01_END", "END:DATA", "ENV@2"):
+        for token in (marker, f"'{marker}'", f'"{marker}"', "\\" + marker):
+            skill = _skill(
+                f"cat <<{token} > /app/input\nEND\n# literal\n{marker}\nprintf done\n",
+                tmp_path,
+            )
+            assert "Write /app/input with heredoc:\nEND\n# literal\n" in skill
+            assert "2. `printf done`" in skill
