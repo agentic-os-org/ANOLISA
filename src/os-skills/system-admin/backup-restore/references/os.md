@@ -211,7 +211,10 @@ fi
 
 ### 从 tar 恢复系统
 
-两种 tar 恢复方式都应使用可信归档，先核对目标系统的用户和组与源系统是否对应。
+两种 tar 恢复方式都应使用可信归档。恢复的是整个系统，命令用 `--numeric-owner` 按归档中的数字 UID 和 GID 还原属主，
+与归档里的 `/etc/passwd`、`/etc/group` 一致。不加该选项时，tar 会按用户名换算成救援环境的 UID，恢复后服务可能读不到自己的文件。
+该选项不影响 ACL。ACL 中指定的用户和组只按名称保存，救援环境缺少同名账号时 tar 会警告并跳过这条 ACL，
+编号不同时会授权给错误的账号。请先用 `getent passwd` 和 `getent group` 与源系统比对，不一致的 ACL 在进入恢复后的系统后用 `setfacl` 重设。
 旧归档未记录的 ACL 和扩展属性无法在解压时补回。
 此例只还原 `user.*` 扩展属性，SELinux 标签和文件能力要按目标系统策略另行核对。
 
@@ -234,7 +237,7 @@ fi
         echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
         exit 1
     }
-    sudo tar -xzpf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C "$TARGET" || {
+    sudo tar -xzpf "$BACKUP" --numeric-owner --acls --xattrs --xattrs-include='user.*' -C "$TARGET" || {
         echo "解压失败，目标盘上的系统不完整，请重新格式化后再试" >&2
         exit 1
     }
@@ -329,7 +332,7 @@ gzip -dc -- "$IMAGE" \
 若根分区在 LVM 逻辑卷上，可创建即时快照，不影响系统运行。
 脚本从只读挂载点打包文件，保留访问 ACL、默认 ACL 和 `user.*` 扩展属性。
 备份端和救援环境都需要支持 `--acls` 和 `--xattrs` 的 GNU tar，快照中的文件系统和恢复目标也要支持这些属性。
-按方法二恢复时，先核对源系统和目标系统的用户与组是否对应。
+按方法二恢复时，属主按数字 UID 和 GID 还原，ACL 中指定的用户和组仍需核对。
 旧版脚本生成的归档仍可解压，但未记录的 ACL 和扩展属性无法从归档中恢复。
 
 ```bash
@@ -399,7 +402,7 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 
 ### 方式 A：从 tar 归档恢复系统文件
 
-先按上文“从 tar 恢复系统”核对用户、组和文件系统要求，替换为已确认的归档路径。未显示 `[OK]` 时请停止。成功后跳过方式 B。
+先按上文“从 tar 恢复系统”核对 ACL 中的用户、组和文件系统要求，替换为已确认的归档路径。未显示 `[OK]` 时请停止。成功后跳过方式 B。
 
 ```bash
 (
@@ -414,7 +417,7 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
         echo "归档校验失败或没有可恢复的条目，未写入目标盘" >&2
         exit 1
     }
-    sudo tar -xzpf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C /mnt && echo "[OK] 系统文件已恢复"
+    sudo tar -xzpf "$BACKUP" --numeric-owner --acls --xattrs --xattrs-include='user.*' -C /mnt && echo "[OK] 系统文件已恢复"
 )
 ```
 

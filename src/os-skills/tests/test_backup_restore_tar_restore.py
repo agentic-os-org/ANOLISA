@@ -163,6 +163,33 @@ exec "$real" "$@\"""")
                 else:
                     self.assertEqual((stage / "empty").read_bytes(), b"")
 
+    @unittest.skipUnless(os.geteuid() == 0, "restoring owners needs root")
+    def test_system_restore_keeps_numeric_owners(self):
+        member = tarfile.TarInfo("data")
+        # The rescue system also has this name, with another ID.
+        member.uname = member.gname = "root"
+        member.uid, member.gid = 990, 991
+        with tarfile.open(self.root / "saved.tar.gz", "w:gz") as archive:
+            archive.addfile(member)
+        for example in (SYSTEM, BARE_METAL):
+            with self.subTest(example=example):
+                target = self.root / EXAMPLES[example][0]
+                target.mkdir(parents=True, exist_ok=True)
+                result = self.restore(example)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                restored = (target / "data").stat()
+                self.assertEqual((restored.st_uid, restored.st_gid), (990, 991))
+
+    def test_system_restore_asks_tar_for_numeric_owners(self):
+        self.stub("tar", f"""case "$1" in -x*) printf '%s\\n' "$@" > "$COUNT.args" ;; esac
+exec {shutil.which("tar")} "$@\"""")
+        for example in (SYSTEM, BARE_METAL):
+            with self.subTest(example=example):
+                (self.root / EXAMPLES[example][0]).mkdir(parents=True, exist_ok=True)
+                self.archive("data")
+                self.restore(example)
+                self.assertIn("--numeric-owner", (self.root / "count.args").read_text().split())
+
     def test_failed_extraction_is_reported(self):
         for example, (_, staged) in EXAMPLES.items():
             with self.subTest(example=example):
