@@ -15,6 +15,7 @@
 """Exercise token reports across upgrades and profile collisions."""
 
 import json
+import os
 import shutil
 import sqlite3
 from contextlib import closing
@@ -312,34 +313,40 @@ def test_multiple_jsonl_sessions_remain_separate_from_sqlite_usage(tmp_path: Pat
     assert read_profiles_usage(profile.parent)["org/case"].input_tokens == 10
 
 
-def test_token_report_requires_a_complete_agent_scan(tmp_path: Path) -> None:
+def test_token_report_requires_a_complete_agent_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "profiles"
     profile = root / "case"
     store = _store(profile, 10)
     original = store.read_bytes()
     agents = profile / "agents"
     other = agents / "other" / "agent"
-    other.parent.mkdir()
-    try:
-        other.symlink_to("agent", target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"symlinks unavailable: {exc}")
+    other.mkdir(parents=True)
+    blocked = other / "openclaw-agent.sqlite"
+    lstat = Path.lstat
+
+    # Some platforms report a symlink loop here as a missing optional store.
+    # Deny only this lookup, leaving the real profile scan and CLI in place.
+    def deny_other_store(path: Path) -> os.stat_result:
+        if path == blocked:
+            raise PermissionError("cannot inspect second store")
+        return lstat(path)
 
     runner = CliRunner()
     args = ["token-report", "--profiles-dir", str(root), "--arm", "local", "-o"]
     report = tmp_path / "report.json"
     report.write_bytes(b"previous")
     fresh = tmp_path / "new" / "report.json"
-    for output in (report, fresh):
-        result = runner.invoke(app, [*args, str(output)])
-        assert result.exit_code == 1, result.output
-        assert "cannot scan profile" in result.output
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "lstat", deny_other_store)
+        for output in (report, fresh):
+            result = runner.invoke(app, [*args, str(output)])
+            assert result.exit_code == 1, result.output
+            assert "cannot scan profile" in result.output
+            assert "cannot inspect second store" in result.output
     assert report.read_bytes() == b"previous"
     assert not fresh.parent.exists()
     assert store.read_bytes() == original
 
-    other.unlink()
-    other.mkdir()
     (agents / "notes").write_text("not an agent", encoding="utf-8")
     retry = runner.invoke(app, [*args, str(report)])
     assert retry.exit_code == 0, retry.output
