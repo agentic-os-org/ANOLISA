@@ -61,6 +61,57 @@ def test_existing_and_sequential_traces_keep_numbering(tmp_path: Path) -> None:
     assert (directory / "trace1.json").read_text(encoding="utf-8") == original
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_window_scans_each_directory_once_and_retries_a_taken_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    sessions = tmp_path / "profile/agents/case-1/sessions"
+    sessions.mkdir(parents=True)
+    ids = {f"attempt-{i}" for i in range(8)}
+    for sid in ids:
+        (sessions / f"{sid}.jsonl").write_text(
+            json.dumps({"type": "message", "message": {"role": "assistant", "content": "done", "usage": {"input": 1}}})
+            + "\n",
+            encoding="utf-8",
+        )
+    root = tmp_path / "traces"
+    directory = root / "case-1"
+    directory.mkdir(parents=True)
+    (directory / "trace7.json").write_text("{}", encoding="utf-8")
+    scans: list[Path] = []
+    original_next = recording._next_trace_file
+    publish = recording._publish_trace
+
+    def scan(path: Path) -> Path:
+        scans.append(path)
+        return original_next(path)
+
+    def race(staged: Path, target: Path) -> None:
+        if target.name == "trace9.json":
+            target.write_text('{"session_id":"other"}', encoding="utf-8")
+        publish(staged, target)
+
+    monkeypatch.setattr(recording, "_next_trace_file", scan)
+    monkeypatch.setattr(recording, "_publish_trace", race)
+    recorder = recording.OpenClawJsonlTraceRecorder(profile_dirs=[tmp_path / "profile"])
+    paths = recorder.record_window(
+        start_ns=0,
+        end_ns=1,
+        trace_root=root,
+        session_ids=ids,
+        session_instances=dict.fromkeys(ids, "case-1") if bound else None,
+    )
+    assert [path.name for path in paths] == [f"trace{i}.json" for i in [8, *range(10, 17)]]
+    assert {json.loads(p.read_text(encoding="utf-8"))["session_id"] for p in paths} == ids
+    assert json.loads((directory / "trace9.json").read_text(encoding="utf-8"))["session_id"] == "other"
+    assert scans == [directory]
+
+    (directory / "trace30.json").write_text("{}", encoding="utf-8")
+    again = recorder.record_window(start_ns=0, end_ns=1, trace_root=root, session_ids={"attempt-0"})
+    assert again == [directory / "trace31.json"]
+    assert scans == [directory, directory]
+
+
 def test_file_errors_propagate_without_retrying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
