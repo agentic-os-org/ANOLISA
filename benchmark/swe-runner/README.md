@@ -1598,6 +1598,17 @@ evaluation only. A relative `DOCKER_CONFIG` is anchored before switching to
 the output directory. If it has no config file or context override, the
 default context applies. Set `DOCKER_HOST` explicitly for a custom endpoint.
 
+During `evaluate`, the runner temporarily patches SWE-bench's container copy
+helper to normalize tar archive entries to `root:root` (`uid=0`, `gid=0`) for
+rootless Docker compatibility and restores the original SWE-bench hooks when
+evaluation exits or raises. Container destinations are validated as absolute
+POSIX paths (rejecting empty, relative, root `/`, trailing-slash, `.`/`..`,
+and control-character paths) and missing or invalid local sources fail before
+Docker is called; parent directories are created with an argv list
+(`mkdir -p -- <parent>`, preserving spaces and leading `-` characters without
+shell splitting), and non-zero `exec_run` exit codes or a `False`
+`put_archive` result raise `RuntimeError` with diagnostic details.
+
 ### Low Disk Space
 
 SWE-bench images, containers, and workspaces can use substantial disk space.

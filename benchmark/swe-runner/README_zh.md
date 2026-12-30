@@ -1328,6 +1328,15 @@ runner 优先读取 `DOCKER_CONTEXT`，再查当前客户端配置
 该套接字。切换到输出目录前会先确定 `DOCKER_CONFIG` 的绝对路径。指定目录没有
 配置文件且没有设置上下文时使用默认上下文。自定义端点请显式设置 `DOCKER_HOST`。
 
+在 `evaluate` 执行期间，runner 会临时替换 SWE-bench 的容器复制辅助函数，将
+tar 归档成员的属主规范化为 `root:root`（`uid=0`、`gid=0`）以兼容 rootless
+Docker，并在评测正常结束或抛出异常时自动恢复 SWE-bench 的原始函数。容器目标路径
+按绝对 POSIX 路径校验（拒绝空值、相对路径、根目录 `/`、末尾 `/`、`.`/`..` 路径段
+以及控制字符），缺失或非法的本地源路径会在调用 Docker 前失败；父目录通过参数列表
+`mkdir -p -- <parent>` 创建（保留空格与前导 `-` 且不做 shell 拆分），若
+`exec_run` 返回非零退出码或 `put_archive` 返回 `False`，会抛出包含诊断信息的
+`RuntimeError`。
+
 ### 磁盘空间不足
 
 SWE-bench 镜像、容器和工作区会占用较多空间。检查空间：
