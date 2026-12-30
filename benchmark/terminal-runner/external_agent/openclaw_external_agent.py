@@ -1089,6 +1089,8 @@ class OpenClawExternalAgent(BaseAgent):
         # put the trial name itself in environment_name.
         env_name = getattr(environment, "environment_name", "")
         session = getattr(environment, "session_id", None)
+        if not isinstance(env_name, str):
+            env_name = ""
         self._task_name = env_name
         if (
             not isinstance(session, str)
@@ -2368,6 +2370,8 @@ class OpenClawExternalAgent(BaseAgent):
             env_name = getattr(environment, "environment_name", "")
             trial = env_name if isinstance(env_name, str) and "__" in env_name else ""
             source = trial or self._task_name
+            if not source.strip():
+                return None
             names = {source.lower(), _compose_project(source)}
             prefixes = tuple(f"{name}__" for name in names)
             candidates = []
@@ -2379,7 +2383,7 @@ class OpenClawExternalAgent(BaseAgent):
                 if trial:
                     if project not in names:
                         continue
-                elif source and not project.startswith(prefixes):
+                elif not project.startswith(prefixes):
                     continue
                 candidates.append(candidate_id)
             if len(candidates) != 1:
