@@ -92,6 +92,38 @@ class RawPackagingTests(unittest.TestCase):
             expected_hash = hashlib.sha256(contents[record["name"]]).hexdigest()
             self.assertEqual(hashes, [expected_hash], f"SBOM SHA-256: {record['name']}")
 
+    def test_rejects_raw_contract_rewrites_that_only_change_comments(self):
+        original = (ROOT / "component.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            skill = root / "ai/example"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("tracked", encoding="utf-8")
+            (root / "packaging").mkdir()
+            (root / "packaging/released-skills.txt").write_text(
+                "ai/example\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "add", "ai"], cwd=root, check=True)
+
+            for field, key in (
+                ("install.modes", "modes"),
+                ("anolisa_min_version", "anolisa_min_version"),
+            ):
+                with self.subTest(field=field):
+                    line = next(
+                        s for s in original.splitlines() if s.startswith(f"{key} = ")
+                    )
+                    compact = line.replace(" = ", "=", 1)
+                    text = original.replace(line, f"# {line}\n{compact}", 1)
+                    self.assertEqual(tomllib.loads(text), tomllib.loads(original))
+                    (root / "component.toml").write_text(text, encoding="utf-8")
+                    output = root / field
+                    result = self.build(root, output)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(field, result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_fixture_payload_and_sbom_fidelity(self) -> None:
         fixture = {
             "ai/example/SKILL.md": b"# Example skill\nFixed packaging fixture.\n",
