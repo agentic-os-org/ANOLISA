@@ -136,12 +136,17 @@ ssh-keygen -t rsa -b 4096 -C "admin@example.com"
 ssh-copy-id admin@server
 
 # 手动部署（如果 ssh-copy-id 不可用）
-cat ~/.ssh/id_ed25519.pub | ssh admin@server "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+cat ~/.ssh/id_ed25519.pub | ssh admin@server \
+    'umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod go-w ~/.ssh ~/.ssh/authorized_keys'
 ```
+
+`~/.ssh` 或 `authorized_keys` 允许同组或其他用户写入时，sshd 会忽略其中的公钥。部分系统的默认 umask 是 `002`，所以上面的命令同时设置了权限。
 
 ### sshd_config 基本设置
 
-编辑 `/etc/ssh/sshd_config`：
+ALinux 4 的 `/etc/ssh/sshd_config` 开头就加载 `sshd_config.d/*.conf`。下面这些单值选项以先读到的为准，写在主配置后面的值会被已有的 drop-in 覆盖，且不会报错。例如系统自带的 `50-redhat.conf` 开启了 X11 转发，云镜像也可能用其他文件开启密码登录。
+
+drop-in 按文件名顺序加载。用 `sudoedit /etc/ssh/sshd_config.d/00-hardening.conf` 新建一个排在最前的文件，只写需要的设置。启用 `AllowGroups` 前，先确认当前登录账号属于其中的组。
 
 ```
 # 禁止 root 登录
@@ -172,6 +177,13 @@ ClientAliveCountMax 3
 # 重启前验证配置语法
 sudo sshd -t
 
+# 查看合并后实际生效的值
+sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|logingracetime|maxauthtries|allowgroups|clientalive[a-z]+) '
+```
+
+`sshd -t` 只检查语法。逐项对照 `sshd -T` 的输出和刚写入的值，不一致时先查找更早加载的配置，不要重启。主配置没有 `Include` 时 drop-in 不会加载，需要直接修改主配置中的对应选项。`Match` 块可能对部分用户使用其他值，可用 `sudo sshd -T -C user=用户名,host=客户端主机名,addr=客户端地址` 核对。
+
+```bash
 # 重启 sshd（保持当前会话打开直到验证通过）
 sudo systemctl restart sshd
 
