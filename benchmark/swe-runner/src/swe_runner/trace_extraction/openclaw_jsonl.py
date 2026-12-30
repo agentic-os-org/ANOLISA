@@ -479,9 +479,9 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
-def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
-    """Return heredoc delimiters and whether each belongs to a literal ``cat``."""
-    specs: list[tuple[str, bool, bool, bool]] = []
+def _heredoc_specs(line: str) -> list[tuple[str, bool, slice | None]] | None:
+    """Return delimiters, tab handling and the redirection span for literal ``cat`` input."""
+    specs: list[tuple[str, bool, slice | None]] = []
     quote: str | None = None
     segment_start = 0
     i = 0
@@ -553,7 +553,13 @@ def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
                 delimiter.append(ch)
         if not delimiter:
             return None
-        specs.append(("".join(delimiter), strip_tabs, quoted, is_cat))
+        redirect = None
+        if is_cat and quoted:
+            # A direct pipe to a shell turns the literal text back into a script.
+            pipe = re.match(r"[ \t]*\|[ \t]*([^\s;&|()<>]+)", line[pos:])
+            if pipe is None or os.path.basename(pipe[1]) not in _SHELL_NAMES:
+                redirect = slice(start, pos)
+        specs.append(("".join(delimiter), strip_tabs, redirect))
         i = max(pos, start + 2)
     return specs or None
 
@@ -568,9 +574,9 @@ def _strip_literal_cat_heredocs(command: str) -> str:
             index += 1
             continue
         body_index = index + 1
-        removals: list[tuple[int, int]] = []
+        removals: list[tuple[slice, int, int]] = []
         complete = True
-        for delimiter, strip_tabs, quoted, is_cat in specs:
+        for delimiter, strip_tabs, redirect in specs:
             body_start = body_index
             while body_index < len(lines):
                 candidate = lines[body_index].rstrip("\r\n")
@@ -582,15 +588,20 @@ def _strip_literal_cat_heredocs(command: str) -> str:
             else:
                 complete = False
                 break
-            if is_cat and quoted:
-                removals.append((body_start, body_index + 1))
+            if redirect is not None:
+                removals.append((redirect, body_start, body_index + 1))
             body_index += 1
-        if not complete:
+        if not complete or not removals:
             index += 1
             continue
-        for body_start, body_end in removals:
+        # A shell -c script may be scanned again after unwrapping. A leftover
+        # opener could consume real commands up to a later, reused delimiter.
+        header = list(lines[index])
+        for redirect, body_start, body_end in removals:
+            header[redirect] = " " * (redirect.stop - redirect.start)
             for body_line in range(body_start, body_end):
                 lines[body_line] = ""
+        lines[index] = "".join(header)
         index += 1
     return "".join(lines)
 
@@ -935,6 +946,8 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
             # Only the first operand after -c is a script. The rest is data.
             if _depth >= _MAX_SHELL_UNWRAP_DEPTH or not script:
                 return False
+            if "<<" in script:
+                script = _strip_literal_cat_heredocs(script)
             return _matches_command(script, pattern, _depth=_depth + 1)
         shell = re.match(
             r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+",
