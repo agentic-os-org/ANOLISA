@@ -19,6 +19,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "configure_model.py"
 
 
@@ -42,3 +44,32 @@ def test_print_summary_redacts_embedded_credentials_and_fails_closed(capsys) -> 
     assert "https://***@api.example.com/v1" in out
     assert "<invalid-url>" in out
     assert "https://plain.example.com/v1" in out
+
+
+@pytest.mark.parametrize("name", [
+    "key", "api_key", "apiKey", "ACCESS-TOKEN", "secret", "client_secret",
+    "password", "auth", "Authorization", "sig", "X-Amz-Signature",
+    "apiToken", "authToken", "AWSAccessKeyId", "X-Amz-Credential",
+    "credentials", "to%6ben", "access%5Ftoken",
+])
+def test_redact_query_and_fragment_values(name):
+    mod = _load_mod()
+    prefix = "https://[::1]:8000/v1?tag=a%20b&tag=b+c&empty=&flag"
+    url = f"{prefix}&{name}=one%3D&{name}=two#section?{name}=three&lang=en"
+    assert mod._redact_url(url) == f"{prefix}&{name}=***&{name}=***#section?{name}=***&lang=en"
+
+
+def test_summary_combines_userinfo_query_and_fragment(capsys):
+    mod = _load_mod()
+    plain = "https://api.example.org/v1?monkey=7&author=me&design=blue#help"
+    mod.print_summary(
+        {"model_id": "m", "base_url": "https://a:b@example.org/?token=hidden#password=private"},
+        {"model_id": "j", "base_url": plain},
+        {"model_id": "u", "base_url": "https://[bad/v1?key=malformed"},
+    )
+    out = capsys.readouterr().out
+    assert "https://***@example.org/?token=***#password=***" in out
+    assert plain in out
+    assert "<invalid-url>" in out
+    for value in ("hidden", "private", "malformed", "a:b"):
+        assert value not in out

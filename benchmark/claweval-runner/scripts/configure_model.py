@@ -33,6 +33,7 @@ Usage:
 import argparse
 import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -40,7 +41,7 @@ import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -444,7 +445,7 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
     print("\nDefaults from config.yaml:")
     print(f"  Model:    {_DEFAULT_MODEL_ID}")
     print(f"  Judge:    {_DEFAULT_JUDGE_MODEL_ID}")
-    print(f"  Base URL: {_DEFAULT_BASE_URL}")
+    print(f"  Base URL: {_redact_url(_DEFAULT_BASE_URL)}")
 
     try:
         # API key is required
@@ -485,19 +486,19 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
         # Model config with defaults
         print("\n-- Model (agent under test) --")
         model_id = prompt_input("Model ID", model_default)
-        base_url = prompt_input("Base URL", base_url_default)
+        base_url = _prompt_base_url(base_url_default)
         model = {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
         # Judge config with defaults
         print("\n-- Judge --")
         judge_model_id = prompt_input("Model ID", judge_default)
-        judge_base_url = prompt_input("Base URL", base_url_default)
+        judge_base_url = _prompt_base_url(base_url_default)
         judge = {"api_key": judge_api_key, "base_url": judge_base_url, "model_id": judge_model_id}
 
         # User agent config with defaults
         print("\n-- User Agent --")
         ua_model_id = prompt_input("Model ID", model_default)
-        ua_base_url = prompt_input("Base URL", base_url_default)
+        ua_base_url = _prompt_base_url(base_url_default)
         ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
         model["api_key"] = _clean_credential("API Key", api_key)
         model["base_url"] = _clean_credential("Model Base URL", base_url)
@@ -610,18 +611,46 @@ def run_cli(args):
     print_summary(model, judge, ua_model)
 
 
+_CREDENTIAL_NAME = re.compile(
+    r"(?:^|[^a-z0-9])(?:keys?|apikey|(?:aws)?accesskey(?:id)?|tokens?|"
+    r"(?:access|refresh|id|api|auth|bearer)token|secrets?|(?:api|client)secret|"
+    r"passwords?|passwd|pwd|auth|oauth|authorization|sig|signatures?|"
+    r"credentials?)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _redact_params(text: str) -> str:
+    """Decode names for matching only. Keep original spelling, order and separators."""
+    fields = re.split(r"([&;])", text)
+    for index in range(0, len(fields), 2):
+        name, sep, value = fields[index].partition("=")
+        if sep and value and _CREDENTIAL_NAME.search(unquote_plus(name)):
+            fields[index] = name + "=***"
+    return "".join(fields)
+
+
+def _prompt_base_url(default: str) -> str:
+    """Keep the unmasked default out of the prompt and the mask out of YAML."""
+    return prompt_input(f"Base URL [{_redact_url(default)}]") or default
+
+
 def _redact_url(url: object) -> str:
-    """Strip embedded userinfo credentials from a URL before printing."""
+    """Mask credentials in the displayed URL, including fragment parameters."""
     if not isinstance(url, str):
         return "<invalid-url>"
     try:
         parts = urlsplit(url)
     except ValueError:
         return "<invalid-url>"
-    if "@" not in parts.netloc:
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    query = _redact_params(parts.query)
+    fragment = _redact_params(parts.fragment)
+    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
         return url
-    host = parts.netloc.rsplit("@", 1)[1]
-    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
 
 def print_summary(model: dict, judge: dict, user_agent_model: dict):
