@@ -292,6 +292,7 @@ fn parse_agent_file(
             format!("agent file is not UTF-8: {}", canonical.display()),
         )
     })?;
+    let content = content.replace("\r\n", "\n");
     let (frontmatter, prompt) = split_frontmatter(&content).map_err(|error| {
         let boundary = match error {
             FrontmatterBoundaryError::MissingOpening => "opening",
@@ -341,6 +342,7 @@ enum FrontmatterBoundaryError {
 }
 
 fn split_frontmatter(content: &str) -> Result<(&str, &str), FrontmatterBoundaryError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let content = content
         .strip_prefix("---\n")
         .ok_or(FrontmatterBoundaryError::MissingOpening)?;
@@ -625,6 +627,42 @@ mod tests {
     }
 
     #[test]
+    fn crlf_and_bom_frontmatter_parse_like_lf() {
+        for (content, expected_prompt) in [
+            (
+                "---\nname: reviewer\ndescription: Review incidents\n---\n\nBounded prompt.",
+                "Bounded prompt.",
+            ),
+            (
+                concat!(
+                    "---\r\nname: reviewer\r\ndescription: Review incidents\r\n",
+                    "---\r\n\r\nBounded\r\nprompt."
+                ),
+                "Bounded\nprompt.",
+            ),
+            (
+                concat!(
+                    "\u{feff}---\r\nname: reviewer\r\ndescription: Review incidents\r\n",
+                    "---\r\n\r\nBounded\r\nprompt."
+                ),
+                "Bounded\nprompt.",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let manager = package(root.path(), &[("reviewer.md", content)]);
+            assert!(manager
+                .catalog_diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.code != "extension_agent_invalid"));
+            let allowed = ["read_file"].into_iter().map(str::to_string).collect();
+            let registry = AgentRegistry::build(&manager, &allowed, true, ApprovalMode::Auto);
+            let agent = &registry.list()[0];
+            assert_eq!(agent.id, "example.ops/agent/reviewer");
+            assert_eq!(agent.prompt, expected_prompt);
+        }
+    }
+
+    #[test]
     fn missing_frontmatter_boundaries_report_safe_specific_diagnostics() {
         for (content, expected, secret) in [
             (
@@ -634,6 +672,11 @@ mod tests {
             ),
             (
                 "---\nname: reviewer\nclosing-secret",
+                "missing the closing YAML frontmatter boundary",
+                "closing-secret",
+            ),
+            (
+                "\u{feff}---\r\nname: reviewer\r\nclosing-secret",
                 "missing the closing YAML frontmatter boundary",
                 "closing-secret",
             ),
