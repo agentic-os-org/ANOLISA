@@ -1,6 +1,7 @@
 """Exercise the read-only Sentinel checks shipped with redis-admin."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -179,3 +180,101 @@ class SentinelTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("Sentinel", result.stderr)
+
+    def test_closed_stdout_exits_1_without_traceback(self) -> None:
+        reply = json.dumps([record(f"master-{i}") for i in range(30)])
+        proc = subprocess.Popen(
+            [sys.executable, "scripts/redis_sentinel.py"],
+            cwd=SKILL,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc.stdout.close()
+        _, stderr = proc.communicate(reply, timeout=5)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Cannot write the Sentinel result to stdout", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("BrokenPipeError", stderr)
+
+    def test_closed_stdout_master_addr_exits_1(self) -> None:
+        for flags in ([], ["-u"]):
+            with self.subTest(flags=flags):
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        *flags,
+                        "scripts/redis_sentinel.py",
+                        "--master-addr",
+                    ],
+                    cwd=SKILL,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                proc.stdout.close()
+                _, stderr = proc.communicate('["127.0.0.1", "26379"]', timeout=5)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("Cannot write the Sentinel result to stdout", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertNotIn("Exception ignored", stderr)
+
+    def test_preclosed_stdout_fd_exits_1_without_traceback(self) -> None:
+        reply = json.dumps([record("master-0")])
+        result = subprocess.run(
+            [sys.executable, "scripts/redis_sentinel.py"],
+            cwd=SKILL,
+            input=reply,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=lambda: os.close(1),
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot write the Sentinel result to stdout", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
+
+    def test_stdout_fd_closed_after_startup_exits_1(self) -> None:
+        for flags in ([], ["-u"]):
+            with self.subTest(flags=flags):
+                driver = (
+                    "import importlib.util, io, os, sys\n"
+                    "spec = importlib.util.spec_from_file_location("
+                    "'redis_sentinel', sys.argv[1])\n"
+                    "module = importlib.util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(module)\n"
+                    "sys.stdin = io.StringIO(sys.argv[2])\n"
+                    "os.close(1)\n"
+                    "sys.exit(module.main())\n"
+                )
+                reply = json.dumps([record("master-0")])
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        *flags,
+                        "-B",
+                        "-c",
+                        driver,
+                        str(SKILL / "scripts/redis_sentinel.py"),
+                        reply,
+                    ],
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                    env={
+                        k: v
+                        for k, v in os.environ.items()
+                        if k != "PYTHONUNBUFFERED"
+                    },
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(
+                    "Cannot write the Sentinel result to stdout", result.stderr
+                )
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("Exception ignored", result.stderr)

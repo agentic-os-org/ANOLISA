@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from typing import Dict, Sequence
 
@@ -65,35 +66,78 @@ def master_address(reply: object) -> str:
     return f"{host}\n{port}"
 
 
+def _report_stdout_failure() -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    # Python flushes sys.stdout at shutdown; point it at devnull so a
+    # closed pipe cannot raise again and change the exit status.
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    print("Cannot write the Sentinel result to stdout", file=sys.stderr)
+    return 1
+
+
 def main(argv: Sequence[str] = ()) -> int:
+    if sys.stdout is None:
+        return _report_stdout_failure()
+    code = 0
+    try:
+        code = _run(argv)
+    except OSError:
+        return _report_stdout_failure()
+    except SystemExit as error:
+        if isinstance(error.code, str):
+            sys.stderr.write(error.code + "\n")
+            code = 1
+        elif error.code not in (None, 0):
+            code = error.code if isinstance(error.code, int) else 1
+    try:
+        sys.stdout.flush()
+    except OSError:
+        return _report_stdout_failure()
+    return code
+
+
+def _run(argv: Sequence[str] = ()) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--master-addr", action="store_true", help="read a master address reply"
     )
     args = parser.parse_args(argv)
     alerts, others = [], []
+    address = None
     try:
         reply = load_reply(sys.stdin)
         if args.master_addr:
             if reply is None:
                 print("Sentinel reported an unknown master name", file=sys.stderr)
                 return 1
-            print(master_address(reply))
-            return 0
-        if not isinstance(reply, list):
-            raise ValueError
-        # Check every row before displaying a bounded view of the reply.
-        for fields in reply:
-            row = instance(fields)
-            flags = row["flags"].split(",")
-            if ALERTS.intersection(flags) or row.get("master-link-status") == "err":
-                alerts.append(row)
-            else:
-                others.append(row)
+            address = master_address(reply)
+        else:
+            if not isinstance(reply, list):
+                raise ValueError
+            # Check every row before displaying a bounded view of the reply.
+            for fields in reply:
+                row = instance(fields)
+                flags = row["flags"].split(",")
+                if ALERTS.intersection(flags) or row.get("master-link-status") == "err":
+                    alerts.append(row)
+                else:
+                    others.append(row)
     except (ValueError, OSError, RecursionError):
         kind = "master address" if args.master_addr else "list"
         print(f"Expected a Sentinel {kind} from redis-cli -2 --json", file=sys.stderr)
         return 1
+    if address is not None:
+        print(address)
+        return 0
 
     shown = (alerts + others)[:LIMIT]
     print(f"total={len(reply)} flagged={len(alerts)} omitted={len(reply) - len(shown)}")
