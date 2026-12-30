@@ -152,6 +152,68 @@ def test_known_id_still_wins_over_newer_transcript_and_trajectory(trial: Trial) 
     assert report is not None and report["total_tokens"] == 10
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_rewritten_tool_result_counts_only_the_active_rounds(trial: Trial, failed: bool) -> None:
+    sessions, run = trial
+    result = {"type": "message", "parentId": "a", "message": {"role": "toolResult"}}
+    write_rows(
+        sessions / "active.jsonl",
+        20,
+        {"type": "session", "version": 3, "id": "active"},
+        dict(usage(10, 2), id="a", parentId=None),
+        dict(result, id="full"),
+        dict(usage(11, 2), id="b", parentId="full"),
+        # Shortening the first result replays the suffix with fresh IDs.
+        dict(result, id="short"),
+        dict(usage(11, 2), id="replayed", parentId="short"),
+        {"type": "thinking_level_change", "id": "level", "parentId": "replayed"},
+        dict(usage(11, 2), id="repeat", parentId="level"),
+        dict(usage(8, 1), id="answer", parentId="repeat"),
+    )
+    report = run("active", failed=failed)
+    assert report is not None
+    assert report["num_rounds"] == 4
+    assert report["total_input"] == 40
+    assert report["total_output"] == 7
+    assert report["total_tokens"] == 47
+    assert [r["input_delta"] for r in report["rounds"]] == [10, 1, 0, -3]
+    assert [r["cumulative"] for r in report["rounds"]] == [12, 25, 38, 47]
+
+
+def test_non_assistant_leaf_does_not_borrow_an_abandoned_answer(trial: Trial) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl",
+        20,
+        {"type": "message", "id": "u", "parentId": None, "message": {"role": "user"}},
+        dict(usage(10, 2), id="old", parentId="u"),
+        {"type": "custom", "id": "leaf", "parentId": "u"},
+    )
+    assert run("active") is None
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"id": "b", "parentId": "missing"},
+        {"id": "b", "parentId": "b"},
+        {"id": "a", "parentId": None},
+        {"id": "b", "parentId": []},
+        {"parentId": "a"},
+        {"id": "b"},
+    ],
+)
+def test_ambiguous_session_links_omit_usage(trial: Trial, link: dict) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl",
+        20,
+        dict(usage(10, 2), id="a", parentId=None),
+        dict(usage(20, 3), **link),
+    )
+    assert run("active") is None
+
+
 def test_one_file_two_sessions(trial: Trial) -> None:
     sessions, run = trial
     fixture = Path(__file__).resolve().parent / "fixtures" / "conflicting_session_headers.jsonl"

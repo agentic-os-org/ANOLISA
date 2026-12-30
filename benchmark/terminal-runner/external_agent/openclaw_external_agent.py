@@ -98,6 +98,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterable, Iterator
 from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 
@@ -880,8 +881,23 @@ class _SessionHeader(NamedTuple):
     session_id: str | None
 
 
-def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None] | None:
-    """Decode once, retaining only the header ID or validated round counts."""
+_UNLINKED = object()
+_RoundUsage = tuple[int, int]
+
+
+class _SessionRound(NamedTuple):
+    usage: _RoundUsage
+    previous: _SessionRound | None
+
+
+class _SessionLinkError(ValueError):
+    """The active transcript cannot be determined from the entry links."""
+
+
+def _session_record(
+    line: bytes,
+) -> _SessionHeader | tuple[object, object, _RoundUsage | None] | None:
+    """Decode once, retaining only the header ID or entry links and counts."""
     try:
         event = json.loads(
             line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
@@ -898,6 +914,62 @@ def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None]
         if isinstance(raw_id, str) and raw_id.strip():
             return _SessionHeader(raw_id.strip())
         return _SessionHeader(None)
+    return event.get("id"), event.get("parentId", _UNLINKED), _session_usage(event)
+
+
+def _session_records(lines: Iterable[bytes]) -> Iterator[_SessionHeader | _RoundUsage]:
+    """Stream flat logs. For linked sessions keep only the links and counts."""
+    flat_ids: set[str] | None = None
+    tips: dict[str, _SessionRound | None] = {}
+    last: _SessionRound | None = None
+    for line in lines:
+        record = _session_record(line)
+        if record is None:
+            continue
+        if isinstance(record, _SessionHeader):
+            yield record
+            continue
+
+        entry_id, parent, usage = record
+        if parent is _UNLINKED:
+            if usage is None or entry_id is _DUPLICATE_FIELD:
+                continue
+            if tips:
+                raise _SessionLinkError("unlinked round in linked session")
+            if flat_ids is None:
+                flat_ids = set()
+            if isinstance(entry_id, str) and entry_id.strip():
+                if entry_id in flat_ids:
+                    continue
+                flat_ids.add(entry_id)
+            yield usage
+            continue
+
+        if flat_ids is not None:
+            raise _SessionLinkError("linked entry after unlinked round")
+        if not isinstance(entry_id, str) or not entry_id.strip() or entry_id in tips:
+            raise _SessionLinkError("missing or repeated entry ID")
+        if parent is not None and (not isinstance(parent, str) or parent not in tips):
+            raise _SessionLinkError("parent must precede its child")
+
+        # Tool results and metadata point to the same last round as their parent.
+        last = tips[parent] if parent is not None else None
+        if usage is not None:
+            last = _SessionRound(usage, last)
+        tips[entry_id] = last
+
+    # OpenClaw may replay a suffix with fresh IDs after shortening a tool
+    # result. Resume from the last entry, even when it is not a message.
+    tips.clear()
+    active: list[_RoundUsage] = []
+    while last is not None:
+        active.append(last.usage)
+        last = last.previous
+    while active:
+        yield active.pop()
+
+
+def _session_usage(event: dict[str, Any]) -> _RoundUsage | None:
     if event.get("type") != "message":
         return None
     message = _dict_or_empty(event.get("message"))
@@ -910,12 +982,7 @@ def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None]
     out = _token_count(usage.get("output", 0))
     if inp is None or out is None:
         return None
-    event_id = event.get("id")
-    if event_id is _DUPLICATE_FIELD:
-        return None
-    if not isinstance(event_id, str) or not event_id.strip():
-        event_id = None
-    return inp, out, event_id
+    return inp, out
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -1545,16 +1612,12 @@ class OpenClawExternalAgent(BaseAgent):
         total_input = 0
         total_output = 0
         prev_input = 0
-        seen_event_ids: set[str] = set()
         expected_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
         header_ids: set[str] = set()
 
         try:
             with open(jsonl_path, "rb") as f:
-                for line in f:
-                    record = _session_record(line)
-                    if record is None:
-                        continue
+                for record in _session_records(f):
                     if isinstance(record, _SessionHeader):
                         header_id = record.session_id
                         if header_id == "":
@@ -1566,11 +1629,7 @@ class OpenClawExternalAgent(BaseAgent):
                             if len(header_ids) > 1:
                                 return None
                         continue
-                    inp, out, event_id = record
-                    if event_id is not None:
-                        if event_id in seen_event_ids:
-                            continue
-                        seen_event_ids.add(event_id)
+                    inp, out = record
                     delta = inp - prev_input
                     total_input += inp
                     total_output += out
@@ -1585,10 +1644,15 @@ class OpenClawExternalAgent(BaseAgent):
                             "cumulative": total_input + total_output,
                         }
                     )
+        except _SessionLinkError as exc:
+            self.logger.warning("%s: skipping ambiguous session usage: %s", _LOG_PREFIX, exc)
+            return None
         except OSError:
             self.logger.warning(
                 "%s: failed to read session tokens from %s",
-                _LOG_PREFIX, jsonl_path, exc_info=True,
+                _LOG_PREFIX,
+                jsonl_path,
+                exc_info=True,
             )
             return None
 
