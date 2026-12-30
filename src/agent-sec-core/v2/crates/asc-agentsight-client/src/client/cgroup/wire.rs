@@ -54,6 +54,7 @@ impl CoverageMode {
 #[derive(Serialize)]
 #[serde(tag = "command", content = "params", rename_all = "snake_case")]
 pub(super) enum Operation<'a> {
+    Session(super::session::Command<'a>),
     GetCapabilities,
     RegisterCgroupTarget {
         kernel_boot_id: &'a str,
@@ -117,6 +118,7 @@ enum Body {
 #[derive(Deserialize)]
 #[serde(tag = "response", content = "data", rename_all = "snake_case")]
 pub(super) enum Reply {
+    Session(super::session::Response),
     Capabilities(Capabilities),
     Registered(Target),
     Binding(Status),
@@ -257,6 +259,7 @@ fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
             let classify = if matches!(
                 operation,
                 Operation::RegisterCgroupTarget { .. }
+                    | Operation::Session(_)
                     | Operation::RegisterObservedCgroupTarget { .. }
                     | Operation::ApplyCgroupFilePolicy { .. }
                     | Operation::GetBinding { .. }

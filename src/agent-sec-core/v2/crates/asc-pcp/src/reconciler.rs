@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use asc_foundation_types::ResourceId;
 use asc_policy_types::binding::{
-    BindingStatus, DeployStatus, DeploymentStatus, PreparedBinding, SkippedStatement,
-    TranslateStatus,
+    BindingInstance, BindingStatus, DeployStatus, DeploymentStatus, PreparedBinding,
+    SkippedStatement, TranslateStatus,
 };
 use asc_policy_types::target::{TargetBindingPlan, TranslationOutcome};
 
@@ -23,6 +23,8 @@ pub type RoutePlan = (
     Result<(TargetBindingPlan, Vec<SkippedStatement>), Failure>,
 );
 type PlanBuilder = dyn Fn(&PreparedBinding) -> Result<Vec<RoutePlan>, Failure> + Send + Sync;
+type GroupBuilder = dyn Fn(&PreparedBinding, &[PreparedBinding]) -> RoutePlan + Send + Sync;
+type GroupLocks = BTreeMap<(BindingInstance, Option<String>), Arc<Mutex<crate::AttemptSchedule>>>;
 type PreparedTarget = (PreparedAttempt, Arc<dyn TargetDeploymentClient>);
 
 /// Pure orchestration over repository, Adapter and Client ports. The caller
@@ -34,6 +36,8 @@ pub struct BindingReconciler {
     apply_route: String,
     route_selector: Option<Arc<RouteSelector>>,
     plan_builder: Option<Arc<PlanBuilder>>,
+    group_builder: Option<Arc<GroupBuilder>>,
+    groups: Mutex<GroupLocks>,
     clock: Arc<dyn Clock>,
     retry: RetryPolicy,
 }
@@ -63,6 +67,8 @@ impl BindingReconciler {
             apply_route,
             route_selector: None,
             plan_builder: None,
+            group_builder: None,
+            groups: Mutex::default(),
             clock,
             retry,
         })
@@ -107,6 +113,18 @@ impl BindingReconciler {
         self
     }
 
+    /// Reconcile one complete installation per verified cgroup and optional session.
+    /// The first argument supplies deployment identity only. Translate the source
+    /// Bindings independently so statement IDs stay local to each policy.
+    #[must_use]
+    pub fn with_cgroup_planner(
+        mut self,
+        build: impl Fn(&PreparedBinding, &[PreparedBinding]) -> RoutePlan + Send + Sync + 'static,
+    ) -> Self {
+        self.group_builder = Some(Arc::new(build));
+        self
+    }
+
     /// Shares the exact clock used to compute retry deadlines with the scheduler.
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
@@ -130,6 +148,73 @@ impl BindingReconciler {
     /// The caller must catch the attempt panic, inspect committed state and finish
     /// scheduling this ID before continuing other work. Unwinding never proves remote absence.
     pub fn reconcile(
+        &self,
+        id: &ResourceId,
+        schedule: &mut crate::AttemptSchedule,
+    ) -> Result<Disposition, StoreError> {
+        if let Some(build) = &self.group_builder
+            && let Some(source) = self.state.read(id)?
+            && let BindingInstance::Cgroup(_) = &source.binding.spec.scope.instance
+        {
+            let scope = &source.binding.spec.scope;
+            let key = (scope.instance.clone(), scope.session_id.clone());
+            let lock = {
+                let mut groups = self
+                    .groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A sibling notification must respect the same retry deadline.
+                // Keep a schedule only during execution or backoff.
+                groups.retain(|_, lock| {
+                    Arc::strong_count(lock) > 1
+                        || lock.try_lock().is_ok_and(|s| s.next_attempt_at.is_some())
+                });
+                groups.entry(key).or_default().clone()
+            };
+            let mut shared = match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Ok(Disposition::DeferredAt {
+                        at: self.clock.now_ms().saturating_add(100),
+                    });
+                }
+            };
+            // Reload under the group lock. A sibling may have finished this
+            // notification or changed a Delete into a full replacement.
+            let Some(group) = self.state.repository.clone().cgroup_attempt(id)? else {
+                return Ok(Disposition::Skipped);
+            };
+            let build = build.clone();
+            let core = Self {
+                state: crate::state::ReconcileState {
+                    repository: group.repository,
+                },
+                adapter: self.adapter.clone(),
+                client_factories: self.client_factories.clone(),
+                apply_route: self.apply_route.clone(),
+                route_selector: None,
+                plan_builder: Some(Arc::new(move |binding| {
+                    Ok(vec![build(binding, &group.sources)])
+                })),
+                group_builder: None,
+                groups: Mutex::default(),
+                clock: self.clock.clone(),
+                retry: self.retry,
+            };
+            // A retained write belongs exclusively to its pinned membership.
+            // A new attempt replays durable targets rather than applying a
+            // previous batch's completion to a different set of sources.
+            shared.slot = ExecutionSlot::default();
+            let result = core.reconcile_one(&group.id, &mut shared);
+            schedule.status_version = shared.status_version;
+            schedule.next_attempt_at = shared.next_attempt_at;
+            return result;
+        }
+        self.reconcile_one(id, schedule)
+    }
+
+    fn reconcile_one(
         &self,
         id: &ResourceId,
         schedule: &mut crate::AttemptSchedule,

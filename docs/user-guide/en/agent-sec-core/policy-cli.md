@@ -989,7 +989,17 @@ To restrict the rule to a specific Pod, add
 `principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`.
 A standalone host uses `principal has cgroupId && principal.cgroupId == "5690"` in place of the container predicate.
 Host enforcement needs a compatible provider. Only Kubernetes enforcement has been verified with the current mountless Sight preview.
-Policies for one container share a Scope and keep separate Bindings. Each registration currently allows one active Binding.
+Policies for one container share a Scope and keep separate Bindings.
+SecCore combines file rules for the same verified instance and session into one plan.
+The whole-cgroup baseline has its own plan. Removing a Policy rebuilds only the affected plans.
+Removing the last source withdraws its installation. If the same path has incompatible
+kinds or exclusions, or the group exceeds 64 targets, resolve the conflict before retrying.
+To prepare a session-specific Binding, add `principal has sessionId && principal.sessionId == "A"` to the same `when` clause.
+Use the Runtime's exact case-sensitive ID of at most 256 UTF-8 bytes.
+Session deployment requires an observed Kubernetes memory-v1 cgroup and a compatible
+ActPlane Session enforcer. Removing the last Session rule clears its restrictions
+and preserves container rules. A Session that has never received a policy cannot
+access managed directories under this candidate protocol.
 After creating the Policy, check for `READY` on the Binding for the current container and revision.
 See [deployment requirements and limits](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies).
 
@@ -1209,7 +1219,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
 or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
 
-When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 4. To roll back to a daemon that supports only version 3, restore the consistent pre-upgrade backup before starting it.
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. Back up the policy database before the first start, which upgrades it to SQLite schema version 6. To roll back to a daemon that cannot open version 6, restore the consistent pre-upgrade backup before starting it.
 
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with

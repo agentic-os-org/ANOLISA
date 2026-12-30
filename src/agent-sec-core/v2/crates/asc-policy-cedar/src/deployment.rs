@@ -1,16 +1,20 @@
 //! Derives deployment selectors and deployment views without changing the authored policy.
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use asc_policy_types::binding::valid_session_id;
 use asc_policy_types::cedar::CedarPolicySource;
 use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection};
+use asc_policy_types::scope::ScopeSelector;
 use cedar_policy::pst::{
-    BinaryOp, Clause, Expr, Literal, PolicySet, PrincipalConstraint, StaticPolicy, Var,
+    BinaryOp, Clause, Expr, LinkedHashMap, Literal, PolicySet, PrincipalConstraint, StaticPolicy,
+    Var,
 };
 use cedar_policy::{ActionConstraint, ResourceConstraint};
 
 use crate::CedarError;
 
-/// One exact subject that the corresponding discovery worker can verify.
+/// Discovery target and optional session restriction for one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubjectSelector {
     /// Discover matching process trees using the configured agent mapping.
@@ -21,14 +25,56 @@ pub enum SubjectSelector {
         owner_uid: Option<u32>,
     },
     /// Select a non-root cgroup by kernel ID on a standalone host.
-    CgroupId(u64),
+    CgroupId {
+        /// Canonical kernel cgroup ID.
+        cgroup_id: u64,
+        /// Restrict this statement to a session in the discovered cgroup.
+        session_id: Option<String>,
+    },
     /// Resolve the named container to its current cgroup in the configured Pod.
     Kubernetes {
         /// Optional restriction on the configured Pod's immutable UID.
         pod_uid: Option<String>,
         /// Pod spec name, stable across replacements of this container.
         container_name: String,
+        /// Restrict this statement to a session in the discovered container.
+        session_id: Option<String>,
     },
+}
+
+impl SubjectSelector {
+    /// Matches the cgroup part of a subject against a resolved discovery target.
+    #[must_use]
+    pub fn matches_cgroup(&self, selector: &ScopeSelector) -> bool {
+        match (self, selector) {
+            (Self::CgroupId { cgroup_id, .. }, ScopeSelector::CgroupId { cgroup_id: id }) => {
+                cgroup_id == id
+            }
+            (
+                Self::Kubernetes {
+                    pod_uid,
+                    container_name,
+                    ..
+                },
+                ScopeSelector::KubernetesContainerCgroup {
+                    pod_uid: uid,
+                    container_name: name,
+                },
+            ) => container_name == name && pod_uid.as_ref().is_none_or(|expected| expected == uid),
+            _ => false,
+        }
+    }
+
+    /// Session qualifier for the Binding. Discovery uses only the cgroup target.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Process { .. } => None,
+            Self::CgroupId { session_id, .. } | Self::Kubernetes { session_id, .. } => {
+                session_id.as_deref()
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,6 +83,8 @@ struct Predicates {
     uid: Option<u32>,
     has_agent: bool,
     has_uid: bool,
+    has_session: bool,
+    session_id: Option<String>,
     cgroup: CgroupPredicates,
 }
 
@@ -77,11 +125,15 @@ fn kubernetes_attr(base: &Expr) -> bool {
 
 impl Predicates {
     fn finish(self, cgroup: bool) -> Result<Option<SubjectSelector>, &'static str> {
+        if self.has_session != self.session_id.is_some() {
+            return Err("sessionId requires both a presence guard and an exact value");
+        }
         if self.cgroup.has_pod_uid && self.cgroup.pod_uid.is_none() {
             return Err("podUid presence requires an exact value");
         }
         if !cgroup {
-            if self.cgroup.has_id
+            if self.has_session
+                || self.cgroup.has_id
                 || self.cgroup.has_kubernetes
                 || self.cgroup.cgroup_id.is_some()
                 || self.cgroup.pod_uid.is_some()
@@ -109,11 +161,15 @@ impl Predicates {
             self.cgroup.container_name,
             self.cgroup.pod_uid,
         ) {
-            (true, Some(id), false, None, None) => Ok(Some(SubjectSelector::CgroupId(id))),
+            (true, Some(cgroup_id), false, None, None) => Ok(Some(SubjectSelector::CgroupId {
+                cgroup_id,
+                session_id: self.session_id,
+            })),
             (false, None, true, Some(container_name), pod_uid) => {
                 Ok(Some(SubjectSelector::Kubernetes {
                     pod_uid,
                     container_name,
+                    session_id: self.session_id,
                 }))
             }
             _ => Err("select exactly one cgroupId or Kubernetes containerName"),
@@ -122,6 +178,18 @@ impl Predicates {
 
     fn equality(&mut self, attr: &Expr, value: &Expr) -> Result<(), &'static str> {
         match (attr, value) {
+            (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
+                if matches!(expr.as_ref(), Expr::Var(Var::Principal)) && attr == "sessionId" =>
+            {
+                if !valid_session_id(value)
+                    || self
+                        .session_id
+                        .replace(value.to_string())
+                        .is_some_and(|prev| prev != value.as_str())
+                {
+                    return Err("expected one valid sessionId");
+                }
+            }
             (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
                 if matches!(expr.as_ref(), Expr::Var(Var::Principal)) && attr == "cgroupId" =>
             {
@@ -210,6 +278,7 @@ impl Predicates {
                 match attrs.head.as_str() {
                     "cgroupId" => self.cgroup.has_id = true,
                     "kubernetes" => self.cgroup.has_kubernetes = true,
+                    "sessionId" => self.has_session = true,
                     "agentType" => self.has_agent = true,
                     "ownerUid" => self.has_uid = true,
                     _ => return Err("unsupported principal attribute in deployment selector"),
@@ -243,10 +312,10 @@ impl Predicates {
     }
 }
 
-/// Separates exact process predicates from the residual backend rule.
-/// Only the caller that established the selector may execute the residual.
+/// Separates exact subject predicates from the residual backend rule.
+/// The caller must enforce both the discovery target and any session qualifier.
 /// # Errors
-/// Identifies the source statement when its principal cannot be represented by a Scope.
+/// Identifies the source statement when its principal cannot be represented by a Binding.
 pub fn split_subject(
     policy: &StaticPolicy,
 ) -> Result<(Option<SubjectSelector>, StaticPolicy), CedarError> {
@@ -291,13 +360,62 @@ pub fn split_subject(
     ))
 }
 
-/// Resolves source IDs against their pinned revision and retains original Cedar identities.
+/// Resolves one Binding's statements against their pinned revision and session.
 /// # Errors
 /// Rejects invalid source, missing identities, or a subject that discovery cannot discharge.
 pub fn selected_pst(
     source: &CedarPolicySource,
     selection: &DeploymentSelection,
 ) -> Result<PolicySet, CedarError> {
+    binding_projection(source, selection, None)
+}
+
+/// Recheck both parts of a cgroup subject before dropping its predicates.
+///
+/// # Errors
+/// Rejects a mismatched container, session or source statement.
+pub fn selected_cgroup_pst(
+    source: &CedarPolicySource,
+    selection: &DeploymentSelection,
+    target: &ScopeSelector,
+) -> Result<PolicySet, CedarError> {
+    binding_projection(source, selection, Some(target))
+}
+
+fn binding_projection(
+    source: &CedarPolicySource,
+    selection: &DeploymentSelection,
+    target: Option<&ScopeSelector>,
+) -> Result<PolicySet, CedarError> {
+    let session_id = selection.single_session_id()?;
+    project_selection(source, selection, target)?
+        .remove(&session_id)
+        .ok_or_else(|| CedarError::Unsupported {
+            policy_id: "policy-set".into(),
+            reason: "deployment requires one nonempty selection",
+        })
+}
+
+/// Projects a Scope's statements for independent compiler checks at admission.
+/// The baseline comes first, then sessions in ID order, each in original source order.
+///
+/// # Errors
+/// Rejects the entire selection if any statement or fragment fails identity checks.
+pub fn selected_groups(
+    source: &CedarPolicySource,
+    selection: &DeploymentSelection,
+) -> Result<Vec<PolicySet>, CedarError> {
+    selection.validate_sessions()?;
+    Ok(project_selection(source, selection, None)?
+        .into_values()
+        .collect())
+}
+
+fn project_selection<'a>(
+    source: &CedarPolicySource,
+    selection: &'a DeploymentSelection,
+    target: Option<&ScopeSelector>,
+) -> Result<BTreeMap<Option<&'a str>, PolicySet>, CedarError> {
     if !selection
         .fragments
         .keys()
@@ -308,33 +426,64 @@ pub fn selected_pst(
             reason: "fragment has no matching selected statement",
         });
     }
-    let mut syntax = crate::pst(source)?;
-    let mut selected = syntax.policies.clone();
-    selected.clear();
-    for (id, policy) in &syntax.policies {
-        if selection.statement_ids.contains(&id.to_string()) {
-            let residual = deployment_fragment(
-                policy,
-                selection.fragments.get(&id.to_string()).map(String::as_str),
-            )?;
-            selected.insert(id.clone(), residual);
+    let mut groups = BTreeMap::new();
+    let mut selected = 0;
+    // Admission rejects templates. Move each static rule into exactly one group
+    // without cloning the complete policy set or reparsing it per session.
+    for (id, policy) in crate::pst(source)?.policies {
+        let statement = id.0.as_str();
+        if !selection.statement_ids.contains(statement) {
+            continue;
         }
+        let session_id = selection.session_ids.get(statement).map(String::as_str);
+        let fragment = selection.fragments.get(statement).map(String::as_str);
+        let residual = deployment_fragment(&policy, fragment, session_id, target)?;
+        let group = groups.entry(session_id).or_insert_with(|| PolicySet {
+            templates: LinkedHashMap::new(),
+            template_links: Vec::new(),
+            policies: LinkedHashMap::new(),
+        });
+        group.policies.insert(id, residual);
+        selected += 1;
     }
-    if selected.len() != selection.statement_ids.len() {
+    if selected == 0 || selected != selection.statement_ids.len() {
         return Err(CedarError::Unsupported {
             policy_id: "policy-set".into(),
-            reason: "deployment references a missing source statement",
+            reason: "deployment selection is empty or references a missing source statement",
         });
     }
-    syntax.policies = selected;
-    Ok(syntax)
+    Ok(groups)
 }
 
 fn deployment_fragment(
     original: &StaticPolicy,
     fragment: Option<&str>,
+    session_id: Option<&str>,
+    target: Option<&ScopeSelector>,
 ) -> Result<StaticPolicy, CedarError> {
     let (source_subject, source_residual) = split_subject(original)?;
+    if let Some(target) = target
+        && !source_subject
+            .as_ref()
+            .is_some_and(|subject| subject.matches_cgroup(target))
+    {
+        return Err(CedarError::Unsupported {
+            policy_id: original.id().to_string(),
+            reason: "deployment cgroup differs from its source statement",
+        });
+    }
+    // Never replay a session statement as a cgroup-wide rule if a snapshot
+    // lost its session mapping. Fragments must also retain this exact target.
+    if source_subject
+        .as_ref()
+        .and_then(SubjectSelector::session_id)
+        != session_id
+    {
+        return Err(CedarError::Unsupported {
+            policy_id: original.id().to_string(),
+            reason: "deployment sessionId differs from its source statement",
+        });
+    }
     let Some(text) = fragment else {
         return Ok(source_residual);
     };
@@ -416,12 +565,18 @@ impl StatementTarget {
         &self.original
     }
 
-    /// Lower a selected statement after verifying its preserved process selector.
+    /// Lower a selected statement after verifying its preserved subject selector.
     ///
     /// # Errors
     /// Rejects an unrepresentable selector or inconsistent fragment identity.
     pub fn deployment_rule(&self, fragment: Option<&str>) -> Result<StaticPolicy, CedarError> {
-        deployment_fragment(&self.syntax, fragment)
+        let selector = self.subject.as_ref().ok().and_then(Option::as_ref);
+        deployment_fragment(
+            &self.syntax,
+            fragment,
+            selector.and_then(SubjectSelector::session_id),
+            None,
+        )
     }
 
     /// Complete Cedar text of this statement.
@@ -594,7 +749,8 @@ mod tests {
                 skipped: Vec::new(),
                 backend: DeploymentBackend::ActPlane,
                 statement_ids: ["policy0".into()].into(),
-                fragments: std::collections::BTreeMap::new(),
+                session_ids: BTreeMap::new(),
+                fragments: BTreeMap::new(),
             },
         )
         .unwrap();

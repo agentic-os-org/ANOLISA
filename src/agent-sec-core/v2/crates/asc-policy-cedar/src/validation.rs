@@ -237,8 +237,9 @@ fn validation_view(policies: &PolicySet) -> Result<Cow<'_, PolicySet>, CedarErro
 fn uses_cgroup_selector(statement: &StaticPolicy) -> bool {
     let body = statement.body();
     let attribute = |base: &Expr, attr: &str| {
-        (matches!(base, Expr::Var(Var::Principal)) && matches!(attr, "cgroupId" | "kubernetes"))
-            .then_some(true)
+        (matches!(base, Expr::Var(Var::Principal))
+            && matches!(attr, "cgroupId" | "kubernetes" | "sessionId"))
+        .then_some(true)
     };
     match &body.principal {
         PrincipalConstraint::Eq(EntityOrSlot::Entity(uid))

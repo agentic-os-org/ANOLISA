@@ -23,6 +23,7 @@ use asc_policy_types::{
     target::{Failure, FailureKind},
 };
 use rusqlite::{OptionalExtension, params};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const AUTOMATIC_RECORD_LIMIT: usize = 4096;
@@ -333,10 +334,12 @@ impl PapRepository for SqlitePolicyRepository {
                 // A restart can interrupt delivery after the Scope advanced but before
                 // discovery updated its Bindings. Only an exact current member may stay.
                 let assigned = &binding.binding.spec.policy;
-                let current = scope
-                    .policy_snapshots
-                    .iter()
-                    .any(|p| p.policy_id == assigned.policy_id && p.revision == assigned.revision);
+                let session = binding.binding.spec.scope.session_id.as_deref();
+                let current = scope.policy_snapshots.iter().any(|p| {
+                    p.policy_id == assigned.policy_id
+                        && p.revision == assigned.revision
+                        && binding_policy(p, session).as_deref() == Some(assigned)
+                });
                 if !current && retire(&mut binding)? {
                     save_binding(tx, &binding)?;
                     changed.push(receipt(&binding));
@@ -727,10 +730,6 @@ fn apply_automatic_scopes(
         }
         check_originals(tx, candidate)?;
         if let Some(row) = current {
-            if candidate.automatic_backend() == Some(DeploymentBackend::ActPlane) {
-                // Also repair Bindings left behind by earlier versions at startup.
-                fence_superseded_file_revisions(tx, candidate)?;
-            }
             if row.scope != *candidate {
                 let generation = row
                     .generation
@@ -738,22 +737,12 @@ fn apply_automatic_scopes(
                     .ok_or(StoreError::Corrupt)?;
                 crate::records::replace_scope_assignment(tx, candidate, generation)?;
                 if candidate.automatic_backend() == Some(DeploymentBackend::ActPlane) {
-                    // Withdrawal of a removed member needs no new process observation.
-                    for old in &row.scope.policy_snapshots {
-                        if !candidate
-                            .policy_snapshots
-                            .iter()
-                            .any(|p| p.policy_id == old.policy_id)
-                        {
-                            tx.execute(
-                                "UPDATE bindings SET phase='PENDING_DELETE',error_json=NULL,
-                                 status_version=status_version+1 WHERE scope_id=?1 AND policy_id=?2
-                                 AND phase IN ('PENDING_APPLY','APPLYING','READY','APPLY_FAILED')",
-                                params![id.as_str(), old.policy_id.as_str()],
-                            )?;
-                        }
-                    }
+                    retire_removed_groups(tx, &row.scope, candidate)?;
                 }
+            }
+            if candidate.automatic_backend() == Some(DeploymentBackend::ActPlane) {
+                // Also repair Bindings left behind by earlier versions at startup.
+                fence_superseded_file_revisions(tx, candidate)?;
             }
         } else {
             insert_scope(tx, candidate)?;
@@ -782,6 +771,66 @@ fn apply_automatic_scopes(
     }
     Ok(())
 }
+
+// Keep one reference to the pinned source per distinct group. A large Cedar
+// template only needs copying when materializing a particular Binding.
+type BindingGroups<'a> = BTreeMap<(&'a ResourceId, Option<&'a str>), &'a PreparedPolicy>;
+
+fn binding_policy<'a>(
+    policy: &'a PreparedPolicy,
+    session: Option<&str>,
+) -> Option<Cow<'a, PreparedPolicy>> {
+    if policy
+        .deployment
+        .as_ref()
+        .is_some_and(asc_policy_types::policy::DeploymentSelection::has_sessions)
+    {
+        policy.for_session(session).map(Cow::Owned)
+    } else {
+        session.is_none().then_some(Cow::Borrowed(policy))
+    }
+}
+
+fn binding_groups(scope: &PreparedScope) -> BindingGroups<'_> {
+    let mut groups = BTreeMap::new();
+    for policy in &scope.policy_snapshots {
+        if policy.contains_session(None) {
+            groups.insert((&policy.policy_id, None), policy);
+        }
+        if let Some(selection) = &policy.deployment {
+            for session in selection.session_ids.values() {
+                groups.insert((&policy.policy_id, Some(session.as_str())), policy);
+            }
+        }
+    }
+    groups
+}
+
+// A source revision can withdraw a single Session without removing the
+// Policy or Scope. Fence its in-flight writes even if discovery is offline.
+fn retire_removed_groups(
+    tx: &rusqlite::Transaction<'_>,
+    previous: &PreparedScope,
+    candidate: &PreparedScope,
+) -> Result<(), RepositoryError> {
+    let desired = binding_groups(candidate);
+    let mut retire = tx.prepare_cached(
+        "UPDATE bindings SET phase='PENDING_DELETE',error_json=NULL,status_version=status_version+1
+         WHERE scope_id=?1 AND policy_id=?2 AND session_id IS ?3
+         AND phase IN ('PENDING_APPLY','APPLYING','READY','APPLY_FAILED')",
+    )?;
+    for (policy_id, session_id) in binding_groups(previous).into_keys() {
+        if !desired.contains_key(&(policy_id, session_id)) {
+            retire.execute(params![
+                candidate.scope_id.as_str(),
+                policy_id.as_str(),
+                session_id
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 fn fence_superseded_file_revisions(
     tx: &rusqlite::Transaction<'_>,
     scope: &PreparedScope,
@@ -936,16 +985,21 @@ impl SqlitePolicyRepository {
             }
             let mut changed = Vec::new();
             let mut known = BTreeSet::new();
+            let desired = binding_groups(&scope.scope);
             for binding_id in binding_ids(tx, key)? {
                 let mut binding = read_binding(tx, &binding_id)?.ok_or(StoreError::Corrupt)?;
-                known.insert((
-                    binding.binding.spec.policy.policy_id.clone(),
-                    binding.binding.spec.scope.instance.clone(),
-                ));
-                if reconcile_existing(&mut binding, &scope.scope, instances, uids)? {
+                if reconcile_existing(&mut binding, &scope.scope, &desired, instances, uids)? {
                     save_binding(tx, &binding)?;
                     changed.push(receipt(&binding));
                 }
+                // Never reverse an outstanding deletion. A later observation
+                // can admit this key again after the old row has been removed.
+                let spec = binding.binding.spec;
+                known.insert((
+                    spec.policy.policy_id,
+                    spec.scope.instance,
+                    spec.scope.session_id,
+                ));
             }
             // Retirement and admission belong to different Binding identities.
             // Keep cleanup durable even when a backend rejects the new target.
@@ -957,32 +1011,15 @@ impl SqlitePolicyRepository {
                 {
                     continue;
                 }
-                for policy in &scope.scope.policy_snapshots {
-                    if !known.insert((policy.policy_id.clone(), instance.clone())) {
+                for (&(policy_id, session_id), policy) in &desired {
+                    if !known.insert((
+                        policy_id.clone(),
+                        instance.clone(),
+                        session_id.map(str::to_owned),
+                    )) {
                         continue;
                     }
-                    let snapshot = BindingStateSnapshot {
-                        binding: BindingView {
-                            spec: PreparedBinding {
-                                binding_id: id(uuid::Uuid::new_v4().to_string())?,
-                                binding_revision: Revision::new(1)
-                                    .map_err(|_| StoreError::Invalid)?,
-                                policy: policy.clone(),
-                                scope: BindingScope {
-                                    scope_id: key.clone(),
-                                    selector: scope.scope.selector.clone(),
-                                    instance: instance.clone(),
-                                },
-                            },
-                            status: BindingStatus::PendingApply.into(),
-                        },
-                        status_version: 1,
-                        deployments: Vec::new(),
-                    };
-                    snapshot
-                        .binding
-                        .validate()
-                        .map_err(PapError::InvalidBinding)?;
+                    let snapshot = new_binding(&scope.scope, instance, policy, session_id)?;
                     save_binding(tx, &snapshot)?;
                     #[cfg(feature = "fault-injection")]
                     fail::fail_point!("policy.sqlite.instances.binding_inserted");
@@ -993,6 +1030,34 @@ impl SqlitePolicyRepository {
         })
         .map_err(RepositoryError::pap)
     }
+}
+
+fn new_binding(
+    scope: &PreparedScope,
+    instance: &BindingInstance,
+    policy: &PreparedPolicy,
+    session_id: Option<&str>,
+) -> Result<BindingStateSnapshot, RepositoryError> {
+    let binding = BindingView {
+        spec: PreparedBinding {
+            binding_id: id(uuid::Uuid::new_v4().to_string())?,
+            binding_revision: Revision::new(1).map_err(|_| StoreError::Invalid)?,
+            policy: policy.for_session(session_id).ok_or(StoreError::Corrupt)?,
+            scope: BindingScope {
+                scope_id: scope.scope_id.clone(),
+                selector: scope.selector.clone(),
+                instance: instance.clone(),
+                session_id: session_id.map(str::to_owned),
+            },
+        },
+        status: BindingStatus::PendingApply.into(),
+    };
+    binding.validate().map_err(PapError::InvalidBinding)?;
+    Ok(BindingStateSnapshot {
+        binding,
+        status_version: 1,
+        deployments: Vec::new(),
+    })
 }
 
 fn verify_cgroup_observation<'a>(
@@ -1007,6 +1072,7 @@ fn verify_cgroup_observation<'a>(
             scope_id: row.scope.scope_id.clone(),
             selector: row.scope.selector.clone(),
             instance: instance.clone(),
+            session_id: None,
         }
         .validate()
         .map_err(PapError::InvalidBinding)?;
@@ -1036,14 +1102,15 @@ fn verify_cgroup_observation<'a>(
 fn reconcile_existing(
     binding: &mut BindingStateSnapshot,
     scope: &PreparedScope,
+    desired: &BindingGroups<'_>,
     instances: &[BindingInstance],
     uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
 ) -> Result<bool, RepositoryError> {
-    let Some(policy) = scope
-        .policy_snapshots
-        .iter()
-        .find(|policy| policy.policy_id == binding.binding.spec.policy.policy_id)
-        .filter(|_| instances.contains(&binding.binding.spec.scope.instance))
+    let spec = &binding.binding.spec;
+    let session = spec.scope.session_id.as_deref();
+    let Some(&policy) = desired
+        .get(&(&spec.policy.policy_id, session))
+        .filter(|_| instances.contains(&spec.scope.instance))
     else {
         return retire(binding);
     };
@@ -1059,14 +1126,15 @@ fn reconcile_existing(
     ) {
         return Ok(false);
     }
-    if &binding.binding.spec.policy != policy {
+    let policy = binding_policy(policy, session).ok_or(StoreError::Corrupt)?;
+    if &binding.binding.spec.policy != policy.as_ref() {
         binding.binding.spec.binding_revision = binding
             .binding
             .spec
             .binding_revision
             .checked_next()
             .map_err(|_| PapError::RevisionExhausted)?;
-        binding.binding.spec.policy = policy.clone();
+        binding.binding.spec.policy = policy.into_owned();
         binding.binding.status.deployments.clear();
     } else if binding.binding.status.phase != BindingStatus::ApplyFailed
         || scope.owner_uid.is_some_and(|uid| {

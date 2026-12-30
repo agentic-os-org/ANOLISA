@@ -289,6 +289,59 @@ fn scheduling_rejection_allows_only_corresponding_pending_failure() {
 }
 
 #[test]
+fn only_a_cgroup_binding_may_carry_an_exact_session_id() {
+    let mut process = prepared_binding().scope;
+    process.session_id = Some("A".into());
+    assert!(process.validate().is_err());
+    let mut value = serde_json::json!({
+        "scopeId": process.scope_id,
+        "selector": {"kind":"cgroup_id", "cgroupId":42},
+        "cgroup": {"bootId":"10101010-1010-4010-8010-101010101010", "hierarchy":"unified_v2", "cgroupId":42},
+        "sessionId": "A/team 1",
+    });
+    let scope: BindingScope = serde_json::from_value(value.clone()).unwrap();
+    scope.validate().unwrap();
+    assert_eq!(serde_json::to_value(scope).unwrap(), value);
+    let limit = "é".repeat(128);
+    value["sessionId"] = limit.clone().into();
+    let scope: BindingScope = serde_json::from_value(value.clone()).unwrap();
+    scope.validate().unwrap();
+    let oversized = format!("{limit}a");
+    for invalid in ["", "  ", "a\nb", "a\0", "\t", &oversized] {
+        value["sessionId"] = invalid.into();
+        let scope: BindingScope = serde_json::from_value(value.clone()).unwrap();
+        assert!(scope.validate().is_err());
+    }
+}
+
+#[test]
+fn a_skipped_statement_does_not_create_a_binding_or_leak_to_another_session() {
+    use asc_policy_types::policy::DeploymentSelection;
+    let mut policy = prepared_binding().policy;
+    let selection: DeploymentSelection = serde_json::from_value(serde_json::json!({
+        "backend": "actPlane",
+        "statementIds": ["base", "a"],
+        "sessionIds": {"a": "A"},
+        "skipped": [
+            {"statementId": "base-omit", "code": "UNSUPPORTED_EFFECT"},
+            {"statementId": "a-omit", "code": "UNSUPPORTED_EFFECT", "sessionId": "A"},
+            {"statementId": "b-omit", "code": "UNSUPPORTED_EFFECT", "sessionId": "B"}
+        ]
+    }))
+    .unwrap();
+    assert!(selection.single_session_id().is_err());
+    policy.deployment = Some(selection);
+    assert!(policy.for_session(Some("B")).is_none());
+    for (session, id) in [(None, "base"), (Some("A"), "a")] {
+        let group = policy.for_session(session).unwrap().deployment.unwrap();
+        assert_eq!(group.single_session_id().unwrap(), session);
+        assert_eq!(group.statement_ids, [id.to_owned()].into());
+        assert_eq!(group.skipped.len(), 1);
+        assert_eq!(group.skipped[0].statement_id, format!("{id}-omit"));
+    }
+}
+
+#[test]
 fn container_scope_rejects_mixed_subjects_and_fences_kernel_identity() {
     let mut spec = serde_json::to_value(prepared_binding()).unwrap();
     let scope = &mut spec["scope"];

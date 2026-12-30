@@ -21,8 +21,8 @@ use asc_policy_types::target::TranslationRejection;
 pub use plan::{
     ACTPLANE_POLICY_MEDIA_TYPE, AGENTSIGHT_BINDING_PLAN_FORMAT,
     AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
-    AgentSightBindingPlan, AgentSightPolicyPlan, AgentSightScopePlan, AgentSightSourceBinding,
-    FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    AGENTSIGHT_SESSION_BINDING_PLAN_SCHEMA_VERSION, AgentSightBindingPlan, AgentSightPolicyPlan,
+    AgentSightScopePlan, AgentSightSourceBinding, FILE_PROTECTION_POLICY_MEDIA_TYPE,
 };
 pub use translate::AgentSightTranslator;
 

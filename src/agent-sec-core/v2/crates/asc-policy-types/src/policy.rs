@@ -62,7 +62,7 @@ pub struct AutomaticDiagnostic {
     pub reason: Option<String>,
 }
 
-/// Statements from this exact source revision assigned to a single process Scope.
+/// Statements from this exact source revision assigned to one Scope or Binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeploymentSelection {
@@ -70,6 +70,9 @@ pub struct DeploymentSelection {
     pub backend: DeploymentBackend,
     /// Cedar parser IDs within the original source, independently of credential annotations.
     pub statement_ids: BTreeSet<String>,
+    /// Session-qualified statements only. Unqualified statements form the baseline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_ids: BTreeMap<String, String>,
     /// Complete selected Cedar text for partial statements, keyed by their original ID.
     /// An absent entry consumes the whole statement from this pinned revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -77,6 +80,62 @@ pub struct DeploymentSelection {
     /// Non-executable source statements reported by the selector for this process assignment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<crate::binding::SkippedStatement>,
+}
+
+impl DeploymentSelection {
+    /// Whether this snapshot needs filtering before deployment to one Binding.
+    #[must_use]
+    pub fn has_sessions(&self) -> bool {
+        !self.session_ids.is_empty() || self.skipped.iter().any(|row| row.session_id.is_some())
+    }
+
+    /// Checks session qualifiers before splitting a Scope into Bindings.
+    ///
+    /// # Errors
+    /// Rejects unknown statements, incompatible backends and invalid identities.
+    pub fn validate_sessions(&self) -> Result<(), ValidationError> {
+        if (self.backend != DeploymentBackend::ActPlane && self.has_sessions())
+            || self.session_ids.iter().any(|(statement, id)| {
+                !self.statement_ids.contains(statement) || !crate::binding::valid_session_id(id)
+            })
+            || self
+                .skipped
+                .iter()
+                .filter_map(|row| row.session_id.as_deref())
+                .any(|id| !crate::binding::valid_session_id(id))
+        {
+            return Err(ValidationError::new(
+                "deployment.sessionIds",
+                "expected valid session IDs on selected file statements",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the common session of an executable selection, or None for a baseline.
+    ///
+    /// # Errors
+    /// Rejects invalid statement references and unpartitioned Scope selections.
+    pub fn single_session_id(&self) -> Result<Option<&str>, ValidationError> {
+        self.validate_sessions()?;
+        let session = self.session_ids.values().next().map(String::as_str);
+        if (session.is_some() && self.session_ids.len() != self.statement_ids.len())
+            || self
+                .session_ids
+                .values()
+                .any(|id| Some(id.as_str()) != session)
+            || self
+                .skipped
+                .iter()
+                .any(|row| row.session_id.as_deref() != session)
+        {
+            return Err(ValidationError::new(
+                "deployment.sessionIds",
+                "binding mixes statements with different session targets",
+            ));
+        }
+        Ok(session)
+    }
 }
 
 /// Backends that install rules on discovered processes.
@@ -100,6 +159,44 @@ pub struct CredentialBinding {
 }
 
 impl PreparedPolicy {
+    /// Tests membership without cloning the pinned Cedar source during reconciliation.
+    #[must_use]
+    pub fn contains_session(&self, session_id: Option<&str>) -> bool {
+        let Some(selection) = &self.deployment else {
+            return session_id.is_none();
+        };
+        match session_id {
+            None => selection.session_ids.len() < selection.statement_ids.len(),
+            Some(id) => selection.session_ids.values().any(|value| value == id),
+        }
+    }
+
+    /// Restricts a Scope snapshot to one baseline or session Binding.
+    #[must_use]
+    pub fn for_session(&self, session_id: Option<&str>) -> Option<Self> {
+        if !self.contains_session(session_id) {
+            return None;
+        }
+        let mut policy = self.clone();
+        if let Some(selection) = &mut policy.deployment
+            && selection.has_sessions()
+        {
+            selection
+                .statement_ids
+                .retain(|id| selection.session_ids.get(id).map(String::as_str) == session_id);
+            selection
+                .session_ids
+                .retain(|id, _| selection.statement_ids.contains(id));
+            selection
+                .fragments
+                .retain(|id, _| selection.statement_ids.contains(id));
+            selection
+                .skipped
+                .retain(|row| row.session_id.as_deref() == session_id);
+        }
+        Some(policy)
+    }
+
     /// Whether this snapshot requires credential execution and root administration.
     #[must_use]
     pub fn uses_credentials(&self) -> bool {
@@ -112,6 +209,15 @@ impl PreparedPolicy {
 
 impl Validate for PreparedPolicy {
     fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(selection) = &self.deployment {
+            selection.validate_sessions()?;
+            if selection.has_sessions() && !matches!(self.template, PolicySource::Cedar(_)) {
+                return Err(ValidationError::new(
+                    "deployment.sessionIds",
+                    "requires Cedar source",
+                ));
+            }
+        }
         if validate_policy_name(&self.policy_name).is_err() {
             return Err(ValidationError::new(
                 "policyName",

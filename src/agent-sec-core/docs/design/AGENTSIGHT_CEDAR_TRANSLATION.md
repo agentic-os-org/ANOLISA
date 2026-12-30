@@ -3,7 +3,7 @@
 [中文版](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)
 
 The HTTP deployment flow and capability names below apply to process trees.
-For [cgroup scopes](../../v2/README.md#cgroup-file-policies),
+For [whole-cgroup rules](../../v2/README.md#cgroup-file-policies),
 the daemon uses plan schema 3 and the enforcer's private Unix socket. Both
 routes use the same structured Cedar file payload. The cgroup client checks
 the requested `cgroup.read`, `cgroup.write` and `cgroup.delete` capabilities.
@@ -26,15 +26,26 @@ and `AgentSightClientFactory`, so both sources use the same deployment lifecycle
 |---|---|
 | Cedar source | `seccore.system` revision 3 for both process and cgroup rules. Policy and Scope/Binding snapshots retain the source and its revision. |
 | Translator input | `PreparedBinding`; Cedar source is checked and converted with `asc_policy_cedar::pst` |
-| Target plan | `agentsight.actplane.binding.v2`, `schemaVersion: 2` for a process tree or `3` for a verified cgroup |
+| Target plan | `agentsight.actplane.binding.v2`, `schemaVersion: 2` for a process tree, `3` for a whole cgroup, `4` for a session within that cgroup |
 | Structured artifact | `application/vnd.agentsight.file-protection.v1+json`; `content` is serialized JSON text |
 | Sight HTTP request | `POST /api/enforcement/bindings`, `policy_mode: "enforce"`, `file_protection_policy.version: 1` |
 | Prepared request | `agentsight.enforcement.apply.v2` for HTTP. `agentsight.cgroup.apply.v2` keeps the file payload and binds the selected mode to the container reference for replay. |
 
-The process-tree and cgroup plans use schema versions 2 and 3 respectively.
-Both use file-protection payload version 1. Native authoring keeps
+Session plans carry `scope.kind = "session"`, the verified instance and
+`scope.sessionId`. The [Session client](../../v2/crates/asc-agentsight-client/src/client/cgroup/session.rs)
+uses the [single-Runtime deny protocol](https://github.com/Daydreamer-Li/anolisa/blob/fbab8da2a91924960e34184bb71f70869271f83c/src/agentsight/docs/design/session-file-guard-integration_zh.md)
+on observed Kubernetes memory-v1 cgroups. It passes the unchanged ID as
+`session_key` and sends the complete file policy without `grants`. Removing
+the last source sends a higher version without `file_protection_policy`.
+This clears Session restrictions while preserving baseline rules and allows
+later replacement. Unsupported targets never fall back to the whole cgroup.
+
+Structured file policies use payload version 1. Native authoring keeps
 `specVersion: "0.1"`, and Cedar stays at revision 3. The policy database
-migrates to SQLite schema version 4 to persist cgroup identities.
+migrates to SQLite schema version 6 for session IDs and shared deployments.
+The Translator compiles each source independently, then merges compatible
+targets for the same instance and session. Statement IDs are local to the source.
+The resulting plan carries the deployment ID and revision for replacement.
 The file payload types, version and media type are defined once in
 SecCore's `asc-agentsight-protocol`, which the Translator and Client both use.
 The crate depends only on `serde`; fixed JSON fixtures check the wire contract.
@@ -63,6 +74,7 @@ or general Cedar authorization service in this path.
 |---|---|
 | Unconstrained `principal` or `principal is SecCore::Subject` | Scope/Binding selects the process instance and process tree. |
 | `principal is SecCore::Cgroup` | Scope/Binding selects a host cgroup or Kubernetes container for `file.read` or `file.write`. |
+| `principal has sessionId && principal.sessionId == "A"` | Optional exact qualifier on the same cgroup. Each session's file rules and exclusions are compiled separately. |
 | Nonempty `@id("label")` and validated `@message` on `forbid` | Source metadata retained in the policy snapshot. Neither changes file protection. |
 | `action == SecCore::Action::"file.write"` | Accepted; `action in [...]` must be a nonempty list containing only that action |
 | `action == SecCore::Action::"file.read"` | `read: true` on exact files or directory trees. `action in [...]` may contain only this action. Combine read and write restrictions in separate statements. |

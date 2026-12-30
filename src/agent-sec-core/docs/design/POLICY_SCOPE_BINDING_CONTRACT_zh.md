@@ -32,8 +32,8 @@ Binding CRUD 和 Scope 引用阻止 Policy 更新/删除的目标语义；不改
 的内容不可改写，但不要求模板库永久保存该版本。保留既有 revision 分配头，避免删除
 内容后复用版本号；不新增历史版本库、引用计数或历史 revision 的 CRUD。
 
-Scope 创建后不可修改。更换 selector、策略集合或任何所选 Policy revision，均创建
-新 Scope ID；Scope 的运行/删除状态变化不属于配置修改，不需要 Scope revision。
+自动 Scope 的 selector 固定。策略集合、Policy revision 或会话分组发生变化时，
+PAP 更新同一 Scope 的部署快照。旧版手工分配需要创建新 Scope 才能更换快照。
 实现保留内部 `bindingRevision` 及底层 changed-spec 回归覆盖；系统新建 Binding 从 1 开始，不能
 将它解释成 Scope revision、Policy revision 或每次重试都变化的状态计数器。
 
@@ -54,20 +54,20 @@ StoredScope
 ```
 
 以上字段与当前 wire 一致；创建输入用 `policyTemplates`，保存结果用 `policySnapshots`。
-`PreparedPolicy` 只包含 `policyId`、`policyName`、`revision` 和 `template`，Scope 和 Binding
-保存同一个完整模板快照。
+`PreparedPolicy` 包含 `policyId`、`policyName`、`revision` 和 `template`。自动分配的快照
+还通过 `deployment` 记录选中的语句和片段。Scope 和 Binding 保留完整的来源模板。
 每次 Apply 按 `Binding.policy.template → Translator → 目标计划 → Client` 执行。
 Translator 只读取 Binding 快照：原生 JSON 翻译为 DSL，Cedar 经 `pst` 加载后翻译为
 结构化文件防护配置。PAP 校验源码，Translator 检查目标语义及编码限制，Client 检查运行时能力。
 Scope 没有 `revision`，消费它的请求/响应和 Binding 来源信息也不携带 `scopeRevision`。
 内部模型见 [PreparedPolicy](../../v2/crates/asc-policy-types/src/policy.rs)。
 
-引用解析与 Scope 保存必须具有一致的准入边界：并发 Policy 更新/删除时，创建要么保存
+旧版手工分配的引用解析与 Scope 保存必须具有一致的准入边界。并发 Policy 更新/删除时，创建要么保存
 请求的完整版本，要么明确失败，不能悄悄换成最新版本、混合版本或保存悬空引用。
 Scope 保存成功后，模板更新或删除不影响其快照，也不影响随后匹配到的新进程。
 从已有 Scope 生成 Binding 时读取 Scope 快照，不再要求来源 Policy 仍是 current 或存在。
 
-模板库只保存 current：新的 Scope 创建请求不能通过 ID/revision 获取已被替换的旧版本。
+旧版手工分配仅能引用 current，新的 Scope 创建请求不能通过 ID/revision 获取已被替换的旧版本。
 既有 Scope 的快照继续可用，但不是对外提供历史模板查找的版本库；本次不新增从其他
 Scope 导入旧版本的接口。删除 Policy 是删除模板库记录，不是撤销已分配的策略。
 
@@ -81,8 +81,9 @@ delete P -> S2 and newly matched instances still use its P@2 snapshot
 
 ## 3. Scope 拥有 Binding 生命周期
 
-Scope 同时选择主体并分配策略。系统为每个 `(Scope ID, Policy ID/revision, execution
-instance)` 生成一条 Binding，重复扫描不能重复部署。不同 Scope 独立拥有自己的 Binding。
+Scope 同时选择主体并分配策略。进程 Binding 按 Scope ID、Policy ID 和进程实例去重。
+cgroup Binding 还按可选的 `sessionId` 区分。同一键的来源修订变化更新现有 Binding。
+不同 Scope 独立拥有自己的 Binding。
 Binding 的 Apply/清理意图来自 Scope 生命周期及实例发现，不来自用户 Binding mutation。
 公开 Binding 查询应显示 Scope ID、Policy ID/revision、实例身份、部署状态及安全失败原因。
 
@@ -103,6 +104,21 @@ namespace、PID、start time；发现、入队、重试和实际下发必须保�
 文件规则声明 `principal is SecCore::Cgroup` 时，PAP 从同一语句的正向等值条件派生 Scope。单机选择器 `cgroupId` 使用非根 cgroup 的十进制 ID 字符串。SecCore 核实内核对象后才创建 Binding，确认原对象消失或内核换代后不跟随 ID 复用。实际拦截还需要 Sight 支持单机登记。
 
 Kubernetes 选择器使用 `principal.kubernetes.containerName` 和可选的 `podUid`，两者须与防护侧部署配置一致。Scope 用部署提供的 Pod UID 和容器名选中业务容器。Binding 保存完整 containerd ID、内核 boot ID、cgroup 层级和 cgroup ID。业务容器重建后创建新 Binding，防护容器重启后重新核验同一安装。Policy 的持久化和保护生效分别查询，只有当前实例和期望策略 revision 对应的 Binding 达到 `READY` 才表示执行端确认安装。
+
+同一 cgroup 的所有会话共用一个自动 Scope 和一个发现任务。每份来源策略在 Scope 内只保存一次。
+PAP 在 `deployment.sessionIds` 中按来源语句 ID 保存会话归属，再把基线和每个会话的文件条件、排除路径分别编译。
+每个已核验实例按 `(scopeId, policyId, cgroup 实例, sessionId 或无)` 生成 Binding。
+查询结果的 `spec.scope.sessionId` 标识会话。基线省略该字段，进程 Binding 禁止携带会话 ID。
+
+以[三份策略](../../v2/fixtures/reconciliation/session/)为例，P0 形成容器基线，P1 分别绑定 A、B，
+P2 单独绑定 A。四个 Binding 按完整实例身份和可选会话 ID 合并为基线、A、B 三份部署计划。
+从 P1 删除 A 的最后一条语句时，SecCore 保留 A 的部署 ID，用 P2 的规则整体替换原计划。
+移除最后一份来源时才撤销对应部署。组内共享重试期限，提交回执时会再次核对全部来源及修订。
+见[聚合与回收测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_dispatch.rs)。
+应用需在会话结束时移除对应语句或策略。同一键重新出现时，须等待旧 Binding 清理完成，再创建新 Binding。
+见[分组和重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/session_groups.rs)。
+会话组移除最后一份来源时，用更高版本下发空黑名单，保留远端授权 ID。重新创建 Binding 时先查询版本。
+SecCore 不监听会话起止事件，也不为从未配置策略的会话主动下发空黑名单。
 
 主机重启恢复时，当前 boot ID 与保存实例不同即证明旧实例已退出；首次扫描前经 PAP
 持久化其 Binding 删除意图，不受 PID metadata 读取失败影响。相同 boot 的实例继续遵循

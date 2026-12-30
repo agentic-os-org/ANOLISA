@@ -118,6 +118,15 @@ pub struct BindingScope {
     /// Concrete subject pinned at discovery.
     #[serde(flatten)]
     pub instance: BindingInstance,
+    /// Further restrict a cgroup Binding without changing the shared discovery target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Session IDs are opaque. Never normalize distinct runtime identities together.
+#[must_use]
+pub fn valid_session_id(id: &str) -> bool {
+    id.len() <= 256 && !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
 impl Validate for BindingScope {
@@ -126,6 +135,14 @@ impl Validate for BindingScope {
             ValidationError::new(format!("selector.{}", error.path), error.message)
         })?;
         let mismatch = || ValidationError::new("instance", "selector and instance disagree");
+        if let Some(id) = &self.session_id
+            && (!self.selector.is_cgroup() || !valid_session_id(id))
+        {
+            return Err(ValidationError::new(
+                "sessionId",
+                "requires a cgroup and a visible, control-free session ID of at most 256 bytes",
+            ));
+        }
         let process = match (&self.selector, &self.instance) {
             (selector, BindingInstance::Cgroup(instance)) => {
                 let matched = match (selector, &instance.attributes) {
@@ -204,6 +221,16 @@ impl Validate for PreparedBinding {
         self.scope.validate().map_err(|error| {
             ValidationError::new(format!("scope.{}", error.path), error.message)
         })?;
+        let session = match &self.policy.deployment {
+            Some(selection) => selection.single_session_id()?,
+            None => None,
+        };
+        if session != self.scope.session_id.as_deref() {
+            return Err(ValidationError::new(
+                "scope.sessionId",
+                "binding and selected statements disagree",
+            ));
+        }
         Ok(())
     }
 }
@@ -373,6 +400,9 @@ fn illegal_status(operation: &str, status: BindingStatus) -> ValidationError {
 pub struct SkippedStatement {
     pub statement_id: String,
     pub code: String,
+    /// Keep omissions on the affected Binding when a single source spans sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// Observed translation result for a single PEP route.
