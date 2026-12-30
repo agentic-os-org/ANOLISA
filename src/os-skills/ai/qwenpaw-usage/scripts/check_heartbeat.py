@@ -8,6 +8,7 @@ import re
 import sys
 from calendar import monthrange
 from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
 
 MAX_TIMEOUT_SECONDS = 3600
 TARGETS = ("main", "last", "inbox")
@@ -263,9 +264,19 @@ def _validate_workspace_inputs(agent_id, filename):
     return problems
 
 
-def _workspace_paths(root, agent_id, filename):
-    """Build the workspace, heartbeat, and agent config paths."""
-    workspace = os.path.join(root, "workspaces", agent_id)
+def _workspace_paths(root, agent_id, filename, agents=None):
+    """Use the profile workspace when QwenPaw has a profile mapping."""
+    if isinstance(agents, dict) and "profiles" in agents:
+        profiles = agents["profiles"]
+        if not isinstance(profiles, dict) or agent_id not in profiles:
+            raise ValueError("agent %r not found in config.json agents.profiles" % agent_id)
+        profile = profiles[agent_id]
+        path = profile.get("workspace_dir") if isinstance(profile, dict) else None
+        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+            raise ValueError("invalid workspace_dir for agent %r" % agent_id)
+        workspace = str(Path(path).expanduser())
+    else:
+        workspace = os.path.join(root, "workspaces", agent_id)
     return (
         workspace,
         os.path.join(workspace, filename),
@@ -280,16 +291,28 @@ def check_heartbeat(working_dir, agent_id, environ=None):
     filename = env.get("QWENPAW_HEARTBEAT_FILE", "HEARTBEAT.md")
     warnings = []
     problems = _validate_workspace_inputs(agent_id, filename)
+    info = {
+        "workspace": None,
+        "heartbeat_file": None,
+        "agent_json": None,
+        "heartbeat": None,
+        "warnings": warnings,
+    }
     if problems:
-        return problems, {
-            "workspace": None,
-            "heartbeat_file": None,
-            "agent_json": None,
-            "heartbeat": None,
-            "warnings": warnings,
-        }
-    workspace, heartbeat_file, agent_json = _workspace_paths(root, agent_id, filename)
-    info = {"workspace": workspace, "heartbeat_file": heartbeat_file, "agent_json": agent_json, "heartbeat": None, "warnings": warnings}
+        return problems, info
+
+    config = os.path.join(root, "config.json")
+    data = _read_json(config, []) if os.path.isfile(config) else None
+    agents = data.get("agents") if isinstance(data, dict) else None
+    defaults = agents.get("defaults") if isinstance(agents, dict) else None
+    if isinstance(defaults, dict) and defaults.get("heartbeat") is not None:
+        info["legacy_heartbeat"] = True
+
+    try:
+        workspace, heartbeat_file, agent_json = _workspace_paths(root, agent_id, filename, agents)
+    except (ValueError, RuntimeError) as exc:
+        return [str(exc)], info
+    info.update(workspace=workspace, heartbeat_file=heartbeat_file, agent_json=agent_json)
     if not os.path.isfile(heartbeat_file):
         problems.append("%s not found; QwenPaw reads it from the agent workspace" % heartbeat_file)
     else:
@@ -316,13 +339,6 @@ def check_heartbeat(working_dir, agent_id, environ=None):
                     warnings.extend(heartbeat_warnings)
             else:
                 problems.append("%s must contain a JSON object" % agent_json)
-    legacy = os.path.join(root, "config.json")
-    if os.path.isfile(legacy):
-        data = _read_json(legacy, [])
-        agents = data.get("agents") if isinstance(data, dict) else None
-        defaults = agents.get("defaults") if isinstance(agents, dict) else None
-        if isinstance(defaults, dict) and defaults.get("heartbeat") is not None:
-            info["legacy_heartbeat"] = True
     return problems, info
 
 
