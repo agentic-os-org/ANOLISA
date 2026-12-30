@@ -837,6 +837,29 @@ def _escape_label(text: str) -> str:
     return re.sub(r"([\\\[\]`])", r"\\\1", text)
 
 
+def _escape_reference_definitions(text: str) -> str:
+    """Protect literal [key]: lines without turning authored links into text."""
+    if "]:" not in text:
+        return text
+    spans = iter(_protected_inline_spans(text))
+    span = next(spans, None)
+
+    def escape(match: re.Match) -> str:
+        nonlocal span
+        close = match.end(2) - 1
+        # A bracket in a generated link label can be escaped or part of code.
+        if _trailing_backslashes(text, close) % 2:
+            return match.group(0)
+        for pos in (match.start(2), close):
+            while span is not None and span[1] <= pos:
+                span = next(spans, None)
+            if span is not None and span[0] <= pos:
+                return match.group(0)
+        return match.group(1) + "\\" + match.group(2) + ":"
+
+    return re.sub(r"(?m)^([ \t]*)(\[[^\[\]\n]+\]):", escape, text)
+
+
 def _code_fence(text: str) -> str:
     """Use at least three backticks and outgrow every run in the example."""
     if "```" not in text:
@@ -948,7 +971,7 @@ def _convert_guide(html: str) -> str:
         and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
         and "`" not in html and not has_emphasis_in_alt
         and not (
-            "<p" in html and re.search(r">\s*(?:[#+-]|&gt;|[0-9]{1,9}[.)])", html)
+            "<p" in html and re.search(r">\s*(?:[#+-]|\[|&gt;|[0-9]{1,9}[.)])", html)
         )
     ):
         return markdownify.markdownify(html, **options)
@@ -977,6 +1000,7 @@ def _convert_guide(html: str) -> str:
             if "_inline" in parent_tags:
                 return paragraph
             # Escape paragraph text before real block markers are added.
+            paragraph = _escape_reference_definitions(paragraph)
             # For numbered steps only the delimiter can be escaped.
             paragraph = re.sub(
                 r"(?m)^([ \t]*[0-9]{1,9})([.)])(?=[ \t]|$)", r"\1\\\2", paragraph
@@ -984,6 +1008,19 @@ def _convert_guide(html: str) -> str:
             return re.sub(
                 r"(?m)^([ \t]*)(>|(?:#{1,6}|[+-])(?=[ \t]|$))", r"\1\\\2", paragraph
             )
+
+        def convert_a(self, el: Any, text: str, parent_tags: Any) -> str:
+            link = super().convert_a(el, text, parent_tags)
+            if "]:" in text and any(
+                "]:" in text[start:end]
+                for start, end in _protected_inline_spans(text, protect_targets=False)
+            ):
+                # CommonMark tries block definitions before inline code. A
+                # space inside the target is legal for a link but prevents
+                # the apparent destination in [`a]: b`](url) from swallowing it.
+                prefix = f"[{text.strip()}]("
+                return link.replace(prefix, prefix + " ", 1)
+            return link
 
         def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
             if "_inline" in parent_tags or el.find(_INLINE_CODE_TAGS) is None:
