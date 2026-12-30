@@ -886,7 +886,14 @@ pub struct WriteOutcome {
 /// reading it back. This is the single choke point for every live parameter
 /// write (tune / fix / import all route through here), so the code-execution
 /// deny-list is enforced here too as defense-in-depth — see is_forbidden_param.
+fn contains_persistence_control(value: &str) -> bool {
+    value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+}
+
 pub fn write_and_verify(param: &str, value: &str) -> Result<WriteOutcome> {
+    if contains_persistence_control(value) {
+        anyhow::bail!("拒绝写入参数 {param} 的值（包含换行或 NUL 字符）");
+    }
     if is_forbidden_param(param) {
         anyhow::bail!("拒绝写入可执行代码的内核参数 {param}（core_pattern / modprobe 等）");
     }
@@ -1177,6 +1184,12 @@ fn split_iface_tail(rest: &str) -> Option<(&str, &str)> {
 /// spellings with empty segments (`vm//swappiness`, `vm..swappiness`).
 pub fn is_safe_param(param: &str) -> bool {
     if param.is_empty() || param.starts_with('/') || param.contains('\0') {
+        return false;
+    }
+    if param
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '=' | '#' | ';'))
+    {
         return false;
     }
     // Dots are separators for sysctl names (param_to_path turns them into
@@ -1687,9 +1700,13 @@ where
 /// allowlist. Pure (no filesystem access) so tests can exercise allowed
 /// sysrq values without writing /proc/sys or polluting the rollback ledger.
 fn validate_import_value(param: &str, value: &str) -> Result<()> {
-    // Format safety guard: reject empty, multi-line, or excessively long values.
-    if value.is_empty() || value.contains('\n') || value.len() > 256 {
-        anyhow::bail!("invalid value for {param}: empty, contains newline, or exceeds 256 bytes");
+    // Format safety guard: reject empty, multi-line/control bytes, or
+    // excessively long values. Spaces and tabs remain valid for multi-field
+    // sysctl knobs.
+    if value.is_empty() || contains_persistence_control(value) || value.len() > 256 {
+        anyhow::bail!(
+            "invalid value for {param}: empty, contains newline/CR/NUL, or exceeds 256 bytes"
+        );
     }
     // Restricted parameter value allowlist. Resolve the parameter the same
     // way the write path does, so `kernel/sysrq` (and other separator
@@ -1824,6 +1841,13 @@ fn render_persistence(
                 depth_owner(k, entries).is_some_and(|(_, e)| e.applied != "none")
             }));
     for (param, entry) in ordered {
+        if !is_safe_param(param)
+            || contains_persistence_control(param)
+            || contains_persistence_control(&entry.path)
+            || contains_persistence_control(&entry.applied)
+        {
+            continue;
+        }
         if param.starts_with("block/") || param.starts_with("transparent_hugepage/") {
             // The guard is a deliberate skip, not a failure: a device renamed
             // between the apply and the boot (sda -> sdb), a disk that is gone,
@@ -1899,6 +1923,9 @@ fn persistable_entries(
         .iter()
         .filter(|(param, entry)| {
             is_safe_param(param)
+                && !contains_persistence_control(param)
+                && !contains_persistence_control(&entry.path)
+                && !contains_persistence_control(&entry.applied)
                 && !is_forbidden_param(param)
                 && !is_forbidden_resolved_path(&entry.path)
         })
@@ -4726,6 +4753,124 @@ mod tests {
         assert!(script.is_none());
     }
 
+    #[test]
+    fn persistence_drops_entries_with_control_characters() {
+        let entries = BTreeMap::from([
+            (
+                "vm.swappiness".to_string(),
+                RollbackEntry {
+                    previous_nr_requests: None,
+                    previous: "60".to_string(),
+                    applied: "10\nkernel.core_pattern = |/tmp/pwned".to_string(),
+                    path: "/proc/sys/vm/swappiness".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "vm.dirty_ratio".to_string(),
+                RollbackEntry {
+                    previous_nr_requests: None,
+                    previous: "20".to_string(),
+                    applied: "10\rkernel.modprobe = /tmp/pwned".to_string(),
+                    path: "/proc/sys/vm/dirty_ratio".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "vm.dirty_background_ratio".to_string(),
+                RollbackEntry {
+                    previous_nr_requests: None,
+                    previous: "10".to_string(),
+                    applied: "5\0kernel.hotplug = /tmp/pwned".to_string(),
+                    path: "/proc/sys/vm/dirty_background_ratio".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "vm.vfs_cache_pressure".to_string(),
+                RollbackEntry {
+                    previous_nr_requests: None,
+                    previous: "100".to_string(),
+                    applied: "50".to_string(),
+                    path: "/proc/sys/vm/vfs_cache_pressure\n".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "vm.overcommit_memory".to_string(),
+                RollbackEntry {
+                    previous_nr_requests: None,
+                    previous: "0".to_string(),
+                    applied: "1".to_string(),
+                    path: "/proc/sys/vm/overcommit_memory".to_string(),
+                    category: None,
+                },
+            ),
+        ]);
+
+        let kept = persistable_entries(&entries);
+        assert!(kept.contains_key("vm.overcommit_memory"));
+        assert_eq!(
+            kept.len(),
+            1,
+            "control-bearing entries must be dropped: {:?}",
+            kept.keys().collect::<Vec<_>>()
+        );
+
+        // Direct render calls must enforce the same gate, not only the
+        // persistable_entries caller.
+        let (config, _) = render_persistence(&entries);
+        let config = config.expect("the good sysctl entry still renders");
+        assert!(config.contains("vm.overcommit_memory = 1"));
+        for forbidden in [
+            "core_pattern",
+            "modprobe",
+            "hotplug",
+            "pwned",
+            "vfs_cache_pressure",
+        ] {
+            assert!(!config.contains(forbidden), "leaked {forbidden}: {config}");
+        }
+
+        let only_bad = BTreeMap::from([(
+            "vm.swappiness".to_string(),
+            RollbackEntry {
+                previous_nr_requests: None,
+                previous: "60".to_string(),
+                applied: "10\nkernel.core_pattern = |/tmp/pwned".to_string(),
+                path: "/proc/sys/vm/swappiness".to_string(),
+                category: None,
+            },
+        )]);
+        assert!(render_persistence(&only_bad).0.is_none());
+    }
+
+    #[test]
+    fn write_and_verify_rejects_control_bytes_in_value() {
+        for value in ["1\n2", "1\r2", "1\0"] {
+            let err = write_and_verify("vm.ktuner_no_such_param", value)
+                .expect_err("control bytes must be rejected before touching the path");
+            assert!(
+                err.to_string().contains("包含换行或 NUL"),
+                "unexpected error for {value:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_import_value_rejects_cr_nul_and_allows_spaces_tabs() {
+        for value in [
+            "10\rkernel.modprobe = /tmp/pwned",
+            "10\0kernel.hotplug = /tmp/pwned",
+        ] {
+            assert!(
+                validate_import_value("vm.swappiness", value).is_err(),
+                "{value:?}"
+            );
+        }
+        assert!(validate_import_value("vm.swappiness", "10 20\t30").is_ok());
+    }
+
     /// The boot path refuses the names the write path refuses, for the same
     /// reason it refuses the deny-listed ones: the `block/` branch renders the
     /// RECORDED path into the generated script, which the init system runs as
@@ -5741,6 +5886,17 @@ mod tests {
         assert!(!is_safe_param("/etc/passwd"));
         assert!(!is_safe_param(""));
         assert!(!is_safe_param(".."));
+        for bad in [
+            "vm.swappiness = 10\nkernel.core_pattern",
+            "vm.swappiness\nkernel.core_pattern",
+            "vm.swappiness\rkernel.modprobe",
+            "vm.swappiness\tkernel",
+            "vm.swappiness #comment",
+            "vm.swappiness;kernel",
+            "vm.swappiness\0",
+        ] {
+            assert!(!is_safe_param(bad), "unsafe parameter accepted: {bad:?}");
+        }
     }
 
     #[test]
