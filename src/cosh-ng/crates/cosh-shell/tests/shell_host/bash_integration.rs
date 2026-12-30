@@ -17,16 +17,23 @@ fn run_fixture(case: &str, interactive: bool) -> String {
     let shadow = case.starts_with("hook_shadow_");
     let readonly_prompt = case.starts_with("hook_readonly_");
     // Cases driven by hook-fixture.bash: they start with hook_ but neither feed
-    // a stdin script nor use a shadow fixture. Their fixture asserts that
-    // registration succeeded, so the disposable module copy gets a widened
-    // registration budget; the production deadline keeps its own deterministic
-    // coverage in hook_registration_timeout, which is left unpatched.
+    // a stdin script nor use a shadow fixture.
     let host_fixture = case.starts_with("hook_") && !stdin_shell && !shadow && !readonly_prompt;
     let late_registration = matches!(
         case,
         "hook_registration_timeout" | "hook_registration_widened_budget"
     );
-    let widen_registration_budget = host_fixture && case != "hook_registration_timeout";
+    // Every hook fixture sources the module and then asserts that registration
+    // succeeded, so each one gets the disposable module copy with widened
+    // compat budgets. The shadow and prompt fixtures spawn a Python stand-in
+    // whose startup alone takes most of the 50 ms production budget, which made
+    // them fail their prerequisite on a loaded CI runner. The readonly, CHLD
+    // and live fixtures use a Bash helper and showed no such failure; they
+    // are widened because they share the same registration prerequisite. Only
+    // hook_registration_timeout keeps the production deadline, because that
+    // case is its deterministic coverage.
+    let widen_registration_budget =
+        case.starts_with("hook_") && case != "hook_registration_timeout";
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packaging/bash")
         .canonicalize()
