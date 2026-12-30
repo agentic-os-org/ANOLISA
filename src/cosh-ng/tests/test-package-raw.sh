@@ -463,6 +463,7 @@ python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 >/dev/null
 python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$MACOS_CONTRACT" --os macos --arch aarch64 >/dev/null
+python3 "$ROOT/tests/test_verify_release_semver.py"
 LOCK_FIXTURES="$TMP/lockfile-fixtures"
 install -d -m 0755 "$LOCK_FIXTURES"
 python3 - "$ROOT/Cargo.lock" "$LOCK_FIXTURES" <<'PY'
