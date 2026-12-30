@@ -17,6 +17,7 @@ RENDER_SCRIPT = Path(__file__).resolve().parents[3] / "packaging/systemd/render.
 # Delivers a signal after the supervisor installed its traps but before it can
 # enter wait -n: the DEBUG trap fires right before the start_workers call, so
 # the pending flag is set while wait -n has not been reached yet.
+# Check Bash's last background PID even if a worker dies before running its shim.
 BASH_ENV_TEMPLATE = """\
 signal_once() {{
     if [ ! -e "$SIGNAL_MARKER" ] && [ "$BASH_COMMAND" = "start_workers" ]; then
@@ -24,6 +25,7 @@ signal_once() {{
         kill -{signal} $$
     fi
 }}
+trap 'printf "%s" "$!" >"$SIGNAL_MARKER.pid"' EXIT
 trap signal_once DEBUG
 """
 
@@ -36,7 +38,7 @@ signal_once() {
         kill -HUP $$
     elif [ -e "$SIGNAL_MARKER" ] && [ ! -e "$RELOAD_MARKER" ] && \
          [ "$BASH_COMMAND" = "start_workers" ]; then
-        : >"$RELOAD_MARKER"
+        printf "%s" "$!" >"$RELOAD_MARKER"
     fi
 }
 trap signal_once DEBUG
@@ -103,6 +105,7 @@ def test_signal_pending_before_wait_is_not_lost(tmp_path: Path) -> None:
     )
     elapsed = time.monotonic() - started
     assert (tmp_path / "signal-sent").exists()
+    assert (tmp_path / "signal-sent.pid").read_text() == ""
     assert result.returncode == 0, result.stderr
     assert elapsed < 5, "supervisor blocked instead of consuming the pending signal"
 
@@ -125,10 +128,9 @@ def test_reload_pending_before_wait_restarts_workers(tmp_path: Path) -> None:
         env=env,
         timeout=10,
     )
-    # The restarted workers exit immediately, so the supervisor exits 0; the
-    # first-round workers never see the marker and would keep it blocked.
+    # The second attempt must start with no background PID from the first.
     assert (tmp_path / "hup-sent").exists()
-    assert (tmp_path / "workers-restarted").exists(), result.stderr
+    assert (tmp_path / "workers-restarted").read_text() == "", result.stderr
     assert result.returncode == 0, result.stderr
 
 
