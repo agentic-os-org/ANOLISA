@@ -15,6 +15,7 @@
 """Exercise the patch bytes that actually leave the runner in preds.json."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -81,6 +82,48 @@ def test_saved_prediction_applies_byte_for_byte(
     patch = extract_patch(repository, instance_id="case-a", base_revision=base)
     assert patch is not None
 
+    checkout = _apply_saved_prediction(repository, tmp_path, base, patch)
+    assert (checkout / "module.py").read_bytes() == after
+    assert not (checkout / "notes.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("GIT_LITERAL_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_DIFF_OPTS", "--unified=0"),
+    ],
+)
+def test_saved_prediction_ignores_git_overrides(
+    repository: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    source = Path("pkg/Build/plan.py")
+    (repository / source.parent).mkdir(parents=True)
+    (repository / source).write_bytes(b"one\ntwo\nthree\nfour\n")
+    (repository / "tests").mkdir()
+    (repository / "tests/check.py").write_bytes(b"original\n")
+    git(repository, "add", ".")
+    git(repository, "commit", "--quiet", "-m", "base")
+    base = git(repository, "rev-parse", "HEAD").decode().strip()
+
+    after = b"one\ntwo\ninserted\nthree\nfour\n"
+    (repository / source).write_bytes(after)
+    (repository / "tests/check.py").write_bytes(b"modified\n")
+    (repository / "pkg/notes.md").write_bytes(b"notes\n")
+    with monkeypatch.context() as environment:
+        environment.setenv(variable, value)
+        patch = extract_patch(repository, instance_id="case-a", base_revision=base)
+        assert os.environ[variable] == value
+
+    assert patch is not None
+    checkout = _apply_saved_prediction(repository, tmp_path, base, patch)
+    assert (checkout / source).read_bytes() == after
+    assert (checkout / "tests/check.py").read_bytes() == b"original\n"
+    assert not (checkout / "pkg/notes.md").exists()
+
+
+def _apply_saved_prediction(repository: Path, tmp_path: Path, base: str, patch: str) -> Path:
     store = RunOutputStore(tmp_path / "output")
     store.write_prediction(Prediction(instance_id="case-a", model_name_or_path="demo", model_patch=patch))
     prediction = json.loads(store.predictions_path.read_bytes())["case-a"]
@@ -89,8 +132,7 @@ def test_saved_prediction_applies_byte_for_byte(
     checkout = tmp_path / "evaluation"
     git(repository, "worktree", "add", "--quiet", "--detach", str(checkout), base)
     git(checkout, "apply", "--whitespace=nowarn", "-", payload=submitted)
-    assert (checkout / "module.py").read_bytes() == after
-    assert not (checkout / "notes.md").exists()
+    return checkout
 
 
 @pytest.mark.parametrize(

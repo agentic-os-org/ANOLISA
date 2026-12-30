@@ -161,6 +161,13 @@ The runner uses Git's default file order for `model_patch`. A personal
 `diff.orderFile` can point to a file missing from the instance workspace.
 Patch extraction ignores that setting without changing your Git configuration.
 
+The runner applies the same file exclusions and requests three lines of
+diff context even when your shell sets `GIT_LITERAL_PATHSPECS`,
+`GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS` or
+`GIT_DIFF_OPTS`. For example, edits to `tests/check.py` stay out of the
+patch with `GIT_LITERAL_PATHSPECS=1`. Only the Git commands used to stage
+and extract the patch ignore these settings.
+
 ### Datasets
 
 `--subset` supports four built-in aliases:

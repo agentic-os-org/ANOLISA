@@ -155,6 +155,13 @@ lockfiles）和文档（`docs/**`、`doc/**`、`*.md`、`*.rst`），与根目�
 `diff.orderFile` 指向实例工作区里不存在的文件，仍可正常提取补丁。
 此设置只在提取时被忽略，原有 Git 配置保持不变。
 
+即使 shell 设置了 `GIT_LITERAL_PATHSPECS`、`GIT_GLOB_PATHSPECS`、
+`GIT_NOGLOB_PATHSPECS`、`GIT_ICASE_PATHSPECS` 或 `GIT_DIFF_OPTS`，
+运行器仍会应用相同的文件排除规则，并要求 Git 提供三行差异上下文。
+例如，设置 `GIT_LITERAL_PATHSPECS=1` 后，补丁仍会排除对
+`tests/check.py` 的修改。只有暂存改动和提取补丁时调用的 Git 命令会
+忽略这些设置。
+
 ### 数据集
 
 `--subset` 支持四个内置别名：
