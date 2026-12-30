@@ -773,6 +773,9 @@ results, session map and summary. Each JSON file is replaced atomically in
 UTF-8. This applies to individual files. A failed save can leave them at
 different stages of the run. If final publication fails, check the error
 and resume from the same trace directory after fixing the write problem.
+When a POSIX path contains bytes that Python cannot decode, the batch writer
+keeps them as JSON escapes. Reading the checkpoint on the same system recovers
+the original path. Ordinary Unicode text remains UTF-8.
 
 The report commands also accept a trace JSONL file that starts with a UTF-8
 byte order mark (BOM), matching session conversion: only a BOM at the very

@@ -74,6 +74,9 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            # POSIX path bytes can surface as lone surrogates. Preserve those as
+            # JSON escapes without changing the UTF-8 spelling of ordinary text.
+            errors="backslashreplace",
             dir=str(target.parent),
             prefix=f".{target.name}.",
             suffix=".tmp",
