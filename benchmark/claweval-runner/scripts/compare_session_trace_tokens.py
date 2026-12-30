@@ -443,7 +443,7 @@ def _join_worker_copies(
     return [pair for pair in pairs if pair[0] not in used] + joined
 
 
-def find_pairs(run_dir: Path):
+def find_pairs(run_dir: Path, *, csv_inputs: set[Path] | None = None):
     sess_dir = run_dir / "sessions"
     # glob() can hide scan errors. Only an absent archive directory is
     # expected when conversion saved the traces but no session copies.
@@ -473,6 +473,8 @@ def find_pairs(run_dir: Path):
     # root (logs, timers) do not represent trials with a missing archive.
     for trace in traces.values():
         if trace.stem not in sessions and trace.is_file():
+            if csv_inputs is not None:
+                csv_inputs.add(trace)
             alias = aliases.get(trace.name.casefold())
             if alias is not None and trace.samefile(alias):
                 continue
@@ -488,30 +490,46 @@ def find_pairs(run_dir: Path):
                     if "task_id" in record:
                         header_tasks[trace.name] = record["task_id"]
                 break
+    if csv_inputs is not None:
+        # A new same-stem file wins over a worker mapping on the next scan.
+        # Preserve both original slots before the join changes their names.
+        csv_inputs.add(run_dir / "session_map.json")
+        for stem, session, trace in pairs:
+            csv_inputs.add(session or sess_dir / f"{stem}.session.jsonl")
+            csv_inputs.add(trace or run_dir / f"{stem}.jsonl")
     pairs = _join_worker_copies(run_dir, pairs, header_tasks)
     pairs.sort(key=lambda pair: pair[0])
     return pairs
 
 
 def _check_csv_target(
-    target: Path, display_name: str, sources: list[Path], ap: argparse.ArgumentParser
+    target: Path, display_name: str, sources: set[Path], ap: argparse.ArgumentParser
 ) -> os.stat_result | None:
     """Verify destination type and non-aliasing before creating dirs or writing."""
     try:
         previous = target.stat()
     except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(previous.st_mode):
+        previous = None
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
         ap.error(f"--csv expected a regular file: {display_name}")
     for source in sources:
-        if os.path.samestat(previous, source.stat()):
+        try:
+            info = source.stat()
+        except FileNotFoundError:
+            # No inode yet. Check the resolved name, including any directories
+            # CSV publication would create in place of an input.
+            slot = source.resolve()
+            if slot == target or slot in target.parents or target in slot.parents:
+                ap.error(f"--csv would create or block input file {source}")
+            continue
+        if previous is not None and os.path.samestat(previous, info):
             ap.error(f"--csv would overwrite input file {source}")
     return previous
 
 
 @contextmanager
 def _csv_output(
-    target: Path, display_name: str, sources: list[Path], ap: argparse.ArgumentParser
+    target: Path, display_name: str, sources: set[Path], ap: argparse.ArgumentParser
 ) -> Iterator[TextIO]:
     """Publish beside the resolved target so replacing it keeps the link intact."""
     try:
@@ -595,12 +613,12 @@ def main():
             validate_parent_ancestors(csv_path, label="--csv")
             csv_target = csv_path.resolve()
             validate_parent_ancestors(csv_target, label="--csv")
-            _check_csv_target(csv_target, args.csv, [], ap)
+            _check_csv_target(csv_target, args.csv, set(), ap)
         except (OSError, RuntimeError, ValueError) as exc:
             ap.error(f"--csv {args.csv}: {exc}")
 
     rows = []
-    sources: list[Path] = []
+    sources: set[Path] = set()
     summary = {
         "total_pairs": 0,
         "matched": 0,
@@ -620,19 +638,14 @@ def main():
 
     for run_dir in runs:
         try:
-            pairs = find_pairs(run_dir)
+            pairs = find_pairs(run_dir, csv_inputs=sources if csv_target is not None else None)
         except OSError as exc:
             ap.error(f"cannot scan run {run_dir}: {exc}")
-        mapping = run_dir / "session_map.json"
-        if args.csv and mapping.is_file():
-            sources.append(mapping)
         if not pairs:
             if args.run is not None:
                 ap.error(f"no session/trace pairs found in selected run: {args.run}")
             continue
         for stem, sess, trace in pairs:
-            if args.csv:
-                sources.extend(path for path in (sess, trace) if path is not None)
             summary["total_pairs"] += 1
             if sess is None:
                 summary["missing_session"] += 1

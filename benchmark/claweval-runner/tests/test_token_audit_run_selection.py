@@ -204,6 +204,95 @@ def test_csv_preserves_selected_inputs(tmp_path: Path, name: str) -> None:
     assert "CSV written" not in result.stdout
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "loose.jsonl",
+        "missing.jsonl",
+        "sessions/key.session.jsonl",
+        "session_map.json",
+    ],
+)
+def test_csv_leaves_discovery_unchanged(tmp_path: Path, name: str) -> None:
+    write_pair(tmp_path, "daily")
+    run = tmp_path / "daily"
+    (run / "trial.jsonl").rename(run / "loose.jsonl")
+    (run / "sessions/trial.session.jsonl").rename(run / "sessions/missing.session.jsonl")
+    (run / "key.jsonl").write_bytes(b'{"type":"trace_start"}\n')
+    args = ("--run", "daily", "--detail")
+    before = invoke(tmp_path, *args)
+    assert before.returncode == 0, before.stderr
+    assert "missing_trace: 1" in before.stdout and "missing_session: 1" in before.stdout
+
+    target = run / name
+    original = target.read_bytes() if target.exists() else None
+    result = invoke(tmp_path, *args, "--csv", str(target))
+    assert result.returncode == 2 and "--csv" in result.stderr
+    assert "=== Summary ===" not in result.stdout
+    assert (target.read_bytes() if target.exists() else None) == original
+    after = invoke(tmp_path, *args)
+    assert (after.returncode, after.stdout, after.stderr) == (0, before.stdout, before.stderr)
+
+
+@pytest.mark.parametrize("target", ["task_t1_copy.jsonl", "sessions/task_log.session.jsonl"])
+def test_csv_cannot_split_a_mapped_worker_pair(tmp_path: Path, target: str) -> None:
+    write_pair(tmp_path, "run")
+    run = tmp_path / "run"
+    entry = {
+        "session_file": "sessions/task_t1_copy.session.jsonl",
+        "trace_file": "task_log.jsonl",
+        "task_id": "task",
+        "trial": 1,
+    }
+    (run / "sessions/trial.session.jsonl").rename(run / entry["session_file"])
+    trace = run / "trial.jsonl"
+    trace.write_bytes(b'{"type":"trace_start"}\n' + trace.read_bytes())
+    trace.rename(run / entry["trace_file"])
+    (run / "session_map.json").write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+    result = invoke(tmp_path, "--csv", str(run / target))
+    assert result.returncode == 2 and "--csv" in result.stderr
+    assert not (run / target).exists()
+    report = run / "sessions/audit.csv"
+    normal = invoke(tmp_path, "--csv", str(report))
+    assert normal.returncode == 0, normal.stderr
+    assert "matched: 1" in normal.stdout and b"run,task_log,ok" in report.read_bytes()
+
+
+@pytest.mark.parametrize("link_type", ["hard", "symbolic"])
+def test_csv_protects_unpaired_log_in_run_without_pairs(tmp_path: Path, link_type: str) -> None:
+    write_pair(tmp_path, "daily")
+    other = tmp_path / "empty"
+    other.mkdir()
+    log = other / "timing.jsonl"
+    log.write_bytes(b'{"elapsed":10}\n')
+    output = tmp_path / "out.csv"
+    try:
+        if link_type == "hard":
+            output.hardlink_to(log)
+        else:
+            output.symlink_to(log)
+    except OSError as exc:
+        pytest.skip(f"link fixture unavailable: {exc}")
+    result = invoke(tmp_path, "--csv", str(output))
+    assert result.returncode == 2 and "--csv" in result.stderr
+    assert log.read_bytes() == output.read_bytes() == b'{"elapsed":10}\n'
+
+
+def test_csv_preserves_absent_archive_via_symlink(tmp_path: Path) -> None:
+    run = tmp_path / "daily"
+    run.mkdir()
+    (run / "key.jsonl").write_bytes(b'{"type":"trace_start"}\n')
+    target = run / "sessions/key.session.jsonl"
+    output = tmp_path / "out.csv"
+    try:
+        output.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"link fixture unavailable: {exc}")
+    result = invoke(tmp_path, "--run", "daily", "--csv", str(output))
+    assert result.returncode == 2 and "--csv" in result.stderr
+    assert output.is_symlink() and not target.parent.exists()
+
+
 @pytest.mark.parametrize("link_type", ["hard", "symbolic"])
 def test_csv_preserves_linked_input_from_earlier_run(
     tmp_path: Path, link_type: str

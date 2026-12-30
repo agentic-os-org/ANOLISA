@@ -1666,6 +1666,11 @@ Missing files, incomplete usage or unequal assistant counts leave the
 fields blank. Omitting `--per-turn` keeps the original totals report.
 The option does not change exit codes.
 
+Use a separate report path such as `--csv reports/audit.csv`. In selected
+runs, the audit protects scanned logs, archived sessions, `session_map.json`
+and the missing counterparts of traces and sessions. Writing a CSV in one
+of those locations could change the next audit, even for a mapped pair.
+
 If a batch keeps the worker's original copy after the second archive copy
 fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
 uses its relative paths to match otherwise unpaired files for the same task
