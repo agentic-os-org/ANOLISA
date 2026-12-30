@@ -492,6 +492,8 @@ for `full` / `fuller` logs, timestamps with minute precision and preserved UTC o
 subjects, unfolded key trailers (`Fixes` / `Closes` / `Resolves` / `Refs` /
 `Supplements` / `Revert` / `cherry picked from` / review trailers / `BREAKING CHANGE`),
 and all filenames in `--stat` / `--numstat` / `--name-status` sections are preserved.
+For merge reverts, the summary includes the selected parent from Git's second
+line. This also covers references produced by `git revert --reference`.
 The top preservation banner explicitly lists the folded and preserved fields. With the
 switch disabled, log output is labeled `plain_text` and passes through, so responses
 carry no new protocol values.

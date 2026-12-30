@@ -678,6 +678,40 @@ fn commit_subject_and_body_start(body_lines: &[&str]) -> (Option<String>, usize)
     (Some(subject), idx)
 }
 
+/// Git writes the selected parent of a merge revert on a second line at
+/// the same indentation. Both lines use full object IDs or `--reference`.
+fn is_merge_revert_parent(first: &str, next: &str) -> bool {
+    let Some(merge) = first
+        .strip_prefix("This reverts commit ")
+        .and_then(|s| s.strip_suffix(", reversing"))
+    else {
+        return false;
+    };
+    let Some(parent) = next
+        .strip_prefix("changes made to ")
+        .and_then(|s| s.strip_suffix('.'))
+    else {
+        return false;
+    };
+
+    let is_hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_reference = |s: &str| {
+        s.split_once(" (").is_some_and(|(oid, rest)| {
+            (4..=64).contains(&oid.len())
+                && is_hex(oid)
+                && rest
+                    .strip_suffix(')')
+                    .and_then(|s| s.rsplit_once(", "))
+                    .is_some_and(|(_, date)| date.len() == 10 && parse_git_date(date).is_some())
+        })
+    };
+    (matches!(merge.len(), 40 | 64)
+        && parent.len() == merge.len()
+        && is_hex(merge)
+        && is_hex(parent))
+        || (is_reference(merge) && is_reference(parent))
+}
+
 /// Extracts recognized key trailers from post-subject body lines, unfolding
 /// RFC-822 indented continuation lines into single-line records.
 fn key_trailers(rest_lines: &[&str]) -> Vec<String> {
@@ -696,7 +730,11 @@ fn key_trailers(rest_lines: &[&str]) -> Vec<String> {
         while idx < rest_lines.len() {
             let next_raw = rest_lines[idx];
             let next_trimmed = next_raw.trim();
-            if !next_trimmed.is_empty() && leading_ws_bytes(next_raw) > base_indent {
+            let indent = leading_ws_bytes(next_raw);
+            if !next_trimmed.is_empty()
+                && (indent > base_indent
+                    || (indent == base_indent && is_merge_revert_parent(&unfolded, next_trimmed)))
+            {
                 unfolded.push(' ');
                 unfolded.push_str(next_trimmed);
                 idx += 1;

@@ -303,6 +303,18 @@ Hook 校验版本与 Operation，并按宿主 Capability 应用 v2 Result
 | `html` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `HtmlExtractor`：只渲染主内容根（`<main>`、`role=main`、唯一的最外层 `<article>` 或 body），移除可枚举非内容元素（含表单控件、媒体嵌入、dialog）后转写为 Markdown，根外节点计数省略，嵌套超过 512 层不解析 | 启用，`TOKENLESS_HTML_EXTRACTION_ENABLED=false` 关闭 |
 | `browser_snapshot` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `BrowserSnapshotCompressor`：PW 快照（含 `browser_find` `### Result` 多块匹配）无损重编码为 TSV 记录表，交互角色去冗余 cursor，URL 前缀按净收益共享；包装与尾注逐字保留，解析失败整体透传。CDT 快照仅识别、原文直通（裸引号无显式边界，无损不可分解） | 启用，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭 |
 
+**Git 合并回退**。查看 `vcs_log` 的 Stage 2 摘要时，可以直接确认回退选用的主线父提交。
+Git 将回退说明写成两行。
+
+```text
+This reverts commit <merge>, reversing
+changes made to <parent>.
+```
+
+摘要将它们合为 `This reverts commit <merge>, reversing changes made to <parent>.`。
+这里的 `<merge>` 和 `<parent>` 分别代表合并提交和父提交的完整对象 ID，或
+`git revert --reference` 生成的引用。
+
 **JSON 值中的嵌入内容**：`json/embedded.rs` 按节点路由字符串值，判断只看值本身，不看字段
 名。目前识别的唯一内容域是 HTML：值至少 256 个字符，以受支持的 HTML5 或 SVG 标签、注释或
 `<!doctype html` 开头并以 `>` 结尾时，交给 `HtmlExtractor` 的片段模式。文档类型名和
