@@ -74,6 +74,7 @@ from report_formatting import (
     validate_batch_average,
     validate_pass_flags,
     validate_pass_rate,
+    validate_sum_markers,
 )
 from run_task_compare import (
     CLAW_EVAL_DIR,
@@ -462,18 +463,14 @@ def _check_batch_artifacts(
                 data["mean_pass_at_1"], len(pass_ranges) * trials, low, high
             )
             keys.append("mean_pass_at_1")
-        if ok and not native and task_count == len(by_id) and "avg_score" in data:
-            # Never infer the batch score from just the requested subset.
-            markers = ("trial_score_sum", "task_mean_sum")
-            methods = [data[key] for key in markers if key in data]
-            if methods and all(method == "fsum" for method in methods):
-                # A task error means every attempt errored, even if the
-                # individual diagnostics are missing from the archive.
-                groups = [
-                    row["trials"] for row in by_id.values() if not row.get("error")
-                ]
-                if validate_batch_average(data, groups, len(groups) * trials):
-                    keys.append("avg_score")
+        marked = not native and validate_sum_markers(data)
+        # Never infer the batch score from just the requested subset.
+        if ok and marked and task_count == len(by_id) and "avg_score" in data:
+            # A task error means every attempt errored, even if the
+            # individual diagnostics are missing from the archive.
+            groups = [row["trials"] for row in by_id.values() if not row.get("error")]
+            if validate_batch_average(data, groups, len(groups) * trials):
+                keys.append("avg_score")
         print(f"   ✅ {summary.name}: {', '.join(keys)}")
     except (OSError, OverflowError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")

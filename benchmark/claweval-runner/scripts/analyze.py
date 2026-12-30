@@ -74,6 +74,7 @@ from report_formatting import (
     validate_batch_average,
     validate_pass_flags,
     validate_pass_rate,
+    validate_sum_markers,
 )
 
 from report_paths import (
@@ -608,12 +609,9 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         if type(k) is not int or k <= 0:
             raise ValueError("trials_per_task must be a positive integer")
         # Markers select the runner checks even when the batch omits avg_score.
-        for marker in ("trial_score_sum", "task_mean_sum"):
-            if marker in summary and summary[marker] != "fsum":
-                raise ValueError(f"unknown {marker} in batch_summary.json")
+        marked = validate_sum_markers(summary)
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
-        marked = check_estimates or summary.get("task_mean_sum") == "fsum"
         if check_estimates:
             _check_task_grades(data)
         observed, archived = [], []
