@@ -63,7 +63,11 @@ def extract_snapshot_id(response) -> str:
 
 
 def emit(value: str) -> None:
-    """Print the ID, exiting 1 instead of 120 if stdout is a broken pipe."""
+    """Print the ID, exiting 1 if stdout is unavailable or broken."""
+    write_error = "Cannot write the ID to stdout"
+    if sys.stdout is None:
+        sys.exit(write_error)
+
     try:
         # Shell command substitution captures any BOM added by a text codec.
         buffer = getattr(sys.stdout, "buffer", None)
@@ -83,7 +87,7 @@ def emit(value: str) -> None:
                 os.close(devnull)
         except (AttributeError, OSError, ValueError):
             pass
-        sys.exit("Cannot write the ID to stdout")
+        sys.exit(write_error)
 
 def main() -> None:
     try:

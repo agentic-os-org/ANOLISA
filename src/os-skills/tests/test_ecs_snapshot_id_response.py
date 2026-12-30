@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -36,12 +38,95 @@ class EcsSnapshotIdResponseTests(unittest.TestCase):
     def test_utf8_bom_response_is_accepted(self) -> None:
         result = self.run_script(b'\xef\xbb\xbf{"SnapshotId":"s-abc123"}')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.decode().strip(), "s-abc123")
+        self.assertEqual(result.stdout, b"s-abc123\n")
+        self.assertEqual(result.stderr, b"")
 
     def test_plain_response_is_accepted(self) -> None:
         result = self.run_script(b'{"SnapshotId":"s-abc123"}')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.decode().strip(), "s-abc123")
+        self.assertEqual(result.stdout, b"s-abc123\n")
+        self.assertEqual(result.stderr, b"")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_closed_stdin_exits_with_diagnostic(self) -> None:
+        result = subprocess.run(
+            ["bash", "-c", 'exec "$@" 0<&-', "bash", sys.executable, str(SCRIPT)],
+            input=b'{"SnapshotId":"s-abc123"}',
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(
+            result.stderr, b"Cannot read an unambiguous CreateSnapshot response\n"
+        )
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_closed_stdout_exits_with_diagnostic(self) -> None:
+        result = subprocess.run(
+            ["bash", "-c", 'exec "$@" 1>&-', "bash", sys.executable, str(SCRIPT)],
+            input=b'{"SnapshotId":"s-abc123"}',
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"Cannot write the ID to stdout\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pipes")
+    def test_broken_stdout_pipe_exits_with_diagnostic(self) -> None:
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT)],
+                input=b'{"SnapshotId":"s-abc123"}',
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, b"Cannot write the ID to stdout\n")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_backup_id_closed_stdout_exits_with_diagnostic(self) -> None:
+        backup_script = SCRIPT.with_name("ecs_backup_id.py")
+        for action, payload in (
+            ("CreateImage", b'{"ImageId":"m-abc123"}'),
+            ("CopySnapshot", b'{"SnapshotId":"s-abc123"}'),
+        ):
+            with self.subTest(action=action):
+                result = subprocess.run(
+                    [
+                        "bash", "-c", 'exec "$@" 1>&-', "bash",
+                        sys.executable, str(backup_script), action,
+                    ],
+                    input=payload,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"Cannot write the ID to stdout\n")
+
+    def test_backup_id_emits_id_when_stdout_is_available(self) -> None:
+        backup_script = SCRIPT.with_name("ecs_backup_id.py")
+        result = subprocess.run(
+            [sys.executable, str(backup_script), "CreateImage"],
+            input=b'{"ImageId":"m-abc123"}',
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"m-abc123\n")
+        self.assertEqual(result.stderr, b"")
 
     def test_invalid_utf8_is_rejected(self) -> None:
         result = self.run_script(b'\xff{"SnapshotId":"s-abc123"}')

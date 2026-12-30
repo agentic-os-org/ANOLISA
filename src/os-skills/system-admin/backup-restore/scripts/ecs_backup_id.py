@@ -31,7 +31,9 @@ def read_response(stream=None):
 
 
 def emit(value: str) -> None:
-    """Print the ID, exiting 1 instead of 120 if stdout is a broken pipe."""
+    """Print the ID, exiting 1 if stdout is unavailable or a broken pipe."""
+    if sys.stdout is None:
+        sys.exit("Cannot write the ID to stdout")
     try:
         # Shell command substitution captures any BOM added by a text codec.
         buffer = getattr(sys.stdout, "buffer", None)
