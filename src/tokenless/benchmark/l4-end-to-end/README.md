@@ -64,7 +64,8 @@ sweep under a spending cap), `remote_fleet.sh` (the multi-host driver),
 scripts `analyze_runs.py`, `analyze_solve_rate.py`, `analyze_reproducibility.py`,
 and `audit_prompt_disclosure.py`. `l4_env.sh` is the private environment every
 on-host script sources, and `extract_tool_results.py` collects each arm's
-pre/post-compression tool results.
+pre/post-compression tool results. [SOLVE_RATE_JSON.md](SOLVE_RATE_JSON.md)
+documents how the solve-rate analysis handles unreadable JSON documents.
 
 ## Running
 
@@ -553,8 +554,10 @@ if any resolved task is absent from the predictions matching the marker.
 
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
-When both files exist, the selection manifest describes the current attempt.
-A completed attempt with no predictions contributes zero resolved tasks; an
+When both files exist, the selection manifest describes the current attempt;
+if it is unreadable or not a JSON object, the collector warns on stderr and
+falls back to the run metadata. A completed attempt with no predictions
+contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
 and suppress the pooled rate. Within a current evaluation report, submitted
 patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
