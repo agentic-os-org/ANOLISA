@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -15,8 +17,8 @@ impl BenchResult {
 }
 
 /// True if `dir` lives on tmpfs/ramfs (i.e. RAM, not a real disk).
-fn is_tmpfs(dir: &str) -> bool {
-    let Ok(c) = std::ffi::CString::new(dir) else {
+fn is_tmpfs(dir: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
     unsafe {
@@ -29,23 +31,61 @@ fn is_tmpfs(dir: &str) -> bool {
     false
 }
 
+// A read-only bind of the same directory has the same device and inode.
+// The benchmark must use the mount it entered, even in that case.
+fn scratch_dir_identity(dir: &Path) -> Option<(u64, u64, bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = dir.metadata().ok()?;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is a plain C struct. The path is NUL-terminated
+    // and the output buffer remains writable throughout the call.
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut info) } != 0 {
+        return None;
+    }
+    let read_only = info.f_flag & libc::ST_RDONLY != 0;
+    Some((metadata.dev(), metadata.ino(), read_only))
+}
+
+// A bind mount can cover a process's working directory without changing
+// getcwd's answer. Reopen a short absolute name only if it still names ".".
+// Long paths already use the pinned directory in scratch_location.
+fn working_dir_path(reported: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let here = Path::new(".");
+    let path = match reported {
+        Ok(path) => path,
+        // Keep the fallback for a removed working directory.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // Reconstructing a deep path can require reading ancestor directories
+        // even when the process can create files in its working directory.
+        Err(_) => return Some(here.to_owned()),
+    };
+    if path.as_os_str().len() < libc::PATH_MAX as usize {
+        match (scratch_dir_identity(here), scratch_dir_identity(&path)) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => return Some(here.to_owned()),
+        }
+    }
+    Some(path)
+}
+
 /// Pick a directory for IO benchmarks that is backed by a real disk. /tmp is
 /// frequently tmpfs (RAM), which would make the IO benchmark measure memory
 /// speed and silently invalidate tune's before/after disk comparison. Prefer
 /// the working directory, then /var/tmp, and only fall back to /tmp.
-fn bench_io_dir() -> String {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.to_string_lossy().to_string());
-    }
-    candidates.push("/var/tmp".to_string());
-    candidates.push("/tmp".to_string());
-    for dir in &candidates {
-        if std::path::Path::new(dir).is_dir() && !is_tmpfs(dir) {
-            return dir.clone();
+fn bench_io_dir() -> PathBuf {
+    // Probe "." directly. Reopening the absolute name can fail with
+    // ENAMETOOLONG even when this directory is writable.
+    if !is_tmpfs(Path::new(".")) {
+        if let Some(cwd) = working_dir_path(std::env::current_dir()) {
+            return cwd;
         }
     }
-    "/tmp".to_string()
+    [PathBuf::from("/var/tmp"), PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| dir.is_dir() && !is_tmpfs(dir))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 /// The full suite runs in declaration order. The CLI accepts these same
@@ -294,23 +334,54 @@ fn bench_mem_latency() -> Result<BenchResult> {
 }
 
 /// Keep concurrent benchmark processes from claiming the same scratch name.
-fn bench_io_path(dir: &str, name: &str) -> String {
-    format!("{dir}/.{name}.{}", std::process::id())
+fn bench_io_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".{name}.{}", std::process::id()))
+}
+
+// Pin "." for unusable or overlong absolute names. Keep the descriptor
+// alive through cleanup so a later chdir cannot redirect the unlink.
+fn scratch_location(full: &Path) -> Result<(std::borrow::Cow<'_, Path>, Option<std::fs::File>)> {
+    use std::borrow::Cow;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if full.is_absolute() && full.as_os_str().len() < libc::PATH_MAX as usize {
+        return Ok((Cow::Borrowed(full), None));
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(".")
+        .context("pin benchmark working directory")?;
+    let short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let name = full.file_name().context("missing benchmark filename")?;
+    Ok((Cow::Owned(short.join(name)), Some(dir)))
+}
+
+fn scratch_file_context(path: &Path) -> String {
+    // A lossy diagnostic can name a real sibling containing U+FFFD.
+    match path.to_str() {
+        Some(name) => format!("create benchmark scratch file {name}"),
+        None => format!("create benchmark scratch file {path:?}"),
+    }
 }
 
 /// SIGXFSZ can terminate the process before a cleanup guard runs. Unlink
 /// the new file before the first write so closing the last descriptor
 /// reclaims it even on that path.
-fn open_scratch(path: &str, flags: i32) -> Result<std::fs::File> {
+fn open_scratch(full: &Path, flags: i32) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let (path, _directory) = scratch_location(full)?;
+    let path = path.as_ref();
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(flags)
         .open(path)
-        .with_context(|| format!("create benchmark scratch file {path}"))?;
-    std::fs::remove_file(path).with_context(|| format!("unlink benchmark scratch file {path}"))?;
+        .with_context(|| scratch_file_context(path))?;
+    std::fs::remove_file(path)
+        .with_context(|| format!("unlink benchmark scratch file {path:?}"))?;
     Ok(file)
 }
 
@@ -470,7 +541,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let path = std::env::temp_dir().join(format!("ktuner-bench-{}.tmp", std::process::id()));
-        let mut file = open_scratch(path.to_str().unwrap(), 0).unwrap();
+        let mut file = open_scratch(&path, 0).unwrap();
         assert_eq!(file.metadata().unwrap().nlink(), 0);
         assert!(!path.exists());
         file.write_all(b"data").unwrap();
@@ -567,17 +638,18 @@ mod tests {
     #[test]
     fn io_benchmark_paths_are_unique_per_process() {
         let dir = std::env::temp_dir();
-        let dir = dir.to_string_lossy().to_string();
 
         let latency = bench_io_path(&dir, "ktuner_io_bench");
         let throughput = bench_io_path(&dir, "ktuner_io_tput_bench");
         assert_ne!(latency, throughput);
 
         // The process id is what keeps two concurrent runs apart, and a second
-        // call from this process must still produce the same path so the guard
-        // removes the file the benchmark actually wrote.
-        assert!(latency.contains(&std::process::id().to_string()));
+        // call from this process must still produce the same path.
+        assert_eq!(
+            latency,
+            dir.join(format!(".ktuner_io_bench.{}", std::process::id()))
+        );
         assert_eq!(latency, bench_io_path(&dir, "ktuner_io_bench"));
-        assert!(std::path::Path::new(&latency).parent() == Some(std::path::Path::new(&dir)));
+        assert_eq!(latency.parent(), Some(dir.as_path()));
     }
 }
