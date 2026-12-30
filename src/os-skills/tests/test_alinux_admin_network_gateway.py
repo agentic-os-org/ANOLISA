@@ -397,6 +397,31 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertEqual(lines, [])
 
+    def test_unexpected_argument_is_reported_literally_with_xpg_echo(self) -> None:
+        cases = (
+            (r"bad\cargument",),
+            ("--help", r"bad\cargument"),
+            (r"bad\nargument",),
+            ("-h", r"bad\\argument"),
+        )
+        for args in cases:
+            unexpected = args[-1]
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, log_file, env = self._prepare(tmpdir, [])
+                result = subprocess.run(
+                    [BASH, "-O", "xpg_echo", str(SCRIPT), *args],
+                    cwd=root,
+                    env=env,
+                    timeout=15,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"Error: unexpected argument: {unexpected}\nUsage:", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self._log_lines(log_file), [])
+
     def test_multiple_extra_arguments_are_rejected(self) -> None:
         routes = ["default via 192.168.1.1 dev eth0"]
         with tempfile.TemporaryDirectory() as tmpdir:
