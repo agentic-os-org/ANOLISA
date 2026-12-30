@@ -8,7 +8,6 @@ import re
 import sys
 from calendar import monthrange
 from datetime import datetime, time, timedelta, timezone
-from pathlib import Path
 
 MAX_TIMEOUT_SECONDS = 3600
 TARGETS = ("main", "last", "inbox")
@@ -264,6 +263,81 @@ def _validate_workspace_inputs(agent_id, filename):
     return problems
 
 
+def _has_control_chars(value):
+    return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in value)
+
+
+def _valid_home(value):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and not _has_control_chars(value)
+        and os.path.isabs(value)
+    )
+
+
+def _has_available_home(raw):
+    """Return True when the home directory named by a leading '~' is usable."""
+    is_current = raw == "~" or raw[1:2] in (("/", "\\") if os.name == "nt" else ("/",))
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            drive = os.environ.get("HOMEDRIVE", "")
+            if _has_control_chars(drive):
+                return False
+            return _valid_home(os.path.join(drive, os.environ["HOMEPATH"]))
+        return _valid_home(os.environ.get("HOME", ""))
+    if is_current and "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
+    try:
+        import pwd
+    except ImportError:
+        return False
+    try:
+        if is_current:
+            getuid, getpwuid = getattr(os, "getuid", None), getattr(pwd, "getpwuid", None)
+            return callable(getuid) and callable(getpwuid) and _valid_home(getpwuid(getuid()).pw_dir)
+        username = raw[1:].partition("/")[0]
+        getpwnam = getattr(pwd, "getpwnam", None)
+        return callable(getpwnam) and _valid_home(getpwnam(username).pw_dir)
+    except (KeyError, AttributeError, OSError, UnicodeError):
+        return False
+
+
+def _expand_home_path(value, label):
+    """Expand a literal leading '~' only against a usable home directory."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("%s must be a non-empty path" % label)
+    if _has_control_chars(value):
+        raise ValueError("%s must not contain control characters" % label)
+    if not value.startswith("~"):
+        return value
+    is_current = value == "~" or value[1:2] in (("/", "\\") if os.name == "nt" else ("/",))
+    if not is_current and (os.name == "nt" or value.startswith("~\\")):
+        return value
+    unavailable = (
+        "cannot expand home directory in %s: home directory is unavailable or blank"
+        % label
+    )
+    if not _has_available_home(value):
+        raise ValueError(unavailable)
+    try:
+        expanded = os.path.expanduser(value)
+    except (RuntimeError, OSError):
+        raise ValueError(unavailable) from None
+    if expanded.startswith("~") and os.name == "nt" and is_current:
+        home = os.environ.get("HOME", "")
+        if _valid_home(home):
+            suffix = value[2:].lstrip("/\\") if len(value) > 1 else ""
+            expanded = os.path.join(home, suffix) if suffix else home
+    if not expanded or expanded.startswith("~") or not os.path.isabs(expanded) or _has_control_chars(expanded):
+        raise ValueError(unavailable)
+    return expanded
+
+
 def _workspace_paths(root, agent_id, filename, agents=None):
     """Use the profile workspace when QwenPaw has a profile mapping."""
     if isinstance(agents, dict) and "profiles" in agents:
@@ -272,9 +346,9 @@ def _workspace_paths(root, agent_id, filename, agents=None):
             raise ValueError("agent %r not found in config.json agents.profiles" % agent_id)
         profile = profiles[agent_id]
         path = profile.get("workspace_dir") if isinstance(profile, dict) else None
-        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        if not isinstance(path, str) or not path.strip() or _has_control_chars(path):
             raise ValueError("invalid workspace_dir for agent %r" % agent_id)
-        workspace = str(Path(path).expanduser())
+        workspace = _expand_home_path(path, "workspace_dir for agent %r" % agent_id)
     else:
         workspace = os.path.join(root, "workspaces", agent_id)
     return (
@@ -287,7 +361,6 @@ def _workspace_paths(root, agent_id, filename, agents=None):
 def check_heartbeat(working_dir, agent_id, environ=None):
     """Return (problems, info) for one agent's heartbeat configuration."""
     env = os.environ if environ is None else environ
-    root = os.path.expanduser(working_dir)
     filename = env.get("QWENPAW_HEARTBEAT_FILE", "HEARTBEAT.md")
     warnings = []
     problems = _validate_workspace_inputs(agent_id, filename)
@@ -300,6 +373,10 @@ def check_heartbeat(working_dir, agent_id, environ=None):
     }
     if problems:
         return problems, info
+    try:
+        root = _expand_home_path(working_dir, "working directory")
+    except (ValueError, RuntimeError) as exc:
+        return [str(exc)], info
 
     config = os.path.join(root, "config.json")
     data = _read_json(config, []) if os.path.isfile(config) else None
@@ -346,11 +423,11 @@ def _default_working_dir():
     """Match QwenPaw's runtime choice when the caller does not select a root."""
     configured = os.environ.get("QWENPAW_WORKING_DIR")
     if configured:
-        return os.path.realpath(os.path.expanduser(configured))
-    legacy = os.path.expanduser("~/.copaw")
+        return os.path.realpath(_expand_home_path(configured, "QWENPAW_WORKING_DIR"))
+    legacy = _expand_home_path("~/.copaw", "default working directory")
     if os.path.exists(legacy):
         return os.path.realpath(legacy)
-    return os.path.realpath(os.path.expanduser("~/.qwenpaw"))
+    return os.path.realpath(_expand_home_path("~/.qwenpaw", "default working directory"))
 
 
 def _silence_stdout():
@@ -387,8 +464,22 @@ def main(argv=None):
     )
     parser.add_argument("--agent-id", default="default")
     args = parser.parse_args(argv)
-    working_dir = args.working_dir if args.working_dir is not None else _default_working_dir()
-    problems, info = check_heartbeat(working_dir, args.agent_id)
+    if args.working_dir is not None:
+        problems, info = check_heartbeat(args.working_dir, args.agent_id)
+    else:
+        try:
+            working_dir = _default_working_dir()
+        except (ValueError, RuntimeError) as exc:
+            problems = [str(exc)]
+            info = {
+                "workspace": None,
+                "heartbeat_file": None,
+                "agent_json": None,
+                "heartbeat": None,
+                "warnings": [],
+            }
+        else:
+            problems, info = check_heartbeat(working_dir, args.agent_id)
     lines = [
         "Agent: %s" % args.agent_id,
         "Workspace: %s" % info["workspace"],
