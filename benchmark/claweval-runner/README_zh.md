@@ -51,7 +51,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 | 9 | 通过 npm 安装 `mcporter`(MCP 工具分发所需) |
 | 10 | 首次将 `claw-eval/Dockerfile.agent` 备份为 `.bak`，再移除 TUNA 镜像行。两份文件均先暂存。脚本保留首份备份，检测到原文件被修改就停止。写入失败时，排除原因后可重试。 |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
-| 12 | 从 Hugging Face 下载并解压任务 fixtures(视频等;`--skip-fixtures` 可跳过) |
+| 12 | 从 Hugging Face 下载并解压任务 fixtures（视频等；`--skip-fixtures` 可跳过）。下载器会校验 HTTP 200/206 的 `Content-Length` 与 `Content-Range` 边界（对分段 206 响应在有界请求次数内续传直至达到声明总长），拒绝空响应、截断、超长或未知总长（`/*`）响应，在原子发布归档前执行 flush 与 `fsync` 并核对磁盘 `.part` 字节数（失败时保留非空 `.part` 以便续传，清理空 `.part`）。 |
 | 13 | 校验:`ce-runner --help`、`claw-eval --help`、`openclaw gateway status`、Docker、环境清洁度 |
 
 `setup_env.py` 在 verbose 或失败输出中打印命令时，会遮蔽网址内嵌的用户信息以及能按名称识别的查询参数/片段凭据（例如 `https://***@api.example.com/v1?token=***`）。子进程仍会收到原始参数。
