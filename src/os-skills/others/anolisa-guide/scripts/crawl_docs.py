@@ -620,6 +620,20 @@ def _mark_task_items(body: Any) -> None:
             None,
         )
 
+    def caption_siblings(node: Any) -> Iterator[Any]:
+        # An inline wrapper may contain only the checkbox. Continue after
+        # that wrapper, but never cross a paragraph or list item boundary.
+        while True:
+            parent = node.parent
+            siblings = non_comment_children(parent)
+            for sibling in siblings:
+                if sibling is node:
+                    break
+            yield from siblings
+            if parent.name not in ("label", "span"):
+                return
+            node = parent
+
     def enclosing_item(control: Any) -> Any:
         parent = control.parent
         while parent is not None and parent.name != "li":
@@ -628,7 +642,7 @@ def _mark_task_items(body: Any) -> None:
 
     for item in body.find_all("li"):
         control = first_child(item)
-        while getattr(control, "name", None) in ("p", "label"):
+        while getattr(control, "name", None) in ("p", "label", "span"):
             control = first_child(control)
         if (
             getattr(control, "name", None) != "input"
@@ -641,18 +655,20 @@ def _mark_task_items(body: Any) -> None:
         # must not produce a marker on its own line before a later paragraph.
         prefix = []
         label = None
-        siblings = non_comment_children(control.parent)
-        for sibling in siblings:
-            if sibling is control:
-                break
-        for sibling in siblings:
-            if getattr(sibling, "name", None) == "br" or (
+        for sibling in caption_siblings(control):
+            name = getattr(sibling, "name", None)
+            if name in ("span", "label") and _renders_nothing(sibling):
+                continue
+            if name == "br" or (
                 isinstance(sibling, str) and not sibling.strip()
             ):
                 prefix.append(sibling)
                 continue
-            if isinstance(sibling, str) or getattr(sibling, "name", None) in (
-                "a", "b", "code", "em", "i", "img", "label", "span", "strong", "s", "del",
+            if (
+                isinstance(sibling, str)
+                or name in _INLINE_CODE_TAGS
+                or name in _EMPHASIS_TAGS
+                or name in ("a", "img", "label", "span", "s", "del")
             ):
                 label = sibling
             break
