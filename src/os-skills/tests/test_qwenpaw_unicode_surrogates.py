@@ -148,6 +148,39 @@ class QwenPawUnicodeSurrogatesTestCase(unittest.TestCase):
                 finally:
                     tpl_ro.chmod(0o644)
 
+    def test_interrupt_during_second_config_rename_restores_the_set(self) -> None:
+        for when in ("before", "after"):
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as td:
+                home, stubs = Path(td) / "home", Path(td) / "stubs"
+                _create_stubs(stubs)
+                seeded = _seed_existing_configs(home)
+                (stubs / "sitecustomize.py").write_text(
+                    "import os, signal\n"
+                    "replace = os.replace\n"
+                    "def publish(src, dst):\n"
+                    "    if os.path.basename(dst) != 'dashscope.json':\n"
+                    "        return replace(src, dst)\n"
+                    "    os.replace = replace\n"
+                    "    if os.environ['WHEN'] == 'after':\n"
+                    "        replace(src, dst)\n"
+                    "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "os.replace = publish\n",
+                    encoding="utf-8",
+                )
+                result = self._run_setup_bytes(
+                    SKILL_DIR / "scripts" / "setup.sh",
+                    home,
+                    stubs,
+                    ["sk-test", "ding-id", "ding-sec", "new-model"],
+                    {"PYTHONPATH": str(stubs), "WHEN": when},
+                )
+                self.assertEqual(result.returncode, 143, result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertFalse((home / ".qwenpaw" / "AGENTS.md").exists())
+                for path, before in seeded.items():
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+
     def test_failed_rename_restores_previous_or_absent_configs(self) -> None:
         for failed in ("dashscope.json", "active_model.json"):
             for existing in ("fresh", "mixed", "linked"):

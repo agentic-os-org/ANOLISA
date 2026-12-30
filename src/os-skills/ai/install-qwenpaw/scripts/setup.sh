@@ -640,12 +640,28 @@ try:
     for dest, payload in rendered:
         rendered_err_target = dest
         identity = os.lstat(staged[dest])
+        # A signal can arrive after the rename but before Python resumes.
+        published.append((dest, identity, payload))
         os.replace(staged[dest], dest)
         del staged[dest]
-        published.append((dest, identity, payload))
-except OSError as exc:
-    roll_back(published, backups)
-    raise SystemExit(f"{rendered_err_target}: {exc}") from exc
+except (OSError, KeyboardInterrupt, SystemExit) as exc:
+    if published:
+        last = published[-1][0]
+        if last in staged:
+            # A successful rename consumes the staging name. Rollback also
+            # checks the destination identity and bytes before touching it.
+            if isinstance(exc, OSError) or os.path.lexists(staged[last]):
+                published.pop()
+            else:
+                del staged[last]
+    # After the last rename the complete set is already in place.
+    if len(published) < len(configs):
+        roll_back(published, backups)
+    if isinstance(exc, OSError):
+        raise SystemExit(f"{rendered_err_target}: {exc}") from exc
+    if isinstance(exc, KeyboardInterrupt):
+        raise SystemExit(128 + signal.SIGINT) from None
+    raise
 finally:
     for previous in backups.values():
         try:
