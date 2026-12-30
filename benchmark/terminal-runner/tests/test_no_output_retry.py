@@ -882,6 +882,40 @@ def test_log_metadata_does_not_hide_commands_or_session(runner: Any) -> None:
     assert runner.OpenClawExternalAgent._try_parse_json(warning + "\n" + reply) == json.loads(reply)
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_decisive_envelope_stops_decoding(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    seen = []
+    original = runner._reply_object
+
+    def record(pairs):
+        data = original(pairs)
+        if "seq" in data:
+            seen.append(data["seq"])
+        return data
+
+    monkeypatch.setattr(runner, "_reply_object", record)
+    result = {"meta": {"stopReason": "length"}} if failure else {"payloads": [{"text": "done"}]}
+    expected = {"seq": 2, **result}
+    lines = ['{"seq":1,"level":"info"}', json.dumps(expected), '{"seq":3,"level":"debug"}']
+    stderr = '{"seq":4,"payloads":[{"text":"later reply"}]}'
+    parse = runner.OpenClawExternalAgent._parse_openclaw_response
+    assert parse("\n".join(lines), stderr) == expected
+    assert seen == [1, 2]
+
+
+def test_first_fallback_survives_later_ties(runner: Any) -> None:
+    parse = runner.OpenClawExternalAgent._parse_openclaw_response
+    first = {"meta": {"agentMeta": {"sessionId": "first"}}}
+    later = {"meta": {"agentMeta": {"sessionId": "later"}}}
+    log = '{}\n{"level":"info"}\n{"meta":{"retry":1}}\n'
+    assert parse(log + json.dumps(first), json.dumps(later)) == first
+    assert parse(log, json.dumps(later)) == later
+    assert parse("{}", "") == {}
+    assert parse("", "") is None
+
+
 def test_meta_only_assistant_text_outranks_generic_log_metadata(runner: Any) -> None:
     warning = '{"meta":{"retry":1}}'
     reply = {"meta": {"finalAssistantVisibleText": "TASK_COMPLETE"}}

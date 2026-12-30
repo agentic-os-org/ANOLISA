@@ -799,6 +799,9 @@ def _turn_failed(reply: dict[str, Any] | None) -> bool:
     if _failed_stop_reason(reply):
         return True
     for meta in _status_values(reply, "meta"):
+        # Diagnostic metadata often has neither field. Skip both repeated-key scans.
+        if not isinstance(meta, dict) or ("aborted" not in meta and "error" not in meta):
+            continue
         if any(value is True for value in _status_values(meta, "aborted")):
             return True
         for error in _status_values(meta, "error"):
@@ -1743,9 +1746,8 @@ class OpenClawExternalAgent(BaseAgent):
         # A debug record can echo the very same prompt as the reply. Resolve
         # the stream by reply precedence only when both carry the field.
         if '"finalPromptText"' in stdout and '"finalPromptText"' in stderr:
-            out = self._iter_json_dicts(stdout)
-            selected = self._select_reply([*out, *self._iter_json_dicts(stderr)])
-            if any(item is selected for item in out):
+            _, source = self._select_reply(stdout, stderr)
+            if source == "STDOUT":
                 stderr = ""
             else:
                 stdout = ""
@@ -2767,28 +2769,33 @@ class OpenClawExternalAgent(BaseAgent):
                 commands.append(segment.content)
         return commands
 
-    @staticmethod
-    def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Prefer explicit failures and usable replies over diagnostics."""
-        for data in candidates:
-            # Check failure on the original envelope. Routing drops metadata
-            # that may echo an error payload, including its text and tools.
-            if _turn_failed(data) or _has_reply_fields(_routing_reply(data)):
-                return data
-        # A warning alone still counts as a reply for the no-output guard.
-        for data in candidates:
-            if _has_reply_fields(data):
-                return data
-        for data in candidates:
-            if "agentMeta" in _dict_or_empty(data.get("meta")):
-                return data
-        for data in candidates:
-            if "payloads" in data or "meta" in data:
-                return data
-        for data in candidates:
-            if data:
-                return data
-        return candidates[0] if candidates else None
+    @classmethod
+    def _select_reply(cls, stdout: str, stderr: str) -> tuple[dict[str, Any] | None, str]:
+        """Select one envelope and its source without retaining the diagnostic log."""
+        best = None
+        source = ""
+        best_rank = -1
+        for stream, text in (("STDOUT", stdout), ("STDERR", stderr)):
+            if not text:
+                continue
+            for data in cls._iter_json_dicts(text):
+                if "payloads" not in data and "meta" not in data:
+                    rank = 1 if data else 0
+                elif _turn_failed(data) or _has_reply_fields(_routing_reply(data)):
+                    # Check failures on the original envelope before routing drops metadata.
+                    return data, stream
+                elif "payloads" in data and _has_reply_fields(data):
+                    # Only filtered payloads can hide a warning that rules out a retry.
+                    rank = 4
+                elif "agentMeta" in _dict_or_empty(data.get("meta")):
+                    rank = 3
+                else:
+                    rank = 2
+
+                # The first record of a given priority wins across both streams.
+                if rank > best_rank:
+                    best, source, best_rank = data, stream, rank
+        return best, source
 
     @staticmethod
     def _skip_invalid_record(text: str, start: int, unclosed: set[int]) -> int:
@@ -2830,13 +2837,12 @@ class OpenClawExternalAgent(BaseAgent):
         return len(text) if newline == -1 else newline + 1
 
     @staticmethod
-    def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
-        """Extract all top-level JSON objects from *text* after stripping ANSI codes."""
+    def _iter_json_dicts(text: str) -> Iterator[dict[str, Any]]:
+        """Yield top-level JSON objects in stream order after stripping ANSI codes."""
         cleaned = OpenClawExternalAgent._strip_ansi(text).strip()
         if not cleaned:
-            return []
+            return
 
-        results: list[dict[str, Any]] = []
         decoder = json.JSONDecoder(strict=False, object_pairs_hook=_reply_object)
         unclosed: set[int] = set()
         pos = 0
@@ -2856,9 +2862,8 @@ class OpenClawExternalAgent(BaseAgent):
                     pos = OpenClawExternalAgent._skip_invalid_record(cleaned, start, unclosed)
                 continue
             if isinstance(parsed, dict):
-                results.append(parsed)
+                yield parsed
             pos = end
-        return results
 
     @classmethod
     def _parse_openclaw_response(
@@ -2870,16 +2875,12 @@ class OpenClawExternalAgent(BaseAgent):
         stream must not shadow a real agent envelope carrying ``payloads`` or
         ``meta``.
         """
-        candidates = [
-            *cls._iter_json_dicts(stdout_text),
-            *cls._iter_json_dicts(stderr_text),
-        ]
-        return cls._select_reply(candidates)
+        return cls._select_reply(stdout_text, stderr_text)[0]
 
     @classmethod
     def _try_parse_json(cls, text: str) -> dict[str, Any] | None:
         """Attempt to parse *text* as JSON, preferring OpenClaw reply envelopes."""
-        return cls._select_reply(cls._iter_json_dicts(text))
+        return cls._select_reply(text, "")[0]
 
     @staticmethod
     def _extract_final_text(
