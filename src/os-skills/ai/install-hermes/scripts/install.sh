@@ -180,6 +180,34 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+path_resolves_to_root() {
+    local value="$1" resolved part count=0
+    local -a parts=() stack=()
+    case "$value" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    if [ -d "$value" ]; then
+        resolved="$(cd -P -- "$value" 2>/dev/null && pwd -P)" || resolved=""
+        if [ -n "$resolved" ]; then
+            while [ "${resolved#//}" != "$resolved" ]; do
+                resolved="${resolved#/}"
+            done
+            [ "$resolved" = "/" ]
+            return
+        fi
+    fi
+    IFS='/' read -r -a parts <<< "$value"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ''|.) ;;
+            ..) if [ "$count" -gt 0 ]; then count=$((count - 1)); fi ;;
+            *) stack[$count]="$part"; count=$((count + 1)) ;;
+        esac
+    done
+    [ "$count" -eq 0 ]
+}
+
 validate_home_dir() {
     if [ -z "${HOME:-}" ]; then
         printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
@@ -193,6 +221,9 @@ validate_home_dir() {
     fi
     if has_control_chars "$HOME"; then
         printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
+    fi
+    if path_resolves_to_root "$HOME"; then
+        printf 'Error: HOME must not resolve to /.\n' >&2; exit 1
     fi
 }
 
@@ -237,6 +268,14 @@ if [[ "$INSTALL_DIR" != /* ]]; then
 fi
 if [[ "$HERMES_HOME" != /* ]]; then
     HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+if path_resolves_to_root "$HERMES_HOME"; then
+    echo "Error: HERMES_HOME must not resolve to /." >&2
+    exit 1
+fi
+if path_resolves_to_root "$INSTALL_DIR"; then
+    echo "Error: INSTALL_DIR must not resolve to /." >&2
+    exit 1
 fi
 
 # Display only. Never use the quoted hint as an executable.
