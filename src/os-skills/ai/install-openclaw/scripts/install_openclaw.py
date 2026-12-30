@@ -3538,10 +3538,44 @@ def main():
     print_summary(metadata, args)
 
 
+def _report_stdout_failure(what: str, error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
+
+
+def _run_cli() -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    try:
+        main()
+    except BrokenPipeError as error:
+        return _report_stdout_failure("installer output", error)
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            raise
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except OSError as error:
+            return _report_stdout_failure("installer output", error)
+    return 0
+
+
 if __name__ == "__main__":
     _install_signal_handlers()
     try:
-        main()
+        code = _run_cli()
     except subprocess.CalledProcessError as exc:
         print(f"Command failed with exit code {exc.returncode}: {exc.cmd}", file=sys.stderr)
         raise SystemExit(exc.returncode)
+    raise SystemExit(code)
