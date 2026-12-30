@@ -30,6 +30,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import shlex
 import signal
@@ -64,14 +65,37 @@ from ce_runner.worker_paths import (has_control_chars,  # noqa: E402
                                     validate_file_path)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+_MCP_VERIFY_TIMEOUT = 30.0
+
+
+def _validate_mcp_verify_timeout(timeout: object) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("timeout must be a positive finite number")
+    value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("timeout must be a positive finite number")
+    return value
+
+
+def _resolve_debug_sessions_dir(agent_id: str, openclaw_config_path: str) -> str:
+    """Resolve the sessions directory matching *openclaw_config_path*."""
+    if openclaw_config_path:
+        state_dir = Path(os.path.abspath(openclaw_config_path)).parent
+        return str(state_dir / "agents" / agent_id.lower() / "sessions")
+    return _agent_sessions_dir(agent_id)
 
 # ── MCP tool verification ────────────────────────────────────────────────────
 
-def verify_mcp_tools(task_yaml: str) -> list[str] | None:
+def verify_mcp_tools(
+    task_yaml: str,
+    *,
+    timeout: float = _MCP_VERIFY_TIMEOUT,
+) -> list[str] | None:
     """Start MCP server via stdio and verify tool discovery.
 
-    Returns list of tool names on success, None on failure.
+    Returns list of tool names on success, None on failure or timeout.
     """
+    verified_timeout = _validate_mcp_verify_timeout(timeout)
     if isinstance(task_yaml, (str, os.PathLike)) and has_control_chars(
         os.fsdecode(os.fspath(task_yaml))
     ):
@@ -86,7 +110,7 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
         log("  [WARN] Install: pip install mcp")
         return None
 
-    async def _check():
+    async def _discover() -> list[str]:
         params = StdioServerParameters(
             command=_PYTHON,
             args=[
@@ -96,12 +120,18 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
                 "--no-start-services",
             ],
         )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                return [t.name for t in result.tools]
+
+    async def _check() -> list[str] | None:
         try:
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await session.list_tools()
-                    return [t.name for t in result.tools]
+            return await asyncio.wait_for(_discover(), timeout=verified_timeout)
+        except TimeoutError:
+            log(f"  [ERROR] MCP tool verification timed out after {verified_timeout:g}s")
+            return None
         except Exception as e:
             log(f"  [ERROR] MCP tool verification failed: {e}")
             return None
@@ -393,7 +423,7 @@ def _run_debug_session(
             print(f"  Container: claw-agent-{handle.run_id}")
     print()
     print(f"  Connect via CLI:")
-    print(f"    openclaw agent --session-id {session_id} --agent {agent_id}")
+    print(f"    openclaw agent --session-id {shlex.quote(session_id)} --agent {shlex.quote(agent_id)}")
     print()
     if model_id:
         api_payload = json.dumps(
@@ -415,8 +445,9 @@ def _run_debug_session(
         print(f"      -d '{{\"command\": \"hostname\", \"timeout_seconds\": 5}}' \\")
         print(f"      {sandbox_url}/exec")
         print()
+    sessions_dir = _resolve_debug_sessions_dir(agent_id, openclaw_config_path)
     print(f"  Check sessions:")
-    print(f"    ls {_agent_sessions_dir(agent_id)}")
+    print(f"    ls {shlex.quote(sessions_dir)}")
     print(f"{'=' * 60}")
     print(f"  Press Ctrl+C to exit and cleanup")
     print(f"{'=' * 60}\n")
