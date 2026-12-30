@@ -1074,7 +1074,8 @@ class ToolInjector:
         """Register MCP server via ``openclaw mcp set`` CLI (persisted)."""
         r = subprocess.run(
             ["openclaw", "mcp", "set", name, json.dumps(config)],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15,
             env=_openclaw_cli_env(config_path),
         )
         if r.returncode != 0:

@@ -29,6 +29,7 @@ Usage:
 """
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -469,7 +470,26 @@ def _run_debug_session(
         pass
 
 
+def _configure_stdio_safe() -> None:
+    """Keep non-ASCII status output printable under legacy console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            if codecs.lookup(stream.encoding or "").name == "ascii":
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (LookupError, OSError, ValueError):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Debug mode: setup task environment without running agent",
         allow_abbrev=False,

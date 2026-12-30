@@ -56,6 +56,7 @@ if sys.version_info < (3, 11):
     sys.exit(1)
 
 import argparse
+import codecs
 import inspect
 import json
 import math
@@ -80,6 +81,24 @@ def _platform_separators() -> tuple[str, ...]:
 
 def _has_control_chars(value: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _configure_stdio_safe() -> None:
+    """Keep non-ASCII status output printable under legacy console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            if codecs.lookup(stream.encoding or "").name == "ascii":
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (LookupError, OSError, ValueError):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
 def _valid_home(value: str) -> bool:
@@ -467,7 +486,15 @@ def run(
     log_verbose(f"$ {cmd_str}")
     t0 = time.time()
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
     except subprocess.TimeoutExpired:
         elapsed = time.time() - t0
         log(f"TIMEOUT after {elapsed:.1f}s (limit {timeout}s): {cmd_str}")
@@ -564,6 +591,8 @@ def ensure_uv(*, check_timeout: float = _UV_CHECK_TIMEOUT):
             ["uv", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=check_timeout,
         )
         if result.returncode == 0:
@@ -601,6 +630,8 @@ def ensure_uv(*, check_timeout: float = _UV_CHECK_TIMEOUT):
             ["uv", "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=check_timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1128,7 +1159,8 @@ def _download_fixtures_archive() -> bool:
     try:
         result = subprocess.run(
             [str(venv_py), "-c", download_script],
-            text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=7200, cwd=str(REPO_ROOT), env=env,
         )
     except subprocess.TimeoutExpired:
         log("  ?? fixture download timed out after 7200s; partial file kept for resume")
@@ -1445,6 +1477,7 @@ def prepare_fixtures(force: bool = False) -> None:
     Non-fatal: logs a warning if some fixtures remain missing afterwards, since
     the archive may not cover every declared file and many tasks have none.
     """
+    _configure_stdio_safe()
     missing_before = _scan_missing_fixtures()
 
     if missing_before is None:
@@ -1676,6 +1709,7 @@ def run_check_mode(config_path: str | Path | None = None):
     Checks every condition that would cause a batch run to fail, without
     modifying any state. Exit 0 on success, exit 1 with details on failure.
     """
+    _configure_stdio_safe()
     import importlib
     import socket
 
@@ -1879,7 +1913,8 @@ def run_check_mode(config_path: str | Path | None = None):
     try:
         result = subprocess.run(
             ["docker", "image", "inspect", sandbox_image],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10,
         )
         if result.returncode != 0:
             errors.append(
@@ -2040,6 +2075,7 @@ def run_check_mode(config_path: str | Path | None = None):
 
 
 def main(config_path: str | Path | None = None):
+    _configure_stdio_safe()
     try:
         config_path = validate_openclaw_config_path(config_path)
     except ValueError as exc:
