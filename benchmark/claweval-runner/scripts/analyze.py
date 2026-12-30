@@ -85,6 +85,7 @@ from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    iter_trial_reports,
     iter_trial_traces,
     report_fs_path,
     report_path_text,
@@ -347,7 +348,7 @@ def load_reports(report_dir: str) -> dict:
     rd = Path(report_dir)
     if not rd.is_dir():
         return reports
-    for rp in rd.glob("*.json"):
+    for rp in iter_trial_reports(rd):
         try:
             with open(rp, encoding="utf-8-sig") as f:
                 report = json.load(f, object_pairs_hook=unique_batch_fields)
@@ -1021,13 +1022,12 @@ Examples:
                     settings["judge_model_id"],
                     trace_files=trace_files,
                 )
-            elif any(report_dir.glob("*.json")):
-                # Archived batches can retain their own reports after removing raw traces.
-                print("Found existing reports, skipping generation.", file=sys.stderr)
 
             # Step 3: Load reports and build summary
             print(f"Step 3: Building summary table...", file=sys.stderr)
             reports = load_reports(report_dir)
+            if not trace_files and reports:
+                print("Found existing reports, skipping generation.", file=sys.stderr)
             rows = build_summary_table(data, reports)
 
             structured = build_structured_data(

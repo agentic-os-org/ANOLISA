@@ -2327,6 +2327,10 @@ includes invalid UTF-8, duplicate fields and deeply nested JSON metadata
 readable reports in the same directory are still loaded and included in
 the summary.
 
+If listing the report directory fails, both commands exit before replacing
+the summary. Check directory permissions and retry. A missing optional
+`--report-dir` still produces a warning and allows a batch-only summary.
+
 In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.

@@ -64,6 +64,7 @@ from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    iter_trial_reports,
     report_fs_path,
     report_path_text,
     validate_dir_target,
@@ -196,7 +197,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     if not rd.is_dir():
         print(f"Warning: report directory not found: {report_dir}", file=sys.stderr)
         return reports
-    for rp in rd.glob("*.json"):
+    for rp in iter_trial_reports(rd):
         try:
             with open(rp, encoding="utf-8-sig") as f:
                 report = json.load(
