@@ -35,6 +35,25 @@ def _raw_str(value: object, *, label: str) -> str:
     return os.fsdecode(os.fspath(value))
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+
+
+def _unsafe_windows_name(name: str) -> bool:
+    """Reject a final component Windows would retarget or rewrite."""
+    if not name or name in (".", ".."):
+        return False
+    return name.endswith(".") or name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+
+
 def _valid_home(value: str) -> bool:
     if not value.strip() or has_control_chars(value):
         return False
@@ -147,6 +166,8 @@ def validate_file_path(value: object, *, label: str, must_exist: bool = False) -
     )
     if bare_home or raw.endswith(seps) or raw in (".", "..") or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps):
         raise ValueError(f"{label} must be a file path, not a directory: {raw}")
+    if _unsafe_windows_name(path.name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw}")
     st = _stat_target(path, label=label, must_exist=must_exist)
     if st is not None:
         if stat.S_ISDIR(st.st_mode):
@@ -158,6 +179,9 @@ def validate_file_path(value: object, *, label: str, must_exist: bool = False) -
 
 def validate_dir_path(value: object, *, label: str, must_exist: bool = False) -> Path:
     path = expand_worker_path(value, label=label)
+    raw = _raw_str(value, label=label)
+    if _unsafe_windows_name(path.name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw}")
     st = _stat_target(path, label=label, must_exist=must_exist)
     if st is not None and not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{label} must be a directory: {path}")

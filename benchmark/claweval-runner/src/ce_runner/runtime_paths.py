@@ -110,6 +110,25 @@ def _has_available_home(raw: str = "~") -> bool:
     return _valid_home(home_str)
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+
+
+def _unsafe_windows_name(name: str) -> bool:
+    """Reject a final component Windows would retarget or rewrite."""
+    if not name or name in (".", ".."):
+        return False
+    return name.endswith(".") or name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+
+
 def normalize_runtime_file_path(raw_path: str | os.PathLike[str], *, label: str) -> str:
     """Validate syntax and expand leading ``~`` without trimming literal whitespace."""
     raw = os.fspath(raw_path) if isinstance(raw_path, os.PathLike) else raw_path
@@ -144,8 +163,14 @@ def normalize_runtime_file_path(raw_path: str | os.PathLike[str], *, label: str)
                 raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
             if expanded.endswith(seps):
                 raise ValueError(f"{label} must be a file path, not a directory: {raw}")
+            if _unsafe_windows_name(Path(expanded).name):
+                raise ValueError(
+                    f"{label} must not name a Windows device or end with a dot: {raw}"
+                )
             return expanded
     candidate = Path(raw)
+    if _unsafe_windows_name(candidate.name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw}")
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
         return str(Path.cwd() / candidate)
     return raw
