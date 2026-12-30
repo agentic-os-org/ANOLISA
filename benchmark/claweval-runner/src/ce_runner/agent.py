@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import errno
 import json
+import math
 import mimetypes
 import os
 import re
@@ -1166,21 +1167,71 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
     return [message for _, message in messages]
 
 
-def _call_user_agent_llm(ua_config: dict, persona: str,
-                          conversation: list) -> str | None:
+DEFAULT_USER_AGENT_LLM_TIMEOUT_S = 60.0
+_USER_AGENT_LLM_TIMEOUT_ENV = "CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S"
+
+
+def _resolve_user_agent_llm_timeout(timeout: float | None = None) -> float:
+    """Resolve and validate the per-request UserAgent LLM timeout in seconds.
+
+    Explicit *timeout* takes precedence and must be a finite number in
+    ``(0, MAX_ENV_TIMEOUT_S]`` (rejecting booleans and non-numeric values).
+    When *timeout* is ``None``, reads ``CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S``
+    (default ``DEFAULT_USER_AGENT_LLM_TIMEOUT_S``), warning and falling back
+    to the default on invalid values.
+    """
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {MAX_ENV_TIMEOUT_S:g}, "
+                f"got {timeout!r}"
+            )
+        try:
+            value = float(timeout)
+        except OverflowError as exc:
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {MAX_ENV_TIMEOUT_S:g}, "
+                f"got {timeout!r}"
+            ) from exc
+        if not math.isfinite(value) or value <= 0 or value > MAX_ENV_TIMEOUT_S:
+            raise ValueError(
+                f"timeout must be a finite number > 0 and <= {MAX_ENV_TIMEOUT_S:g}, "
+                f"got {timeout!r}"
+            )
+        return value
+
+    return parse_positive_float_env(
+        _USER_AGENT_LLM_TIMEOUT_ENV,
+        DEFAULT_USER_AGENT_LLM_TIMEOUT_S,
+    )
+
+
+def _call_user_agent_llm(
+    ua_config: dict,
+    persona: str,
+    conversation: list,
+    *,
+    timeout: float | None = None,
+) -> str | None:
     """Call the UserAgent LLM to generate a simulated user response.
 
     Uses the same prompt format as claw-eval's UserAgent class.
     Returns the response text, or None if user is satisfied ([DONE]).
 
-    An unreachable UA endpoint (missing openai package, blank reply, or
-    every retry exhausted) also returns None but records the reason via
-    ``_set_agent_error`` so callers can distinguish an outage from
+    Each OpenAI SDK request is bounded by *timeout* (or
+    ``CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S``, defaulting to
+    ``DEFAULT_USER_AGENT_LLM_TIMEOUT_S``) with SDK-level retries disabled
+    (``max_retries=0``) so retries stay bounded by the outer loop.
+
+    An unreachable UA endpoint (missing openai package, empty/missing choices,
+    blank reply, or every retry exhausted) also returns None but records the
+    reason via ``_set_agent_error`` so callers can distinguish an outage from
     satisfaction instead of grading a truncated dialogue.
     """
     import random
 
     _clear_agent_error()
+    request_timeout = _resolve_user_agent_llm_timeout(timeout)
 
     system_prompt = f"""你是一个模拟用户。你的任务是根据以下人设与AI助手进行对话。
 
@@ -1224,6 +1275,8 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
         client = OpenAI(
             api_key=ua_config["api_key"],
             base_url=ua_config["base_url"],
+            timeout=request_timeout,
+            max_retries=0,
         )
     except Exception as exc:
         detail = type(exc).__name__
@@ -1244,26 +1297,48 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
                 temperature=0.7,
                 max_tokens=65536,
             )
-            choice = resp.choices[0]
-            # Even a partial reply can contain [DONE]. Check the provider's
-            # termination reason before interpreting or forwarding any text.
-            reason = getattr(choice, "finish_reason", None)
-            if reason in ("length", "content_filter"):
-                _set_agent_error(f"user_agent_llm_incomplete: {reason}")
-                return None
-            text = (choice.message.content or "").strip()
-            if "[DONE]" in text:
-                return None
-            if text:
-                return text
-            _set_agent_error("user_agent_llm_empty_response")
-            return None
         except Exception as exc:
             last_exc = exc
             delay = min(2 ** (attempt + 1), 16) + random.uniform(0, 1)
             log(f"  [user-agent-retry] {type(exc).__name__}, "
                 f"attempt {attempt + 1}/{max_retries}, waiting {delay:.1f}s ...")
             time.sleep(delay)
+            continue
+
+        choices = getattr(resp, "choices", None)
+        if not choices or isinstance(choices, (str, bytes, dict)):
+            log("[ERROR] UserAgent LLM returned empty choices")
+            _set_agent_error("user_agent_llm_empty_response")
+            return None
+        try:
+            choice = choices[0]
+        except (IndexError, TypeError, KeyError):
+            log("[ERROR] UserAgent LLM returned empty choices")
+            _set_agent_error("user_agent_llm_empty_response")
+            return None
+        if choice is None:
+            log("[ERROR] UserAgent LLM returned empty choice")
+            _set_agent_error("user_agent_llm_empty_response")
+            return None
+        # Even a partial reply can contain [DONE]. Check the provider's
+        # termination reason before interpreting or forwarding any text.
+        reason = getattr(choice, "finish_reason", None)
+        if reason in ("length", "content_filter"):
+            _set_agent_error(f"user_agent_llm_incomplete: {reason}")
+            return None
+        message = getattr(choice, "message", None)
+        if message is None:
+            log("[ERROR] UserAgent LLM returned choice without message")
+            _set_agent_error("user_agent_llm_empty_response")
+            return None
+        content = getattr(message, "content", None)
+        text = content.strip() if isinstance(content, str) else ""
+        if "[DONE]" in text:
+            return None
+        if text:
+            return text
+        _set_agent_error("user_agent_llm_empty_response")
+        return None
 
     detail = type(last_exc).__name__ if last_exc else "unknown"
     _set_agent_error(f"user_agent_llm_failed_after_{max_retries}_retries: {detail}")
