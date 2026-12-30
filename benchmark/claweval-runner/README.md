@@ -302,6 +302,21 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
+During sandbox environment snapshot capture (`ce_runner.sandbox`), trailing
+slashes on `sandbox_url` are normalized before calling `/exec`, `/glob`, and
+`/read`, malformed command or file entries are rejected without issuing invalid
+HTTP requests, and HTTP 200 `/glob` payloads reporting an `error` or
+`status == "error"` are recorded as capture failures instead of empty matches.
+When persisting snapshots, symlink snapshot directories and symlink artifact
+targets are rejected, extracted binary basenames are sanitized against control
+characters and Windows reserved device names, base64 payloads are strictly
+validated (`validate=True`), and extracted files are written atomically. On
+container startup failure or teardown, initialized runner resources exposing
+`.close()` are released without masking the primary error. After trace
+conversion succeeds, `convert_and_grade_sandbox()` preserves `trace_file` even
+if grading later raises (provided the converted trace file itself has not been
+replaced or tampered with).
+
 The converter records a `media_load` event for each image with nonempty
 base64 data in the initial user prompt. It uses the recorded bytes for the
 size and SHA-256. Attachment paths alone and images in later turns do not
