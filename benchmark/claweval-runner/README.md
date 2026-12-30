@@ -440,7 +440,10 @@ Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-f
 `Cc` control characters ahead of blank checks and must contain at least one
 non-whitespace character, including in dry runs.
 `--tag` requires an exact, case-sensitive match in the YAML `tags` list.
-Leading and trailing whitespace count as part of the tag.
+Leading and trailing whitespace count as part of the tag. If a candidate task
+manifest is unreadable, is invalid YAML, or does not contain a mapping, tag
+selection stops before setup and reports the `task.yaml` path. Fix the manifest
+and retry; the runner does not silently skip it, even with `--dry-run`.
 For `--tasks-file` and `--tasks-string`, every named directory must contain
 `task.yaml`. If any are missing, the command lists the missing names and
 exits before setup instead of running or previewing a smaller batch.

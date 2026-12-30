@@ -12,11 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ce_runner import mcp_mock_services, mcp_sandbox_tools, session_trace_converter
+from ce_runner.yaml_validation import load_yaml_unique as load_runtime_yaml
+from scripts.yaml_validation import load_yaml_unique as load_script_yaml
+
+
+@pytest.fixture(params=[load_runtime_yaml, load_script_yaml], ids=["runtime", "script"])
+def load_yaml(request: pytest.FixtureRequest) -> Callable[[str], object]:
+    return request.param
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ("a: !!bool maybe\n", "invalid YAML scalar"),
+        ("a: " + "[" * 2000 + "0" + "]" * 2000, "nested too deeply"),
+        ("1: value\n", "mapping keys must be strings"),
+        ("a: {<<: {x: 1}, <<: {y: 2}}", "duplicate merge key"),
+        ("a: &self [*self]\n", "recursive alias"),
+        ("a: &self {b: *self}\n", "recursive alias"),
+        ("a: &self {<<: *self}\n", "recursive alias"),
+    ],
+)
+def test_load_yaml_rejects_invalid_input(
+    load_yaml: Callable[[str], object], text: str, error: str
+) -> None:
+    with pytest.raises(yaml.YAMLError, match=error):
+        load_yaml(text)
+
+
+def test_load_yaml_preserves_nonrecursive_aliases_and_merge_order(
+    load_yaml: Callable[[str], object],
+) -> None:
+    data = load_yaml(
+        "a: &a {x: first, y: old}\n"
+        "b: &b {x: second, z: keep}\n"
+        'c: {<<: [*a, *b], y: new, "<<": quoted}\n'
+        "d: [*b, *b]\n"
+    )
+    assert data == {
+        "a": {"x": "first", "y": "old"},
+        "b": {"x": "second", "z": "keep"},
+        "c": {"x": "first", "y": "new", "z": "keep", "<<": "quoted"},
+        "d": [{"x": "second", "z": "keep"}, {"x": "second", "z": "keep"}],
+    }
 
 
 def _duplicate_task_yaml(tmp_path: Path) -> Path:

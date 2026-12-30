@@ -47,14 +47,16 @@ from .worker_paths import (
 #   - lmstudio [load]: No "exports" main defined in .../package.json
 #     - foo [init]: boom
 _PLUGIN_ERROR_RE = re.compile(
-    r"^[ \t]*-[ \t]+(\S+)[ \t]+\[(load|init)\]:[ \t]*(.+)$",
+    r"^[ \t]*-[ \t]+(\S+)[ \t]+\[(load|init)\]:([^\n]*)$",
     re.MULTILINE,
 )
 
 # Strips ANSI CSI/OSC color & terminal control sequences before pattern matching.
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
 )
+_ZERO_PLUGIN_ERRORS_RE = re.compile(r"^[ \t]*Plugin errors:[ \t]*0[ \t]*$", re.MULTILINE)
 
 # Substrings that, if present in doctor output, indicate a broken install.
 _FATAL_MARKERS = (
@@ -128,13 +130,16 @@ def check_openclaw_plugins(
 
     errors: list[str] = []
     for plugin, phase, msg in _PLUGIN_ERROR_RE.findall(output):
-        errors.append(f"plugin '{plugin}' failed to {phase}: {msg.strip()}")
+        detail = msg.strip()
+        error = f"plugin '{plugin}' failed to {phase}"
+        errors.append(f"{error}: {detail}" if detail else error)
 
     if not errors:
         # No structured plugin lines parsed, but a fatal marker may still
         # signal a broken install (e.g. CLI failed to start at all).
+        diagnostics = _ZERO_PLUGIN_ERRORS_RE.sub("", output)
         for marker in _FATAL_MARKERS:
-            if marker in output:
+            if marker in diagnostics:
                 errors.append(f"openclaw reported '{marker.rstrip(':')}'")
                 break
 
