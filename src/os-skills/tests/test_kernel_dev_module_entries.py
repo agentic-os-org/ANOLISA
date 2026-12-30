@@ -140,6 +140,50 @@ class TestModuleEntryResolution(unittest.TestCase):
         self.assertIn("No device or proc entry (this may be normal)", output)
         self.assertNotIn("Expected device or proc entry", output)
 
+    def test_device_entry_escape_sequence_is_printed_literally(self):
+        name = r"chardev\033[31mred"
+        proc = self._run("char_device", makefile=f"DEVICE_NAME := {name}\n",
+                         device_entries=(name,))
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        lines = [line for line in proc.stdout.splitlines()
+                 if "Character device found:" in line]
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn(name, lines[0])
+        self.assertNotIn("\x1b[31m", lines[0])
+
+    def test_missing_device_entry_newline_escape_stays_on_one_line(self):
+        name = r"chardev\nnext"
+        proc = self._run("char_device", makefile=f"DEVICE_NAME := {name}\n")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        lines = [line for line in proc.stdout.splitlines()
+                 if "Expected device entry not found:" in line]
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn(name, lines[0])
+
+    def test_proc_entry_escape_sequence_is_printed_literally(self):
+        name = r"hello_proc\033[31mred"
+        proc = self._run("proc_module", makefile=f"PROC_NAME := {name}\n",
+                         proc_entries=(name,))
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        lines = [line for line in proc.stdout.splitlines()
+                 if "Proc entry found:" in line]
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn(name, lines[0])
+        self.assertNotIn("\x1b[31m", lines[0])
+
+    def test_missing_proc_entry_backslash_c_is_not_truncated(self):
+        name = r"hello_proc\c"
+        proc = self._run("proc_module", makefile=f"PROC_NAME := {name}\n")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        lines = [line for line in proc.stdout.splitlines()
+                 if "Expected proc entry not found:" in line]
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn(name, lines[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
