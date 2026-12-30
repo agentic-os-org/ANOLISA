@@ -965,13 +965,36 @@ def _mcporter_tool(arguments: list[str]) -> tuple[str, int] | None:
     return tool, targets
 
 
+def _shell_setup_end(command: str) -> int:
+    """Find the first command after silent shell setup, before shlex loses lines."""
+    start = 0
+    while start < len(command):
+        end = command.find("\n", start)
+        if end == -1:
+            end = len(command)
+        line = command[start:end].strip(" \t")
+        # Other set flags can print output or even skip execution (-n).
+        if (
+            line
+            and not line.startswith("#")
+            and not re.fullmatch(r"set(?:[ \t]+-[eu]+)+(?:[ \t]+#.*)?", line)
+        ):
+            break
+        start = min(end + 1, len(command))
+    return start
+
+
 def _parse_mcporter_call(
     command: str, schemas: dict[str, Any], *, start_only: bool = False
 ) -> tuple[str, dict[str, Any], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
-    command = _prepare_shell_command(command)
+    command = command.lstrip(" \t\n")
+    setup = 0
+    if not start_only and command.startswith(("set", "#")):
+        setup = _shell_setup_end(command)
+    command = _prepare_shell_command(command[setup:])
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -990,6 +1013,24 @@ def _parse_mcporter_call(
             continue
         if index and tokens[index - 1] not in command_boundaries:
             continue
+        standalone = False
+        if index == 0:
+            # A compound command reports the shell's exit code, which may belong
+            # to a different process. Redirection alone still runs a single command.
+            # shlex groups adjacent operators such as "&&(" into one token.
+            # Quoted newlines survive in tokens, while shell line breaks do not.
+            parts = tokens[:-1] if tokens[-1] == ";" else tokens
+            standalone = command.strip().count("\n") == sum(
+                part.count("\n") for part in parts
+            ) and not any(
+                part
+                and not part.strip(lexer.punctuation_chars)
+                and part not in redirects
+                for part in parts
+            )
+            # A setup line can only establish a new match for a single call.
+            if setup and not standalone:
+                continue
         argv = []
         remaining = iter(tokens[index + 1 :])
         for part in remaining:
@@ -1012,19 +1053,6 @@ def _parse_mcporter_call(
 
     tool_name, targets = target
     input_params = _mcporter_arguments(arguments, targets, schemas[tool_name])
-    # A compound command reports the shell's exit code, which may belong
-    # to a different process. Redirection alone still runs a single command.
-    # shlex groups adjacent operators such as "&&(" into one token.
-    # Quoted newlines survive in tokens, while shell line breaks do not.
-    parts = tokens[:-1] if tokens[-1] == ";" else tokens
-    standalone = (
-        index == 0
-        and command.strip().count("\n") == sum(part.count("\n") for part in parts)
-        and not any(
-            part and not part.strip(lexer.punctuation_chars) and part not in redirects
-            for part in parts
-        )
-    )
     return tool_name, input_params, standalone
 
 

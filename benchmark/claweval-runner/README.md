@@ -1452,6 +1452,12 @@ counts as a failed lookup even when the final poll has no new output.
 Split or mixed output keeps the final display. A complete FastAPI
 validation error still reports 422. The original polls are unchanged.
 
+A single MCPorter call can follow blank lines, shell comments or separate
+`set -e` and `set -u` lines, including `set -eu`. Conversion keeps the tool
+request and associates its exit status or terminal poll with the call.
+Other scripts keep the existing compound command handling. Reconvert saved
+sessions before regrading to recover these calls.
+
 A backslash followed by a newline can continue one MCPorter command across
 lines. Conversion joins these lines outside single quotes, including inside
 double-quoted values. The trace keeps the original `exec` command. Reconvert
