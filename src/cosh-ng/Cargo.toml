@@ -47,6 +47,7 @@ vt100 = "0.16.2"
 rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 thiserror = "2"
 tempfile = "3"
+encoding_rs = "0.8"
 
 [profile.release]
 opt-level = 3
