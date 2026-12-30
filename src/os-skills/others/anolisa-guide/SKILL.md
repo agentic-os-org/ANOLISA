@@ -41,7 +41,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **pip 环境变量隔离**: 安装依赖时仅保留 `PIP_INDEX_URL`（便于使用企业镜像），其余 `PIP_*` 覆盖（如 `PIP_NO_INDEX`、`PIP_CONFIG_FILE`、`PIP_CONSTRAINT`、`PIP_FIND_LINKS`、`PIP_TARGET`）不会传入子进程，避免 pip 安装失败或装到虚拟环境之外。
 - **并发更新串行化**: 多个进程同时初始化 `.venv` 或刷新同一缓存目录时会按目录锁串行执行并复用已完成的结果；等待超时时 `check_docs.py` 自动回退至静态文档，不破坏既有缓存
 - **锁描述符避让 stdio**: stdin/stdout/stderr 被关闭时 `os.open()` 可能把目录锁落在 fd 0/1/2；`check_docs.py` 在传给 `crawl_docs.py` 前用 `F_DUPFD` 把锁挪到 ≥3，避免子进程把目录当作 stdin 崩溃，或锁 fd 被 `capture_output` 管道覆盖后阻塞至超时
-- **标准输出写入失败**: stdout 写入失败（例如管道断开）时，`check_docs.py` 向 stderr 输出 `error: cannot write docs selection: ...` 并以退出码 `1` 退出，不再在解释器退出时抛出 `BrokenPipeError` / `Exception ignored`
+- **标准输出写入失败**: stdout 写入失败（例如管道断开）时，`check_docs.py` 向 stderr 输出 `error: cannot write docs selection: ...` 并以退出码 `1` 退出，不再在解释器退出时抛出 `BrokenPipeError` / `Exception ignored`；fd 1 在启动后被关闭时同样只报告一次该诊断并以退出码 `1` 退出，不会二次关闭 fd 1 导致退出码 `120`
 - **setup_env 标准输出写入失败**: `setup_env.py` 打印进度、`NOT_READY` 或虚拟环境解释器路径时若 stdout 写入失败（例如管道断开），向 stderr 输出 `error: cannot write environment status: ...` 并以退出码 `1` 退出，不再抛出 `BrokenPipeError` / `Exception ignored`
 - **目录检查失败**：缓存路径无法访问时，`check_docs.py` 会提示原因并尝试使用静态文档。`setup_env.py --force` 会在备份现有环境前停止。首次使用时仍可创建缺失的目录。
 - **路径锚定与锁辅助回退**: 调用 `setup_env.py` 或 `crawl_docs.py` 前会以不解析符号链接的绝对路径锚定相对 `HOME` 与输出目录，避免跨工作目录时目录锁继承失效或写入偏移；锁辅助模块缺失或不可读时自动回退至静态文档
