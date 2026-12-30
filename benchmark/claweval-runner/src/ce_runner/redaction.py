@@ -16,18 +16,47 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit, urlunsplit
+import re
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+_CREDENTIAL_PARAM = re.compile(
+    r"(?:^|[^a-z0-9])(?:keys?|apikey|(?:aws)?accesskey(?:id)?|tokens?|"
+    r"(?:access|refresh|id|api|auth|bearer)token|secrets?|(?:api|client)secret|"
+    r"passwords?|passwd|pwd|auth|oauth|authorization|sig|signatures?|"
+    r"credentials?)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+
+
+def _redact_url_params(text: str) -> str:
+    """Decode parameter names for matching only; keep spelling and separators."""
+    fields = re.split(r"([&;])", text)
+    for index in range(0, len(fields), 2):
+        name, sep, value = fields[index].partition("=")
+        if sep and value and _CREDENTIAL_PARAM.search(unquote_plus(name)):
+            fields[index] = name + "=***"
+    return "".join(fields)
 
 
 def redact_url(url: object) -> str:
-    """Strip embedded userinfo credentials from a URL before printing."""
+    """Mask embedded userinfo and credential query/fragment parameters."""
     if not isinstance(url, str):
         return "<invalid-url>"
     try:
         parts = urlsplit(url)
     except ValueError:
         return "<invalid-url>"
-    if "@" not in parts.netloc:
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    query = _redact_url_params(parts.query)
+    fragment = _redact_url_params(parts.fragment)
+    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
         return url
-    host = parts.netloc.rsplit("@", 1)[1]
-    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def redact_text(text: str) -> str:
+    """Mask every URL embedded in free-form command output or log text."""
+    return _URL_IN_TEXT.sub(lambda match: redact_url(match.group(0)), text)

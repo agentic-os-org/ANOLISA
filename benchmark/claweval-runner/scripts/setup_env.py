@@ -72,7 +72,12 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "ce_runner"))
+try:
+    from redaction import redact_text as _redact_text
+finally:
+    sys.path.pop(0)
 
 
 def _platform_separators() -> tuple[str, ...]:
@@ -426,44 +431,6 @@ def _venv_python() -> Path:
 def _pip_install_cmd() -> list[str]:
     """Return the uv pip install command targeting the project venv."""
     return ["uv", "pip", "install", "--python", str(_venv_python())]
-
-
-_CREDENTIAL_PARAM = re.compile(
-    r"(?:^|[^a-z0-9])(?:keys?|apikey|(?:aws)?accesskey(?:id)?|tokens?|"
-    r"(?:access|refresh|id|api|auth|bearer)token|secrets?|(?:api|client)secret|"
-    r"passwords?|passwd|pwd|auth|oauth|authorization|sig|signatures?|"
-    r"credentials?)(?:$|[^a-z0-9])",
-    re.IGNORECASE,
-)
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
-
-
-def _redact_url_params(text: str) -> str:
-    fields = re.split(r"([&;])", text)
-    for index in range(0, len(fields), 2):
-        name, sep, value = fields[index].partition("=")
-        if sep and value and _CREDENTIAL_PARAM.search(unquote_plus(name)):
-            fields[index] = name + "=***"
-    return "".join(fields)
-
-
-def _redact_url(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return "<invalid-url>"
-    netloc = parts.netloc
-    if "@" in netloc:
-        netloc = "***@" + netloc.rsplit("@", 1)[1]
-    query = _redact_url_params(parts.query)
-    fragment = _redact_url_params(parts.fragment)
-    if (netloc, query, fragment) == (parts.netloc, parts.query, parts.fragment):
-        return url
-    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
-
-
-def _redact_text(text: str) -> str:
-    return _URL_IN_TEXT.sub(lambda match: _redact_url(match.group(0)), text)
 
 
 def log(msg: str):
