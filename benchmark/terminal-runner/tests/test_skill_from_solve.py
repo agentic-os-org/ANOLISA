@@ -149,8 +149,28 @@ def test_unusable_manual_hint_does_not_abort_or_use_solution(runner, tmp_path, m
     (task / "solution/solve.sh").write_text("echo answer", encoding="utf-8")
     agent = runner.OpenClawExternalAgent()
     agent._task_name = task.name
-    for data in (b"bad\xff", b"broken\x00hint"):
+    for data in (b"", b" \t\r\n", b"bad\xff", b"broken\x00hint"):
         (task / "skill.md").write_bytes(data)
+        assert agent._load_skill_hint() == ""
+
+
+def test_manual_skill_read_error_does_not_use_solution(runner, tmp_path):
+    task = tmp_path / "sample-task"
+    (task / "solution").mkdir(parents=True)
+    (task / "solution/solve.sh").write_text("echo answer", encoding="utf-8")
+    manual = task / "skill.md"
+    manual.write_text("manual hint", encoding="utf-8")
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"DATASET_DIR": str(tmp_path), "SKILL_FROM_SOLUTION": "1"}
+    )
+    agent._task_name = task.name
+
+    def fail_manual(path, *args, **kwargs):
+        if Path(path) == manual:
+            raise OSError("read failed")
+        return open(path, *args, **kwargs)
+
+    with patch.object(runner, "open", fail_manual, create=True):
         assert agent._load_skill_hint() == ""
 
 

@@ -309,7 +309,7 @@ Skill 提示按优先级从高到低加载：
 
 数据集目录通过 `DATASET_DIR` 环境变量解析（默认 `dataset`，相对于 `harbor run` 的工作目录）。
 
-通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。
+通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。如果运行器已找到手动 `skill.md`，但文件内容为空白或读取失败，本次试验将不带提示继续运行，即使已启用参考解法提示。
 
 设置 `SKILL_FROM_SOLUTION=1` 时，自动解析会移除未加引号的行尾 shell 注释，并保留引号内或转义命令文本中的 `#`。
 对于 `size=$((1 << bits))` 和 `(( size = 1 << bits ))` 这样的单行 Bash 算术表达式，
