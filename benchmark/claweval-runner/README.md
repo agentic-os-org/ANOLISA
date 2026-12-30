@@ -1759,6 +1759,12 @@ In ce-runner summaries, each supplied summation marker (`trial_score_sum`
 or `task_mean_sum`) must be `"fsum"`. Phase 2 names the invalid field and
 exits with status 1 even if the summary omits `avg_score`.
 
+For ce-runner batches with either marker or `mean_pass_at_1`, Phase 2
+checks a recorded `total_wall_time_s`. It adds trial durations in file
+order, including failed attempts, then rounds to two decimal places.
+If a duration is missing or there are unrequested tasks, the known
+durations of requested trials give a lower bound on the total.
+
 When at least one marker is present, Phase 2 checks the reported
 `avg_score` even when all trials passed.
 It averages the unrounded task means, excluding errored attempts and tasks
