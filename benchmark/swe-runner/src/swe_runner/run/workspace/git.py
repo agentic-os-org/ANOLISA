@@ -86,6 +86,22 @@ def run_git(
     return result
 
 
+def _workspace_environment() -> dict[str, str]:
+    # Git hooks can export paths for the calling checkout. Even git -C
+    # would then read its HEAD or stage the task edits in its index.
+    env = os.environ.copy()
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(name, None)
+    return env
+
+
 def _successful_stdout(
     args: Sequence[str],
     *,
@@ -94,7 +110,7 @@ def _successful_stdout(
     empty_as_none: bool = True,
 ) -> str | None:
     try:
-        result = run_git(args, work_dir=work_dir, timeout=timeout)
+        result = run_git(args, work_dir=work_dir, timeout=timeout, env=_workspace_environment())
     except GitCommandError:
         return None
     if result.returncode != 0:
@@ -120,7 +136,7 @@ def get_git_status_porcelain(work_dir: Path | str, *, timeout: float | None = 5)
 def _patch_environment() -> dict[str, str]:
     # The runner supplies its own literal and glob exclusions. Git can
     # reinterpret them, or override diff.context, via the environment.
-    env = os.environ.copy()
+    env = _workspace_environment()
     for name in (
         "GIT_LITERAL_PATHSPECS",
         "GIT_GLOB_PATHSPECS",
