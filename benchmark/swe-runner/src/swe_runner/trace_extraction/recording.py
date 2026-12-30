@@ -91,16 +91,19 @@ def _stage_trace(stack: ExitStack, issue_dir: Path, session_data: dict[str, Any]
     return staged
 
 
-def _publish_numbered_trace(issue_dir: Path, staged: Path) -> Path:
-    trace_file = _next_trace_file(issue_dir)
-    index = int(trace_file.stem.removeprefix("trace"))
+def _publish_numbered_trace(issue_dir: Path, staged: Path, next_indices: dict[Path, int] | None = None) -> Path:
+    index = next_indices.get(issue_dir) if next_indices is not None else None
+    if index is None:
+        index = int(_next_trace_file(issue_dir).stem.removeprefix("trace"))
     while True:
+        trace_file = issue_dir / f"trace{index}.json"
         try:
             _publish_trace(staged, trace_file)
         except FileExistsError:
             index += 1
-            trace_file = issue_dir / f"trace{index}.json"
             continue
+        if next_indices is not None:
+            next_indices[issue_dir] = index + 1
         return trace_file
 
 
@@ -203,7 +206,10 @@ class OpenClawJsonlTraceRecorder:
                     return [_write_trace_file(instance_id, resolved_trace_root, data)]
                 issue_dir = resolved_trace_root / trace_directory_name(instance_id)
                 pending.append((issue_dir, _stage_trace(stack, issue_dir, data)))
-            return [_publish_numbered_trace(directory, path) for directory, path in pending]
+            # Scan each directory once per window. A hint is not a reservation:
+            # concurrent writers can still take a number before publication.
+            next_indices: dict[Path, int] = {}
+            return [_publish_numbered_trace(directory, path, next_indices) for directory, path in pending]
 
 
 def record_openclaw_jsonl_traces_in_window(
