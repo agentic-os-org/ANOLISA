@@ -681,17 +681,36 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
     return payload, verified_time
 
 
+def _report_trial_counts(data: list, summary_bytes: bytes | None) -> tuple[int, int]:
+    """Use exact task counts without filling in individual trial verdicts."""
+    # Use the checked snapshot even if the batch has since resumed.
+    summary = json.loads(summary_bytes) if summary_bytes is not None else {}
+    k = summary.get("trials_per_task") if summary.get("trial_score_sum") == "fsum" else None
+    total = passed = 0
+    for task in data:
+        trials = task.get("trials", [])
+        if k is not None and (not trials or any(t.get("passed") is None for t in trials)):
+            low, high = _task_pass_bounds(task, k, check_estimates=True)
+            if low == high:
+                total += k
+                passed += low
+                continue
+        total += len(trials)
+        passed += count_passed_trials(trials)
+    return total, passed
+
+
 def build_structured_data(
     data: list, reports: dict, trace_name: str, *, verified_time: float | None = None,
     totals: tuple[int, int, float] | None = None,
+    summary_bytes: bytes | None = None,
 ) -> dict:
     """Build structured JSON for AI consumption."""
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
     total_tasks = len(data)
     passed_tasks = count_passed_tasks(data)
-    total_trials = sum(len(t.get("trials", [])) for t in data)
-    passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
+    total_trials, passed_trials = _report_trial_counts(data, summary_bytes)
 
     total_input, total_output, total_time = totals if totals is not None else _trial_totals(data)
     if verified_time is not None:
@@ -1053,29 +1072,23 @@ Examples:
             reports = load_reports(report_dir)
             rows = build_summary_table(data, reports)
 
-            # Render output — always generate both txt and csv
-            table_txt = render_table(rows)
-            total_tasks = len(data)
-            passed_tasks = count_passed_tasks(data)
-            total_trials = sum(len(t.get("trials", [])) for t in data)
-            passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
-            task_pct = reported_pass_percentage(passed_tasks, total_tasks)
-            trial_pct = reported_pass_percentage(passed_trials, total_trials)
-            summary_text = (
-                table_txt
-                + f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct}%)\n"
-                + f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct}%)\n"
-            )
-            summary_csv = render_csv(rows)
-
-            # Build structured JSON for AI consumption
             structured = build_structured_data(
                 data,
                 reports,
                 report_path_text(trace_name),
                 verified_time=verified_time,
                 totals=totals,
+                summary_bytes=summary_bytes,
             )
+            summary = structured["summary"]
+            summary_text = (
+                render_table(rows)
+                + f"\n\nSummary: {summary['total_tasks']} tasks, "
+                + f"{summary['passed_tasks']} passed ({summary['pass_rate']}%)\n"
+                + f"Trials: {summary['total_trials']} total, "
+                + f"{summary['passed_trials']} passed ({summary['trial_pass_rate']}%)\n"
+            )
+            summary_csv = render_csv(rows)
 
             # Finish every write (including buffered close) before replacing any
             # aggregate. Each rename publishes one complete file on the same filesystem.

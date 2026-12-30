@@ -1576,6 +1576,12 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 两个汇总工具的表格和 `report.json` 会保留更多小数位。例如，2,001 次试验中
 有 2,000 次通过时，表格显示 `99.95%`，`trial_pass_rate` 记为 `99.95`。
 
+试次明细或 `passed` 字段缺失时，如果批次汇总包含 `trials_per_task` 和
+`"trial_score_sum": "fsum"`，且任务错误或保留的估计值能唯一确定通过次数，
+`scripts/analyze.py` 仍会在 `summary.txt` 和 `report.json` 中统计该任务的试次和通过次数。
+否则只统计保留的试次和明确记录的通过次数。单次试验的未知判定保持不变。
+`scripts/summarize_results.py` 仍只统计保留的试次和明确记录的通过次数。
+
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
 `scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。

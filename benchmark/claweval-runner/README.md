@@ -2021,6 +2021,14 @@ would hide a pass or failure, both summary tables and `report.json` keep
 extra digits. For example, 2,000 passes in 2,001 trials show as `99.95%`
 in the table and `99.95` in `trial_pass_rate`.
 
+When trial rows or their `passed` fields are missing, `scripts/analyze.py`
+can still count the task's attempts and passes in `summary.txt` and
+`report.json`. This requires `trials_per_task` and `"trial_score_sum": "fsum"`
+in the batch summary, plus a task error or estimates that determine the
+exact pass count. Otherwise it counts retained rows and explicit passes.
+Individual verdicts stay unknown. `scripts/summarize_results.py` continues
+to count only retained rows and explicit passes.
+
 If a task has an error, `scripts/summarize_results.py` and `scripts/analyze.py`
 show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
