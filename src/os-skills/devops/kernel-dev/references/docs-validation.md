@@ -2,7 +2,7 @@
 
 `scripts/validate-docs.py` 校验 `docs/` 下的 `troubleshooting.md`、`module-signing.md` 和 `build-performance.md`。校验前会拒绝符号链接或 Windows NTFS 目录联接（junction）的 `docs/` 目录或文档文件，避免读取 skill 目录之外的内容；缺失文件、不可读文件和非法 UTF-8 仍按原错误报告。目录联接的检测优先使用 Python 3.12+ 的 `Path.is_junction()`，旧版本在 Windows 上回退到 `lstat` 的 `st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT`。
 
-标准输出写入失败（例如管道断开）时，脚本向 stderr 输出 `error: cannot write kernel-dev docs validation result: ...` 并以状态 `1` 退出，不再在解释器退出时抛出 `BrokenPipeError` / `Exception ignored`。
+标准输出写入失败（例如管道断开）时，脚本向 stderr 输出 `error: cannot write kernel-dev docs validation result: ...` 并以状态 `1` 退出，不再在解释器退出时抛出 `BrokenPipeError` / `Exception ignored`；fd 1 在启动后被关闭时同样只报告一次该诊断并以状态 `1` 退出，不会二次关闭 fd 1 导致退出码 `120`。
 
 ## 路径检查顺序
 

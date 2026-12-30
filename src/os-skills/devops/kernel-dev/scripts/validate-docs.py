@@ -132,13 +132,16 @@ def _report_stdout_failure(what: str, error: OSError) -> int:
     """Report a failed stdout write and keep shutdown from raising again."""
     sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
     # Python flushes sys.stdout at shutdown; point it at devnull so a closed
-    # pipe cannot raise again and change the exit status.
+    # pipe cannot raise again and change the exit status. When fd 1 is already
+    # closed, os.open() returns fd 1 itself, so keep it open as devnull.
     try:
+        target = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
     except (AttributeError, OSError, ValueError):
         pass
     return 1
@@ -148,7 +151,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
     """Run main() and report closed or failed stdout writes with status 1."""
     try:
         code = main(argv)
-    except BrokenPipeError as error:
+    except OSError as error:
         return _report_stdout_failure("kernel-dev docs validation result", error)
     except SystemExit as error:
         if error.code not in (None, 0):

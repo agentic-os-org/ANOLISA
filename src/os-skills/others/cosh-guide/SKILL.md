@@ -52,4 +52,4 @@ description: Copilot Shell (cosh) CLI 用户指南和帮助文档。用于回答
    必需示例必须写成完整路径，`es.json`、`es.js.bak` 这类更长的文件名不会被当作 `~/.copilot-shell/locales/es.js`。
    参考目录和 Markdown 文件不能是符号链接或 Windows junction。
    未知命令行参数以 argparse 用法错误（状态 2）退出，`--help` 打印用法并以状态 0 退出。
-   标准输出写入失败（例如管道断开）时，脚本向 stderr 输出 `error: cannot write cosh-guide validation result: ...` 并以状态 1 退出，不再抛出 `BrokenPipeError`。
+   标准输出写入失败（例如管道断开）时，脚本向 stderr 输出 `error: cannot write cosh-guide validation result: ...` 并以状态 1 退出，不再抛出 `BrokenPipeError`；fd 1 在启动后被关闭时同样只报告一次该诊断并以状态 1 退出，不会二次关闭 fd 1 导致退出码 120。
