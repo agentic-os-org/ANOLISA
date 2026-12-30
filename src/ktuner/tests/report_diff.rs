@@ -28,8 +28,12 @@ fn save(bytes: &[u8]) -> Saved {
 }
 
 fn compare(before: &Saved, after: &Saved) -> Output {
+    run_diff("diff", before, after)
+}
+
+fn run_diff(command: &str, before: &Saved, after: &Saved) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ktuner"))
-        .arg("diff")
+        .arg(command)
         .arg(&before.0)
         .arg(&after.0)
         .output()
@@ -164,4 +168,132 @@ fn malformed_or_ambiguous_input_fails_before_any_output() {
             );
         }
     }
+}
+
+// Bench reports identify measurements by metric, independently of request order.
+fn measurements(rows: &[Value]) -> Saved {
+    save(&serde_json::to_vec(&json!({"benchmarks": rows})).unwrap())
+}
+
+#[test]
+fn compare_bench_reports_in_baseline_order_with_each_metrics_direction() {
+    let before = measurements(&[
+        json!({"metric":"syscall", "unit":"ns/call", "value":100}),
+        json!({"metric":"io-throughput", "unit":"MiB/s", "value":50}),
+    ]);
+    let after = measurements(&[
+        json!({"metric":"io-throughput", "unit":"MiB/s", "value":40}),
+        json!({"metric":"syscall", "unit":"ns/call", "value":120}),
+    ]);
+    let delta = result(run_diff("bench-diff", &before, &after), 1);
+    assert_eq!(
+        delta,
+        json!({"threshold_percent":10.0, "comparisons":[
+            {"metric":"syscall","unit":"ns/call","before":100.0,"after":120.0,
+             "change_percent":20.0,"degraded":true},
+            {"metric":"io-throughput","unit":"MiB/s","before":50.0,"after":40.0,
+             "change_percent":-20.0,"degraded":true}
+        ]})
+    );
+    let reverse = result(run_diff("bench-diff", &after, &before), 0);
+    assert_eq!(reverse["comparisons"][0]["metric"], "io-throughput");
+    assert_eq!(reverse["comparisons"][0]["degraded"], false);
+}
+
+#[test]
+fn bench_diff_tolerates_the_threshold_and_flags_a_single_regression() {
+    let sample = |time, rate| {
+        measurements(&[
+            json!({"metric":"context-switch", "unit":"μs/RTT", "value":time}),
+            json!({"metric":"memory-bandwidth", "unit":"GB/s", "value":rate}),
+        ])
+    };
+    let baseline = sample(1.0, 10.0);
+    let compare_to = |file: &Saved| run_diff("bench-diff", &baseline, file);
+    let at = result(compare_to(&sample(1.1, 9.0)), 0);
+    assert_eq!(at["comparisons"][0]["change_percent"], 10.0);
+    assert_eq!(at["comparisons"][1]["change_percent"], -10.0);
+    let over = result(compare_to(&sample(1.1, 8.999)), 1);
+    assert_eq!(over["comparisons"][0]["degraded"], false);
+    assert_eq!(over["comparisons"][1]["degraded"], true);
+}
+
+#[test]
+fn invalid_bench_pairs_do_not_publish_partial_results() {
+    let a = json!({"metric":"memory-latency","unit":"ns/access","value":33});
+    let b = json!({"metric":"network-latency","unit":"μs/RTT","value":44});
+    let valid = measurements(&[a.clone(), b.clone()]);
+    let mut invalid = vec![
+        save(b"{"),
+        save(
+            r#"{"benchmarks":[["memory-latency","ns/access",33],["network-latency","μs/RTT",44]]}"#
+                .as_bytes(),
+        ),
+        report(&[]),
+        measurements(&[]),
+        measurements(std::slice::from_ref(&a)),
+        measurements(&[a.clone(), b.clone(), b.clone()]),
+        measurements(&[
+            a.clone(),
+            json!({"metric":"io-latency","unit":"μs/write","value":1}),
+        ]),
+    ];
+    for (key, value) in [
+        ("metric", json!("unknown")),
+        ("unit", json!("ms")),
+        ("value", json!(null)),
+        ("value", json!(0)),
+        ("value", json!(-1)),
+    ] {
+        let mut bad = b.clone();
+        bad[key] = value;
+        invalid.push(measurements(&[a.clone(), bad]));
+    }
+    for bad in invalid {
+        for out in [
+            run_diff("bench-diff", &valid, &bad),
+            run_diff("bench-diff", &bad, &valid),
+        ] {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            let message = err["error"].as_str().unwrap();
+            assert!(
+                message.contains(valid.0.to_string_lossy().as_ref())
+                    || message.contains(bad.0.to_string_lossy().as_ref()),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bench_diff_preserves_the_first_readings_beyond_the_threshold() {
+    let sample = |time, rate| {
+        measurements(&[
+            json!({"metric":"syscall","unit":"ns/call","value":time}),
+            json!({"metric":"io-throughput","unit":"MiB/s","value":rate}),
+        ])
+    };
+    let before = sample(1.0, 1.0);
+    let after = sample(1.1000000000000003, 0.8999999999999999);
+    let out = result(run_diff("bench-diff", &before, &after), 1);
+    for row in out["comparisons"].as_array().unwrap() {
+        assert_eq!(row["degraded"], true);
+        assert!(row["change_percent"].as_f64().unwrap().abs() > 10.0);
+    }
+
+    // The exact percentage is just above ten but rounds to 10.0.
+    let a = sample(1520.2554167850049, 246.27219492984608);
+    let b = sample(1672.2809584635054, 221.64497543686147);
+    let out = result(run_diff("bench-diff", &a, &b), 1);
+    assert_eq!(out["comparisons"][0]["degraded"], true);
+    assert_eq!(out["comparisons"][1]["degraded"], true);
+
+    let within = sample(1.0999999999999999, 0.9000000000000001);
+    let out = run_diff("bench-diff", &before, &within);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("1.0999999999999999"));
+    assert!(text.contains("0.9000000000000001"));
 }

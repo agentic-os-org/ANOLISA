@@ -70,6 +70,10 @@ Object keys are emitted in alphabetical order. Read fields by name rather than r
 
 For `diff`, `0` means no recommendation changes, `1` means changes and `2` means an input error.
 
+Use [`ktuner bench-diff baseline.json candidate.json`](../../docs/user-guide/en/ktuner/index.md#compare-saved-benchmarks)
+for two saved `bench` reports. It returns `1` on a performance regression,
+`0` otherwise and `2` on error.
+
 `rollback` returns `0` when all recorded values are restored (an empty ledger
 is a successful no-op), `1` when any value failed, its path was missing, or a
 cleanup could not be removed — a persisted config file or the ledger itself —

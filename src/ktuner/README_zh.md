@@ -70,6 +70,9 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 
 `diff` 在建议相同时返回 `0`，有差异时返回 `1`，输入错误时返回 `2`。
 
+使用 [`ktuner bench-diff baseline.json candidate.json`](../../docs/user-guide/zh/ktuner/index.md#离线比较基准测试结果)
+比较两份已保存的 `bench` 报告。发现性能回退时返回 `1`，无回退时返回 `0`，错误时返回 `2`。
+
 `rollback` 在所有记录值恢复完成时返回 `0`（空记录为成功的无操作），
 任一值恢复失败、路径缺失或清理未能完成（持久化配置文件或回滚记录本身未能删除）时返回 `1`，
 记录读取失败等命令错误返回 `2`。
