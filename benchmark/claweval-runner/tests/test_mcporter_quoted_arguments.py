@@ -264,6 +264,15 @@ def test_mcporter_requires_a_string_list_schema(tmp_path: Path, field: str) -> N
         "mcporter --unknown x call lookup",
         "mcporter --config run.json && call lookup",
         "echo mcporter --config run.json call lookup",
+        "set -n\nmcporter call lookup",
+        "set -eu\nmcporter call lookup | cat",
+        "set -e\nexit 0\nmcporter call lookup",
+        "set -eu\nmcporter call lookup\necho done",
+        "set -e\ncat <<EOF\nmcporter call lookup\nEOF",
+        "set -u\n# mcporter call lookup",
+        "set -e\nprintf '%s' 'mcporter call lookup'",
+        "set -e\n# example; mcporter call lookup",
+        "# example; mcporter call lookup\necho done",
         "printf lookup",
     ],
 )
@@ -293,6 +302,28 @@ def test_continued_call_preserves_request_and_exit_code(
     assert transport["request_body"]["command"] == command
     assert call["tool_name"] == "lookup"
     assert call["request_body"] == {"query": "abc"}
+    assert call["response_status"] == status
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "set -e\n",
+        "  # don't treat this as a shell quote\n",
+        "set -eu\n# read notes\n",
+        "\n\tset -u -e  # setup\n",
+    ],
+)
+@pytest.mark.parametrize("exit_code, status", [(0, 200), (1, 500)])
+def test_lookup_after_shell_setup_keeps_its_exit_status(
+    tmp_path, setup, exit_code, status
+):
+    command = setup + "/bin/mcporter call lookup 'query:two words' 2>/dev/null"
+    details = {"status": "completed", "exitCode": exit_code}
+    raw, call = _dispatches(tmp_path, command, details=details)
+    assert raw["request_body"] == {"command": command}
+    assert raw["mcporter_transport_for"] == call["tool_use_id"]
+    assert call["request_body"] == {"query": "two words"}
     assert call["response_status"] == status
 
 

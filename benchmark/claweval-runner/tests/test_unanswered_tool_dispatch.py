@@ -782,6 +782,24 @@ def test_background_polls_resolve_only_their_own_lookup(tmp_path):
     ] == [("one", 500, "waiting"), ("two", 200, "found")]
 
 
+def test_background_lookup_after_setup_uses_its_terminal_poll(tmp_path):
+    rows = []
+    _background_call(rows, "one")
+    args = rows[0]["message"]["content"][0]["arguments"]
+    args["command"] = "set -e\n" + args["command"]
+    done = {"status": "completed", "exitCode": 0, "aggregated": "Error: missing"}
+    _background_call(rows, "one", done, text="done")
+
+    events, _ = _convert(tmp_path, rows)
+    launch, lookup, poll = [e for e in events if e["type"] == "tool_dispatch"]
+    assert launch["response_body"] == "waiting"
+    assert poll["response_body"] == "done"
+    assert launch["mcporter_transport_for"] == lookup["tool_use_id"]
+    assert poll["mcporter_transport_for"] == lookup["tool_use_id"]
+    assert lookup["response_body"] == "Error: missing"
+    assert lookup["response_status"] == 500
+
+
 @pytest.mark.parametrize("early", [False, True])
 def test_completed_background_lookup_keeps_tool_diagnostic(tmp_path, early):
     rows = []
