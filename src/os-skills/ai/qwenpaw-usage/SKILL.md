@@ -20,6 +20,11 @@ tags: ["qwenpaw"]
 
 **1. 编写 HEARTBEAT.md**
 
+若工作目录的 `config.json` 中配置了 `agents.profiles`，请在相应智能体的
+`workspace_dir` 下检查 `HEARTBEAT.md` 和 `agent.json`。路径开头的 `~` 会展开为
+运行用户的主目录。若配置中缺少该智能体或工作区路径无效，检查会报错。
+未配置智能体映射时，使用下方默认路径。
+
 文件位于智能体工作区下，默认路径：`~/.qwenpaw/workspaces/<agent_id>/HEARTBEAT.md`（`<agent_id>` 默认为 `default`）。
 可通过环境变量 `QWENPAW_HEARTBEAT_FILE` 更改文件名（仍位于该智能体工作区根目录）。
 

@@ -75,6 +75,41 @@ class CheckerTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_profile_uses_both_files_from_the_configured_workspace(self):
+        custom = self.root / "custom ops"
+        _write(custom / "HEARTBEAT.md", "check status\n")
+        _write(custom / "agent.json", json.dumps({"heartbeat": {"enabled": False}}))
+        for path in (str(custom), "~/custom ops"):
+            with self.subTest(path=path):
+                profiles = {"default": {"workspace_dir": path}}
+                _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+                result = self.run_workspace_cli("--working-dir", str(self.root))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(str(custom), result.stdout)
+                self.assertIn("enabled", result.stdout)
+
+        _write(custom / "agent.json", json.dumps({"heartbeat": {"enabled": True, "every": "1h"}}))
+        (self.workspace / "HEARTBEAT.md").unlink()
+        result = self.run_workspace_cli("--working-dir", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(str(custom / "HEARTBEAT.md"), result.stdout)
+
+    def test_unregistered_agent_does_not_use_a_stale_workspace(self):
+        profiles = {"other": {"workspace_dir": str(self.workspace)}}
+        _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(problems)
+        self.assertIsNone(info["workspace"])
+
+    def test_bad_profile_path_does_not_use_a_stale_workspace(self):
+        for value in ("", None, 1, "invalid\x00path"):
+            with self.subTest(value=value):
+                profiles = {"default": {"workspace_dir": value}}
+                _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+                problems, info = self.mod.check_heartbeat(str(self.root), "default")
+                self.assertTrue(problems)
+                self.assertIsNone(info["workspace"])
+
     def test_cli_prefers_explicit_root_then_environment_then_legacy(self):
         default = self.root / ".qwenpaw/workspaces/default"
         legacy = self.root / ".copaw/workspaces/default"
