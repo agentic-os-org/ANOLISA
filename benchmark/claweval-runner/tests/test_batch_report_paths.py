@@ -237,6 +237,81 @@ def test_archived_batch_renders_summary_without_judge(
 
 
 @pytest.mark.parametrize(
+    ("summary", "retained", "archived", "total", "passed", "rate"),
+    [
+        (
+            {"trial_score_sum": "fsum", "mean_pass_at_1": 0.5},
+            {},
+            {"error": "timeout"},
+            4,
+            2,
+            50.0,
+        ),
+        ({"trial_score_sum": "fsum"}, {}, {"trials": [], "pass_hat_k": 0.25}, 4, 3, 75.0),
+        ({"trial_score_sum": "fsum"}, {}, {"avg_passed": False}, 2, 2, 100.0),
+        ({"task_mean_sum": "fsum"}, {}, {"error": "worker failed"}, 2, 2, 100.0),
+        (
+            {"trial_score_sum": "fsum", "mean_pass_at_1": 0.5},
+            {"trials": [{"passed": True}, {}], "pass_at_1": 1.0},
+            {"error": "timeout"},
+            4,
+            2,
+            50.0,
+        ),
+        (
+            {"trial_score_sum": "fsum"},
+            {"trials": [{"passed": None}, {}], "pass_hat_k": 0.25},
+            {"error": "timeout"},
+            4,
+            1,
+            25.0,
+        ),
+        (
+            {"trial_score_sum": "fsum"},
+            {"trials": [{"passed": True}, {}]},
+            {"error": "timeout"},
+            4,
+            1,
+            25.0,
+        ),
+    ],
+)
+def test_analyze_archived_trial_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary: dict,
+    retained: dict,
+    archived: dict,
+    total: int,
+    passed: int,
+    rate: float,
+) -> None:
+    batch = _batch(tmp_path, "batch", 100)
+    tasks = [
+        {"task_id": "A", "trials": [{"passed": True}, {"passed": True}], **retained},
+        {"task_id": "B", **archived},
+    ]
+    (batch / "batch_results.json").write_text(json.dumps(tasks), encoding="utf-8")
+    (batch / "batch_summary.json").write_text(
+        json.dumps({"trials_per_task": 2, **summary}), encoding="utf-8"
+    )
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "-t", str(batch), "-o", str(out)])
+    _script("analyze", monkeypatch).main()
+
+    report = json.loads((out / "batch/report.json").read_text(encoding="utf-8"))
+    assert report["summary"]["total_trials"] == total
+    assert report["summary"]["passed_trials"] == passed
+    assert report["summary"]["trial_pass_rate"] == rate
+    assert [row["passed"] for row in report["tasks"][0]["trials"]] == [
+        trial.get("passed") for trial in tasks[0]["trials"]
+    ]
+    assert report["tasks"][1]["trials"] == []
+    text = (out / "batch/summary.txt").read_text(encoding="utf-8")
+    assert f"Trials: {total} total, {passed} passed ({rate}%)" in text
+
+
+@pytest.mark.parametrize(
     ("total", "passed", "percent"),
     [(2001, 2000, 99.95), (2001, 1, 0.05), (3, 2, 66.7), (2, 2, 100.0), (2, 0, 0.0)],
 )
