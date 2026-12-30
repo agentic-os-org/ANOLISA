@@ -980,6 +980,14 @@ records `error: grader_timeout_after_<N>s` with zero scores and `passed: false`
 so batch checkpointing never blocks indefinitely and the trial remains eligible
 for `--retry-failed`, and preserves converted `trace_end` token counts without
 crediting any pre-grade score when the original trace file is still unchanged.
+On POSIX systems, both `phase_convert()` and `phase_grade()` launch their
+subprocesses in an isolated session and process group (`start_new_session=True`;
+`CREATE_NEW_PROCESS_GROUP` on Windows). On timeout or interruption (such as
+`KeyboardInterrupt`), the runner signals the isolated process group with
+`SIGTERM` followed by `SIGKILL` (never signaling the caller's process group or
+PGID `<= 1`) and waits for descendant processes to exit before returning or
+appending the timeout line to `grader_<stem>.err.log`, preventing orphan
+subprocesses and late writes to the error log.
 
 When a `grading_result` event records a non-finite or overflowing `task_score`,
 the runner discards that grade and marks the trial result unavailable

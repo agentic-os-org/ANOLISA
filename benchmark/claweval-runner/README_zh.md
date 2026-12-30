@@ -745,7 +745,13 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 `120` 秒超时对应）。若评分器子进程超时，运行器会保留 `grader_<stem>.err.log` 并
 追加超时诊断行，返回全零分数、`passed: false` 与 `error: grader_timeout_after_<N>s`，
 避免批次检查点无限挂起且允许通过 `--retry-failed` 重试；若原始 trace 文件未被替换，
-仍会保留 `trace_end` 中的 token 计数且不会沿用旧评分。
+仍会保留 `trace_end` 中的 token 计数且不会沿用旧评分。在 POSIX 系统上，
+`phase_convert()` 与 `phase_grade()` 都会在独立会话和进程组
+（`start_new_session=True`，Windows 上为 `CREATE_NEW_PROCESS_GROUP`）中启动子进程。
+发生超时或中断（如 `KeyboardInterrupt`）时，运行器会先向该隔离进程组发送 `SIGTERM`，
+短暂宽限后升级为 `SIGKILL`（绝不向调用方进程组或 `<= 1` 的 PGID 发送信号），并等待
+子孙进程退出后再返回或向 `grader_<stem>.err.log` 追加超时诊断行，防止残留孤儿进程
+及超时后延迟写入破坏错误日志。
 
 当 `grading_result` 事件中的 `task_score` 为非有限值或溢出整数时，运行器会
 丢弃本次评分并将该试次结果标记为不可用（`grader_result_unavailable`），同时
