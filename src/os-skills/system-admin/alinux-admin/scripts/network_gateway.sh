@@ -68,7 +68,7 @@ ping_gateway() {
 
 main() {
     if (( $# > 1 )); then
-        echo "Error: unexpected argument: $2" >&2
+        printf 'Error: unexpected argument: %s\n' "$2" >&2
         usage >&2
         return 2
     fi
@@ -79,7 +79,7 @@ main() {
                 return 0
                 ;;
             *)
-                echo "Error: unexpected argument: $1" >&2
+                printf 'Error: unexpected argument: %s\n' "$1" >&2
                 usage >&2
                 return 2
                 ;;
