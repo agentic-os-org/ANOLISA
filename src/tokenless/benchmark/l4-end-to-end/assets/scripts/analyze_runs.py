@@ -726,6 +726,9 @@ def run_integrity(runs, hosts_map):
             if not os.path.exists(mf):
                 continue
             d = json.load(open(mf))
+            elapsed = ts(d["ended_at"]) - ts(d["started_at"])
+            # A reversed wall-clock interval is not a measured elapsed time.
+            duration = round(elapsed / 60, 1) if elapsed >= 0 else None
             rows[arm] = {
                 "started_at": d["started_at"],
                 "ended_at": d["ended_at"],
@@ -733,29 +736,36 @@ def run_integrity(runs, hosts_map):
                 "succeeded": d.get("succeeded"),
                 "failed": d.get("failed"),
                 "workers": d.get("workers"),
-                "duration_minutes": round(
-                    (ts(d["ended_at"]) - ts(d["started_at"])) / 60, 1
-                ),
+                "duration_minutes": duration,
             }
-            durations.append(rows[arm]["duration_minutes"])
+            if duration is not None:
+                durations.append(duration)
         seq = sorted(rows.items(), key=lambda kv: ts(kv[1]["started_at"]))
         # Check for overlap before rounding so that a negative fraction of a
         # second cannot be mistaken for a gap of zero.
         raw_gaps = [
             ts(b["started_at"]) - ts(a["ended_at"])
+            if a["duration_minutes"] is not None and b["duration_minutes"] is not None
+            else None
             for (_, a), (_, b) in zip(seq, seq[1:])
         ]
-        gaps = [round(gap) for gap in raw_gaps]
-        max_gap = max(gaps) if gaps else None
+        gaps = [round(gap) if gap is not None else None for gap in raw_gaps]
+        known_gaps = [gap for gap in raw_gaps if gap is not None]
+        gaps_complete = bool(gaps) and len(known_gaps) == len(gaps)
+        max_gap = max(round(gap) for gap in known_gaps) if gaps_complete else None
+        # A known overlap or excessive gap disproves continuity even if another
+        # gap is unknown. Incomplete timing alone cannot establish continuity.
+        contiguous = (
+            False
+            if any(gap < 0 or round(gap) > 1800 for gap in known_gaps)
+            else True if gaps_complete else None
+        )
         out[host] = {
             "arms": rows,
             "arm_order": [a for a, _ in seq],
             "inter_arm_gap_seconds": gaps,
             "max_gap_seconds": max_gap,
-            # With fewer than two arms, there is no gap to judge.
-            "contiguous": min(raw_gaps) >= 0 and max_gap <= 1800
-            if max_gap is not None
-            else None,
+            "contiguous": contiguous,
         }
     return {
         "by_host": out,
