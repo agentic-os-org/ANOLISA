@@ -42,6 +42,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **目录检查失败**：缓存路径无法访问时，`check_docs.py` 会提示原因并尝试使用静态文档。`setup_env.py --force` 会在备份现有环境前停止。首次使用时仍可创建缺失的目录。
 - **路径锚定与锁辅助回退**: 调用 `setup_env.py` 或 `crawl_docs.py` 前会以不解析符号链接的绝对路径锚定相对 `HOME` 与输出目录，避免跨工作目录时目录锁继承失效或写入偏移；锁辅助模块缺失或不可读时自动回退至静态文档
 - **回滚与解锁容错**: `setup_env.py --force` 重建失败时，即使删除部分 `.venv` 目录报 `OSError`，也会继续尝试把 `..venv.backup.<pid>` 恢复为 `.venv`；`release_dir_lock()` 忽略解锁或关闭 fd 时的 `OSError`，不再掩盖主结果或中断静态文档回退
+- 如果上次重建中断并留下同名的 `..venv.backup.<pid>`，自动修复和 `--force` 都会保留原备份与当前环境并退出。请先核对并移走这份备份，再重试。
 - **符号链接与联接点拒绝**: `check_docs.py` 在检查静态文档、缓存目录、虚拟环境及脚本路径时同时拒绝符号链接与 Windows NTFS 目录联接点（junction），与 `setup_env.py` 保持一致；命中时按既有优先级回退到静态文档或报错退出，不读取或写入链接目标
 - **HOME 空值锚定**: `check_docs.py` 与 `setup_env.py` 统一用 `_resolve_user_home()` 解析缓存根（`crawl_docs.py` 的默认输出目录仍由 `Path.home()` 决定，本改动未触及）：`HOME` 为空或未设时回退到当前用户的 passwd 家目录，相对 `HOME` 锚定为绝对路径并把解析结果传给子进程，避免空值被当作“当前工作目录”导致父进程与 `cwd=SCRIPT_DIR` 的子进程落在不同缓存/虚拟环境树
 - **输出目录参数校验**: 直接运行 `crawl_docs.py --output-dir <dir>` 时若传入空字符串、纯空白或包含 NUL (`\x00`) 字符，脚本会直接向 stderr 输出错误并返回退出码 `1`，不会静默回退默认缓存目录或在当前目录创建异常路径
