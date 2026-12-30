@@ -576,7 +576,8 @@ def _strip_trailing_shell_comment(line: str) -> str:
         elif quote is None:
             if char == "#" and at_word_boundary:
                 return line[:index].rstrip()
-            at_word_boundary = char in " \t"
+            # An unquoted control operator also ends the previous word.
+            at_word_boundary = char in " \t;|&()<>"
 
     return line
 
