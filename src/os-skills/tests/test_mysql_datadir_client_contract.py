@@ -165,3 +165,23 @@ fi"""
                 self.assertEqual(result.stdout, b"" if status else b"/data/.\n")
                 if status:
                     self.assertIn(b"mysql exit", result.stderr)
+
+    def test_shell_function_exec_or_exit_cannot_bypass_nul_sentinel(self):
+        cases = (
+            ("exec_embedded_nul", r"""mysql() { exec "$(type -P printf)" '/srv/db\0wrong\n'; }""", 1, b"", b"expected"),
+            ("exit_embedded_nul", r"""mysql() { printf '/srv/db\0wrong\n'; exit 0; }""", 1, b"", b"expected"),
+            ("exit_trailing_nul", r"""mysql() { printf '/srv/db\0'; exit 0; }""", 1, b"", b"expected"),
+            ("exec_valid_path", r"""mysql() { exec "$(type -P printf)" '/srv/db\n'; }""", 0, b"/srv/db\n", b""),
+            ("exit_nonzero_status", r"""mysql() { printf '/srv/db\n'; exit 7; }""", 7, b"", b"mysql exit 7"),
+        )
+        for name, fn_def, expected_rc, expected_out, expected_err in cases:
+            for strict in (False, True):
+                with self.subTest(case=name, strict=strict):
+                    prefix = "set -euo pipefail; shopt -s lastpipe; " if strict else ""
+                    result = run_bash(f"{prefix}{fn_def}; source scripts/mysql_datadir.sh")
+                    self.assertEqual(result.returncode, expected_rc, result.stderr)
+                    self.assertEqual(result.stdout, expected_out)
+                    if expected_err:
+                        self.assertIn(expected_err, result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, b"")
