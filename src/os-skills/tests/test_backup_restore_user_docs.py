@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shlex
@@ -153,6 +154,44 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
                 self.assertEqual((home / ".ssh/config").read_text(), "Host a\n")
                 self.assertEqual((home / "keep").read_text(), "mine\n")
                 self.assertFalse((home / "home").exists())
+
+
+    @unittest.skipUnless(
+        _is_gnu_tar() and hasattr(os, "setxattr"), "requires GNU tar and xattrs"
+    )
+    def test_home_and_dotfiles_backups_keep_user_attributes(self) -> None:
+        self._write(self.home / ".bashrc", "echo restored\n")
+        self._write(self.home / "report", "ready\n")
+        try:
+            os.setxattr(self.home / ".bashrc", "user.shell", b"v1\x00\xff")
+            os.setxattr(self.home / "report", "user.report", b"v2\x00\xff")
+        except OSError as exc:
+            if exc.errno == errno.ENOTSUP:
+                self.skipTest("filesystem lacks user xattrs")
+            raise
+
+        backup = self._run(_block("方法二：仅备份 dotfiles（轻量）"))
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+        archive = self._saved("dotfiles/dotfiles_*.tar.gz")
+        other = self.root / "home/bob"
+        self._write(other / "keep", "mine\n")
+        result = self._restore_dotfiles(archive, other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.getxattr(other / ".bashrc", "user.shell"), b"v1\x00\xff")
+
+        backup = self._run(_block("方法一：完整家目录归档"))
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+        archive = self._saved("user/home_*.tar.gz")
+        stage = self.root / "stage"
+        stage.mkdir()
+        extract = subprocess.run(
+            ["tar", "-xzf", str(archive), "--acls", "--xattrs",
+             "--xattrs-include=user.*", "-C", str(stage)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(extract.returncode, 0, extract.stderr)
+        restored = stage / self.home.relative_to("/")
+        self.assertEqual(os.getxattr(restored / "report", "user.report"), b"v2\x00\xff")
 
     @unittest.skipUnless(_is_gnu_tar(), "the documented command needs GNU tar")
     def test_dotfiles_disappearing_during_backup_keep_the_previous_archive(self) -> None:
