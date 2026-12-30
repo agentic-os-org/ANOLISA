@@ -270,3 +270,12 @@ def test_punctuated_delimiters_keep_body_and_following_steps(tmp_path: Path) -> 
             )
             assert "Write /app/input with heredoc:\nEND\n# literal\n" in skill
             assert "2. `printf done`" in skill
+
+
+def test_operator_adjacent_comments_do_not_consume_steps(tmp_path: Path) -> None:
+    for line in ("echo ready;# cat <<EOF", "echo ready &# cat <<EOF", "(echo ready)# <<EOF"):
+        skill = _skill(f"{line}\nprintf next\n", tmp_path)
+        assert "heredoc input" not in skill
+        assert "2. `printf next`" in skill
+    for line in ("echo 'a;#b'", r"echo a\;#b", "echo name#part"):
+        assert f"`{line}`" in _skill(line + "\n", tmp_path)
