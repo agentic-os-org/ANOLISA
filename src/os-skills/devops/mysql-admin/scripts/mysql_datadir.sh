@@ -11,12 +11,14 @@ query_datadir() {
         client=(timeout -k 1 10 mysql)
     fi
     # MySQL requires the optional defaults file before other client options.
+    # Client defaults can enable vertical or auto-vertical output even in
+    # batch mode; disable both so @@datadir stays one tab-separated field.
     # Append a NUL sentinel and read with -d '': a second NUL means mysql
     # emitted NUL before command substitution could silently drop it. Drain
     # the pipe so mysql never gets SIGPIPE before wait/PIPESTATUS.
     {
         local rc=0
-        "${client[@]}" "$@" --batch --raw -N -e 'SELECT @@datadir;' || rc=$?
+        "${client[@]}" "$@" --batch --skip-vertical --skip-auto-vertical-output --raw -N -e 'SELECT @@datadir;' || rc=$?
         printf '\0'
         exit "$rc"
     } | (

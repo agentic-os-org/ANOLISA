@@ -11,7 +11,7 @@ SKILL = Path(__file__).resolve().parents[1] / "devops/mysql-admin"
 QUICKREF = SKILL / "references/diagnostics-quickref.md"
 HELPER = 'bash "<skill-dir>/scripts/mysql_datadir.sh"'
 DIRECTORY = "/srv/db one/[prod] */"
-QUERY = b"<--batch><--raw><-N><-e><SELECT @@datadir;>\n"
+QUERY = b"<--batch><--skip-vertical><--skip-auto-vertical-output><--raw><-N><-e><SELECT @@datadir;>\n"
 DATA_CHECK = f"<-h><{DIRECTORY}>\n".encode()
 DEST_CHECK = b"<-h><.>\n"
 

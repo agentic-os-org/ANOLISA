@@ -7,7 +7,10 @@ never in the tables. One caveat: the processlist/I_S rows take a global
 mutex on busy servers (see the source gate in SKILL.md step zero) -
 prefer the P_S forms there. Run the SQL snippets with
 `mysql --batch --raw -e "..."` (or `--defaults-extra-file=<path>` when the
-user supplies one); never open an interactive shell.
+user supplies one); never open an interactive shell. If the client option
+file enables `vertical` or `auto-vertical-output`, add
+`--skip-vertical --skip-auto-vertical-output`; the helper scripts do this
+automatically.
 
 ## Server identity and state
 
@@ -63,7 +66,7 @@ user supplies one); never open an interactive shell.
 
 ## Replication
 
-The helper below uses escaped batch fields to keep one row per channel.
+The helper below disables vertical client defaults and uses escaped batch fields to keep one row per channel.
 Use `mysql` for MySQL 8.0.22+ (`SHOW REPLICA STATUS`), `mysql-legacy`
 for earlier 8.0 (`SHOW SLAVE STATUS`) or `mariadb` for MariaDB
 (`SHOW ALL SLAVES STATUS`, including named connections). Append a
@@ -85,7 +88,7 @@ unknown lag (`NULL`) are distinct.
 | Command | Purpose |
 |---------|---------|
 | `SELECT name, ROUND(file_size/1024/1024) AS file_mb, ROUND(allocated_size/1024/1024) AS alloc_mb FROM information_schema.innodb_tablespaces ORDER BY allocated_size DESC LIMIT 15;` | Tablespace sizes (preferred; `information_schema.files` counts only open files and partial extents, so it skews low. MariaDB: `INNODB_SYS_TABLESPACES` lacks the size columns - use `df`/`du`) |
-| `dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir"` | Free space on the data filesystem. Run on the database host with access to the server's filesystem. The helper rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed). |
+| `dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir"` | Free space on the data filesystem. Run on the database host with access to the server's filesystem. The helper disables vertical client defaults and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed). |
 | `SELECT @@innodb_buffer_pool_size;` + `free -h` | Buffer pool vs host memory (report only - sizing is the user's call) |
 | `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%';` | Hit-rate ratio for the buffer pool |
 

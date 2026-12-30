@@ -76,9 +76,12 @@ Do NOT trigger this skill for:
    table names, current vs proposed value) and get user confirmation.
 3. **No interactive sessions** - Agent runtimes are non-interactive. Never
    open a bare `mysql` shell; run every statement as one bounded batch
-   invocation such as `mysql --batch --raw -e "SELECT ..."`. The replica
-   helper keeps batch escaping enabled so tabs and newlines in error
-   messages stay in one field. Never use `pager` or other blocking commands.
+   invocation such as `mysql --batch --raw -e "SELECT ..."`. If the client
+   option file enables `vertical` or `auto-vertical-output`, add
+   `--skip-vertical --skip-auto-vertical-output`; the helper scripts do this
+   automatically. The replica helper keeps batch escaping enabled so tabs
+   and newlines in error messages stay in one field. Never use `pager` or
+   other blocking commands.
 4. **Never guess credentials or paths** - Connect with whatever the
    environment provides (socket + current user, `~/.my.cnf`, or a
    user-supplied defaults file). If authentication fails, ask the user how
@@ -421,7 +424,7 @@ the directory containing this `SKILL.md`. If you used a defaults file, pass
 dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir" && df -h .
 ```
 
-The helper prints one absolute path only if `SELECT @@datadir` succeeds and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed).
+The helper disables `vertical` and `auto-vertical-output` client defaults so `SELECT @@datadir` stays one tab-separated path, prints one absolute path only if the query succeeds, and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed).
 Stop the preflight if the lookup or either disk check fails. For a remote
 dump, check the data directory on the database host and the destination
 on the host writing the dump. A local `df` cannot verify a remote path.
@@ -548,9 +551,10 @@ destination must support hard links.
 bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql
 # Set the last argument to mysql-legacy on earlier 8.0 (SHOW SLAVE STATUS),
 # or mariadb for all MariaDB connections (SHOW ALL SLAVES STATUS).
-# Append --defaults-extra-file=PATH if supplied. The helper keeps batch
-# escaping enabled for multi-line errors. Check each channel's thread
-# states, lag and errors separately. NULL lag is unknown.
+# Append --defaults-extra-file=PATH if supplied. The helper disables
+# vertical client defaults and keeps batch escaping for multi-line errors.
+# Check each channel's thread states, lag and errors separately. NULL lag
+# is unknown.
 
 # This instance AS A REPLICA: its I/O thread's connection to the upstream
 # source (empty on a pure source - that is not an error)
