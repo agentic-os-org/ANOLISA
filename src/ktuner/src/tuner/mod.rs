@@ -3694,6 +3694,14 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
 
         let change = (a.value - b.value) / b.value * 100.0;
 
+        // Compare the ratio directly instead of the percentage change:
+        // `(a - b) / b * 100` rounds just below/above the boundary for exact
+        // 10% ties (e.g. 110.02 -> 121.022 yields 10.000000000000009), which
+        // could spuriously satisfy the strict threshold. The ratio comparison
+        // keeps the strict > and < checks without erasing a real overshoot.
+        let ratio = a.value / b.value;
+        let threshold_ratio = DEGRADATION_THRESHOLD / 100.0;
+
         // NaN (and the infinities a `b.value == 0.0` division produces)
         // compare false against BOTH thresholds, so without this guard a
         // NaN after-value passes as clean and renders as "↓NaN%".
@@ -3704,9 +3712,9 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
         let is_degraded = if unverifiable {
             true
         } else if is_latency {
-            change > DEGRADATION_THRESHOLD
+            ratio > 1.0 + threshold_ratio
         } else {
-            change < -DEGRADATION_THRESHOLD
+            ratio < 1.0 - threshold_ratio
         };
 
         if is_degraded {
