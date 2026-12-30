@@ -18,7 +18,7 @@ SCRIPTS = (
 )
 
 
-def run_with_broken_stdout(args, data):
+def run_with_broken_stdout(args, data, encoding):
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     try:
@@ -27,6 +27,7 @@ def run_with_broken_stdout(args, data):
             stdin=subprocess.PIPE,
             stdout=write_fd,
             stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONIOENCODING": encoding},
         )
     finally:
         os.close(write_fd)
@@ -35,25 +36,26 @@ def run_with_broken_stdout(args, data):
 
 
 class EcsIdClosedStdoutTests(unittest.TestCase):
+    def check_broken_pipe(self, args, data) -> None:
+        for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                code, stderr = run_with_broken_stdout(args, data, encoding)
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(
+                    stderr.decode(encoding), "Cannot write the ID to stdout\n"
+                )
+
     def test_snapshot_id_broken_pipe_exits_1(self) -> None:
-        code, stderr = run_with_broken_stdout(
+        self.check_broken_pipe(
             [str(SCRIPTS / "ecs_snapshot_id.py")],
             b'{"SnapshotId":"s-abc123"}',
         )
-        self.assertEqual(code, 1, stderr)
-        self.assertIn(b"Cannot write", stderr)
-        self.assertNotIn(b"Exception ignored", stderr)
-        self.assertNotIn(b"Traceback", stderr)
 
     def test_backup_id_broken_pipe_exits_1(self) -> None:
-        code, stderr = run_with_broken_stdout(
+        self.check_broken_pipe(
             [str(SCRIPTS / "ecs_backup_id.py"), "CreateImage"],
             b'{"ImageId":"m-abc123"}',
         )
-        self.assertEqual(code, 1, stderr)
-        self.assertIn(b"Cannot write", stderr)
-        self.assertNotIn(b"Exception ignored", stderr)
-        self.assertNotIn(b"Traceback", stderr)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,13 @@ def read_response(stream=None):
 def emit(value: str) -> None:
     """Print the ID, exiting 1 instead of 120 if stdout is a broken pipe."""
     try:
-        print(value, flush=True)
+        # Shell command substitution captures any BOM added by a text codec.
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            print(value, flush=True)
+        else:
+            buffer.write((value + "\n").encode("ascii"))
+            buffer.flush()
     except OSError:
         # Python flushes sys.stdout at shutdown; point it at devnull so a
         # closed pipe cannot raise again and change the exit status.
