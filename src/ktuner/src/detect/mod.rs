@@ -1718,14 +1718,17 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             // peer's index names a device of the PEER's namespace and could
             // collide with a local one.
             let peer_is_external = link_peer_leaves_namespace(&entry.path(), &local_ifindexes);
+            let has_bus_device = entry.path().join("device").exists();
+            let is_name_plumbing = !has_bus_device
+                && (bytes.starts_with(b"veth")
+                    || bytes.starts_with(b"br-")
+                    || bytes.starts_with(b"virbr")
+                    || name == "docker0"
+                    || bytes.starts_with(b"tun")
+                    || bytes.starts_with(b"tap"));
             if name == "lo"
-                || bytes.starts_with(b"veth")
-                || bytes.starts_with(b"br-")
-                || bytes.starts_with(b"virbr")
-                || name == "docker0"
                 || name == "bonding_masters"
-                || bytes.starts_with(b"tun")
-                || bytes.starts_with(b"tap")
+                || is_name_plumbing
                 || is_tun_device
                 || is_veth_end
                 || peer_is_external
@@ -5283,6 +5286,77 @@ mod tests {
             .network
             .iter()
             .any(|n| n.name == "agg" && n.speed_mbps == 10000));
+    }
+
+    #[test]
+    fn network_info_keeps_bus_nic_renamed_to_virtual_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_net_renamed_bus_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+
+        let renamed_bus_names = [
+            "tapline",
+            "tunisia0",
+            "veth-uplink",
+            "br-uplink",
+            "virbr-uplink",
+            "docker0",
+        ];
+
+        for name in renamed_bus_names {
+            fs::remove_dir_all(&dir).ok();
+            let nic = dir.join(name);
+            fs::create_dir_all(nic.join("device")).expect("create fake bus NIC dir");
+            fs::write(nic.join("speed"), "25000\n").expect("write speed");
+            fs::write(nic.join("ifindex"), "2\n").expect("write ifindex");
+            fs::write(nic.join("iflink"), "2\n").expect("write iflink");
+
+            // Control: virtual devices without a bus `device` link still drop.
+            for virt in ["veth0", "br-ctrl", "virbr0", "tun0", "tap0"] {
+                let v = dir.join(virt);
+                fs::create_dir_all(&v).expect("create virtual iface");
+                fs::write(v.join("speed"), "10000\n").expect("write virtual speed");
+            }
+
+            // Control: tun_flags and external-peer checks still apply even with a device dir.
+            let tun_marked = dir.join("uplink-tun");
+            fs::create_dir_all(tun_marked.join("device")).expect("create tun-marked dir");
+            fs::write(tun_marked.join("tun_flags"), "0x1000\n").expect("write tun_flags");
+            fs::write(tun_marked.join("speed"), "10000\n").expect("write speed");
+
+            let ext_peer = dir.join("uplink-ext");
+            fs::create_dir_all(ext_peer.join("device")).expect("create external-peer dir");
+            fs::write(ext_peer.join("speed"), "10000\n").expect("write speed");
+            fs::write(ext_peer.join("ifindex"), "9\n").expect("write ifindex");
+            fs::write(ext_peer.join("iflink"), "99\n").expect("write iflink");
+
+            let mut info = info_with_processes(&[]);
+            info.network = read_network_info_from(&dir).expect("read fake sysfs tree");
+            assert_eq!(
+                info.network.len(),
+                1,
+                "renamed bus NIC {name} should be kept while virtual controls drop: {:?}",
+                info.network
+            );
+            assert_eq!(info.network[0].name, name);
+            assert_eq!(info.max_net_speed(), 25000);
+        }
+
+        // Control: docker0 without a bus device link stays excluded.
+        fs::remove_dir_all(&dir).ok();
+        let docker_virt = dir.join("docker0");
+        fs::create_dir_all(&docker_virt).expect("create virtual docker0");
+        fs::write(docker_virt.join("speed"), "10000\n").expect("write speed");
+        let nets = read_network_info_from(&dir).expect("read fake sysfs tree");
+        assert!(
+            nets.is_empty(),
+            "virtual docker0 without device link must stay excluded: {nets:?}"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
