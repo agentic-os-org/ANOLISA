@@ -680,6 +680,10 @@ inside cells. No final record separator is appended, so an existing trailing sep
 be removed even when that is the only formatting change. This preserves cells, not the
 original bytes, and does not guarantee unchanged model reading accuracy.
 
+Empty fields retain their original quoting. With its default CSV null marker, PostgreSQL
+`COPY` reads the middle field of `1,,west` as `NULL` and that of `2,"",west` as an empty
+string. Python's `csv.QUOTE_NOTNULL` makes the same distinction.
+
 The complete candidate is applied only when both character count and estimated token count
 decrease; otherwise the original is returned unchanged. There is no percentage savings
 threshold. The estimate does not guarantee savings with every model tokenizer.
