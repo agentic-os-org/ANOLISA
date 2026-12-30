@@ -964,6 +964,121 @@ fn routing_c3_provider_no_regression_approved_handoff_does_not_leak() {
 }
 
 #[test]
+fn raw_relay_bash_interrupted_handoff_keeps_user_traps() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-shell-handoff-interrupt-traps-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let config = ShellHostConfig::new("handoff-interrupt-traps", &work_dir);
+    let setup = "trap 'true user-err' ERR; trap 'true user-debug' DEBUG";
+    let command = "sleep 30";
+    let output = run_raw_relay_bash_with_actions_output_control(
+        &config,
+        vec![
+            RawRelayAction::wait(Duration::from_millis(500)),
+            RawRelayAction::line(setup),
+            RawRelayAction::wait(Duration::from_millis(2000)),
+            RawRelayAction::write(b"\x03"),
+            RawRelayAction::wait(Duration::from_millis(1000)),
+            RawRelayAction::line(
+                "printf '__TRAPS__=%s\\n' \"$(trap -p ERR DEBUG | tr '\\n' ';')\"",
+            ),
+            RawRelayAction::wait(Duration::from_millis(700)),
+            RawRelayAction::line("exit"),
+        ],
+        Vec::new(),
+        emit_pager_policy_handoff_after(setup, command, ImplicitPagerPolicy::Inherit),
+    )
+    .expect("interrupted Bash handoff");
+
+    assert!(
+        output
+            .events
+            .iter()
+            .any(|event| event.command.as_deref() == Some(command) && event.exit_code == Some(130)),
+        "{:?}",
+        output.events
+    );
+    let terminal = String::from_utf8_lossy(&output.terminal_output);
+    assert!(
+        terminal.contains("__TRAPS__=trap -- 'true user-err' ERR;trap -- 'true user-debug' DEBUG;"),
+        "{terminal}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn raw_relay_bash_interrupted_handoff_merges_prompt_hook_traps() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+
+    let setup = "trap 'true user-err' ERR; \
+                 trap 'printf \"%s\\n\" \"$BASH_COMMAND\" >> \"$HOME/debug.log\"' DEBUG";
+    let command = "hook_on=1; sleep 30";
+    for (signal, expected) in [
+        (
+            "DEBUG",
+            "__TRAPS__=trap -- 'true user-err' ERR;trap -- 'true hook' DEBUG;",
+        ),
+        ("ERR", "__TRAPS__=trap -- 'true hook' ERR;trap -- 'printf "),
+    ] {
+        let work_dir = std::env::temp_dir().join(format!(
+            "cosh-shell-handoff-prompt-hook-traps-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let home_dir = work_dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("home dir");
+        std::fs::write(
+            home_dir.join(".bashrc"),
+            format!(
+                "PROMPT_COMMAND='if [[ -n \"${{hook_on-}}\" ]]; then trap \"true hook\" {signal}; fi'\n"
+            ),
+        )
+        .expect("bashrc");
+        let config = ShellHostConfig::new("handoff-prompt-hook-traps", &work_dir)
+            .with_integration(ShellIntegration::Enhanced)
+            .with_env("HOME", home_dir.display().to_string());
+        let output = run_raw_relay_bash_with_actions_output_control(
+            &config,
+            vec![
+                RawRelayAction::wait(Duration::from_millis(500)),
+                RawRelayAction::line(setup),
+                RawRelayAction::wait(Duration::from_millis(2000)),
+                RawRelayAction::write(b"\x03"),
+                RawRelayAction::wait(Duration::from_millis(1000)),
+                RawRelayAction::line(
+                    "printf '__TRAPS__=%s\\n' \"$(trap -p ERR DEBUG | tr '\\n' ';')\"",
+                ),
+                RawRelayAction::wait(Duration::from_millis(700)),
+                RawRelayAction::line("exit"),
+            ],
+            Vec::new(),
+            emit_pager_policy_handoff_after(setup, command, ImplicitPagerPolicy::Inherit),
+        )
+        .expect("interrupted Bash handoff");
+
+        let terminal = String::from_utf8_lossy(&output.terminal_output);
+        assert!(terminal.contains(expected), "{signal}: {terminal}");
+        // The user's DEBUG trap must not see the restore of the other traps.
+        let log = std::fs::read_to_string(home_dir.join("debug.log")).expect("DEBUG trap log");
+        assert!(
+            !log.lines().any(|line| line.starts_with("trap -- ")),
+            "{signal}: {log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+}
+
+#[test]
 fn raw_relay_bash_handoff_preserves_user_scratch_variables() {
     if Command::new("bash").arg("--version").output().is_err() {
         return;

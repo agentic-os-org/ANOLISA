@@ -402,6 +402,7 @@ _cosh_report_startup_environment_once() {
 }
 _cosh_bounded_prompt_marker() {
   local readline_fragment=""
+  _cosh_recover_handoff_traps
   if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
     readline_fragment=',"rl":false'
     # The saved trap list ends with DEBUG when set. Bash runs that trap
@@ -414,6 +415,27 @@ _cosh_bounded_prompt_marker() {
   _cosh_refresh_ps0_for_memory_pressure
   _cosh_precmd_marker "${1:-$?}" "$readline_fragment"
   return 0
+}
+# SIGINT discards the rest of the handoff line, including its trap restore (a
+# completed handoff has unset the saved variables). Pass the saved traps to the
+# restore that ends the prompt hook, so user traps see no extra cosh command.
+_cosh_recover_handoff_traps() {
+  [[ -n "${_COSH_HANDOFF_ERR_TRAP+x}" ]] || return 0
+  if (( ${_COSH_PROMPT_TRAPS_SAVED:-0} )); then
+    # A trap that a user prompt hook has just set wins. DEBUG stays last.
+    if [[ "${_COSH_PROMPT_TRAPS-}" != *' DEBUG' ]]; then
+      _COSH_PROMPT_TRAPS+="
+${_COSH_HANDOFF_DEBUG_TRAP-}"
+    fi
+    _COSH_PROMPT_TRAPS="${_COSH_HANDOFF_RETURN_TRAP-}
+${_COSH_HANDOFF_ERR_TRAP-}
+$_COSH_PROMPT_TRAPS"
+  else
+    _COSH_PROMPT_RETURN_TRAP="${_COSH_PROMPT_RETURN_TRAP:-${_COSH_HANDOFF_RETURN_TRAP-}}"
+    _COSH_PROMPT_ERR_TRAP="${_COSH_PROMPT_ERR_TRAP:-${_COSH_HANDOFF_ERR_TRAP-}}"
+    _COSH_PROMPT_DEBUG_TRAP="${_COSH_PROMPT_DEBUG_TRAP:-${_COSH_HANDOFF_DEBUG_TRAP-}}"
+  fi
+  unset _COSH_HANDOFF_DEBUG_TRAP _COSH_HANDOFF_RETURN_TRAP _COSH_HANDOFF_ERR_TRAP
 }
 _cosh_precmd_marker() {
   local status="${1:-$?}"
