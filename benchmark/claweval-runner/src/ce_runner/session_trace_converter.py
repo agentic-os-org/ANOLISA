@@ -75,6 +75,7 @@ if __package__:
     from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
+    from .mcporter_output import bridge_error_status
     from .runtime_paths import validate_output_file_path, validate_runtime_file_path
     from .session_order import (
         FAILED_STOP_REASONS,
@@ -91,6 +92,7 @@ else:  # Also support running session_trace_converter.py directly.
     from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
+    from mcporter_output import bridge_error_status
     from runtime_paths import (  # type: ignore[no-redef]
         validate_output_file_path,
         validate_runtime_file_path,
@@ -1419,15 +1421,7 @@ def convert_session_to_trace(
         if status == 200 and _mcporter_error(result_body):
             status = 500
         if status == 200:
-            # MCPorter prints just the bridge's structuredContent in JSON
-            # mode. A pipeline can hide its exit code. Require one complete
-            # receipt so duplicate fields and ordinary payloads stay data.
-            receipt = re.fullmatch(
-                r'\s*\{\s*"clawEvalStatus"\s*:\s*([45][0-9]{2})\s*\}\s*',
-                result_body,
-            )
-            if receipt:
-                status = int(receipt[1])
+            status = bridge_error_status(result_body) or status
 
         return {
             "type": "tool_dispatch",

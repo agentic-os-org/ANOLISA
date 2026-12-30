@@ -429,6 +429,58 @@ def test_bridge_status_without_a_tool_exit(
     assert tool["response_status"] == expected
 
 
+_RAW_FAILURE = (
+    "{\n  content: [\n    {\n      type: 'text',\n"
+    """      text: '{\\n' +\n        '  "error": "unavailable"\\n' +\n        '}'\n"""
+    "    }\n  ],\n  structuredContent: { clawEvalStatus: 503 },\n"
+    "  isError: true\n}\n"
+)
+_WARNING = "(node:123) ExperimentalWarning: SQLite is experimental\n"
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        (_RAW_FAILURE, 503),
+        (_WARNING + _RAW_FAILURE + _WARNING, 503),
+        (_RAW_FAILURE.replace("503", "429").replace("\n", "\r\n"), 429),
+        (_WARNING + '{"clawEvalStatus":404}\n', 404),
+        (_RAW_FAILURE.replace("true", "false"), 200),
+        (_RAW_FAILURE.replace("503", "200"), 200),
+        (_RAW_FAILURE.replace("503", "'503'"), 200),
+        (_RAW_FAILURE.replace("503", "200, clawEvalStatus: 503"), 200),
+        (_RAW_FAILURE.replace("text: ", "text: other + "), 200),
+        (_RAW_FAILURE.replace("}\n  ]", "}, { type: 'text', text: 'ok' }\n  ]"), 200),
+        (_RAW_FAILURE + _RAW_FAILURE, 200),
+        (_RAW_FAILURE + "unrelated", 200),
+        ('{"clawEvalStatus":\n' + _WARNING + "503}", 200),
+        ('{"error":"internal_server_error"}', 200),
+    ],
+)
+def test_piped_bridge_failure_requires_one_complete_receipt(
+    tmp_path: Path, output: str, expected: int
+) -> None:
+    raw, tool = _dispatches(
+        tmp_path,
+        "mcporter call lookup | cat",
+        details={"status": "completed", "exitCode": 0},
+        text=output,
+    )
+    assert raw["response_body"] == tool["response_body"] == output
+    assert raw["response_status"] == 200
+    assert tool["response_status"] == expected
+
+
+def test_raw_receipt_does_not_replace_a_failed_exec(tmp_path: Path) -> None:
+    _, tool = _dispatches(
+        tmp_path,
+        "mcporter call lookup --output raw",
+        details={"status": "failed", "exitCode": 1},
+        text=_RAW_FAILURE,
+    )
+    assert tool["response_status"] == 500
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
