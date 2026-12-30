@@ -122,6 +122,21 @@ def test_atomic_write_json_cleans_up_temp_file_on_serialization_error(tmp_path: 
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_atomic_write_json_rejects_nonfinite_values_without_replacing_report(
+    tmp_path: Path, value: float
+) -> None:
+    target = tmp_path / "batch_results.json"
+    batch_resume.atomic_write_json(target, {"score": 1})
+    original = target.read_bytes()
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        batch_resume.atomic_write_json(target, {"trials": [{"score": value}]})
+
+    assert target.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_validate_resume_args_rejects_standalone_retry_failed() -> None:
     with pytest.raises(ValueError, match="--retry-failed requires --resume-from"):
         batch_resume.validate_resume_args(None, True)
@@ -497,6 +512,81 @@ def test_resume_rejects_non_text_trial_errors(
     with pytest.raises(ValueError, match="'error' for task 'T001'") as exc:
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=1, retry_failed=True)
     assert path.name in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schema_version", True),
+        ("schema_version", 1.0),
+        ("trace_dir", 123),
+        ("trace_dir", None),
+        ("trace_dir", " \u00a0"),
+        ("trace_dir", "old\x00batch"),
+        ("trace_dir", "old\x85batch"),
+    ],
+)
+def test_resume_rejects_malformed_checkpoint_header(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    payload = {"schema_version": 1, "trials_per_task": 1, "entries": [], field: value}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=field) as exc:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+    assert path.name in str(exc.value)
+
+
+def test_resume_rejects_blank_tool_order_digest(tmp_path: Path) -> None:
+    entry = {**_trial_entry("T001", 1), "tool_order_sha256": " \t"}
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    batch_resume.atomic_write_json(
+        path, {"schema_version": 1, "trials_per_task": 1, "entries": [entry]}
+    )
+
+    with pytest.raises(ValueError, match="tool_order_sha256"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("field", ["passed", "task_score"])
+def test_resume_rejects_retained_trial_with_incomplete_grade(
+    tmp_path: Path, legacy: bool, field: str
+) -> None:
+    entry = _trial_entry("T001", 1, passed=False, score=0)
+    del entry["trial"][field]
+    if legacy:
+        path = tmp_path / "batch_results.json"
+        payload = [{"task_id": "T001", "trials": [entry["trial"]]}]
+    else:
+        path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+        payload = {"schema_version": 1, "trials_per_task": 1, "entries": [entry]}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=rf"missing.*{field}.*T001") as exc:
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1, retry_failed=True)
+    assert path.name in str(exc.value)
+
+
+def test_resume_allows_error_without_grade_and_uses_latest_grade(tmp_path: Path) -> None:
+    grade = {"trial": 1, "passed": False, "task_score": 0}
+    error = {"trial": 2, "error": "agent crashed"}
+    entries = [{"task_id": "T001", "trial": t} for t in ({"trial": 1}, grade, error)]
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    batch_resume.atomic_write_json(
+        path, {"schema_version": 1, "trials_per_task": 2, "entries": entries}
+    )
+
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], trials=2)
+    assert [entry["trial"] for entry in retained] == [grade, error]
+    assert pending == {"T001": []}
+
+    retained, pending = batch_resume.load_resume_state(
+        tmp_path, ["T001"], trials=2, retry_failed=True
+    )
+    assert [entry["trial"] for entry in retained] == [grade]
+    assert pending == {"T001": [2]}
 
 
 def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Path) -> None:

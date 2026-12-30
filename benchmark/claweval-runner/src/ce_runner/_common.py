@@ -24,6 +24,7 @@ import ast
 import hashlib
 import json
 import math
+import ntpath
 import os
 import stat
 import subprocess
@@ -328,13 +329,10 @@ RESET_PATHS = {
 
 
 def validate_task_id(task_id: object) -> str:
-    """Validate a single-segment, path-safe task ID without surrounding whitespace.
+    """Validate one task ID usable as a path segment on POSIX and Windows.
 
-    Rejects non-strings, blank values, leading/trailing whitespace, control
-    characters, path separators, drive/colon prefixes, and leading dots
-    (``"."``, ``".."``, ``".hidden"``) so task-derived agent workspaces,
-    batch metadata, grader lookups, and trace/snapshot filenames share one
-    exact identity and stay within their expected directories.
+    Do not trim or normalize: workspaces, grader lookups, and trace filenames
+    must agree on the exact identity.
     """
     if not isinstance(task_id, str):
         raise ValueError("expected a nonempty string task_id")
@@ -368,6 +366,19 @@ def validate_task_id(task_id: object) -> str:
         raise ValueError(
             f"Invalid task_id {task_id!r}: must be a single path-safe identifier"
         )
+    if any(unicodedata.category(ch) == "Cs" for ch in task_id):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: Unicode surrogate characters are not allowed"
+        )
+    if task_id.endswith(".") or any(ch in '<>"|?*' for ch in task_id):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: filename is not portable to Windows"
+        )
+    # ntpath.isreserved supersedes PureWindowsPath.is_reserved in Python 3.13.
+    is_reserved = getattr(ntpath, "isreserved", None)
+    reserved = is_reserved(task_id) if is_reserved is not None else win_path.is_reserved()
+    if reserved:
+        raise ValueError(f"Invalid task_id {task_id!r}: reserved Windows filename")
     return task_id
 
 

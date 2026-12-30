@@ -80,7 +80,10 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
             delete=False,
         ) as handle:
             tmp_path = handle.name
-            json.dump(payload, handle, indent=2, ensure_ascii=False, cls=_CheckpointEncoder)
+            json.dump(
+                payload, handle, indent=2, ensure_ascii=False, allow_nan=False,
+                cls=_CheckpointEncoder,
+            )
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -519,13 +522,23 @@ def load_resume_state(
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
             raise ValueError(f"{checkpoint_path}: expected JSON object")
-        recorded_dir = data.get("trace_dir")
         version = data.get("schema_version")
-        if version != CHECKPOINT_SCHEMA_VERSION:
+        if type(version) is not int or version != CHECKPOINT_SCHEMA_VERSION:
             raise ValueError(
                 f"{checkpoint_path}: unsupported schema_version {version!r} "
                 f"(expected {CHECKPOINT_SCHEMA_VERSION})"
             )
+        if "trace_dir" in data:
+            recorded_dir = data["trace_dir"]
+            if (
+                not isinstance(recorded_dir, str)
+                or not recorded_dir.strip()
+                or _has_control_chars(recorded_dir)
+            ):
+                raise ValueError(
+                    f"{checkpoint_path}: expected 'trace_dir' to be a non-blank "
+                    "path string without control characters"
+                )
         if "judge_model" in data:
             saved_judge = data["judge_model"]
             if not isinstance(saved_judge, str) or not saved_judge.strip():
@@ -611,7 +624,7 @@ def load_resume_state(
             _check_selected_task(entry["task_id"], recorded_task_ids)
             if "tool_order_sha256" in item:
                 order = item["tool_order_sha256"]
-                if not isinstance(order, str) or not order:
+                if not isinstance(order, str) or not order.strip():
                     raise ValueError(f"{checkpoint_path}: invalid tool_order_sha256")
                 entry["tool_order_sha256"] = order
             if "user_agent_model" in item:
@@ -703,6 +716,12 @@ def load_resume_state(
         # An explicit None distinguishes an unidentified legacy grade from
         # a new result that should inherit the current judge when saved.
         if not entry["trial"].get("error"):
+            for field in ("passed", "task_score"):
+                if field not in entry["trial"]:
+                    raise ValueError(
+                        f"{source_path}: missing {field!r} in retained grade "
+                        f"for task {key[0]!r} trial {key[1]}"
+                    )
             entry.setdefault("judge_model", saved_judge)
         if (
             judge_model is not None

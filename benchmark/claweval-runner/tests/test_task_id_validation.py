@@ -43,6 +43,10 @@ INVALID_TASK_IDS = [
         "T002_demo",
         "M084_v2.1-alpha",
         "C01zh_mortgage",
+        "CONSOLE",
+        "COM10",
+        "nul-file.log",
+        "任务 案例-v1",
     ],
 )
 def test_validate_task_id_accepts_single_segment_ids(raw_id: str) -> None:
@@ -56,6 +60,21 @@ def test_validate_task_id_and_agent_id_reject_unsafe_values(bad_id: object) -> N
         _common.validate_task_id(bad_id)
     with pytest.raises(ValueError):
         _common.task_agent_id(bad_id)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "CON", "nul.txt", "CoM1", "lpt9.log", "COM\N{SUPERSCRIPT TWO}",
+        "AUX .yaml", "CONIN$", "CONOUT$", "PRN", "T001.",
+        "T001*", "a?b", 'a"b', "a<b", "a>b", "a|b", "T001\udcff",
+    ],
+)
+def test_validate_task_id_rejects_nonportable_names(bad_id: str) -> None:
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        _common.validate_task_id(bad_id)
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        _common.task_agent_id(bad_id)
 
 
 @pytest.mark.parametrize(
