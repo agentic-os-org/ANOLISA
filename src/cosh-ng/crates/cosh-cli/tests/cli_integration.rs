@@ -1975,6 +1975,90 @@ fn assert_checkpoint_protocol_error(response: Vec<u8>, expected_kind: &str) {
 }
 
 #[test]
+fn test_checkpoint_resolves_relative_workspace_in_caller_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let caller = directory.path().canonicalize().unwrap();
+    std::fs::create_dir(caller.join("proj")).unwrap();
+    std::fs::create_dir(caller.join("ws-6d5aaa")).unwrap();
+    let in_caller = |name: &str| caller.join(name).to_str().unwrap().to_owned();
+    let absolute = in_caller("proj");
+    for (args, expected) in [
+        (&["init", "--workspace", "./proj"][..], absolute.as_str()),
+        // `init` takes a directory, never an ID.
+        (
+            &["init", "--workspace", "ws-6d5aaa"],
+            &in_caller("ws-6d5aaa"),
+        ),
+        (&["recover", "--workspace", "proj"], &absolute),
+        (&["create", "--workspace", "proj", "--id", "s1"], &absolute),
+        (&["list", "--workspace", "proj"], &absolute),
+        (&["restore", "s1", "--workspace", "proj"], &absolute),
+        (&["status", "--workspace", "proj"], &absolute),
+        (&["delete", "-s", "s1", "--workspace", "proj"], &absolute),
+        (
+            &["diff", "--workspace", "proj", "--from", "a", "--to", "b"],
+            &absolute,
+        ),
+        (&["cleanup", "--workspace", "proj"], &absolute),
+        (&["list", "--workspace", "ws-6d5aaa"], "ws-6d5aaa"),
+        (&["list", "--workspace", "ws-6d5aaa-2"], "ws-6d5aaa-2"),
+        (
+            &["list", "--workspace", "ws-6d5aaa-4294967295"],
+            "ws-6d5aaa-4294967295",
+        ),
+        // Not IDs the daemon generates, so directory names.
+        (
+            &["list", "--workspace", "ws-6d5aaa-"],
+            &in_caller("ws-6d5aaa-"),
+        ),
+        (
+            &["list", "--workspace", "ws-6d5aaa-0"],
+            &in_caller("ws-6d5aaa-0"),
+        ),
+        (
+            &["list", "--workspace", "ws-6d5aaa-1"],
+            &in_caller("ws-6d5aaa-1"),
+        ),
+        (
+            &["list", "--workspace", "ws-6d5aaa-02"],
+            &in_caller("ws-6d5aaa-02"),
+        ),
+        (
+            &["list", "--workspace", "ws-6d5aaa-4294967296"],
+            &in_caller("ws-6d5aaa-4294967296"),
+        ),
+    ] {
+        let socket_path = caller.join("daemon.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let mut child = cosh_bin()
+            .current_dir(&caller)
+            .arg("checkpoint")
+            .args(args)
+            .arg("--socket")
+            .arg(&socket_path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut request = vec![0; u32::from_le_bytes(length) as usize];
+        stream.read_exact(&mut request).unwrap();
+        drop(stream);
+        child.wait().unwrap();
+        // bincode writes a string as its u64 length and its bytes.
+        let mut field = (expected.len() as u64).to_le_bytes().to_vec();
+        field.extend_from_slice(expected.as_bytes());
+        assert!(
+            request.windows(field.len()).any(|window| window == field),
+            "{args:?} sent {:?}",
+            String::from_utf8_lossy(&request)
+        );
+    }
+}
+
+#[test]
 fn test_checkpoint_diff_truncated_length_is_protocol_error() {
     assert_checkpoint_protocol_error(vec![1, 2], "truncated_length");
 }
