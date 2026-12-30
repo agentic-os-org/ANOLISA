@@ -44,7 +44,7 @@ class MysqlDumpTermGraceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = Path(tmpdir) / "dumps"
             out_dir.mkdir()
-            for value in ("", "0", "-1", "abc"):
+            for value in ("", "0", "-1", "abc", "18446744073709551621"):
                 with self.subTest(value=value):
                     env = dict(os.environ, TERM_GRACE_SECONDS=value)
                     result = subprocess.run(
