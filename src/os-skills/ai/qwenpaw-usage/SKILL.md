@@ -21,9 +21,12 @@ tags: ["qwenpaw"]
 **1. 编写 HEARTBEAT.md**
 
 若工作目录的 `config.json` 中配置了 `agents.profiles`，请在相应智能体的
-`workspace_dir` 下检查 `HEARTBEAT.md` 和 `agent.json`。路径开头的 `~` 会展开为
-运行用户的主目录。若配置中缺少该智能体或工作区路径无效，检查会报错。
-未配置智能体映射时，使用下方默认路径。
+`workspace_dir` 下检查 `HEARTBEAT.md` 和 `agent.json`。路径开头的 `~` 只在主目录
+可用时展开为运行用户的主目录：`HOME`（Windows 依次为 `USERPROFILE`、
+`HOMEDRIVE`+`HOMEPATH`、`HOME`）为空、是相对路径或含控制字符时，以及 POSIX 上
+指向不存在用户的 `~user` 路径，检查会报错并把 `Workspace` 显示为 `None`，不会退回
+到根目录或当前目录（Windows 上 `~user` 保持字面相对路径，与平台 `expanduser` 一致）。`workspace_dir` 含换行等控制字符同样视为无效。若配置中缺少该智能体
+或工作区路径无效，检查会报错。未配置智能体映射时，使用下方默认路径。
 
 文件位于智能体工作区下，默认路径：`~/.qwenpaw/workspaces/<agent_id>/HEARTBEAT.md`（`<agent_id>` 默认为 `default`）。
 可通过环境变量 `QWENPAW_HEARTBEAT_FILE` 更改文件名（仍位于该智能体工作区根目录）。
@@ -97,7 +100,7 @@ Python 模型导出的配置可能使用 `timeout_seconds` 和 `active_hours`。
 qwenpaw daemon reload-config
 ```
 
-可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效。请在与服务相同的用户和环境下运行，并核对输出的 `Workspace`。脚本优先使用显式指定的 `--working-dir`，其次使用当前进程中非空的 `QWENPAW_WORKING_DIR`，再依次选择已存在的旧目录 `~/.copaw` 和默认目录 `~/.qwenpaw`。若服务在容器中或使用了单独的环境配置，请显式指定对应的工作目录。`--agent-id` 必须是 `workspaces/` 下的单个目录名（不能为空、`.`、`..` 或包含 `/`、`\`）；`QWENPAW_HEARTBEAT_FILE` 也必须是该工作区内的单个文件名，不能包含路径分隔符，否则检查器会报错并退出 1。选项名必须写完整（`--working-dir`、`--agent-id`），缩写不会被接受，例如 `--agent` 会以状态 2 报错而不是被当成 `--agent-id`。输出被关闭（如管道提前结束）时，脚本在 stderr 说明无法写入并以状态 1 退出。
+可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效。请在与服务相同的用户和环境下运行，并核对输出的 `Workspace`。脚本优先使用显式指定的 `--working-dir`，其次使用当前进程中非空的 `QWENPAW_WORKING_DIR`，再依次选择已存在的旧目录 `~/.copaw` 和默认目录 `~/.qwenpaw`。`--working-dir` 和 `QWENPAW_WORKING_DIR` 开头的 `~` 与 `workspace_dir` 使用同一套主目录规则：`HOME` 为空、是相对路径或含控制字符时会报错并退出 1，不会把 `~` 解析成根目录或当前目录；显式传入空的 `--working-dir ""` 也会被拒绝。若服务在容器中或使用了单独的环境配置，请显式指定对应的工作目录。`--agent-id` 必须是 `workspaces/` 下的单个目录名（不能为空、`.`、`..` 或包含 `/`、`\`）；`QWENPAW_HEARTBEAT_FILE` 也必须是该工作区内的单个文件名，不能包含路径分隔符，否则检查器会报错并退出 1。选项名必须写完整（`--working-dir`、`--agent-id`），缩写不会被接受，例如 `--agent` 会以状态 2 报错而不是被当成 `--agent-id`。输出被关闭（如管道提前结束）时，脚本在 stderr 说明无法写入并以状态 1 退出。
 
 ```bash
 python3 scripts/check_heartbeat.py --agent-id default

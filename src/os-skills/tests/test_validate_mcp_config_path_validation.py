@@ -27,6 +27,7 @@ VALID_PAYLOAD = json.dumps({"mcpServers": {"added": {"command": "uvx", "args": [
 EXISTING_CONFIG = json.dumps({"theme": "dark", "mcpServers": {"keep": {"command": "npx", "args": []}}})
 ERR_REQUIRED = "ERROR: Config path is required"
 ERR_NUL = "ERROR: Config path must not contain NUL bytes"
+ERR_HOME = "ERROR: cannot expand home directory in config path"
 
 
 def _load_module():
@@ -136,9 +137,67 @@ class TestValidateMcpConfigPathValidation(unittest.TestCase):
                 with self.subTest(cli_args=cli_args):
                     result = _run_cli(root, *cli_args, home="   ")
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertIn(ERR_REQUIRED, result.stderr)
+                    self.assertIn(ERR_HOME, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(list(root.iterdir()), [])
+
+    def test_main_rejects_tilde_paths_without_a_usable_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for home in ("", "   ", "relative-home", "./home", "home/child", "bad\nhome"):
+                for cli_args in (
+                    ("--check", "~/missing.json"),
+                    (VALID_PAYLOAD, "--merge", "~/mcp.json"),
+                ):
+                    with self.subTest(home=home, cli_args=cli_args):
+                        result = _run_cli(root, *cli_args, home=home)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(ERR_HOME, result.stderr)
+                        self.assertIn("home directory is unavailable or blank", result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        reported = result.stderr.replace("~/missing.json", "").replace("~/mcp.json", "")
+                        self.assertNotIn("/missing.json", reported)
+                        self.assertNotIn("/mcp.json", reported)
+                        self.assertNotIn("relative-home", reported)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_main_rejects_unknown_tilde_user(self) -> None:
+        if os.name == "nt":
+            self.skipTest("~user expansion is POSIX-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for cli_args in (
+                ("--check", "~no_such_user_zz/mcp.json"),
+                (VALID_PAYLOAD, "--merge", "~no_such_user_zz/mcp.json"),
+            ):
+                with self.subTest(cli_args=cli_args):
+                    result = _run_cli(root, *cli_args)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(ERR_HOME, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_main_expands_tilde_with_absolute_home_for_merge_and_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing = root / "settings.json"
+            existing.write_text(EXISTING_CONFIG, encoding="utf-8")
+            checked = _run_cli(root, "--check", "~/settings.json", home=str(root))
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertIn(f"OK: 1 server(s) in {existing}", checked.stdout)
+            merged = _run_cli(root, VALID_PAYLOAD, "--merge", "~/new dir/mcp.json", home=str(root))
+            self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+            target = root / "new dir" / "mcp.json"
+            self.assertTrue(target.is_file(), merged.stdout)
+            self.assertEqual(
+                json.loads(target.read_text(encoding="utf-8")),
+                {"mcpServers": {"added": {"command": "uvx", "args": []}}},
+            )
+            rechecked = _run_cli(root, "--check", "~/new dir/mcp.json", home=str(root))
+            self.assertEqual(rechecked.returncode, 0, rechecked.stdout + rechecked.stderr)
+            self.assertIn(f"OK: 1 server(s) in {target}", rechecked.stdout)
 
     def test_valid_path_with_internal_spaces_merges_and_checks_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

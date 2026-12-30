@@ -66,8 +66,8 @@ class CheckerTests(unittest.TestCase):
             json.dumps({"heartbeat": heartbeat}),
         )
 
-    def run_workspace_cli(self, *args, working_dir=""):
-        home = str(self.root)
+    def run_workspace_cli(self, *args, working_dir="", home=None):
+        home = str(self.root) if home is None else home
         env = dict(os.environ, HOME=home, USERPROFILE=home, QWENPAW_WORKING_DIR=working_dir)
         env.pop("QWENPAW_HEARTBEAT_FILE", None)
         return subprocess.run(
@@ -109,6 +109,93 @@ class CheckerTests(unittest.TestCase):
                 problems, info = self.mod.check_heartbeat(str(self.root), "default")
                 self.assertTrue(problems)
                 self.assertIsNone(info["workspace"])
+
+    def test_profile_tilde_workspace_requires_usable_home(self):
+        profiles = {"default": {"workspace_dir": "~/ws"}}
+        _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+        for home in ("", "   ", "relative-home", "bad\nhome"):
+            with self.subTest(home=home):
+                result = self.run_workspace_cli("--working-dir", str(self.root), home=home)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "cannot expand home directory in workspace_dir for agent 'default'",
+                    result.stdout,
+                )
+                self.assertIn("home directory is unavailable or blank", result.stdout)
+                self.assertIn("Workspace: None", result.stdout)
+                self.assertNotIn("/ws/HEARTBEAT.md", result.stdout)
+                self.assertNotIn("relative-home/ws", result.stdout)
+
+    def test_profile_workspace_dir_rejects_control_characters(self):
+        for value in ("bad\npath", "bad\rpath", "bad\x1bpath", "bad\x7fpath"):
+            with self.subTest(value=value):
+                profiles = {"default": {"workspace_dir": value}}
+                _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+                problems, info = self.mod.check_heartbeat(str(self.root), "default")
+                self.assertTrue(problems)
+                self.assertIsNone(info["workspace"])
+                result = self.run_workspace_cli("--working-dir", str(self.root))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Workspace: None", result.stdout)
+                self.assertNotIn("path/HEARTBEAT.md", result.stdout)
+
+    def test_profile_unknown_tilde_user_is_rejected(self):
+        if os.name == "nt":
+            self.skipTest("~user expansion is POSIX-only")
+        profiles = {"default": {"workspace_dir": "~no_such_user_zz/ws"}}
+        _write(self.root / "config.json", json.dumps({"agents": {"profiles": profiles}}))
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(problems)
+        self.assertIsNone(info["workspace"])
+        self.assertIn("cannot expand home directory", " ".join(problems))
+
+    def test_default_working_dir_requires_usable_home(self):
+        default = self.root / ".qwenpaw/workspaces/default"
+        _write(default / "HEARTBEAT.md", "- check mail\n")
+        _write(default / "agent.json", json.dumps({"heartbeat": {"enabled": True, "every": "1h"}}))
+        self.assertEqual(self.run_workspace_cli().returncode, 0)
+        for home in ("", "relative-home", "bad\nhome"):
+            with self.subTest(home=home):
+                result = self.run_workspace_cli(home=home)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(
+                    "cannot expand home directory in default working directory",
+                    result.stdout,
+                )
+                self.assertIn("Workspace: None", result.stdout)
+                self.assertNotIn("/.qwenpaw", result.stdout)
+
+    def test_working_dir_expansion_rejects_blank_or_relative_home(self):
+        for value in ("~/missing", "~/runtime dir"):
+            for home in ("", "relative-home"):
+                with self.subTest(value=value, home=home):
+                    result = self.run_workspace_cli("--working-dir", value, home=home)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(
+                        "cannot expand home directory in working directory",
+                        result.stdout,
+                    )
+                    self.assertIn("Workspace: None", result.stdout)
+                    self.assertNotIn("/missing", result.stdout)
+                    self.assertNotIn("relative-home/", result.stdout)
+        result = self.run_workspace_cli(working_dir="~/rt", home="")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("cannot expand home directory in QWENPAW_WORKING_DIR", result.stdout)
+        self.assertIn("Workspace: None", result.stdout)
+        self.assertNotIn("/rt/", result.stdout)
+
+    def test_working_dir_expands_tilde_with_absolute_home_and_rejects_blank_option(self):
+        runtime = self.root / "runtime dir"
+        workspace = runtime / "workspaces/default"
+        _write(workspace / "HEARTBEAT.md", "- check mail\n")
+        _write(workspace / "agent.json", json.dumps({"heartbeat": {"enabled": True, "every": "1h"}}))
+        result = self.run_workspace_cli("--working-dir", "~/runtime dir")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Workspace: {workspace.resolve()}", result.stdout)
+        blank = self.run_workspace_cli("--working-dir", "")
+        self.assertEqual(blank.returncode, 1, blank.stdout)
+        self.assertIn("working directory must be a non-empty path", blank.stdout)
+        self.assertIn("Workspace: None", blank.stdout)
 
     def test_cli_prefers_explicit_root_then_environment_then_legacy(self):
         default = self.root / ".qwenpaw/workspaces/default"

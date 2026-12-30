@@ -310,6 +310,80 @@ def _validate_config_path(config_path: str) -> None:
         sys.exit(1)
 
 
+def _valid_home(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and not _has_path_control_chars(value)
+        and os.path.isabs(value)
+    )
+
+
+def _has_available_home(raw: str) -> bool:
+    """Return True when the home directory named by a leading '~' is usable."""
+    is_current = raw == "~" or raw[1:2] in (("/", "\\") if os.name == "nt" else ("/",))
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            drive = os.environ.get("HOMEDRIVE", "")
+            if _has_path_control_chars(drive):
+                return False
+            return _valid_home(os.path.join(drive, os.environ["HOMEPATH"]))
+        return _valid_home(os.environ.get("HOME", ""))
+    if is_current and "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
+    try:
+        import pwd
+    except ImportError:
+        return False
+    try:
+        if is_current:
+            getuid, getpwuid = getattr(os, "getuid", None), getattr(pwd, "getpwuid", None)
+            return callable(getuid) and callable(getpwuid) and _valid_home(getpwuid(getuid()).pw_dir)
+        username = raw[1:].partition("/")[0]
+        getpwnam = getattr(pwd, "getpwnam", None)
+        return callable(getpwnam) and _valid_home(getpwnam(username).pw_dir)
+    except (KeyError, AttributeError, OSError, UnicodeError):
+        return False
+
+
+def _expand_home_path(config_path: str) -> str:
+    """Expand a literal leading '~' only against a usable home directory."""
+    if not config_path.startswith("~"):
+        return config_path
+    is_current = config_path == "~" or config_path[1:2] in (("/", "\\") if os.name == "nt" else ("/",))
+    if not is_current and (os.name == "nt" or config_path.startswith("~\\")):
+        return config_path
+    unavailable = (
+        "ERROR: cannot expand home directory in config path: "
+        f"home directory is unavailable or blank: {config_path}"
+    )
+    if not _has_available_home(config_path):
+        print(unavailable, file=sys.stderr)
+        sys.exit(1)
+    try:
+        expanded = os.path.expanduser(config_path)
+    except (RuntimeError, OSError):
+        expanded = ""
+    if expanded.startswith("~") and os.name == "nt" and is_current:
+        home = os.environ.get("HOME", "")
+        if _valid_home(home):
+            suffix = config_path[2:].lstrip("/\\") if len(config_path) > 1 else ""
+            expanded = os.path.join(home, suffix) if suffix else home
+    if (
+        not expanded
+        or expanded.startswith("~")
+        or not os.path.isabs(expanded)
+        or _has_path_control_chars(expanded)
+    ):
+        print(unavailable, file=sys.stderr)
+        sys.exit(1)
+    return expanded
+
+
 def _reject_trailing_separator(config_path: str) -> None:
     """Reject directory-style paths before realpath() strips trailing separators."""
     separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
@@ -1223,12 +1297,12 @@ def main():
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--check":
         _validate_config_path(args[1])
-        check(os.path.expanduser(args[1]))
+        check(_expand_home_path(args[1]))
         return
 
     if len(args) == 3 and args[0] != "--check" and args[1] == "--merge":
         _validate_config_path(args[2])
-        merge(args[0], os.path.expanduser(args[2]))
+        merge(args[0], _expand_home_path(args[2]))
         return
 
     print(__doc__)
