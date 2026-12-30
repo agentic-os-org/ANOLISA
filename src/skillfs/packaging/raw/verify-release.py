@@ -8,15 +8,39 @@ import re
 import tomllib
 from pathlib import Path
 
+_CORE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_IDENTIFIER_RE = re.compile(r"[0-9A-Za-z-]+")
+
+
+def _valid_semver_identifiers(value: str, *, prerelease: bool) -> bool:
+    for identifier in value.split("."):
+        if _IDENTIFIER_RE.fullmatch(identifier) is None:
+            return False
+        if prerelease and identifier.isdigit() and len(identifier) > 1 and identifier[0] == "0":
+            return False
+    return True
+
+
+def _is_semver(version: object) -> bool:
+    if not isinstance(version, str):
+        return False
+    build = None
+    if "+" in version:
+        version, build = version.split("+", 1)
+        if not _valid_semver_identifiers(build, prerelease=False):
+            return False
+    if "-" in version:
+        version, prerelease = version.split("-", 1)
+        if not _valid_semver_identifiers(prerelease, prerelease=True):
+            return False
+    return _CORE_VERSION_RE.fullmatch(version) is not None
+
 
 def verify(root: Path, contract_path: Path, os_name: str, arch: str) -> str:
     """Reject mismatched versions, unsupported targets, or a missing bundled skill."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     version = workspace["workspace"]["package"]["version"]
-    if (
-        re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version)
-        is None
-    ):
+    if not _is_semver(version):
         raise ValueError(f"invalid workspace version: {version!r}")
     contract = tomllib.loads(contract_path.read_text())
     component = contract["component"]
