@@ -22,6 +22,7 @@ import json
 import os
 import re
 import statistics as st
+import sys
 
 from analyze_runs import ACTIVATION_FAILURE_MARKERS, disputed_instances
 
@@ -62,12 +63,8 @@ def publication_failed(base):
     # destination-only report, so its presence cannot prove publication.
     selection = f"{base}/selection.json"
     if os.path.exists(selection):
-        try:
-            with open(selection, encoding="utf-8") as stream:
-                attempt = json.load(stream)
-        except (OSError, ValueError):
-            return True
-        if not isinstance(attempt, dict):
+        ok, attempt = _load_json_file(selection)
+        if not ok or not isinstance(attempt, dict):
             return True
         if "attempt_complete" in attempt or "attempt_exit" in attempt:
             return (
@@ -76,6 +73,15 @@ def publication_failed(base):
             )
     # Pre-status runs leave the unpublished mktemp candidate beside report.json.
     return bool(glob.glob(f"{glob.escape(base)}/.token-report.*"))
+
+
+def _load_json_file(path):
+    """Read one JSON document, reporting deep or oversized input as unreadable."""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return True, json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return False, None
 
 
 def read_cell(runs, hdir, repeat, arm):
@@ -134,13 +140,20 @@ def read_cell(runs, hdir, repeat, arm):
     rep_path = f"{base}/report.json"
     if not os.path.exists(rep_path):
         return None
-    with open(rep_path, encoding="utf-8") as stream:
-        report = json.load(stream)
+    ok, report = _load_json_file(rep_path)
+    if not ok or not isinstance(report, dict):
+        return None
     excluded.update(disputed_instances(report))
     inst = report.get("instances", {})
     out = {}
     for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
-        res = json.load(open(f))
+        ok, res = _load_json_file(f)
+        if not ok or not isinstance(res, dict):
+            print(f"skipping unreadable result document: {f}", file=sys.stderr)
+            continue
+        if not isinstance(res.get("instance_id"), str):
+            print(f"skipping result document without string instance_id: {f}", file=sys.stderr)
+            continue
         iid = res["instance_id"]
         tok = inst.get(iid)
         if iid in excluded or not tok:
