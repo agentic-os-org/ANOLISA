@@ -183,7 +183,10 @@ class InstanceRunLifecycle:
 
 def _format_exception(exc: Exception) -> str:
     """Return a non-empty diagnostic message for an exception."""
-    detail = str(exc).strip()
+    try:
+        detail = str(exc).strip()
+    except Exception:
+        return type(exc).__name__
     return detail or type(exc).__name__
 
 

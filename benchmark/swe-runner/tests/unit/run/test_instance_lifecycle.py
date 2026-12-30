@@ -89,6 +89,16 @@ class FakeAdapter(AgentAdapter):
         return AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0)
 
 
+class UnformattableError(RuntimeError):
+    def __str__(self) -> str:
+        raise ValueError("cannot format error message")
+
+
+class InvalidErrorMessage:
+    def __str__(self) -> str:
+        return b"invalid response"  # type: ignore[return-value]
+
+
 def test_prepare_failure_is_saved_without_running_agent(tmp_path: Path) -> None:
     adapter = FakeAdapter(prepare_error=RuntimeError("docker unavailable"))
 
@@ -222,19 +232,42 @@ def test_prepare_failure_falls_back_to_exception_type_when_message_is_blank(
     assert summary["error"] == expected_error
 
 
-def test_manifest_failure_falls_back_to_exception_type_when_message_is_blank(tmp_path: Path) -> None:
+def test_prepare_failure_is_saved_when_exception_message_cannot_be_formatted(tmp_path: Path) -> None:
+    adapter = FakeAdapter(prepare_error=UnformattableError())
+
+    result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(_instance())
+
+    assert result.success is False
+    assert result.agent_result.error == "Prepare error: UnformattableError"
+    assert adapter.run_calls == 0
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
+    assert summary["error"] == "Prepare error: UnformattableError"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_name"),
+    [
+        (OSError(), "OSError"),
+        pytest.param(UnformattableError(), "UnformattableError", id="unformattable-message"),
+    ],
+)
+def test_manifest_failure_falls_back_to_exception_type_when_message_is_unusable(
+    tmp_path: Path, exc: Exception, expected_name: str
+) -> None:
     instance = _instance()
     cleanup = Mock()
     adapter = FakeAdapter(prepared=_prepared(instance, cleanup=cleanup))
 
-    with patch("swe_runner.run.execution.instance_lifecycle.write_input_manifest", side_effect=OSError()):
+    with patch("swe_runner.run.execution.instance_lifecycle.write_input_manifest", side_effect=exc):
         result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(instance)
 
+    expected_error = f"Input manifest error: {expected_name}"
     assert result.success is False
-    assert result.agent_result.error == "Input manifest error: OSError"
+    assert result.agent_result.error == expected_error
+    assert adapter.run_calls == 0
     cleanup.assert_called_once_with()
     summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
-    assert summary["error"] == "Input manifest error: OSError"
+    assert summary["error"] == expected_error
 
 
 @pytest.mark.parametrize(
@@ -242,9 +275,11 @@ def test_manifest_failure_falls_back_to_exception_type_when_message_is_blank(tmp
     [
         (TimeoutError(), "TimeoutError"),
         (RuntimeError("  \t "), "RuntimeError"),
+        pytest.param(UnformattableError(), "UnformattableError", id="unformattable-message"),
+        pytest.param(RuntimeError(InvalidErrorMessage()), "RuntimeError", id="non-string-message"),
     ],
 )
-def test_agent_failure_persists_exception_type_when_message_is_blank(
+def test_agent_failure_persists_exception_type_when_message_is_unusable(
     tmp_path: Path, exc: Exception, expected_name: str
 ) -> None:
     instance = _instance()
