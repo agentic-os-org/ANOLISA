@@ -31,7 +31,7 @@ STUBS = {
     "date": "echo 20261227_120000",
     "df": "echo 1000",
     "du": "echo 1",
-    "find": "exit 0",
+    "find": "echo rotation-called",
     "sudo": 'exec "$@"',
     "tar": r"""case "$1" in
     -czf|-czpf)
@@ -65,7 +65,10 @@ def _block(doc: str, heading: str) -> str:
 
 @unittest.skipUnless(BASH and REAL_TAR, "requires Bash and tar")
 class BackupArchivePublishTests(unittest.TestCase):
-    def _run(self, doc, heading, pattern, *, seed=None, tar_rc=0, verify_rc=0, sqlite_rc=0, source=None):
+    def _run(
+        self, doc, heading, pattern, *, seed=None, tar_rc=0, verify_rc=0,
+        sqlite_rc=0, source=None, home=None,
+    ):
         tmp = tempfile.TemporaryDirectory(prefix="backup-publish-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
@@ -75,7 +78,8 @@ class BackupArchivePublishTests(unittest.TestCase):
             path = stubs / name
             path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
             path.chmod(0o755)
-        home = root / "home/alice"
+        if home is None:
+            home = root / "home/alice"
         for path, text in (
             ("home/alice/.bashrc", "export A=1\n"),
             ("home/alice/.ssh/config", "Host a\n"),
@@ -127,6 +131,59 @@ class BackupArchivePublishTests(unittest.TestCase):
                 self.assertEqual(old.read_bytes(), b"previous")
                 self.assertEqual(archives, [old])
                 self.assertEqual(staged, [])
+
+    def test_home_backup_rejects_a_link_or_file_before_publish_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "moved").mkdir()
+            document = root / "moved/document"
+            document.write_text("keep", encoding="utf-8")
+            link = root / "alice"
+            link.symlink_to("moved", target_is_directory=True)
+            for doc, heading, pattern, _, final in CASES:
+                if not pattern.startswith("user/home_"):
+                    continue
+                for home in (link, f"{link}///", document):
+                    with self.subTest(heading=heading, home=home):
+                        result, old, archives, staged = self._run(
+                            doc, heading, pattern, seed=final, home=home
+                        )
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("HOME", result.stderr)
+                        self.assertNotIn("rotation-called", result.stdout)
+                        self.assertEqual(old.read_bytes(), b"previous")
+                        self.assertEqual(archives, [old])
+                        self.assertEqual(staged, [])
+
+    def test_home_backup_matches_only_literal_exclusions_below_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("real home", "dev[1]", "dev*", r"dev\1"):
+                home = Path(directory).resolve() / name
+                home.mkdir()
+                (home / "document").write_text("keep", encoding="utf-8")
+                (home / "pointer").symlink_to("document")
+                for excluded in (".cache", ".local/share/Trash", "Downloads"):
+                    (home / excluded).mkdir(parents=True)
+                    (home / excluded / "omit").touch()
+                prefix = str(home).lstrip("/")
+                for nested in ("project", f"saved/{prefix}"):
+                    (home / nested / "Downloads").mkdir(parents=True)
+                    (home / nested / "Downloads/keep").touch()
+                for doc, heading, pattern, _, _ in CASES:
+                    if not pattern.startswith("user/home_"):
+                        continue
+                    with self.subTest(heading=heading, home=home):
+                        result, _, archives, _ = self._run(
+                            doc, heading, pattern, home=f"{home}///"
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        with tarfile.open(archives[0]) as package:
+                            names = package.getnames()
+                            self.assertTrue(package.getmember(f"{prefix}/document").isfile())
+                            self.assertTrue(package.getmember(f"{prefix}/pointer").issym())
+                            self.assertIn(f"{prefix}/project/Downloads/keep", names)
+                            self.assertIn(f"{prefix}/saved/{prefix}/Downloads/keep", names)
+                            self.assertFalse(any(path.endswith("/omit") for path in names))
 
     def test_workspace_link_cannot_replace_a_previous_backup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
