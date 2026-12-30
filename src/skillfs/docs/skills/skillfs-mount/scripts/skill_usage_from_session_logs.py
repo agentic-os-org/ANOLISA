@@ -22,6 +22,7 @@ import re
 import stat
 import tempfile
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
@@ -123,6 +124,25 @@ def load_config_workspaces(
     return workspaces
 
 
+def _session_events(lines: Iterable[bytes]) -> Iterator[dict | None]:
+    """Keep the header position even if the first nonblank record is corrupt."""
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            # Invalid UTF-8, JSON syntax, oversized integers or excessive nesting.
+            yield None
+        else:
+            yield data if isinstance(data, dict) else None
+
+
+def _header_workspace(header: dict | None) -> str | None:
+    cwd = header.get("cwd") if header else None
+    return cwd if isinstance(cwd, str) and cwd.strip() else None
+
+
 def get_workspace_from_session(
     session_file: Path, sources: _ExportInputs | None = None
 ) -> str | None:
@@ -135,15 +155,7 @@ def get_workspace_from_session(
         with stream as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
-            for first_line in f:
-                if not first_line.strip():
-                    continue
-                data = json.loads(first_line.decode("utf-8"))
-                if isinstance(data, dict):
-                    cwd = data.get("cwd", "")
-                    if isinstance(cwd, str) and cwd.strip():
-                        return cwd
-                break
+            return _header_workspace(next(_session_events(f), None))
     except Exception:
         pass
     return None
@@ -401,8 +413,8 @@ def analyze_session_file(
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file, sources) or configured_workspace
-    catalog = _SessionCatalog(workspace)
+    workspace = configured_workspace
+    catalog = None
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
@@ -412,19 +424,12 @@ def analyze_session_file(
         with stream as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line.decode("utf-8"))
-                except (ValueError, RecursionError):
-                    # ValueError covers invalid UTF-8, JSON syntax and oversized
-                    # integers. Excessive nesting can raise RecursionError.
-                    continue
-
-                # A non-object line (array/scalar) has no event fields; skip it
-                # instead of aborting the whole session at the first such line.
-                if not isinstance(data, dict):
+            # Read the header and calls from one descriptor across log rotation.
+            for data in _session_events(f):
+                if catalog is None:
+                    workspace = _header_workspace(data) or configured_workspace
+                    catalog = _SessionCatalog(workspace)
+                if data is None:
                     continue
 
                 ts = data.get("timestamp", "")

@@ -70,6 +70,53 @@ class SessionLogHardeningTests(unittest.TestCase):
         self.sessions_dir.mkdir(parents=True)
         self.log = self.sessions_dir / "s1.jsonl"
 
+    def test_rotation_keeps_the_workspace_and_calls_from_one_session(self) -> None:
+        replacement = self.log.with_suffix(".next")
+        for path, cwd, skill in (
+            (self.log, "/project/first", "build"),
+            (replacement, "/project/second", "deploy"),
+        ):
+            path.write_text(
+                json.dumps({"cwd": cwd}) + "\n"
+                + _read_event({"path": f"skills/{skill}/SKILL.md"}) + "\n",
+                encoding="utf-8",
+            )
+
+        # Rotate on the next open, whether it happens within this run or later.
+        original_open = MOD._open_regular_file
+        opens = 0
+
+        def open_session(path, mode):
+            nonlocal opens
+            opens += 1
+            if opens == 2:
+                replacement.replace(self.log)
+            return original_open(path, mode)
+
+        with mock.patch.object(MOD, "_open_regular_file", side_effect=open_session):
+            first = MOD.analyze_session_file(self.log)
+            second = MOD.analyze_session_file(self.log)
+        self.assertEqual(first[:2], ("/project/first", {"build": 1}))
+        self.assertEqual(second[:2], ("/project/second", {"deploy": 1}))
+        self.assertEqual(opens, 2)
+
+    def test_first_nonblank_line_can_also_be_a_dated_tool_call(self) -> None:
+        event = json.loads(_command_event("cat /skills/build/SKILL.md"))
+        event["cwd"] = "/project/first"
+        self.log.write_text("\n  \n" + json.dumps(event), encoding="utf-8")
+        workspace, counts, dates = MOD.analyze_session_file(self.log, "/fallback")
+        self.assertEqual(workspace, "/project/first")
+        self.assertEqual(counts, {"build": 1})
+        self.assertEqual(dates, {"2026-01-01": {"build": 1}})
+
+    def test_bad_header_does_not_promote_a_later_event_to_header(self) -> None:
+        event = json.loads(_command_event("cat /skills/deploy/SKILL.md"))
+        event["cwd"] = "/unrelated"
+        self.log.write_bytes(b"  \n\xff\n" + json.dumps(event).encode())
+        workspace, counts, _ = MOD.analyze_session_file(self.log, "/fallback")
+        self.assertEqual(workspace, "/fallback")
+        self.assertEqual(counts, {"deploy": 1})
+
     def test_malformed_timestamp_keeps_established_session_date(self) -> None:
         midnight_ms = 1767225600000  # 2026-01-01T00:00:00Z
         nan_event = (
