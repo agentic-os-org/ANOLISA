@@ -1297,3 +1297,57 @@ fn markdown_stream_flushes_blank_line_after_completed_fence_in_single_delta() {
     assert!(text.contains("│ after"), "{text}");
     assert!(!text.contains("│ │ after"), "{text}");
 }
+
+#[test]
+fn markdown_closes_code_fence_indented_inside_a_list_item() {
+    let cases = [
+        ("four spaces", "1. a\n\n    ```sh\n    ls\n    ```\n\n2. b", 1),
+        ("tab", "1. a\n\n\t```sh\n\tls\n\t```\n\n2. b", 1),
+        ("tab stop", "1. a\n\n    ```sh\n    ls\n  \t```\n\n2. b", 1),
+        (
+            "nested list",
+            "1. a\n   - c\n\n     ```sh\n     ls\n     ```\n\n2. b",
+            1,
+        ),
+        (
+            "closer further left",
+            "1. a\n\n    ```sh\n    ls\n  ```\n\n2. b",
+            1,
+        ),
+        (
+            "closer three columns deeper",
+            "1. a\n\n    ```sh\n    ls\n       ```\n\n2. b",
+            1,
+        ),
+        // Four columns deeper than the opening fence is still code.
+        (
+            "fence inside the code",
+            "1. a\n\n    ```sh\n        ```\n    ls\n    ```\n\n2. b",
+            2,
+        ),
+    ];
+    for (name, markdown, code_rows) in cases {
+        let renderer = RatatuiInlineRenderer::plain_with_width(60);
+        let from_code = |text: &str| {
+            text.lines()
+                .map(str::trim)
+                .skip_while(|line| *line != "+-- code: sh")
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let rendered = from_code(&renderer.markdown_text_lines(markdown).join("\n"));
+        assert_eq!(rendered.len(), code_rows + 3, "{name}: {rendered:?}");
+        assert!(rendered[code_rows].ends_with("ls"), "{name}: {rendered:?}");
+        assert_eq!(rendered[code_rows + 1..], ["+--", "2. b"], "{name}");
+
+        let mut stream = renderer.stream_markdown_agent();
+        let mut output = Vec::new();
+        for ch in markdown.chars() {
+            stream.write_delta(&mut output, &ch.to_string()).unwrap();
+        }
+        stream.finish(&mut output, None).unwrap();
+        let streamed = from_code(&String::from_utf8(output).unwrap());
+        assert_eq!(streamed, rendered, "{name}: streamed and static output");
+    }
+}

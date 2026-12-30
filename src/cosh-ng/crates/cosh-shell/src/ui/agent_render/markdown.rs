@@ -180,19 +180,19 @@ enum MarkdownLine {
 
 fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
     let mut lines = Vec::new();
-    let raw_lines = text.trim().lines().collect::<Vec<_>>();
+    let raw_lines = trim_outer_blank(text).lines().collect::<Vec<_>>();
     let mut idx = 0;
 
     while idx < raw_lines.len() {
         let raw = raw_lines[idx];
         let line = raw.trim_end();
-        if let Some((opening_len, language)) = code_fence_opening(line) {
+        if let Some((opening, language)) = code_fence_opening(line) {
             if !lines.last().is_none_or(markdown_line_is_empty) {
                 lines.push(MarkdownLine::Text(inline_text("")));
             }
             let mut code_lines = Vec::new();
             idx += 1;
-            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx], opening_len) {
+            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx], opening) {
                 code_lines.push(raw_lines[idx].trim_end().to_string());
                 idx += 1;
             }
@@ -295,6 +295,23 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
         vec![MarkdownLine::Text(inline_text(""))]
     } else {
         lines
+    }
+}
+
+/// Trims like `str::trim` but keeps the indentation of a leading code fence:
+/// its closing fence is measured against it, and a stream can flush the block
+/// as a fragment of its own.
+fn trim_outer_blank(text: &str) -> &str {
+    let text = text.trim_end();
+    let body = text.trim_start();
+    let line_start = text[..text.len() - body.len()]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let first_line = text[line_start..].lines().next().unwrap_or_default();
+    if code_fence_opening(first_line).is_some() {
+        &text[line_start..]
+    } else {
+        body
     }
 }
 
@@ -492,7 +509,14 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     }
 }
 
-pub(super) fn code_fence_opening(line: &str) -> Option<(usize, String)> {
+/// Opening code fence: its backtick count and the columns it is indented by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CodeFence {
+    backticks: usize,
+    indent: usize,
+}
+
+pub(super) fn code_fence_opening(line: &str) -> Option<(CodeFence, String)> {
     let trimmed = line.trim_start();
     let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
     if backticks < 3 {
@@ -502,21 +526,39 @@ pub(super) fn code_fence_opening(line: &str) -> Option<(usize, String)> {
     if rest.contains('`') {
         return None;
     }
-    Some((backticks, rest.trim().to_string()))
+    let fence = CodeFence {
+        backticks,
+        indent: indent_columns(line),
+    };
+    Some((fence, rest.trim().to_string()))
 }
 
-pub(super) fn is_closing_code_fence(line: &str, opening_len: usize) -> bool {
-    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
-    if leading_spaces > 3 {
+pub(super) fn is_closing_code_fence(line: &str, opening: CodeFence) -> bool {
+    // A fence inside a list item is indented with it, so the limit of three
+    // extra columns counts from the opening fence.
+    if indent_columns(line) > opening.indent + 3 {
         return false;
     }
-    let trimmed = &line[leading_spaces..];
+    let trimmed = line.trim_start_matches([' ', '\t']);
     let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
-    backticks >= opening_len && trimmed[backticks..].trim().is_empty()
+    backticks >= opening.backticks && trimmed[backticks..].trim().is_empty()
+}
+
+/// Width of the leading whitespace, with tab stops every four columns.
+fn indent_columns(line: &str) -> usize {
+    let mut columns = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
 }
 
 pub(super) fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
-    let mut open_len: Option<usize> = None;
+    let mut open_fence: Option<CodeFence> = None;
     let mut offset = 0usize;
     let mut prev_ended_with_newline = false;
     let mut last_blank_split = None;
@@ -526,17 +568,17 @@ pub(super) fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let next_offset = offset + chunk.len();
 
-        match open_len {
+        match open_fence {
             None => {
-                if let Some((len, _)) = code_fence_opening(line) {
-                    open_len = Some(len);
+                if let Some((fence, _)) = code_fence_opening(line) {
+                    open_fence = Some(fence);
                 } else if prev_ended_with_newline && line.is_empty() && chunk.ends_with('\n') {
                     last_blank_split = Some(next_offset);
                 }
             }
-            Some(len) => {
-                if is_closing_code_fence(line, len) {
-                    open_len = None;
+            Some(fence) => {
+                if is_closing_code_fence(line, fence) {
+                    open_fence = None;
                 }
             }
         }
@@ -545,5 +587,5 @@ pub(super) fn markdown_fence_state(text: &str) -> (bool, Option<usize>) {
         offset = next_offset;
     }
 
-    (open_len.is_some(), last_blank_split)
+    (open_fence.is_some(), last_blank_split)
 }

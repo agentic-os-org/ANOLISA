@@ -1,5 +1,5 @@
 use super::super::markdown::{
-    code_fence_opening, is_closing_code_fence, is_table_row, is_table_separator_row,
+    code_fence_opening, is_closing_code_fence, is_table_row, is_table_separator_row, CodeFence,
 };
 
 // Decides where a streaming Markdown buffer can be cut so the flushed prefix
@@ -46,7 +46,7 @@ struct StableSplitScan {
 impl StableSplitScan {
     fn new(text: &str) -> Self {
         let mut scan = Self::default();
-        let mut fence_open_len: Option<usize> = None;
+        let mut open_fence: Option<CodeFence> = None;
         let mut line_start = 0;
         let mut sentence = None;
 
@@ -55,14 +55,15 @@ impl StableSplitScan {
             let complete = line.ends_with('\n');
             let body = line.strip_suffix('\n').unwrap_or(line);
             let body = body.strip_suffix('\r').unwrap_or(body);
-            // Same fence rule as `markdown_fence_state`: a shorter or indented
-            // closer, or an info string with backticks, does not close or open.
-            let fence_marker = match fence_open_len {
-                Some(opening_len) => is_closing_code_fence(body, opening_len),
+            // Same fence rule as `markdown_fence_state`: a shorter closer or
+            // one indented too far, or an info string with backticks, does not
+            // close or open.
+            let fence_marker = match open_fence {
+                Some(opening) => is_closing_code_fence(body, opening),
                 None => code_fence_opening(body).is_some(),
             };
 
-            if fence_open_len.is_none() {
+            if open_fence.is_none() {
                 let follows_line_break = line_start > 0 && text.as_bytes()[line_start - 1] == b'\n';
                 if body.is_empty() && complete && follows_line_break {
                     scan.blank_line = Some(line_end);
@@ -86,9 +87,9 @@ impl StableSplitScan {
             }
 
             if fence_marker {
-                fence_open_len = match fence_open_len {
+                open_fence = match open_fence {
                     Some(_) => None,
-                    None => code_fence_opening(body).map(|(len, _)| len),
+                    None => code_fence_opening(body).map(|(fence, _)| fence),
                 };
             }
             line_start = line_end;
