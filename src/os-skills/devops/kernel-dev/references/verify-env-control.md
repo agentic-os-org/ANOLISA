@@ -26,8 +26,8 @@
 
 `install-deps.sh`：
 
-1. 先校验 `BUILD_DIR`：路径包含控制字符时报告 `Kernel build directory path must not contain newlines or control characters`，将构建目录标记为不完整并以非 0 退出；该分支不会打印 `Using KERNEL_BUILD_DIR override`，失败摘要也不输出原始路径。
-2. 其余情况先打印 override 提示（仅当 `KERNEL_BUILD_DIR` 非空），再检查目录和 Makefile；`KERNEL_BUILD_DIR` 未设置时仍检查 `/lib/modules/$KERNEL_VER/build`。
+1. 先校验 `BUILD_DIR`（在 `update_package_index` 和软件包安装之前）：路径包含控制字符时报告 `Kernel build directory path must not contain newlines or control characters`，打印 `Installation Incomplete` 摘要并以非 0 退出；该分支不会调用包管理器，不会打印 `Using KERNEL_BUILD_DIR override`，失败摘要也不输出原始路径。
+2. 其余情况先更新包索引并安装软件包；安装完成后再打印 override 提示（仅当 `KERNEL_BUILD_DIR` 非空），并检查目录和 Makefile；`KERNEL_BUILD_DIR` 未设置时仍检查 `/lib/modules/$KERNEL_VER/build`。
 3. 所有诊断都用 `printf '%s'` 输出路径，因此字面反斜杠转义（例如 `\033[31m`）按原样显示，不会被解释成终端控制序列。
 
 ## 回归测试
@@ -36,5 +36,5 @@
 - `src/os-skills/tests/test_kernel_dev_verify_env_control.py` 覆盖回车、ESC、制表符、UTF-8 C1、原始 C1 字节、非法 UTF-8、合法 UTF-8、缺失路径、符号链接目标含换行时拒绝并跳过 `make`，以及不调用 `make`。
 - `src/os-skills/tests/test_kernel_dev_setup.py` 覆盖换行、UTF-8 C1、原始 C1 字节和非法 UTF-8 的 `KERNEL_BUILD_DIR` 拒绝，以及符号链接目标含换行时拒绝并停止 setup（`test_symlink_target_with_newline_is_rejected`）。
 - `src/os-skills/tests/test_kernel_dev_check_env.py` 在 `LC_ALL=C` 下覆盖换行、UTF-8 C1、原始 C1 字节、非法 UTF-8 的拒绝，以及合法 UTF-8 路径继续通过；符号链接目标含换行时拒绝并将构建目录标记为无效（`test_symlink_target_with_newline_is_rejected`）。
-- `src/os-skills/tests/test_kernel_dev_install_deps.py` 覆盖 `KERNEL_BUILD_DIR` 的自定义目录、缺失 Makefile、换行、字面反斜杠转义（`\033[31m`）和原始 C1 字节的拒绝，且拒绝时不打印 override 提示或原始路径。
+- `src/os-skills/tests/test_kernel_dev_install_deps.py` 覆盖 `KERNEL_BUILD_DIR` 的自定义目录、缺失 Makefile、换行、字面反斜杠转义（`\033[31m`）和原始 C1 字节的拒绝，且拒绝时不打印 override 提示或原始路径；`test_control_char_build_dir_is_rejected_before_install` 与 `test_raw_c1_build_dir_is_rejected_before_install` 断言含控制字符的路径在调用包管理器之前就退出。
 - `src/os-skills/tests/test_kernel_dev_build_dir_override.py` 覆盖 `KERNEL_BUILD_DIR` 的符号链接目录、断链、普通文件和空值。
