@@ -33,7 +33,11 @@ def _platform_separators() -> tuple[str, ...]:
 
 
 def _valid_home(value: str) -> bool:
-    return bool(value.strip()) and not _has_control_chars(value)
+    path = Path(value)
+    # Path.is_absolute() can accept a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return bool(value.strip()) and not _has_control_chars(value) and path.is_absolute()
 
 
 def _is_current_user_tilde(raw: str) -> bool:
@@ -59,9 +63,13 @@ def _has_available_home(raw: str = "~") -> bool:
             return False
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
-            if not _valid_home(os.environ[key]):
-                return False
-            if key == "HOMEPATH" and _has_control_chars(os.environ.get("HOMEDRIVE", "")):
+            value = os.environ[key]
+            if key == "HOMEPATH":
+                drive = os.environ.get("HOMEDRIVE", "")
+                if _has_control_chars(drive):
+                    return False
+                value = os.path.join(drive, value)
+            if not _valid_home(value):
                 return False
             break
     try:
