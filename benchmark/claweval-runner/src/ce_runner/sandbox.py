@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import math
@@ -26,6 +27,7 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Callable
 
@@ -43,8 +45,28 @@ if TYPE_CHECKING:
     from claw_eval.runner.sandbox_runner import ContainerHandle, SandboxRunner
 
 
-def _atomic_write_json(path: Path, payload: object) -> None:
-    """Write *payload* as UTF-8 JSON atomically via temp file + fsync + replace."""
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_INVALID_FILENAME_CHARS = frozenset('<>:"|?*')
+
+
+def _reject_unsafe_write_target(path: Path) -> None:
+    """Reject existing symlink or directory targets before atomic replacement."""
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to overwrite symlink target: {path}")
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Refusing to overwrite directory target: {path}")
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write *data* atomically via temp file + fsync + replace, rejecting symlinks."""
+    _reject_unsafe_write_target(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
         dir=str(path.parent),
@@ -52,10 +74,11 @@ def _atomic_write_json(path: Path, payload: object) -> None:
         suffix=".tmp",
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False, allow_nan=False)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        _reject_unsafe_write_target(path)
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -63,6 +86,15 @@ def _atomic_write_json(path: Path, payload: object) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    """Write *payload* as UTF-8 JSON atomically via temp file + fsync + replace."""
+    _reject_unsafe_write_target(path)
+    encoded = json.dumps(
+        payload, indent=2, ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    _atomic_write_bytes(path, encoded)
 
 
 def _resolve_snapshot_timeout(task_data: dict) -> float:
@@ -154,14 +186,27 @@ def _file_capture_error(message: str) -> dict:
     return {"error": message, "capture_failed": True}
 
 
+def _normalize_sandbox_url(sandbox_url: object) -> str:
+    """Validate *sandbox_url* and strip surrounding whitespace and trailing slashes."""
+    if not isinstance(sandbox_url, str) or has_control_chars(sandbox_url):
+        raise ValueError(
+            "sandbox_url must be a valid URL string without control characters"
+        )
+    base_url = sandbox_url.strip().rstrip("/")
+    if not base_url:
+        raise ValueError("sandbox_url must not be empty")
+    return base_url
+
+
 def _read_snapshot_file(client: httpx.Client, sandbox_url: str, path: str) -> dict:
     try:
-        response = client.post(f"{sandbox_url}/read", json={"path": path})
+        base_url = _normalize_sandbox_url(sandbox_url)
+        response = client.post(f"{base_url}/read", json={"path": path})
         data, error = _decode_json_object(response, "/read")
         if error is not None:
             return _file_capture_error(error)
         return _normalize_read_response(data)
-    except (httpx.HTTPError, OSError) as exc:
+    except (httpx.HTTPError, OSError, ValueError) as exc:
         return _file_capture_error(trial_error_message(exc))
 
 
@@ -170,6 +215,7 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
 
     Runs env_snapshot_commands and reads declared outputs and grader PNGs.
     """
+    base_url = _normalize_sandbox_url(sandbox_url)
     task_data = task_data if isinstance(task_data, dict) else {}
     timeout = _resolve_snapshot_timeout(task_data)
     client = httpx.Client(timeout=max(timeout + 5.0, 15.0), trust_env=False)
@@ -183,9 +229,14 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     try:
         # Run commands first (they may generate files we need to collect)
         for cmd in commands:
+            if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd:
+                err = f"Invalid env_snapshot command: {cmd!r}"
+                snapshot[f"cmd:{cmd}"] = {"error": err}
+                log(f"  [WARNING] env_snapshot command failed: {err}")
+                continue
             try:
                 resp = client.post(
-                    f"{sandbox_url}/exec",
+                    f"{base_url}/exec",
                     json={"command": cmd, "timeout_seconds": timeout},
                 )
                 cmd_result, err = _decode_json_object(resp, "/exec")
@@ -205,14 +256,44 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
 
         # Collect files
         for pattern in file_patterns:
+            if (
+                not isinstance(pattern, str)
+                or not pattern.strip()
+                or has_control_chars(pattern)
+            ):
+                err = f"Invalid env_snapshot file pattern: {pattern!r}"
+                snapshot[f"file:{pattern}"] = _file_capture_error(err)
+                log(f"  [WARNING] env_snapshot file failed: {err}")
+                continue
             try:
                 if "*" in pattern or "?" in pattern:
                     resp = client.post(
-                        f"{sandbox_url}/glob",
+                        f"{base_url}/glob",
                         json={"pattern": pattern, "max_files": 50},
                     )
                     glob_result, err = _decode_json_object(resp, "/glob")
                     if err is not None:
+                        snapshot[f"file:{pattern}"] = _file_capture_error(err)
+                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
+                        continue
+                    glob_error = glob_result.get("error")
+                    glob_status = glob_result.get("status")
+                    if glob_error or (
+                        isinstance(glob_status, str)
+                        and glob_status.strip().lower() == "error"
+                    ):
+                        raw_err = (
+                            glob_error.strip()
+                            if isinstance(glob_error, str)
+                            else glob_error
+                        )
+                        detail = (
+                            raw_err
+                            or glob_result.get("detail")
+                            or glob_result.get("message")
+                            or "error status"
+                        )
+                        err = f"/glob returned error: {detail}"
                         snapshot[f"file:{pattern}"] = _file_capture_error(err)
                         log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
                         continue
@@ -232,7 +313,8 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                         if (
                             not isinstance(f_entry, dict)
                             or not isinstance(f_entry.get("path"), str)
-                            or not f_entry["path"]
+                            or not f_entry["path"].strip()
+                            or has_control_chars(f_entry["path"])
                         ):
                             snapshot[f"file:{pattern}"] = _file_capture_error(
                                 "/glob returned a malformed file entry"
@@ -244,10 +326,10 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                             continue
                         entry_path = f_entry["path"]
                         snapshot[f"file:{entry_path}"] = _read_snapshot_file(
-                            client, sandbox_url, entry_path
+                            client, base_url, entry_path
                         )
                 else:
-                    result = _read_snapshot_file(client, sandbox_url, pattern)
+                    result = _read_snapshot_file(client, base_url, pattern)
                     snapshot[f"file:{pattern}"] = result
                     if result.get("capture_failed"):
                         log(
@@ -264,7 +346,7 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
         for path in sandbox_reference_paths(task_data.get("sandbox_grader_files")):
             key = f"file:{path}"
             if key not in snapshot:
-                snapshot[key] = _read_snapshot_file(client, sandbox_url, path)
+                snapshot[key] = _read_snapshot_file(client, base_url, path)
     finally:
         client.close()
 
@@ -392,6 +474,52 @@ def attach_local_grader_files(
     env_snapshot.update(entries)
 
 
+def _ensure_safe_snapshot_dir(snapshot_dir: Path) -> None:
+    """Ensure *snapshot_dir* exists as a real directory, rejecting symlinks."""
+    try:
+        st = os.lstat(snapshot_dir)
+    except FileNotFoundError:
+        snapshot_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(snapshot_dir)
+        except FileExistsError:
+            st = os.lstat(snapshot_dir)
+        else:
+            return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"snapshot directory must not be a symlink: {snapshot_dir}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"snapshot directory path is not a directory: {snapshot_dir}")
+
+
+def _sanitize_snapshot_filename(file_path: str) -> str | None:
+    """Return a safe, cross-platform basename for an extracted snapshot binary."""
+    if not isinstance(file_path, str):
+        return None
+    raw_name = PurePosixPath(file_path.replace("\\", "/")).name
+    if raw_name in ("", ".", ".."):
+        return None
+
+    meaningful = "".join(
+        ch for ch in raw_name
+        if unicodedata.category(ch) != "Cc" and ch not in _INVALID_FILENAME_CHARS
+    ).strip(" .")
+    if not meaningful:
+        return None
+
+    cleaned = "".join(
+        "_" if (unicodedata.category(ch) == "Cc" or ch in _INVALID_FILENAME_CHARS) else ch
+        for ch in raw_name
+    ).rstrip(" .")
+    if cleaned in ("", ".", ".."):
+        return None
+
+    first_segment = cleaned.split(".", 1)[0].strip(" ").upper()
+    if first_segment in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
 def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     """Save env_snapshot to JSON file alongside the trace. Returns the JSON path."""
     resolved_trace = validate_file_path(trace_path, label="trace_path")
@@ -399,7 +527,7 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
         return ""
 
     snapshot_dir = resolved_trace.parent / f"{resolved_trace.stem}_snapshot"
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_snapshot_dir(snapshot_dir)
 
     # Save the full snapshot as JSON for grader
     snapshot_json_path = snapshot_dir / "env_snapshot.json"
@@ -422,8 +550,8 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
             and entry["content"]
         ):
             continue
-        filename = PurePosixPath(file_path.replace("\\", "/")).name
-        if filename in ("", ".", ".."):
+        filename = _sanitize_snapshot_filename(file_path)
+        if filename is None:
             continue
 
         candidate = filename
@@ -440,11 +568,16 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
 
         out_path = snapshot_dir / candidate
         try:
-            decoded = base64.b64decode(entry["content"])
-            out_path.write_bytes(decoded)
-            used_names.add(candidate.lower())
-        except Exception:
-            pass
+            decoded = base64.b64decode(entry["content"], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            log(
+                f"  [WARNING] Skipping invalid base64 snapshot artifact "
+                f"{file_path!r}: {exc}"
+            )
+            continue
+
+        _atomic_write_bytes(out_path, decoded)
+        used_names.add(candidate.lower())
 
     return str(snapshot_json_path)
 
@@ -474,6 +607,31 @@ def inject_sandbox_files(
     # A rejected write can leave a partial workspace without raising.
     if files and injected < len(files):
         raise RuntimeError(f"Incomplete {field} injection ({injected}/{len(files)})")
+
+
+def _close_runner_resources(runner: object) -> None:
+    """Close *runner* or its initialized client if a callable ``.close()`` exists."""
+    close = getattr(runner, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:
+            log(f"  [sandbox] WARN: runner.close failed during teardown: {exc}")
+        return
+    runner_dict = getattr(runner, "__dict__", None)
+    if not isinstance(runner_dict, dict):
+        return
+    closed_ids: set[int] = set()
+    for attr in ("client", "_client", "_docker_client"):
+        resource = runner_dict.get(attr)
+        res_close = getattr(resource, "close", None)
+        if resource is None or id(resource) in closed_ids or not callable(res_close):
+            continue
+        closed_ids.add(id(resource))
+        try:
+            res_close()
+        except Exception as exc:
+            log(f"  [sandbox] WARN: runner.{attr}.close failed during teardown: {exc}")
 
 
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
@@ -512,7 +670,17 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
 
         run_id = f"{task_id}-{int(time.time())}-{os.getpid()}"
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
-        handle = runner.start_container(run_id=run_id)
+        try:
+            handle = runner.start_container(run_id=run_id)
+        except BaseException:
+            try:
+                _close_runner_resources(runner)
+            except BaseException as close_exc:
+                log(
+                    "  [sandbox] WARN: runner close interrupted during startup "
+                    f"cleanup: {type(close_exc).__name__}"
+                )
+            raise
         injector = None
         tool_ctx = None
         succeeded = False
@@ -644,6 +812,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 ("kill_mcp_bridges", lambda: kill_mcp_bridges(task_yaml)),
                 ("injector.cleanup", cleanup_failed_task if not succeeded else None),
                 ("stop_container", lambda: runner.stop_container(handle)),
+                ("close_runner", lambda: _close_runner_resources(runner)),
                 # An interrupt during teardown also prevents handoff to conversion.
                 ("interrupted handoff", cleanup_interrupted_handoff),
             )
@@ -701,13 +870,24 @@ def convert_and_grade_sandbox(
     mock services, preventing cross-trial audit contamination.
     """
     task_id = validate_task_id(task_id)
+    session_file = str(validate_file_path(session_file, label="session_file"))
+    task_yaml = str(validate_file_path(task_yaml, label="task_yaml"))
+    trace_dir = str(validate_dir_path(trace_dir, label="trace_dir"))
+    if env_snapshot_path not in (None, ""):
+        env_snapshot_path = str(validate_file_path(env_snapshot_path, label="env_snapshot_path"))
+    if audit_data_path not in (None, ""):
+        audit_data_path = str(validate_file_path(audit_data_path, label="audit_data_path"))
+    if task_snapshot is not None:
+        task_snapshot = str(validate_file_path(task_snapshot, label="task_snapshot"))
     from .infra import cleanup_session
-    from .pipeline import phase_convert, phase_grade
+    from .pipeline import _grading_source, phase_convert, phase_grade
     result = {
         "task_id": task_id, "task_score": 0.0, "passed": False,
         "completion": 0.0, "robustness": 0.0, "communication": 0.0, "safety": 0.0,
         "error": None, "trace_file": None,
     }
+    trace_file: str | None = None
+    trace_source_before: tuple[tuple[int, int] | None, str | None] = (None, None)
     try:
         trace_file = os.path.join(trace_dir, f"{task_id}_{os.urandom(4).hex()}.jsonl")
         # save_env_snapshot uses the capture directory name as the ID.
@@ -731,6 +911,11 @@ def convert_and_grade_sandbox(
             result["error"] = "Trace conversion failed"
             return result
 
+        # Publish trace_file immediately after conversion succeeds so later
+        # archive, cleanup, or grading exceptions do not orphan the trace.
+        trace_source_before = _grading_source(trace_file)
+        result["trace_file"] = trace_file
+
         # Archive openclaw session alongside trace BEFORE cleanup deletes it.
         from .pipeline import archive_session_alongside_trace
         result["session_archive_file"] = archive_session_alongside_trace(
@@ -749,8 +934,18 @@ def convert_and_grade_sandbox(
             task_snapshot=task_snapshot,
             expected_grader_sha256=expected_grader_sha256,
         )
+        if not isinstance(scores, dict):
+            raise TypeError(
+                f"phase_grade returned {type(scores).__name__}, expected dict"
+            )
         result.update(scores)
         result["trace_file"] = trace_file
     except Exception as e:
+        if (
+            trace_file is not None
+            and trace_source_before[0] is not None
+            and _grading_source(trace_file) != trace_source_before
+        ):
+            result["trace_file"] = None
         result["error"] = trial_error_message(e)
     return result
