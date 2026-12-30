@@ -337,35 +337,46 @@ fn is_table_separator_cell(cell: &str) -> bool {
 fn table_cells(line: &str) -> Vec<String> {
     split_table_cells(line.trim().trim_matches('|'))
         .into_iter()
-        .map(|cell| clean_inline_markdown(cell.trim()))
+        .map(|cell| clean_inline_markdown(&unescape_punctuation(cell.trim())))
         .collect()
 }
 
+/// Splits a row at its pipes. `\|` is a literal pipe, also inside a code span;
+/// every other backslash stays in the cell.
 fn split_table_cells(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut current = String::new();
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '|' {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.next_if_eq(&'|').is_some() {
+            current.push('|');
+        } else if ch == '|' {
             cells.push(std::mem::take(&mut current));
         } else {
             current.push(ch);
         }
     }
-    if escaped {
-        current.push('\\');
-    }
     cells.push(current);
     cells
+}
+
+/// Drops a backslash that escapes punctuation. Inside a code span and before
+/// any other character, as in `C:\Users`, a backslash is literal.
+fn unescape_punctuation(cell: &str) -> String {
+    let mut text = String::with_capacity(cell.len());
+    let mut in_code = false;
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_code {
+            text.push(chars.next_if(char::is_ascii_punctuation).unwrap_or(ch));
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+        }
+        text.push(ch);
+    }
+    text
 }
 
 fn markdown_line_is_empty(line: &MarkdownLine) -> bool {
