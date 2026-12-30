@@ -743,6 +743,9 @@ After the agent finishes, the batch runner copies its raw session before
 preparing the grader. If preparation or trace conversion fails, follow
 `session_file` in `session_map.json` to the saved copy, relative to the
 batch directory. The failed trial remains eligible for `--retry-failed`.
+If the copy itself fails, the trial records the error without publishing a
+partial `*.session.jsonl` file or a session link. Fix the storage problem
+before retrying.
 
 When moving or copying a batch, keep the entire directory together.
 Resume can read paths recorded on Windows or POSIX. Retained trials

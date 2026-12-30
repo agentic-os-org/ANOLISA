@@ -566,6 +566,8 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 批量评测在 Agent 完成后、准备评分器之前保存原始会话。若评分准备或
 轨迹转换失败，可从 `session_map.json` 的 `session_file` 找到副本，路径
 相对于批次目录。失败的试次仍可通过 `--retry-failed` 重试。
+若复制会话本身失败，评测会记录该试次的错误，不会发布残缺的
+`*.session.jsonl` 文件或会话链接。请先排除存储故障再重试。
 
 移动或复制批量评测结果时，请保留整个目录。续跑能识别 Windows 和 POSIX
 记录的路径。已保留的试次会使用新目录中已有的 trace 文件和 `sessions/`

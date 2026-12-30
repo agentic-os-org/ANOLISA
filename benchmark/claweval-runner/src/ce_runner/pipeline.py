@@ -45,6 +45,23 @@ def _validate_pipeline_file(value: object, *, label: str) -> Path:
     return validate_file_path(value, label=label, must_exist=False)
 
 
+def copy_session_archive(session_file: str, trace_dir: str, stem: str) -> str:
+    """Publish a complete session, leaving error handling to the caller."""
+    sessions_dir = os.path.join(trace_dir, "sessions")
+    os.makedirs(sessions_dir, exist_ok=True)
+    dst = os.path.join(sessions_dir, f"{stem}.session.jsonl")
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{stem}.", suffix=".tmp", dir=sessions_dir, delete=False
+    ) as tmp:
+        staged = Path(tmp.name)
+    try:
+        shutil.copy2(session_file, staged)
+        os.replace(staged, dst)
+    finally:
+        staged.unlink(missing_ok=True)
+    return dst
+
+
 def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
     """Copy an openclaw session JSONL to ``<trace_dir>/sessions/`` and
     return the archive path. The archive filename mirrors the trace stem so
@@ -65,21 +82,8 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
     if not os.path.lexists(resolved_session):
         return ""
     trace_dir = os.path.dirname(str(resolved_trace))
-    sessions_dir = os.path.join(trace_dir, "sessions")
     try:
-        os.makedirs(sessions_dir, exist_ok=True)
-        stem = resolved_trace.stem
-        dst = os.path.join(sessions_dir, f"{stem}.session.jsonl")
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{stem}.", suffix=".tmp", dir=sessions_dir, delete=False
-        ) as tmp:
-            staged = Path(tmp.name)
-        try:
-            shutil.copy2(str(resolved_session), staged)
-            os.replace(staged, dst)
-        finally:
-            staged.unlink(missing_ok=True)
-        return dst
+        return copy_session_archive(str(resolved_session), trace_dir, resolved_trace.stem)
     except Exception as exc:
         log(f"  [WARNING] Failed to archive session {resolved_session}: {exc}")
         return ""

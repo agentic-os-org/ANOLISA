@@ -16,6 +16,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -180,6 +181,37 @@ def test_retry_cannot_replace_active_batch(
     _run(batch, retry=True)
     state = json.loads(checkpoint.read_text(encoding="utf-8"))
     assert state["entries"][0]["trial"]["error"] is None
+
+
+def test_incomplete_session_copy_is_not_published(
+    batch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = batch / "run"
+    archives = trace / "sessions"
+    copy = shutil.copy2
+
+    def fail_copy(src, dst, **kwargs):
+        if Path(dst).parent == archives:
+            Path(dst).write_bytes(b"partial")
+            raise OSError("session copy failed")
+        return copy(src, dst, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copy2", fail_copy)
+        _run(batch, fresh=True)
+
+    saved, _ = batch_resume.load_resume_state(trace, ["T001"], 1)
+    assert "session copy failed" in saved[0]["trial"]["error"]
+    assert not saved[0]["trial"].get("session_archive_file")
+    assert json.loads((trace / "session_map.json").read_bytes())["entries"] == []
+    assert list(archives.iterdir()) == []
+
+    _run(batch, retry=True)
+    (archive,) = archives.iterdir()
+    [entry] = json.loads((trace / "session_map.json").read_bytes())["entries"]
+    assert archive == trace / entry["session_file"]
+    assert archive.name.startswith("T001_t1_") and archive.name.endswith(".session.jsonl")
+    assert archive.read_bytes() == b'{"type":"message"}\n'
 
 
 def test_failed_save_releases_batch_directory(
