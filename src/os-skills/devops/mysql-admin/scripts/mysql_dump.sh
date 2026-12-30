@@ -24,11 +24,13 @@ validate_term_grace() {
             return 2
             ;;
     esac
-    TERM_GRACE_SECONDS=$((10#$TERM_GRACE_SECONDS))
-    if (( TERM_GRACE_SECONDS < 1 )); then
+    # Strip leading zeros so a decimal round trip can detect overflow.
+    local grace=${TERM_GRACE_SECONDS#"${TERM_GRACE_SECONDS%%[!0]*}"}
+    if [ -z "$grace" ] || [ "$((10#$grace))" != "$grace" ]; then
         echo 'mysql_dump: TERM_GRACE_SECONDS must be a positive integer' >&2
         return 2
     fi
+    TERM_GRACE_SECONDS=$grace
 }
 
 signal_dump() {
