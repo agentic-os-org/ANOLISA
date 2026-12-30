@@ -24,6 +24,7 @@ usage() {
     '(default /etc/mdadm.conf), preserving existing MAILADDR, PROGRAM, ARRAY' \
     'and comment lines, then rebuild initramfs with dracut -f.' \
     'Give a file path for --config. Neither it nor a required backup may be a directory.' \
+    'Prefix a file named like an option with ./, for example --config ./--dry-run.' \
     '' \
     'Requires root privileges: run as root or with sudo, for example:' \
     '  sudo bash scripts/mdadm-config.sh' \
@@ -269,10 +270,13 @@ main() {
       -h|--help) usage; return 0 ;;
       --config)
         shift
-        if [ "$#" -eq 0 ] || [ -z "$1" ]; then
-          echo "Missing config path" >&2
-          return 2
-        fi
+        # A missing path must not turn --dry-run into a write.
+        case "${1-}" in
+          ''|--dry-run|--config|-h|--help)
+            echo "Missing config path" >&2
+            return 2
+            ;;
+        esac
         CONFIG_FILE="$1"
         ;;
       *) echo "Unknown option: $1" >&2; usage >&2; return 2 ;;
