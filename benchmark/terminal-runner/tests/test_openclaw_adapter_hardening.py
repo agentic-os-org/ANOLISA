@@ -468,6 +468,8 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("I couldn't report TASK_COMPLETE earlier. All checks pass. TASK_COMPLETE", True),
         ("I did not say TASK_COMPLETE earlier; TASK_COMPLETE", True),
         ("Do not say TASK_COMPLETE. Never emit TASK_COMPLETE before testing.", False),
+        ("TASK_COMPLETE is true.", True),
+        ("TASK_COMPLETE is false.\nTASK_COMPLETE", True),
         ("TASK_COMPLETE? I cannot confirm TASK_COMPLETE yet.", False),
         ("I cannot say TASK_COMPLETE. Never emit TASK_COMPLETE early. TASK_COMPLETE", True),
         ("Do not say TASK_COMPLETE. TASK_COMPLETE: false", False),
@@ -489,6 +491,12 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 
 
 @pytest.mark.parametrize("intermediate", [
+    "TASK_COMPLETE is false. Still verifying.",
+    "TASK_COMPLETE is **false**",
+    "TASK_COMPLETE is not true.",
+    "TASK_COMPLETE isn't true yet.",
+    "TASK_COMPLETE is still false.",
+    "TASK_COMPLETE is `false`.",
     "TASK_COMPLETE: false",
     "TASK_COMPLETE = FALSE",
     "**TASK_COMPLETE**: false",
