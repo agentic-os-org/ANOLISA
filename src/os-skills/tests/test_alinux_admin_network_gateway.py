@@ -245,6 +245,39 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
 
+    def test_ipv4_fallback_uses_the_original_route_dump(self) -> None:
+        routes = [
+            "default via inet6 2001:db8::1 dev eth0",
+            "default nhid 42 via 192.0.2.1 dev eth1",
+        ]
+        for retry in ("exit 2", "echo default via 192.0.2.2 dev eth2"):
+            with self.subTest(retry=retry), tempfile.TemporaryDirectory() as tmpdir:
+                root, bin_dir, log_file, env = self._prepare(tmpdir, routes)
+                _write_stub(
+                    bin_dir,
+                    "ip",
+                    'echo "ip $*" >> "$LOG_FILE"\n'
+                    "if [ -e queried ]; then\n"
+                    f"    {retry}\n"
+                    "    exit 0\n"
+                    "fi\n"
+                    ": > queried\n" + _ip_stub_body(routes),
+                )
+                result = subprocess.run(
+                    [BASH, str(SCRIPT)],
+                    cwd=root,
+                    env=env,
+                    timeout=15,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self._log_lines(log_file),
+                    ["ip route show default", "ping -c 4 192.0.2.1"],
+                )
+
     def test_non_ipv4_default_gateway_falls_back_to_nexthop_route(self) -> None:
         routes = [
             "default via 2001:db8::1 dev eth0",
