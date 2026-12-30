@@ -7,6 +7,7 @@ set +m
 tmp=""
 pipe_dir=""
 dump_pid=""
+dump_pgid=""
 gzip_pid=""
 TERM_GRACE_SECONDS="${TERM_GRACE_SECONDS-5}"
 
@@ -27,12 +28,13 @@ validate_term_grace() {
 }
 
 signal_stage() {
-    local pid=$1 signal=$2
-    [ -n "$pid" ] || return 0
+    local pid=$1 signal=$2 group=${3:-$1}
+    [ -n "$group" ] || return 0
     # Signal the process group and the leader PID: before setsid(2) runs the
     # group does not exist yet, and a stage blocked opening the FIFO may not
     # have exec'd setsid at all.
-    kill "-$signal" -- "-$pid" 2>/dev/null || true
+    kill "-$signal" -- "-$group" 2>/dev/null || true
+    [ -n "$pid" ] || return 0
     kill "-$signal" "$pid" 2>/dev/null || true
 }
 
@@ -50,9 +52,9 @@ pid_alive() {
 }
 
 stage_alive() {
-    local pid=$1
-    [ -n "$pid" ] || return 1
-    kill -0 -- "-$pid" 2>/dev/null && return 0
+    local pid=$1 group=${2:-$1}
+    [ -n "$group" ] || return 1
+    kill -0 -- "-$group" 2>/dev/null && return 0
     pid_alive "$pid"
 }
 
@@ -61,17 +63,15 @@ stop_active_pipeline() {
     # while the other shuts down. Send TERM (not INT, which POSIX ignores for
     # backgrounded commands), then escalate to KILL if a stage or any of its
     # descendants ignores TERM.
-    local dump_group=$dump_pid
-    local gzip_group=$gzip_pid
-    signal_stage "$dump_group" TERM
-    signal_stage "$gzip_group" TERM
+    signal_stage "$dump_pid" TERM "$dump_pgid"
+    signal_stage "$gzip_pid" TERM
     # SECONDS has one-second granularity, so wait until it is strictly greater
     # than the grace period to guarantee at least TERM_GRACE_SECONDS elapse.
     SECONDS=0
-    while stage_alive "$dump_group" || stage_alive "$gzip_group"; do
+    while stage_alive "$dump_pid" "$dump_pgid" || stage_alive "$gzip_pid"; do
         if (( SECONDS > TERM_GRACE_SECONDS )); then
-            signal_stage "$dump_group" KILL
-            signal_stage "$gzip_group" KILL
+            signal_stage "$dump_pid" KILL "$dump_pgid"
+            signal_stage "$gzip_pid" KILL
             break
         fi
         sleep 0.05 2>/dev/null || sleep 1
@@ -171,10 +171,16 @@ fi
 
 dump_rc=0
 wait "$dump_pid" || dump_rc=$?
+# A wrapper can exit while its worker still holds the FIFO open. Keep
+# only the live group during the gzip wait, never signal the reaped PID.
+if kill -0 -- "-$dump_pid" 2>/dev/null; then
+    dump_pgid=$dump_pid
+fi
 dump_pid=""
 gzip_rc=0
 wait "$gzip_pid" || gzip_rc=$?
 gzip_pid=""
+dump_pgid=""
 
 if (( gzip_rc != 0 )); then exit "$gzip_rc"; fi
 if (( dump_rc != 0 )); then exit "$dump_rc"; fi
