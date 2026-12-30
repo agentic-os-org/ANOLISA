@@ -88,7 +88,7 @@ curl http://100.100.100.200/latest/meta-data/
 ./scripts/get-metadata.sh 'foo[1-2]'   # exit 2: Invalid metadata path
 ```
 
-脚本调用 `curl` 时始终使用 `--noproxy '*'` 绕过环境代理并限制连接/总超时（`CONNECT_TIMEOUT` 默认 `2`、`MAX_TIME` 默认 `5`，均须为正整数），会自动去除 `METADATA_BASE` 末尾 `/`（为空时退出码 2）；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝，URL 始终位于 `--` 之后；`--v2` 模式还会校验 `TOKEN_URL` 为 `http://` 或 `https://` URL（V1 忽略未使用的 `TOKEN_URL`）并校验 `TOKEN_TTL` 为 `1`–`21600` 的整数，若 token 请求失败或未取得有效单行 token，则打印 `Failed to obtain valid IMDSv2 token` 并以退出码 1 失败且不降级为 V1。
+脚本调用 `curl` 时始终使用 `--noproxy '*'` 绕过环境代理并限制连接/总超时（`CONNECT_TIMEOUT` 默认 `2`、`MAX_TIME` 默认 `5`，均须为正整数），会自动去除 `METADATA_BASE` 末尾 `/`（为空时退出码 2）；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝，URL 始终位于 `--` 之后；`--v2` 模式还会校验 `TOKEN_URL` 为 `http://` 或 `https://` URL（V1 忽略未使用的 `TOKEN_URL`）并校验 `TOKEN_TTL` 为 `1`–`21600` 的整数，若 token 请求失败或未取得有效单行 token（响应在行尾换行之外还含多余换行或空行时同样视为无效），则打印 `Failed to obtain valid IMDSv2 token` 并以退出码 1 失败且不降级为 V1。
 
 ---
 

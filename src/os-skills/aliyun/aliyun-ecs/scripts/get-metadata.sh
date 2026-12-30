@@ -152,12 +152,14 @@ main() {
     validate_token_ttl "$TOKEN_TTL" || return 2
     validate_token_url || return 2
     local token=""
-    local cr=$'\r'
-    if ! token=$(fetch_token); then
+    # Keep trailing newlines in the captured response so validation can reject extra lines.
+    if ! token=$(fetch_token && printf '.'); then
       printf 'Failed to obtain valid IMDSv2 token\n' >&2
       return 1
     fi
-    token="${token%"$cr"}"
+    token="${token%.}"
+    token="${token%$'\n'}"
+    token="${token%$'\r'}"
     validate_token "$token" || return 1
     fetch_metadata "$path" "$token"
   else
