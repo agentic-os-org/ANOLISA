@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import unicodedata
+from collections import deque
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -418,7 +419,15 @@ def _grader_digest(directory: Path, source: bytes) -> str:
     # Older workers hashed these siblings but could execute a different
     # installed copy. Their retained grades cannot attest which one ran.
     parts = ["selected-peer-root-v1", own]
-    for peer_id in peers:
+    # Keep direct peers in their original order, then follow literal calls
+    # in their sources. Shared dependencies and cycles need only one visit.
+    pending = deque(peers)
+    seen: set[str] = set()
+    while pending:
+        peer_id = pending.popleft()
+        if peer_id in seen:
+            continue
+        seen.add(peer_id)
         try:
             safe_peer = validate_task_id(peer_id)
         except ValueError:
@@ -427,8 +436,9 @@ def _grader_digest(directory: Path, source: bytes) -> str:
             peer_path = directory.parent / safe_peer / "grader.py"
             try:
                 if peer_path.is_file():
-                    with peer_path.open("rb") as stream:
-                        peer_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    peer_source = peer_path.read_bytes()
+                    peer_digest = hashlib.sha256(peer_source).hexdigest()
+                    pending.extend(_peer_grader_ids(peer_source))
                 else:
                     peer_digest = "missing"
             except OSError:

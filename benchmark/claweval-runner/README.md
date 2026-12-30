@@ -654,7 +654,11 @@ command and batch workers look for the peer in the selected tasks directory.
 For example, when copying T044 to a custom `--tasks-dir`, copy its T043zh
 sibling there as well. A missing sibling stops grading. Batch workers
 reject a loader override pointing to a different directory before loading
-that peer. Only the selected sibling is covered by the checkpoint.
+that peer. The checkpoint follows literal task IDs in `load_peer_grader`
+calls through the selected siblings. If a custom variant inherits from
+another variant, keep the whole chain together. Start a new batch for
+indirect dependencies that earlier checkpoints did not record. Dynamic
+task IDs and arbitrary Python imports are outside this check.
 Direct grading without a batch digest still honors an explicit directory.
 
 Start a fresh batch for peer-graded tasks with older grader digests.
