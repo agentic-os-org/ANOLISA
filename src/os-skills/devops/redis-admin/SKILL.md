@@ -463,6 +463,9 @@ In `--master-addr` mode, missing or unreadable stdin and malformed replies
 produce `Expected a Sentinel master address from redis-cli -2 --json`.
 A JSON `null` reply produces `Sentinel reported an unknown master name`.
 Both diagnostics go to stderr with a non-zero exit and no address on stdout.
+When stdout cannot be written (for example a closed pipe), the helper prints
+`error: cannot write Sentinel summary: ...` to stderr and exits 1 without a
+traceback in both modes.
 
 Never run `SENTINEL FAILOVER`, `SENTINEL RESET`, `SENTINEL REMOVE`,
 `SENTINEL MONITOR`, or `SENTINEL SET` - failover and monitor changes
