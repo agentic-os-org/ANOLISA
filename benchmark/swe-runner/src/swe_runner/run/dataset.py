@@ -27,7 +27,7 @@ import datasets as hf_datasets
 
 from swe_runner.common.dataset_json import iter_dataset_json
 from swe_runner.common.dataset_registry import DATASET_MAPPING, resolve_dataset_source
-from swe_runner.common.dataset_splits import local_split_path
+from swe_runner.common.dataset_splits import local_split_path, require_local_dataset_path
 from swe_runner.common.models import DatasetConfig, SWEInstance
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_filesystem_path
 
@@ -102,15 +102,19 @@ def _load_split(path: str, split: str) -> hf_datasets.Dataset:
             return hf_datasets.load_from_disk(str(selected))
         path = str(selected)
 
-    if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
-        # The file supplies the requested split. Datasets expands glob patterns.
-        if path.endswith(".parquet"):
-            return hf_datasets.Dataset.from_parquet(glob.escape(path), split=split)
-        # Check the original objects before Arrow or a cached table can hide duplicate keys.
-        for number, row in enumerate(iter_dataset_json(source), start=1):
-            if not isinstance(row, dict):
-                raise ValueError(f"Expected an object in {source} at row {number}")
-        return hf_datasets.Dataset.from_json(glob.escape(path), split=split)
+    if path.endswith((".json", ".jsonl", ".parquet")):
+        source_file = Path(path)
+        if source_file.is_file():
+            # The file supplies the requested split. Datasets expands glob patterns.
+            if path.endswith(".parquet"):
+                return hf_datasets.Dataset.from_parquet(glob.escape(path), split=split)
+            # Check the original objects before Arrow or a cached table can hide duplicate keys.
+            for number, row in enumerate(iter_dataset_json(source), start=1):
+                if not isinstance(row, dict):
+                    raise ValueError(f"Expected an object in {source} at row {number}")
+            return hf_datasets.Dataset.from_json(glob.escape(path), split=split)
+        if not source_file.exists():
+            require_local_dataset_path(source_file)
     return hf_datasets.load_dataset(path, split=split)
 
 
