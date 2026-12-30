@@ -381,6 +381,23 @@ def test_table_pads_by_display_columns(entrypoint: ModuleType) -> None:
     )
 
 
+def test_table_uses_cell_relative_tab_stops(entrypoint: ModuleType) -> None:
+    rows = [
+        ["Task", "Reason"],
+        ["查\tA\nCafe\u0301\tB", "a\t\tC"],
+        ["12345678\tD", "OK"],
+    ]
+    expanded = [
+        ["Task", "Reason"],
+        ["查      A\nCafe\u0301    B", "a" + " " * 15 + "C"],
+        ["12345678        D", "OK"],
+    ]
+    assert entrypoint.render_table(rows) == entrypoint.render_table(expanded)
+    assert entrypoint.render_csv(rows) == (
+        'Task,Reason\r\n"查\tA\nCafe\u0301\tB",a\t\tC\r\n12345678\tD,OK\r\n'
+    )
+
+
 def test_table_keeps_continuations_in_their_columns(entrypoint: ModuleType) -> None:
     rows = [
         ["Task", "Trial", "Reason"],

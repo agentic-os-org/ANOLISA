@@ -2207,7 +2207,8 @@ even if it retains successful trials. In `report.json`, `overall_passed` is
 
 In text summaries, both commands keep multiline task names and failure
 reasons under their column headings. Blank cells on continuation lines
-belong to the same trial. CSV retains the original cell values.
+belong to the same trial. Tabs expand to eight-column stops measured from
+the start of each cell. CSV retains the original cell values.
 
 A failed trial can record an explicit `"trace": null` in `batch_results.json`
 instead of omitting the key. Both summary tools treat it like a missing trace,
