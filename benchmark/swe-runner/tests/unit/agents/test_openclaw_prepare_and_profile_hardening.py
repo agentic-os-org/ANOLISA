@@ -397,13 +397,20 @@ def test_remove_agent_containers_still_reaps_stale_containers_when_recreate_fail
             return CommandResult(args=tuple(cmd), returncode=0, stdout="cid-1\ncid-2\n", stderr="")
         return CommandResult(args=tuple(cmd), returncode=0, stdout="", stderr="")
 
+    expected_exc: type[Exception] = (
+        RuntimeError if isinstance(recreate_error, subprocess.TimeoutExpired) else type(recreate_error)
+    )
     with (
         patch("swe_runner.agents.openclaw.sandbox.run_command", side_effect=fake_run),
-        pytest.raises(type(recreate_error)) as caught,
+        pytest.raises(expected_exc) as caught,
     ):
         manager.remove_agent_containers("case-1")
 
-    assert caught.value is recreate_error
+    if isinstance(recreate_error, subprocess.TimeoutExpired):
+        assert "OpenClaw sandbox recreate timed out for case-1 after 120s" in str(caught.value)
+        assert caught.value.__cause__ is recreate_error
+    else:
+        assert caught.value is recreate_error
     assert [
         "docker",
         "ps",
