@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import importlib.util
-import os
 import subprocess
 import sys
 import tempfile
@@ -60,44 +59,64 @@ class NetworkCommandTests(unittest.TestCase):
         self.assertNotIn("docker network rm", command)
         self.assertNotIn("docker network prune", command)
 
-    def test_inspect_loop_handles_empty_disappearing_and_failed_listing(self) -> None:
+    def _run_inspect(self, **env: str) -> subprocess.CompletedProcess[str]:
         command = self.planner._network_inspect_command()
         with tempfile.TemporaryDirectory() as directory:
             fake = Path(directory) / "docker"
             fake.write_text(
                 "#!/bin/sh\n"
                 "if [ \"$2\" = ls ]; then\n"
-                "  [ \"$FAIL_LS\" = 1 ] && exit 1\n"
+                "  [ \"$FAIL_LS\" = 1 ] && exit 5\n"
+                "  if [ \"$3\" = -q ]; then\n"
+                "    [ \"$5\" = \"id=$FAIL_ID\" ] || exit 9\n"
+                "    [ \"$FAIL_RECHECK\" = 1 ] && exit 8\n"
+                "    [ \"$FAIL_ID\" = net-gone ] && exit 0\n"
+                "    echo \"$FAIL_ID\"; exit 0\n"
+                "  fi\n"
                 "  printf '%s\\n' \"$NETWORK_IDS\"; exit 0\n"
                 "fi\n"
                 "if [ \"$2\" = inspect ]; then\n"
-                "  [ \"$5\" = \"$FAIL_ID\" ] && exit 1\n"
+                "  [ \"$5\" = \"$FAIL_ID\" ] && exit 7\n"
                 "  printf 'inspected %s\\n' \"$5\"\n"
                 "fi\n",
                 encoding="utf-8",
             )
             fake.chmod(0o755)
-            environment = dict(
-                os.environ, PATH=directory, NETWORK_IDS="", FAIL_ID="", FAIL_LS=""
+            return subprocess.run(
+                ["/bin/sh", "-ec", command + "\necho continued"],
+                env={"PATH": directory, **env},
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
-            empty = subprocess.run(
-                ["/bin/sh", "-c", command], capture_output=True, text=True, env=environment
-            )
-            self.assertEqual(empty.returncode, 0)
-            self.assertEqual(empty.stdout, "")
-            environment.update(NETWORK_IDS="net-good\nnet-gone", FAIL_ID="net-gone")
-            mixed = subprocess.run(
-                ["/bin/sh", "-c", command], capture_output=True, text=True, env=environment
-            )
-            self.assertEqual(mixed.returncode, 0)
-            self.assertIn("inspected net-good", mixed.stdout)
-            self.assertIn("disappeared before inspection", mixed.stderr)
-            environment.update(FAIL_LS="1")
-            failed = subprocess.run(
-                ["/bin/sh", "-c", command], capture_output=True, text=True, env=environment
-            )
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertEqual(failed.stdout, "")
+
+    def test_empty_and_disappearing_networks_allow_inventory_to_continue(self) -> None:
+        empty = self._run_inspect()
+        self.assertEqual(empty.returncode, 0)
+        self.assertEqual(empty.stdout, "continued\n")
+        mixed = self._run_inspect(NETWORK_IDS="net-gone\nnet-good", FAIL_ID="net-gone")
+        self.assertEqual(mixed.returncode, 0)
+        self.assertEqual(mixed.stdout, "inspected net-good\ncontinued\n")
+        self.assertIn("network net-gone disappeared before inspection", mixed.stderr)
+
+    def test_failed_inspect_survives_a_later_success(self) -> None:
+        result = self._run_inspect(NETWORK_IDS="net-bad\nnet-good", FAIL_ID="net-bad")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, "inspected net-good\n")
+        self.assertIn("cannot inspect network net-bad", result.stderr)
+        self.assertNotIn("disappeared", result.stderr)
+
+    def test_failed_list_or_recheck_stops_inventory(self) -> None:
+        failed = self._run_inspect(FAIL_LS="1")
+        self.assertEqual(failed.returncode, 5)
+        self.assertEqual(failed.stdout, "")
+        recheck = self._run_inspect(
+            NETWORK_IDS="net-bad", FAIL_ID="net-bad", FAIL_RECHECK="1"
+        )
+        self.assertEqual(recheck.returncode, 8)
+        self.assertEqual(recheck.stdout, "")
+        self.assertNotIn("disappeared", recheck.stderr)
 
     def test_representative_plans_include_network_preflight(self) -> None:
         cases = (

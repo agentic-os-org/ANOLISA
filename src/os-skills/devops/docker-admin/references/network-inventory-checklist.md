@@ -20,6 +20,10 @@ docker network inspect <network-id> --format 'name={{.Name}} created={{.Created}
   manually.
 - If a network disappears between listing and inspection, refresh the list
   and review the replacement inventory before pruning.
+- On an inspection error, the planner's loop checks the full ID again with
+  `docker network ls -q --filter "id=$network_id"`. If the ID is still listed
+  or the lookup fails, the loop returns a nonzero status. Stop and resolve
+  the error before pruning.
 
 ## Planner integration
 
