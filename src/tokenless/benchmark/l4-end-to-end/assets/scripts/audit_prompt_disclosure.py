@@ -135,6 +135,66 @@ def gold_files(patch):
     return files
 
 
+_TOKEN_STOP_CHARS = set(" \t\r\n\"'`()[]{}<>,;=:")
+_ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
+_DIFF_PREFIX_RE = re.compile(r"(?:^|(?<= ))[-+](?=\S)")
+_PATH_CONT_CHAR_RE = re.compile(r"[\w./\\-]")
+_BASENAME_LEFT_CONT_RE = re.compile(r"[\w.-]")
+
+
+def _normalize_prompt_for_paths(norm: str) -> str:
+    """Strip standalone diff ``+``/``-`` line markers before path-boundary matching."""
+    return _DIFF_PREFIX_RE.sub(" ", norm)
+
+
+def _has_checkout_root_prefix(text: str, match_start: int) -> bool:
+    """Return True when a slash before *match_start* starts an absolute or ``./`` path."""
+    idx = match_start - 1
+    while idx >= 0 and text[idx] not in _TOKEN_STOP_CHARS:
+        idx -= 1
+    token_start = idx + 1
+    if (
+        token_start >= 2
+        and text[token_start - 1] == ":"
+        and text[token_start - 2].isascii()
+        and text[token_start - 2].isalpha()
+        and (token_start == 2 or text[token_start - 3] in _TOKEN_STOP_CHARS)
+    ):
+        token_start -= 2
+    prefix = text[token_start:match_start]
+    return bool(_ABS_OR_DOT_PREFIX_RE.match(prefix))
+
+
+def _mentions_path(text: str, path: str, *, full_path: bool = True) -> bool:
+    """Match a repository path or basename on case-sensitive path-token boundaries.
+
+    Trailing periods count when they end a sentence or start an ellipsis
+    (``See src/parser.py.``), not when they continue the filename
+    (``src/parser.py.bak``). Unicode word characters (including CJK) are part of
+    ``\\w`` and intentionally do not form boundaries around glued paths.
+    When ``full_path`` is True, a preceding ``/`` or ``\\`` is accepted only if
+    the enclosing path token starts with ``/``, ``~/``, ``./``, or a drive
+    prefix (such as ``C:/``), so deeper relative paths like ``other/src/parser.py``
+    or ``vendor/setup.py`` do not count as strict full-path hits.
+    """
+    if not path:
+        return False
+    pattern = re.compile(rf"{re.escape(path)}(?![\w/\\-]|\.(?=[\w/\\-]))")
+    for match in pattern.finditer(text):
+        start = match.start()
+        if start == 0:
+            return True
+        prev = text[start - 1]
+        if full_path:
+            if not _PATH_CONT_CHAR_RE.match(prev):
+                return True
+            if prev in ("/", "\\") and _has_checkout_root_prefix(text, start):
+                return True
+        elif not _BASENAME_LEFT_CONT_RE.match(prev):
+            return True
+    return False
+
+
 def bucket(ratios):
     """Distribute hit ratios into fixed disclosure bands for the summary table."""
     b = {"0%": 0, "1-25%": 0, "25-50%": 0, "50-75%": 0, "75-100%": 0}
@@ -206,15 +266,19 @@ def main():
         adds = added_lines(gold[iid])
         hit = sum(1 for a in adds if a in norm)
         files = gold_files(gold[iid])
+        path_norm = _normalize_prompt_for_paths(norm)
         # Count a full-path match and a basename-only match separately. A common
         # basename (__init__.py, setup.py, conftest.py, test_*.py) appears in
         # almost any prompt, so folding basename hits into the headline count
         # systematically overstates disclosure. gold_files_named is therefore the
         # strict full-path count; looser basename-only hits are reported beside
         # it rather than inflating it.
-        named_by_path = sum(1 for f in files if f in norm)
+        named_by_path = sum(1 for f in files if _mentions_path(path_norm, f))
         named_by_basename = sum(
-            1 for f in files if f not in norm and os.path.basename(f) in norm
+            1
+            for f in files
+            if not _mentions_path(path_norm, f)
+            and _mentions_path(path_norm, os.path.basename(f), full_path=False)
         )
         rows.append({
             "instance_id": iid,
@@ -248,7 +312,8 @@ def main():
         # counted either a full path or a basename hit. Common basenames produce
         # false positives, so the strict headline uses full paths only and keeps
         # basename-only hits in a separate per-instance field.
-        "named_definition": "full gold path only; basename-only hits reported separately",
+        "named_definition": "full gold path on path-token boundaries only; "
+                            "basename-only hits reported separately",
     }
     payload = json.dumps({"summary": summary, "instances": rows}, ensure_ascii=False)
     if args.out == "-":

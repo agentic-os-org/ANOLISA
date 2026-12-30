@@ -300,3 +300,180 @@ def test_gold_files_recovers_rename_with_extended_metadata(
         assert "@@" in patch
     assert f"rename from {source}\nrename to {destination}\n" in patch
     assert audit.gold_files(patch) == {source}
+
+
+def _run_audit_cli(
+    tmp_path: Path, prompts_by_id: dict[str, str], gold_by_id: dict[str, str], shard_ids: list[str]
+) -> dict:
+    prompts = tmp_path / "prompts"
+    prompts.mkdir(exist_ok=True)
+    for iid, body in prompts_by_id.items():
+        (prompts / iid).write_text(body, encoding="utf-8")
+    (tmp_path / "datasets.py").write_text(
+        "import json, os\n"
+        "def load_dataset(name, split):\n"
+        "    return [dict(instance_id=k, patch=v) for k, v in json.loads(os.environ['AUDIT_GOLD']).items()]\n",
+        encoding="utf-8",
+    )
+    shard = tmp_path / "selection"
+    shard.write_text("\n".join(shard_ids) + "\n", encoding="utf-8")
+    out_file = tmp_path / "audit.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--prompts",
+            str(prompts),
+            "--instances",
+            str(shard),
+            "--out",
+            str(out_file),
+        ],
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "AUDIT_GOLD": json.dumps(gold_by_id)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(out_file.read_text(encoding="utf-8"))
+
+
+def test_path_mentions_enforce_boundaries_and_prefix_semantics(tmp_path: Path) -> None:
+    diff = (
+        "diff --git a/src/parser.py b/src/parser.py\n"
+        "--- a/src/parser.py\n"
+        "+++ b/src/parser.py\n"
+        "@@ -1 +1 @@\n"
+        "-old_code\n"
+        "+new_code\n"
+    )
+    # (prompt, expected_full_path_named, expected_basename_only)
+    cases = [
+        ("src/parser.py", 1, 0),
+        ("see src/parser.py:42", 1, 0),
+        ("src/parser.py.bak", 0, 0),
+        ("src/parser.pyi", 0, 0),
+        ("src/parser.pyc", 0, 0),
+        ("other_src/parser.py", 0, 1),
+        ("src/not_parser.py", 0, 0),
+        ("parser.py", 0, 1),
+        ("unrelated", 0, 0),
+        ("See src/parser.py.", 1, 0),
+        ("See src/parser.py...", 1, 0),
+        ("See /work/src/parser.py", 1, 0),
+        ("See ./src/parser.py", 1, 0),
+        ("See ~/repo/src/parser.py", 1, 0),
+        ("See C:/repo/src/parser.py", 1, 0),
+        ("other/src/parser.py", 0, 1),
+        ("vendor/third_party/src/parser.py", 0, 1),
+        ("+src/parser.py", 1, 0),
+        ("-src/parser.py", 1, 0),
+        ("line1\r\nsrc/parser.py\r\nline3", 1, 0),
+        ("my-parser.py", 0, 0),
+        ("SRC/PARSER.PY", 0, 0),
+        ("文件src/parser.py已修改", 0, 0),
+    ]
+    prompts_by_id = {f"c{i:02d}": prompt for i, (prompt, _, _) in enumerate(cases)}
+    gold_by_id = {iid: diff for iid in prompts_by_id}
+    result = _run_audit_cli(tmp_path, prompts_by_id, gold_by_id, list(prompts_by_id))
+    by_id = {row["instance_id"]: row for row in result["instances"]}
+
+    for i, (prompt, exp_full, exp_base) in enumerate(cases):
+        row = by_id[f"c{i:02d}"]
+        assert (row["gold_files_named"], row["gold_files_named_by_basename_only"]) == (
+            exp_full,
+            exp_base,
+        ), f"case {i} ({prompt!r}): got {row}"
+
+    expected_any = sum(1 for _, exp_full, _ in cases if exp_full > 0)
+    assert result["summary"]["measured_shard"]["names_any_gold_file"] == expected_any
+
+
+def test_root_level_and_spaced_gold_paths_respect_boundaries(tmp_path: Path) -> None:
+    root_diff = (
+        "diff --git a/setup.py b/setup.py\n"
+        "--- a/setup.py\n"
+        "+++ b/setup.py\n"
+        "@@ -1 +1 @@\n-old_line\n+new_line\n"
+    )
+    spaced_diff = (
+        "diff --git a/docs/example patch.md b/docs/example patch.md\n"
+        "--- a/docs/example patch.md\n"
+        "+++ b/docs/example patch.md\n"
+        "@@ -1 +1 @@\n-old_line\n+new_line\n"
+    )
+    meta_diff = (
+        "diff --git a/src/parser(1).py b/src/parser(1).py\n"
+        "--- a/src/parser(1).py\n"
+        "+++ b/src/parser(1).py\n"
+        "@@ -1 +1 @@\n-old_line\n+new_line\n"
+    )
+    cases = [
+        ("root_direct", "Edit setup.py.", root_diff, 1, 0),
+        ("root_dot", "Edit ./setup.py", root_diff, 1, 0),
+        ("root_abs", "Edit /repo/setup.py", root_diff, 1, 0),
+        ("root_nested", "Edit tests/setup.py", root_diff, 0, 1),
+        ("spaced_hit", "Inspect docs/example patch.md.", spaced_diff, 1, 0),
+        ("spaced_ext", "Inspect docs/example patch.md.bak", spaced_diff, 0, 0),
+        ("meta_hit", "Inspect src/parser(1).py", meta_diff, 1, 0),
+        ("meta_ext", "Inspect src/parser(1).py.bak", meta_diff, 0, 0),
+    ]
+    prompts_by_id = {cid: prompt for cid, prompt, _, _, _ in cases}
+    gold_by_id = {cid: diff for cid, _, diff, _, _ in cases}
+    result = _run_audit_cli(tmp_path, prompts_by_id, gold_by_id, list(prompts_by_id))
+    by_id = {row["instance_id"]: row for row in result["instances"]}
+    for cid, prompt, _, exp_full, exp_base in cases:
+        row = by_id[cid]
+        assert (row["gold_files_named"], row["gold_files_named_by_basename_only"]) == (
+            exp_full,
+            exp_base,
+        ), f"{cid} ({prompt!r}): got {row}"
+
+
+def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "campaign_named_def", SCRIPT.with_name("analyze_runs.py")
+    )
+    assert spec and spec.loader
+    analysis = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analysis)
+
+    row = {
+        "instance_id": "inst-1",
+        "in_shard": True,
+        "gold_files": 1,
+        "gold_files_named": 1,
+        "gold_files_named_by_basename_only": 0,
+        "names_any_gold_file": True,
+        "gold_added_lines": 1,
+        "gold_added_lines_in_prompt": 0,
+        "added_line_hit_ratio": 0.0,
+    }
+    for host, definition in (
+        ("host1", "full gold path only; basename-only hits reported separately"),
+        (
+            "host2",
+            "full gold path on path-token boundaries only; basename-only hits reported separately",
+        ),
+    ):
+        host_dir = tmp_path / host
+        host_dir.mkdir()
+        (host_dir / "prompt_disclosure_audit.json").write_text(
+            json.dumps(
+                {
+                    "summary": {
+                        "method": "same",
+                        "named_definition": definition,
+                        "all_corpus": {"instances": 1, "names_any_gold_file": 1},
+                        "measured_shard": {"instances": 1, "names_any_gold_file": 1},
+                    },
+                    "instances": [row],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    guidance = analysis.prompt_guidance(str(tmp_path), {"host1": "host1", "host2": "host2"})
+    assert guidance["fix_disclosure"]["consistent_across_hosts"] is False
+    assert guidance["fix_disclosure"]["all_corpus"] is None
+    assert guidance["named_source_files"]["consistent_across_hosts"] is False
+    assert guidance["named_source_files"]["prompts_by_files_named"] is None
