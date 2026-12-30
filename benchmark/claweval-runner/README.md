@@ -2132,6 +2132,10 @@ show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
 `null` for that task. Scores and individual trial results stay unchanged.
 
+In text summaries, both commands keep multiline task names and failure
+reasons under their column headings. Blank cells on continuation lines
+belong to the same trial. CSV retains the original cell values.
+
 A failed trial can record an explicit `"trace": null` in `batch_results.json`
 instead of omitting the key. Both summary tools treat it like a missing trace,
 keeping the trial with an empty Trial ID, its verdict and its failure reason in

@@ -284,7 +284,10 @@ class ReportFailureTextTests(unittest.TestCase):
                     self.assertEqual(rows[0][-1], "Failure Reason")
                     self.assertEqual(rows[1][-1], REASON)
                     self.assertEqual(rows[2][-1], "N/A")
-                    self.assertIn(REASON, module.render_table(rows))
+                    lines = module.render_table(rows).splitlines()
+                    self.assertTrue(lines[3].endswith(f" {REASON.splitlines()[0]} |"))
+                    self.assertEqual(lines[4].replace("|", "").strip(), "second line")
+                    self.assertEqual(lines[5], lines[0])
                     baseline = builder(without_error[:1], reports)
                     self.assertEqual(
                         [row[:-1] for row in rows],
@@ -359,7 +362,10 @@ class ReportFailureTextTests(unittest.TestCase):
         ):
             with self.subTest(script=module.__name__):
                 rows = builder(DATA, {TRACE: failure_report()})
-                self.assertIn(REASON, module.render_table(rows))
+                lines = module.render_table(rows).splitlines()
+                first, second = REASON.splitlines()
+                self.assertTrue(lines[3].endswith(f" tool_error | {first} |"))
+                self.assertEqual(lines[4].replace("|", "").strip(), second)
 
     def test_missing_and_successful_reports_keep_sentinels(self) -> None:
         for module in (self.summarize, self.analyze):

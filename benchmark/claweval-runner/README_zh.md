@@ -1666,6 +1666,9 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
 分数和各次试验结果保持不变。
 
+两个命令在文本汇总中都会将多行任务名和失败原因按列对齐。续行中的空白单元格
+仍属于同一次试验。CSV 保留原始单元格内容。
+
 失败的试验可能在 `batch_results.json` 中将 `trace` 显式记录为 `null`，而不省略该键。
 两个汇总工具会将其视为缺失轨迹，在表格、CSV 和 `report.json` 中保留该试次、
 空的 Trial ID、判定结果及失败原因。其他非字符串的 `trace` 值仍然无效。
