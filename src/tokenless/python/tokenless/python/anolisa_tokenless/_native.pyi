@@ -60,6 +60,7 @@ class TokenlessRuntime:
         diff_compression_enabled: bool = True,
         mixed_content_enabled: bool = False,
         html_extraction_enabled: bool = True,
+        embedded_content_enabled: bool = True,
         browser_snapshot_enabled: bool = True,
         vcs_status_enabled: bool = True,
         vcs_log_enabled: bool = True,

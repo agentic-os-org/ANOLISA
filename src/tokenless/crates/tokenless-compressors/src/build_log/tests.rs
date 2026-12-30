@@ -1818,3 +1818,135 @@ fn fenced_scored_and_generic_logs_pass_through_and_ignore_fenced_blocks() {
     );
     assert_eq!(generic_restored, mixed_generic);
 }
+
+#[test]
+fn embedded_view_allows_omissions_without_store_and_honors_diagnostic_failure_mode() {
+    let mut generic_log = String::from("$ ./scripts/sync.sh\n");
+    for idx in 1..=20 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut generic_log,
+            format_args!("Processing shard-{idx:02} of 20...\n"),
+        );
+    }
+    generic_log.push_str("exit status: 0\n");
+
+    let success_view = BuildLogCompressor
+        .render_embedded_view(&generic_log, BuildLogMode::Success)
+        .expect("anchored generic collapses in Success mode even without StashStore");
+    assert!(
+        success_view.contains("repeated progress lines omitted.\n"),
+        "{success_view}"
+    );
+    assert!(
+        BuildLogCompressor
+            .render_embedded_view(&generic_log, BuildLogMode::DiagnosticFailure)
+            .is_none(),
+        "DiagnosticFailure disables generic progress omission"
+    );
+
+    let mut cargo_fail = String::new();
+    for idx in 1..=22 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut cargo_fail,
+            format_args!("   Compiling crate-{idx:02} v0.1.0 (/work/crate-{idx:02})\n"),
+        );
+    }
+    cargo_fail.push_str(
+        "error[E0308]: mismatched types\n  --> src/lib.rs:19:5\n   |\n         19 |     42\n   |     ^^ expected `bool`, found integer\n         = note: required by return signature\n",
+    );
+    let fail_view = BuildLogCompressor
+        .render_embedded_view(&cargo_fail, BuildLogMode::DiagnosticFailure)
+        .expect("Cargo routine compile lines collapse in DiagnosticFailure mode");
+    assert!(
+        fail_view.contains("compilation progress lines omitted.\n"),
+        "{fail_view}"
+    );
+    for anchor in [
+        "error[E0308]: mismatched types",
+        "--> src/lib.rs:19:5",
+        "^^ expected `bool`, found integer",
+        "= note: required by return signature",
+    ] {
+        assert!(
+            fail_view.contains(anchor),
+            "missing `{anchor}` in:\n{fail_view}"
+        );
+    }
+}
+
+#[test]
+fn embedded_view_compacts_vitest_and_preserves_failures_in_diagnostic_mode() {
+    let mut vitest_pass = String::from(" RUN  v3.2.4 /workspace/app\n\n");
+    for idx in 1..=26 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut vitest_pass,
+            format_args!(" ✓ src/spec-{idx:02}.test.ts (5 tests) 12ms\n"),
+        );
+    }
+    vitest_pass.push_str(
+        "\n Test Files  26 passed (26)\n      Tests  130 passed (130)\n   Start at  10:00:00\n   Duration  1.42s (transform 210ms, setup 0ms, collect 420ms, tests 380ms)\n",
+    );
+
+    let pass_view = BuildLogCompressor
+        .render_embedded_view(&vitest_pass, BuildLogMode::Success)
+        .expect("Vitest passing runs collapse in embedded Success view");
+    assert!(
+        pass_view.contains("passing test lines omitted.\n"),
+        "{pass_view}"
+    );
+    assert!(
+        pass_view.contains("Test Files  26 passed (26)"),
+        "{pass_view}"
+    );
+
+    let mut vitest_fail = String::from(" RUN  v3.2.4 /workspace/app\n\n");
+    for idx in 1..=26 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut vitest_fail,
+            format_args!(" ✓ src/spec-{idx:02}.test.ts (5 tests) 12ms\n"),
+        );
+    }
+    vitest_fail.push_str(concat!(
+        " ❯ src/auth.test.ts (2 tests | 1 failed) 18ms\n",
+        "   × src/auth.test.ts > rejects expired token\n",
+        "\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n",
+        "\n",
+        " FAIL  src/auth.test.ts > rejects expired token\n",
+        "AssertionError: expected 401 to be 200\n",
+        " ❯ src/auth.test.ts:42:17\n",
+        "\n",
+        " Test Files  1 failed | 26 passed (27)\n",
+        "      Tests  1 failed | 131 passed (132)\n",
+        "   Start at  10:00:00\n",
+        "   Duration  1.58s (transform 210ms, setup 0ms, collect 420ms, tests 390ms)\n",
+    ));
+
+    let fail_view = BuildLogCompressor
+        .render_embedded_view(&vitest_fail, BuildLogMode::DiagnosticFailure)
+        .expect("Vitest passing runs collapse in embedded DiagnosticFailure view");
+    assert!(
+        fail_view.contains("passing test lines omitted.\n"),
+        "{fail_view}"
+    );
+    for anchor in [
+        "FAIL  src/auth.test.ts > rejects expired token",
+        "AssertionError: expected 401 to be 200",
+        "src/auth.test.ts:42:17",
+        "Test Files  1 failed | 26 passed (27)",
+        "Tests  1 failed | 131 passed (132)",
+    ] {
+        assert!(
+            fail_view.contains(anchor),
+            "missing Vitest diagnostic anchor `{anchor}` in:\n{fail_view}"
+        );
+    }
+
+    let fenced_vitest = format!("# Example\n```text\n{vitest_fail}```\n");
+    assert!(
+        BuildLogCompressor
+            .render_embedded_view(&fenced_vitest, BuildLogMode::Success)
+            .is_none(),
+        "fenced Vitest snippets must not compress in embedded views"
+    );
+}

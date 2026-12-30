@@ -133,6 +133,8 @@ pub fn domain_metrics() -> Result<Value, DomainError> {
             min_toon_chars: usize::MAX,
             allow_unrecoverable: false,
             embedded_html: false,
+            embedded_content: false,
+            is_error: false,
         };
         let start = Instant::now();
         let outcome = JsonCompressor::default()

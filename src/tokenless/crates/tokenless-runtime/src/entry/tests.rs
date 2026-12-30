@@ -125,6 +125,7 @@ fn options() -> EntryOptions {
         vcs_status_enabled: false,
         vcs_log_enabled: false,
         html_extraction_enabled: false,
+        embedded_content_enabled: false,
         browser_snapshot_enabled: false,
         mixed_content_enabled: false,
         stash_enabled: true,

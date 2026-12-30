@@ -199,6 +199,8 @@ fn compress_candidate(case: &ComponentCase) -> Result<String, String> {
                         min_toon_chars: usize::MAX,
                         allow_unrecoverable: false,
                         embedded_html: false,
+                        embedded_content: false,
+                        is_error: false,
                     },
                 )
                 .map(|result| result.output)
@@ -341,6 +343,8 @@ fn run_candidate(case: &ComponentCase) -> Result<Candidate, String> {
                         min_toon_chars: usize::MAX,
                         allow_unrecoverable: false,
                         embedded_html: false,
+                        embedded_content: false,
+                        is_error: false,
                     },
                 )
                 .map_err(|error| error.to_string())?;
