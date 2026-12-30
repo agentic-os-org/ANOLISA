@@ -542,7 +542,14 @@ Evaluation completion is bound to the predictions SHA-256. Changed predictions
 are scored under a distinct run id; pending or failed attempts cannot reuse a
 prior completion marker. Solve-rate collection selects only the matching report
 for fingerprinted cells, without changing the official FAIL_TO_PASS/PASS_TO_PASS
-criterion. The collector also compares the marker with the current `preds.json`;
+criterion. Each resolved task must appear in both the selection and the
+digest-matched predictions. The collector reads task IDs from object keys or
+from the `instance_id` of each list entry. Only records with a nonblank
+string `model_patch` can earn credit. As in SWE Runner, the `instance_id`
+must match the object key and each task can have at most one usable patch.
+Invalid documents or inconsistent scores stop collection before the pooled
+report is replaced.
+To compare the marker with the current `preds.json`,
 use `--runs <collected-run-root>` when runs and evaluations were collected into
 separate directories. Unbound historical reports require explicit
 `--allow-legacy` and are labeled `legacy_unverified`; without a selected-task

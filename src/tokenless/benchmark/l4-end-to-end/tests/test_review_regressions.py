@@ -562,7 +562,7 @@ def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
     (preds.parents[2] / "arm-a.backup").mkdir()
-    preds.write_text('{"revision":1}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"v1"}}')
     (preds.parent / "run_metadata.json").write_text('{"instance_ids":["fixture"]}')
     runner = work / "venv-swe" / "bin" / "swe-runner"
     runner.parent.mkdir(parents=True)
@@ -598,11 +598,11 @@ exit "${STUB_EVAL_RC:-0}"
     assert evaluate().returncode == 0
     assert evaluate().returncode == 0
     assert (work / "evaluation-calls").read_text().splitlines() == ["called"]
-    preds.write_text('{"revision":2}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"v2"}}')
     assert evaluate().returncode == 0
     assert json.loads(
         (work / "eval" / "repeat-1-arm-a" / "scored.json").read_text()
-    ) == {"revision": 2}
+    ) == {"fixture": {"instance_id": "fixture", "model_patch": "v2"}}
     assert len((work / "evaluation-calls").read_text().splitlines()) == 2
     spec = importlib.util.spec_from_file_location(
         "l4_solve_review", SCRIPTS / "analyze_solve_rate.py"
@@ -610,7 +610,7 @@ exit "${STUB_EVAL_RC:-0}"
     solve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(solve)
     assert len(solve.load_reports(str(work / "eval"))) == 1
-    preds.write_text('{"revision":3}')
+    preds.write_text('{"fixture":{"instance_id":"fixture","model_patch":"v3"}}')
     pending, = solve.load_reports(str(work / "eval"))
     assert pending["evaluation_status"] == "unscored"
     assert pending["resolved"] == [] and pending["unscored"] == ["fixture"]
@@ -2443,7 +2443,7 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
     host = tmp_path / "host1"
     preds = host / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
-    preds.write_text('{"case":{"model_patch":"old"}}')
+    preds.write_text('{"case":{"instance_id":"case","model_patch":"old"}}')
     import hashlib
 
     digest = hashlib.sha256(preds.read_bytes()).hexdigest()
@@ -2455,10 +2455,14 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
         '{"submitted_instances":1,"resolved_ids":["case"]}'
     )
     assert len(solve.load_reports(str(tmp_path), str(tmp_path))) == 1
-    preds.write_text('{"case":{"model_patch":"new"}}')
+    preds.write_text('{"case":{"instance_id":"case","model_patch":"new"}}')
     pending, = solve.load_reports(str(tmp_path), str(tmp_path))
     assert pending["evaluation_status"] == "unscored"
     assert pending["unscored"] == ["case"] and pending["resolved"] == []
+    preds.unlink()
+    (legacy,) = solve.load_reports(str(tmp_path), str(tmp_path), allow_legacy=True)
+    assert legacy["prediction_verification"] == "legacy_unverified"
+    assert legacy["resolved"] == ["case"]
     source = (SCRIPTS / "remote_fleet.sh").read_text()
     assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
 
@@ -2535,8 +2539,13 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
         repeat = host / "out" / "repeat-1"
         run = repeat / "arm-a" / "run"
         run.mkdir(parents=True)
-        (run.parent / "selection.json").write_text(json.dumps({"instance_ids":[f"case-{host_id}"]}), encoding="utf-8")
-        predictions = b"{}"
+        task_id = f"case-{host_id}"
+        (run.parent / "selection.json").write_text(
+            json.dumps({"instance_ids": [task_id]}), encoding="utf-8"
+        )
+        predictions = json.dumps(
+            {task_id: {"instance_id": task_id, "model_patch": "patch"}}
+        ).encode("utf-8")
         (run / "preds.json").write_bytes(predictions)
         evaluation = host / "eval" / "repeat-1-arm-a"
         (evaluation / "evaluate").mkdir(parents=True)
@@ -2544,7 +2553,8 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
             f"{hashlib.sha256(predictions).hexdigest()} run-1\n", encoding="utf-8"
         )
         (evaluation / "evaluate" / "model.run-1.json").write_text(
-            json.dumps({"submitted_instances":1,"resolved_ids":[f"case-{host_id}"]}), encoding="utf-8"
+            json.dumps({"submitted_instances": 1, "resolved_ids": [task_id]}),
+            encoding="utf-8",
         )
         unfinished = repeat / "arm-b"
         unfinished.mkdir()
@@ -2561,8 +2571,9 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
     ]
 
 
+@pytest.mark.parametrize("as_list", [False, True])
 def test_solve_rate_counts_selected_tasks_without_predictions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_list: bool
 ) -> None:
     import hashlib
 
@@ -2570,7 +2581,8 @@ def test_solve_rate_counts_selected_tasks_without_predictions(
     run = tmp_path / "host1" / "out" / "repeat-1" / "arm-a" / "run"
     run.mkdir(parents=True)
     preds = run / "preds.json"
-    preds.write_text('{"solved":{"instance_id":"solved","model_patch":"patch"}}')
+    prediction = {"instance_id": "solved", "model_patch": "patch"}
+    preds.write_text(json.dumps([prediction] if as_list else {"solved": prediction}))
     (run / "run_metadata.json").write_text('{"instance_ids":["solved","timeout"]}')
     evaluation = tmp_path / "host1" / "eval" / "repeat-1-arm-a"
     (evaluation / "evaluate").mkdir(parents=True)
@@ -2599,6 +2611,15 @@ def test_solve_rate_counts_selected_tasks_without_predictions(
     assert result["solve_rate_pct"] == 50.0
     cell = json.loads(output.read_text())["per_repeat_arm"]["repeat1-arma"]
     assert "timeout" in cell["unresolved_ids"]
+
+    # The same count can hide a different winner. Reject it before replacing the report.
+    previous = output.read_bytes()
+    (evaluation / "evaluate" / "model.run-1.json").write_text(
+        '{"submitted_instances":1,"resolved_ids":["timeout"]}'
+    )
+    with pytest.raises(SystemExit, match="outside the submitted predictions"):
+        solve.main()
+    assert output.read_bytes() == previous
 
 
 def test_retry_archives_the_previous_prediction_tree(tmp_path: Path) -> None:
