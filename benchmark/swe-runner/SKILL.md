@@ -87,3 +87,13 @@ through a linked destination: when the output directory or the evidence
 subdirectory is a symbolic link or a Windows NTFS directory junction they log
 a warning and return `None` instead of writing into the link target. Regular
 directories keep their current behavior.
+
+# SWE-bench Runner Home Expansion
+
+Leading `~` paths in run settings, dataset resolution, CLI path options, and
+OpenClaw paths expand only when the selected home directory is non-blank, free
+of control characters, and an absolute path. A relative `HOME`, `USERPROFILE`,
+or `HOMEDRIVE`/`HOMEPATH` value is treated as an unavailable home and raises
+`ValueError` ("home directory is unavailable") instead of resolving the path
+against the working directory. `./~/...` stays anchored to the working
+directory.

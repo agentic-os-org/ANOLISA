@@ -19,7 +19,7 @@ from __future__ import annotations
 import importlib
 import os
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # The `SWE-bench/*` org is the current home of these datasets and the only variant
 # swebench >=5 can evaluate: its harness reads per-instance `image` and
@@ -47,7 +47,17 @@ def _is_home_prefixed_path(value: str) -> bool:
 
 
 def _is_valid_home_text(value: str) -> bool:
-    return bool(value.strip()) and not _has_control_chars(value)
+    if not value.strip() or _has_control_chars(value):
+        return False
+    if os.name == "nt":
+        path = PureWindowsPath(value)
+        # A UNC prefix without a server and share, or a drive-relative value,
+        # would resolve against a remote host or the current drive.
+        if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+            return False
+    else:
+        path = PurePosixPath(value)
+    return path.is_absolute()
 
 
 def _has_available_home(raw: str) -> bool:
@@ -60,8 +70,9 @@ def _has_available_home(raw: str) -> bool:
         if "USERPROFILE" in os.environ:
             return _is_valid_home_text(os.environ["USERPROFILE"])
         if "HOMEPATH" in os.environ:
-            return _is_valid_home_text(os.environ["HOMEPATH"]) and not _has_control_chars(
-                os.environ.get("HOMEDRIVE", "")
+            drive = os.environ.get("HOMEDRIVE", "")
+            return not _has_control_chars(drive) and _is_valid_home_text(
+                os.path.join(drive, os.environ["HOMEPATH"])
             )
         return False
     if is_current_user:

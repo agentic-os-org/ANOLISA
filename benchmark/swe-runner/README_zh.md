@@ -371,7 +371,7 @@ Run settings 会展开 `output.output_dir`、`dataset.subset`、`agent.skills_di
 `token-report` 的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、
 日志、结果与报告会使用相同的展开路径。相对路径仍以工作目录为基准，HuggingFace
 数据集 ID 与名称内部的 tilde 字符保持字面含义。Run settings、数据集解析与磁盘空间预检
-在展开 `~` 前缀时要求可用的非空主目录（主目录为空或不可用时会在写日志或环境检查前直接
+在展开 `~` 前缀时要求可用且为绝对路径的非空主目录（主目录为空、为相对路径或不可用时会在写日志或环境检查前直接
 报错），拒绝空白和含 NUL 字节的路径，保持 `./~/...` 以工作目录为基准而不展开 `~` 并保留字面空格。
 `run`、`evaluate`、`analyze-traces` 和 `token-report` 的终端摘要与报错信息均按字面量渲染动态路径、
 实例 ID 与错误文本，不执行 Rich 标记解析、表情替换或路径内硬折行（例如 `./out[/v1]`、
@@ -620,7 +620,7 @@ OpenClaw profile、session 和 sandbox agent。
 `OpenClawAdapter` 在初始化时也会校验 `cli_path`，无效时直接抛出 `ValueError`：
 拒绝空白值、控制字符（含 Unicode `Cc`）、单独的 `~`、带末尾分隔符或 `.`/`..` 的目录路径，
 以及显式指向已有目录的路径（例如当前工作目录下存在同名目录时的 `./openclaw`）。
-以 `~/` 开头的路径会按非空主目录展开，`./~/...` 保持锚定到当前工作目录而不展开 `~`，
+以 `~/` 开头的路径会按非空绝对主目录展开，`./~/...` 保持锚定到当前工作目录而不展开 `~`，
 而 `openclaw` 这类裸命令名即使当前目录存在同名文件夹，仍按 `PATH` 解析。
 
 OpenClaw 退出码为零时，当前轮次仍可能失败。若标准输出是单个 JSON 回复，
