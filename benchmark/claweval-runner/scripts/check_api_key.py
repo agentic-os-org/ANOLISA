@@ -48,12 +48,17 @@ import sys
 import time
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import urlsplit, urlunsplit
 from credential_validation import CredentialError, clean_credential
 from probe_paths import (
     expand_config_path as _expand_path,
     validate_config_target as _validate_config_target,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
+try:
+    from redaction import redact_text as _redact_text, redact_url as _redact_url
+finally:
+    sys.path.pop(0)
 
 try:
     import yaml
@@ -116,16 +121,16 @@ def _mask(api_key: object) -> str:
     return f"{text[:4]}...{text[-4:]}"
 
 
-def _redact_url(url: str) -> str:
-    """Strip embedded userinfo credentials from a URL before logging."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return "<invalid-url>"
-    if "@" not in parts.netloc:
-        return url
-    host = parts.netloc.rsplit("@", 1)[1]
-    return urlunsplit((parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment))
+def _redact_error(error: object, target: dict) -> str:
+    """Mask the target endpoint and key if a probe error echoes them."""
+    text = str(error)
+    base_url = target.get("base_url")
+    if isinstance(base_url, str) and base_url:
+        text = text.replace(base_url, _redact_url(base_url))
+    api_key = target.get("api_key")
+    if isinstance(api_key, str) and api_key:
+        text = text.replace(api_key, _mask(api_key))
+    return _redact_text(text)
 
 
 def _clean_credential_field(role: str, field: str, value: object) -> str:
@@ -287,7 +292,7 @@ def run(targets: list[dict], timeout: float, max_tokens: int) -> int:
             print(f"  OK    {result['latency_ms']} ms  reply={preview!r}")
         else:
             failures += 1
-            print(f"  FAIL  {result['latency_ms']} ms  {result['error']}")
+            print(f"  FAIL  {result['latency_ms']} ms  {_redact_error(result['error'], t)}")
         print()
 
     total = len(targets)
