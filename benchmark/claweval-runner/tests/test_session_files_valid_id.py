@@ -29,6 +29,18 @@ def test_valid_session_id_rejects_dot_and_windows_invalid_chars(bad_id: str) -> 
     assert valid_session_id(bad_id) is False
 
 
-@pytest.mark.parametrize("good_id", ["claweval-T001-1700000000", "session_abc.1"])
+@pytest.mark.parametrize(
+    "device",
+    ["CON", "prn", "AuX", "nul", "com1", "COM9", "lpt1", "LpT9"],
+)
+@pytest.mark.parametrize("suffix", ["", ".turn.1", " .log"])
+def test_session_id_cannot_name_a_device(device: str, suffix: str) -> None:
+    assert not valid_session_id(device + suffix)
+
+
+@pytest.mark.parametrize(
+    "good_id",
+    ["claweval-T001-1700000000", "session_abc.1", "nul1", "console", "com10", "a.nul"],
+)
 def test_valid_session_id_accepts_safe_ids(good_id: str) -> None:
     assert valid_session_id(good_id) is True
