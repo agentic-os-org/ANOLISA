@@ -619,8 +619,7 @@ def prompt_guidance(runs, hosts_map):
             for doc in audits.values()
         }
         named_definitions.discard(None)
-        if len(named_definitions) > 1:
-            consistent = False
+        named_consistent = False if len(named_definitions) > 1 else consistent
 
         counts = {host: len(doc.get("instances", [])) for host, doc in audits.items()}
         comparable_hosts = {
@@ -667,7 +666,7 @@ def prompt_guidance(runs, hosts_map):
             "to a SWE-bench gold patch",
         }
 
-        if consistent:
+        if named_consistent:
             hist = {"0": 0, "1": 0, "2": 0, "3+": 0}
             for row in first.get("instances", []):
                 count = row.get("gold_files_named") or 0
@@ -675,7 +674,7 @@ def prompt_guidance(runs, hosts_map):
             named = {
                 "audited": True,
                 "campaign_hosts_complete": complete,
-                "consistent_across_hosts": consistent,
+                "consistent_across_hosts": named_consistent,
                 "source": "derived from prompt_disclosure_audit.json files that "
                 "agree across every host",
                 "definition": first.get("summary", {}).get("named_definition"),
@@ -687,14 +686,14 @@ def prompt_guidance(runs, hosts_map):
             named = {
                 "audited": True,
                 "campaign_hosts_complete": complete,
-                "consistent_across_hosts": consistent,
+                "consistent_across_hosts": named_consistent,
                 "corpus_prompts_by_host": counts,
                 "prompts_by_files_named": None,
                 "note": (
                     "fewer than two host audits synced back; cross-host "
                     "consistency is undefined, so no campaign-wide histogram "
                     "is emitted"
-                    if consistent is None
+                    if named_consistent is None
                     else "host audit files disagree; no campaign-wide histogram emitted"
                 ),
             }

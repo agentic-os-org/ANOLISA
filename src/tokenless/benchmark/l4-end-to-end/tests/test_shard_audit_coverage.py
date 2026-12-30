@@ -360,17 +360,26 @@ def test_path_mentions_enforce_boundaries_and_prefix_semantics(tmp_path: Path) -
         ("See src/parser.py.", 1, 0),
         ("See src/parser.py...", 1, 0),
         ("See /work/src/parser.py", 1, 0),
+        ('See "/my work/src/parser.py"', 1, 0),
         ("See ./src/parser.py", 1, 0),
         ("See ~/repo/src/parser.py", 1, 0),
         ("See C:/repo/src/parser.py", 1, 0),
+        ("https://github.com/org/repo/blob/main/src/parser.py", 1, 0),
         ("other/src/parser.py", 0, 1),
         ("vendor/third_party/src/parser.py", 0, 1),
         ("+src/parser.py", 1, 0),
         ("-src/parser.py", 1, 0),
+        (
+            "Please apply:\n\ndiff --git a/src/parser.py b/src/parser.py\n"
+            "--- a/src/parser.py\n+++ b/src/parser.py\n@@ -1 +1 @@\n-old\n+new\n",
+            1,
+            0,
+        ),
         ("line1\r\nsrc/parser.py\r\nline3", 1, 0),
         ("my-parser.py", 0, 0),
         ("SRC/PARSER.PY", 0, 0),
-        ("文件src/parser.py已修改", 0, 0),
+        ("文件src/parser.py已修改", 1, 0),
+        ("请检查src/parser.py的实现", 1, 0),
     ]
     prompts_by_id = {f"c{i:02d}": prompt for i, (prompt, _, _) in enumerate(cases)}
     gold_by_id = {iid: diff for iid in prompts_by_id}
@@ -412,6 +421,8 @@ def test_root_level_and_spaced_gold_paths_respect_boundaries(tmp_path: Path) -> 
         ("root_dot", "Edit ./setup.py", root_diff, 1, 0),
         ("root_abs", "Edit /repo/setup.py", root_diff, 1, 0),
         ("root_nested", "Edit tests/setup.py", root_diff, 0, 1),
+        ("root_a_dir", "Edit a/setup.py", root_diff, 0, 1),
+        ("root_b_dir", "Edit b/setup.py", root_diff, 0, 1),
         ("spaced_hit", "Inspect docs/example patch.md.", spaced_diff, 1, 0),
         ("spaced_ext", "Inspect docs/example patch.md.bak", spaced_diff, 0, 0),
         ("meta_hit", "Inspect src/parser(1).py", meta_diff, 1, 0),
@@ -473,7 +484,29 @@ def test_prompt_guidance_rejects_mismatched_named_definitions(tmp_path: Path) ->
         )
 
     guidance = analysis.prompt_guidance(str(tmp_path), {"host1": "host1", "host2": "host2"})
-    assert guidance["fix_disclosure"]["consistent_across_hosts"] is False
-    assert guidance["fix_disclosure"]["all_corpus"] is None
+    assert guidance["fix_disclosure"]["consistent_across_hosts"] is True
+    assert guidance["fix_disclosure"]["all_corpus"] == {"instances": 1, "names_any_gold_file": 1}
     assert guidance["named_source_files"]["consistent_across_hosts"] is False
     assert guidance["named_source_files"]["prompts_by_files_named"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "path", "full_path", "expected"),
+    [
+        ("diff --git a/src/parser.py b/src/parser.py", "src/parser.py", True, True),
+        ("--- a/src/parser.py", "src/parser.py", True, True),
+        ("+++ b/src/parser.py", "src/parser.py", True, True),
+        ("Edit a/setup.py", "setup.py", True, False),
+        ("Edit a/setup.py", "setup.py", False, True),
+        ('See "/my work/src/parser.py"', "src/parser.py", True, True),
+        ("See /tmp/foo and other/src/parser.py", "src/parser.py", True, False),
+        ("请检查src/parser.py的实现", "src/parser.py", True, True),
+        ("https://github.com/org/repo/blob/main/src/parser.py", "src/parser.py", True, True),
+        ("src/parser.py", "", True, False),
+    ],
+)
+def test_mentions_path_direct_helper_cases(
+    audit: ModuleType, text: str, path: str, full_path: bool, expected: bool
+) -> None:
+    norm = audit._normalize_prompt_for_paths(" ".join(text.split()))
+    assert audit._mentions_path(norm, path, full_path=full_path) is expected

@@ -136,15 +136,18 @@ def gold_files(patch):
 
 
 _TOKEN_STOP_CHARS = set(" \t\r\n\"'`()[]{}<>,;=:")
-_ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
+_QUOTE_CHARS = ("\"", "'", "`")
+_ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\])")
+_QUOTED_ROOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
+_DIFF_HEADER_A_B_RE = re.compile(r"(?:^|(?<=\s))(diff --git|---|\+\+\+) ([ab])/")
 _DIFF_PREFIX_RE = re.compile(r"(?:^|(?<= ))[-+](?=\S)")
-_PATH_CONT_CHAR_RE = re.compile(r"[\w./\\-]")
-_BASENAME_LEFT_CONT_RE = re.compile(r"[\w.-]")
+_PATH_CONT_CHAR_RE = re.compile(r"[A-Za-z0-9_./\\-]")
+_BASENAME_LEFT_CONT_RE = re.compile(r"[A-Za-z0-9_.-]")
 
 
 def _normalize_prompt_for_paths(norm: str) -> str:
-    """Strip standalone diff ``+``/``-`` line markers before path-boundary matching."""
-    return _DIFF_PREFIX_RE.sub(" ", norm)
+    """Strip diff ``a/``/``b/`` header prefixes and standalone ``+``/``-`` markers."""
+    return _DIFF_PREFIX_RE.sub(" ", _DIFF_HEADER_A_B_RE.sub(r"\1 ", norm))
 
 
 def _has_checkout_root_prefix(text: str, match_start: int) -> bool:
@@ -152,17 +155,23 @@ def _has_checkout_root_prefix(text: str, match_start: int) -> bool:
     idx = match_start - 1
     while idx >= 0 and text[idx] not in _TOKEN_STOP_CHARS:
         idx -= 1
-    token_start = idx + 1
-    if (
-        token_start >= 2
-        and text[token_start - 1] == ":"
-        and text[token_start - 2].isascii()
-        and text[token_start - 2].isalpha()
-        and (token_start == 2 or text[token_start - 3] in _TOKEN_STOP_CHARS)
-    ):
-        token_start -= 2
-    prefix = text[token_start:match_start]
-    return bool(_ABS_OR_DOT_PREFIX_RE.match(prefix))
+    prefix = text[idx + 1 : match_start]
+    # Matches POSIX absolute paths (/work/...), home/dot-relative paths (~/..., ./...),
+    # forward-slash drive paths (C:/... where ':' stops the scan), and URLs (https://...).
+    if _ABS_OR_DOT_PREFIX_RE.match(prefix):
+        return True
+    # Also accept quoted absolute/checkout-root paths whose parent directory contains spaces
+    # (for example, "/my work/src/parser.py") without risking false positives across unquoted prose.
+    for quote in _QUOTE_CHARS:
+        open_idx = text.rfind(quote, 0, match_start)
+        if open_idx == -1:
+            continue
+        if text[:open_idx].count(quote) % 2 != 0:
+            continue
+        quoted_prefix = text[open_idx + 1 : match_start]
+        if _QUOTED_ROOT_PREFIX_RE.match(quoted_prefix):
+            return True
+    return False
 
 
 def _mentions_path(text: str, path: str, *, full_path: bool = True) -> bool:
@@ -170,16 +179,19 @@ def _mentions_path(text: str, path: str, *, full_path: bool = True) -> bool:
 
     Trailing periods count when they end a sentence or start an ellipsis
     (``See src/parser.py.``), not when they continue the filename
-    (``src/parser.py.bak``). Unicode word characters (including CJK) are part of
-    ``\\w`` and intentionally do not form boundaries around glued paths.
+    (``src/parser.py.bak``). ASCII identifier/path continuation characters form
+    boundaries so CJK-adjacent paths (``请检查src/parser.py的实现``) still match.
     When ``full_path`` is True, a preceding ``/`` or ``\\`` is accepted only if
-    the enclosing path token starts with ``/``, ``~/``, ``./``, or a drive
-    prefix (such as ``C:/``), so deeper relative paths like ``other/src/parser.py``
-    or ``vendor/setup.py`` do not count as strict full-path hits.
+    the enclosing path token starts with ``/``, ``~/``, ``./``, a forward-slash
+    drive prefix (``C:/``), a URL scheme (``https://...``), or a quoted
+    checkout-root path, so deeper relative paths like ``other/src/parser.py``
+    or ``vendor/setup.py`` count only as basename-only hits.
     """
     if not path:
         return False
-    pattern = re.compile(rf"{re.escape(path)}(?![\w/\\-]|\.(?=[\w/\\-]))")
+    pattern = re.compile(
+        rf"{re.escape(path)}(?![A-Za-z0-9_/\\-]|\.(?=[A-Za-z0-9_/\\-]))"
+    )
     for match in pattern.finditer(text):
         start = match.start()
         if start == 0:
