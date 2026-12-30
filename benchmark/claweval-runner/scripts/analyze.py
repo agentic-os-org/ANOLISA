@@ -756,11 +756,12 @@ def _cleanup_export_dir(path: Path) -> None:
 
 
 def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
-    """Replace completed files, undoing earlier replacements on I/O errors."""
+    """Roll back partial publication on I/O errors or Ctrl+C."""
     backup = Path(tempfile.mkdtemp(prefix=".report-backup-", dir=stage.parent))
     saved = {}
     published = []
     failures = []
+    recovering = False
     try:
         # The last replacement either fails without changing its destination
         # or completes the set. This also keeps the optional summary copy out
@@ -776,7 +777,18 @@ def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
         for target in targets:
             (stage / target.name).replace(target)
             published.append(target)
-    except OSError as error:
+    except (OSError, KeyboardInterrupt) as error:
+        recovering = True
+        if isinstance(error, KeyboardInterrupt):
+            # Ctrl+C can arrive after a rename but before published.append().
+            # A completed rename removes its source from the private stage.
+            remaining = {path.name for path in stage.iterdir()}
+            if targets[-1].name not in remaining:
+                # The final rename committed the entire set.
+                recovering = False
+                raise
+            published = [target for target in targets if target.name not in remaining]
+
         for target in reversed(published):
             try:
                 if target in saved:
@@ -785,14 +797,18 @@ def _publish_aggregates(stage: Path, targets: list[Path]) -> None:
                     target.unlink(missing_ok=True)
             except OSError as restore_error:
                 failures.append(f"{target.name}: {restore_error}")
+        recovering = False
         if failures:
-            raise OSError(
-                f"{error}. Rollback failed for {', '.join(failures)}. "
-                f"Backups retained at {backup}"
-            ) from error
+            message = f"Rollback failed for {', '.join(failures)}. Backups retained at {backup}"
+            if isinstance(error, KeyboardInterrupt):
+                print(message, file=sys.stderr)
+                raise
+            raise OSError(f"{error}. {message}") from error
         raise
     finally:
-        if not failures:
+        if recovering:
+            print(f"Report recovery interrupted. Backups retained at {backup}", file=sys.stderr)
+        elif not failures:
             _cleanup_export_dir(backup)
 
 

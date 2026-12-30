@@ -1975,6 +1975,11 @@ fails, the analyzer restores earlier files and removes newly created ones.
 If recovery fails, check the affected filenames and backup directory in
 the error message before trying again. A cleanup warning identifies a
 temporary directory to inspect and leaves the export status unchanged.
+
+If you press Ctrl+C during publication, the analyzer rolls back a partial
+set and propagates the interrupt. Once the final rename succeeds, it keeps
+the complete new set. If you interrupt recovery itself, inspect the backup
+directory named on stderr before retrying.
 Each replacement is atomic per file. After a process crash, rerun the
 export to refresh the whole set.
 
