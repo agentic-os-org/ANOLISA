@@ -112,6 +112,9 @@ def test_foreign_paths_are_left_in_place(tmp_path: Path, kind: str, candidate: b
         _session(owner.directory)
     else:
         occupied.symlink_to(outside if kind == "link" else tmp_path / "missing", target_is_directory=True)
+    # Windows can expose the substitution path (including a device prefix).
+    # Compare the stored target before and after, including for dangling links.
+    previous_target = occupied.readlink() if occupied.is_symlink() else None
     before = occupied.lstat()
     result = manager.prepare("a-b" if candidate else "a/b")
     assert result.directory != occupied
@@ -123,7 +126,9 @@ def test_foreign_paths_are_left_in_place(tmp_path: Path, kind: str, candidate: b
     elif kind == "legacy":
         assert (occupied / "agents/main/sessions/history.jsonl").is_file()
     elif kind in ("link", "dangling"):
-        assert occupied.readlink() == (outside if kind == "link" else tmp_path / "missing")
+        assert occupied.readlink() == previous_target
+        expected = outside if kind == "link" else tmp_path / "missing"
+        assert occupied.resolve(strict=False) == expected.resolve(strict=False)
         assert not (tmp_path / "missing").exists()
     else:
         assert not list(occupied.iterdir())
@@ -139,12 +144,14 @@ def test_unclaimed_cli_path_is_not_reused(tmp_path: Path, symlink: bool) -> None
         first.link_path.symlink_to(first.directory, target_is_directory=True)
     else:
         first.link_path.write_bytes(b"occupied")
+    previous_target = first.link_path.readlink() if symlink else None
     second = manager.prepare("case")
     assert second.link_path != first.link_path
     assert second.link_path.resolve() == second.directory
     manager.cleanup_link(second)
     if symlink:
-        assert first.link_path.readlink() == first.directory
+        assert first.link_path.readlink() == previous_target
+        assert first.link_path.resolve(strict=False) == first.directory.resolve(strict=False)
         assert not first.directory.exists()
     else:
         assert first.link_path.read_bytes() == b"occupied"
