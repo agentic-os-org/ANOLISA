@@ -246,6 +246,13 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 读文件或解析失败时返回 `2`。请使用相同的筛选条件。
 [查看报告采集步骤与比较字段](../../docs/user-guide/zh/ktuner/index.md)。
 
+### disk-io 输出
+
+使用 [`ktuner disk-io --interval-ms 1000 sda`](../../docs/user-guide/zh/ktuner/index.md#观察磁盘读写活动)
+观察现有读写活动，无需写入测试数据。把 `sda` 换成 `/proc/diskstats` 中的一个或多个设备名。
+报告给出实际采样间隔以及每个设备的读写次数、扇区数、IOPS 和 MiB/s。
+退出码 2 表示未取得完整样本。
+
 ### disks 输出
 
 普通用户可运行 `ktuner disks` 单独采集磁盘清单。命令跳过进程扫描、规则评估和回滚记录，

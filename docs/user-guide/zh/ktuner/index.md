@@ -202,6 +202,51 @@ CPU 和 128 GiB 内存，作业的 cpuset 只允许使用 2 个 CPU，内存上�
 退出码 `0`），账本保留；`rollback <param>…` 与 `--category` 同时给出是用法错误（`2`，stderr JSON），
 未知类别按 `check`、`tune` 的报错文字拒绝。
 
+## 观察磁盘读写活动
+
+先用 `ktuner disk-io --help` 确认当前版本支持此命令。在业务运行时，
+把示例中的 `sda` 换成第一条命令列出的设备名。也可指定
+`/proc/diskstats` 中的分区名或映射设备名。
+
+```bash
+ktuner disks
+ktuner disk-io --interval-ms 1000 sda
+```
+
+命令只需普通用户对该文件的读取权限。它读取两次
+[Linux 磁盘统计](https://docs.kernel.org/admin-guide/iostats.html)，
+不产生压测流量，也不应用调优。可以给出一个或多个设备名，不带 `/dev/` 前缀。
+默认等待 1,000 毫秒，`--interval-ms` 可设为 1 至 60,000 毫秒。
+
+JSON 中的 `elapsed_ms` 是两次读取中点之间实际经过的毫秒数。
+`devices` 数组按首次指定的顺序列出设备，同名设备只出现一次。
+每行用 `device` 标识设备，并给出以下测量值。
+
+- `reads`、`writes` 统计采样期间块设备完成的读写请求数，
+  `read_iops`、`write_iops` 是相应的每秒速率。请求数可能与应用的读写调用次数不同。
+  例如，在 loop 设备上，调用一次 `fsync` 可能使已完成的写请求数增加一次，写入扇区数保持不变。
+- `sectors_read`、`sectors_written` 按[每扇区 512 字节](https://docs.kernel.org/block/stat.html)计数。
+  `read_mib_per_sec`、`write_mib_per_sec` 的单位为 MiB/s。
+  例如，250 毫秒内传输 2,048 个扇区对应 4 MiB/s。
+
+空闲设备返回零值。关闭统计也可能使计数不变。命令会核对每个设备所属
+磁盘的 `queue/iostats`，分区使用整盘的设置。任一次读到统计已关闭，
+或只有一次能读到开关时，整份采样无效。若两次都无法读取开关，
+或仅在两次检查之间短暂关闭统计，仍可能漏检。
+
+统计包含该设备上的所有负载。将分区与整盘相加，
+或将映射设备与其成员相加，可能重复计算流量。重建分区可能使计数归零，
+即使整盘序号和分区设备号都没变。KTuner 会在采样前后核对可用的
+整盘序号（`diskseq`）和 sysfs 分区标记文件的设备号与 inode。
+任一标识改变或只能在一端取得时，整份采样无效。若 sysfs 不可用
+或这些标识也被复用，仍可能无法识别设备替换。
+
+完整报告的退出码为 0。指定设备的记录缺失或重复、必需计数无效、
+设备号改变或计数回退时，退出码为 2，标准错误流输出 JSON 错误，
+标准输出不保留部分结果。
+
+---
+
 ## 检查报告中的网卡速率
 
 绑定接口可能把 veth 固定的 10,000 Mbps 加到物理端口速率上。
@@ -226,6 +271,7 @@ KTuner 跳过这项比较。
 | `diff` | 否 | 仅读取指定的两份报告 |
 | `check`、`why` | 否 | 只读诊断；绝不写内核 |
 | `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
+| `disk-io` | 否 | 读取块设备实时统计 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
 
 安全保证：

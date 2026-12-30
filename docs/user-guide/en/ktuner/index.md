@@ -238,6 +238,58 @@ field existed, or a library import) is selected by no value at all and is echoed
 exit `0`), and leaves the ledger in place; `rollback <param>…` with `--category` is a usage error (`2`,
 stderr JSON), and an unknown category is refused with the message `check` and `tune` answer.
 
+## Observe live disk activity
+
+Use `ktuner disk-io --help` to confirm your build includes this command.
+Run it while the workload is active. Use a device name from the first
+command in place of `sda`. You can also name a partition or a mapped
+device listed in `/proc/diskstats`.
+
+```bash
+ktuner disks
+ktuner disk-io --interval-ms 1000 sda
+```
+
+The command reads [Linux disk statistics](https://docs.kernel.org/admin-guide/iostats.html)
+twice without generating test traffic or applying settings. It requires
+read access to that file and no root privileges. Supply one or more exact
+names without a `/dev/` prefix. The default wait is 1,000 ms. Set
+`--interval-ms` from 1 to 60,000 for a different wait.
+
+The JSON report includes the measured `elapsed_ms` between the midpoints
+of the two reads. The `devices` array follows first-request order with
+duplicates removed. Each row reports the following for one `device`.
+
+- `reads` and `writes` count read and write requests completed by the
+  block device during the sample. `read_iops` and `write_iops` give
+  the corresponding rates per second. These counts can differ from the
+  number of application calls. For example, on a loop device an `fsync`
+  can add a completed write without adding any sectors.
+- `sectors_read` and `sectors_written` count [512-byte sectors](https://docs.kernel.org/block/stat.html).
+  `read_mib_per_sec` and `write_mib_per_sec` give the rates in MiB/s.
+  For example, 2,048 sectors in 250 ms correspond to 4 MiB/s.
+
+An idle device returns zeros. KTuner also checks the disk's
+`queue/iostats` for each device, including partitions. Disabled statistics
+can look like zero activity. A disabled flag at either endpoint or a flag
+readable at only one endpoint invalidates the sample. A setting hidden
+at both ends or changed only between checks may go undetected.
+
+The counts include all workloads on the
+device. Adding a partition to its parent or a mapped device to its members
+can double count traffic. KTuner checks the disk sequence (`diskseq`)
+and the identity of a partition's sysfs marker when available. Recreating
+a partition can reset its counters without changing the parent disk's
+sequence or the partition's device number. A change in either check or
+its availability invalidates the whole sample. If sysfs is unavailable
+or the identifiers are reused, some replacements can go undetected.
+
+Exit code 0 indicates a complete report. Missing or duplicate rows, invalid
+required counters, changed device numbers or decreasing counters cause exit
+code 2 with a JSON error on stderr and no partial results on stdout.
+
+---
+
 ## Network speeds in check reports
 
 A bond can add the fixed 10,000 Mbps rate of a veth to the speed of
@@ -264,6 +316,7 @@ These are link speeds. KTuner does not measure throughput.
 | `diff` | No | Reads only the two named reports |
 | `check`, `why` | No | Read-only diagnosis; never writes the kernel |
 | `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
+| `disk-io` | No | Reads live block device statistics |
 | `tune`, `fix`, `rollback` | Yes (`sudo`) | Writes `/proc/sys`; refuses to run if not root. `rollback --list` is read-only but shares the root gate (the ledger is 0600 under a 0700 root-owned dir) |
 
 Safety guarantees:

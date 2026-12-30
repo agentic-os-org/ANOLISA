@@ -263,6 +263,14 @@ entry in `changed` has `before` and `after` values. The command exits `0` if all
 three objects are empty, `1` if any contains changes and `2` on input errors. Use the
 same filters for both runs. See the [comparison guide](../../docs/user-guide/en/ktuner/index.md).
 
+### disk-io output
+
+Use [`ktuner disk-io --interval-ms 1000 sda`](../../docs/user-guide/en/ktuner/index.md#observe-live-disk-activity)
+to observe existing traffic without running a write benchmark. Replace
+`sda` with one or more device names from `/proc/diskstats`. The report
+contains the measured interval, operation and sector counts, IOPS and
+MiB/s per device. Exit code 2 means no complete sample was available.
+
 ### disks output
 
 Run `ktuner disks` without root to collect the disk inventory alone. The
