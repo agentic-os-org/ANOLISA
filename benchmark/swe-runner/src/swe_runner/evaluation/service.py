@@ -510,6 +510,24 @@ def _verify_retry_outputs(directory: Path) -> None:
             )
 
 
+def _verify_saved_resolution(verdict: dict[str, Any], error: str) -> None:
+    """The harness summary trusts resolved without rechecking the saved test results."""
+    if not verdict["resolved"]:
+        return
+    # Older reports can omit the evidence. Check only what was recorded.
+    for field, expected in (("patch_is_None", False), ("patch_exists", True), ("patch_successfully_applied", True)):
+        if field in verdict and verdict[field] is not expected:
+            raise PredictionInputError(f"{error} A resolved instance requires {field}={str(expected).lower()}.")
+
+    tests = verdict.get("tests_status", {})
+    if not isinstance(tests, dict):
+        raise PredictionInputError(f"{error} Expected an object for tests_status.")
+    # SWE-bench uses just these two groups to determine full resolution.
+    for group in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+        if group in tests and (not isinstance(tests[group], dict) or tests[group].get("failure") != []):
+            raise PredictionInputError(f"{error} A resolved instance requires an empty {group} failure list.")
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict[str, Any]]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -544,6 +562,7 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         verdict = report.get(instance) if isinstance(report, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
             raise PredictionInputError(report_error)
+        _verify_saved_resolution(verdict, report_error)
 
         patch = directory / "patch.diff"
         try:
