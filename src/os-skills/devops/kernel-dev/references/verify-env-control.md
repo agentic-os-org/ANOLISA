@@ -1,6 +1,6 @@
 # verify-env.sh、setup.sh、check-env.sh 与 install-deps.sh 构建目录路径校验
 
-`verify-env.sh`、`setup.sh`、`check-env.sh` 和 `install-deps.sh` 在打印或检查 `KERNEL_BUILD_DIR` 之前，会拒绝包含任何控制字符的路径。`verify-env.sh`、`setup.sh` 和 `check-env.sh` 在构建目录是符号链接时，还会对 `readlink -f` 解析出的真实目标路径做同样的检查，避免目标名里的换行或控制字符被打印成额外的状态行。`contains_control_char` 定义在 `scripts/packages.sh` 中，由四个脚本共用；它在 `LC_ALL=C` 下按字节检查，拒绝 C0 控制字符（U+0001-U+001F）、DEL（U+007F）、UTF-8 C1 控制字符（U+0080-U+009F，即 `C2 80`-`C2 9F`）、原始单字节 `0x80`-`0x9F` 以及非法 UTF-8；合法的多字节 UTF-8 路径仍然允许。
+`verify-env.sh`、`setup.sh`、`check-env.sh` 和 `install-deps.sh` 在打印或检查 `KERNEL_BUILD_DIR` 之前，会拒绝包含任何控制字符的路径。`verify-env.sh`、`setup.sh` 和 `check-env.sh` 在构建目录是符号链接时，还会对解析出的真实目标路径做同样的检查，避免目标名里的换行或控制字符被打印成额外的状态行。`contains_control_char` 定义在 `scripts/packages.sh` 中，由四个脚本共用；它在 `LC_ALL=C` 下按字节检查，拒绝 C0 控制字符（U+0001-U+001F）、DEL（U+007F）、UTF-8 C1 控制字符（U+0080-U+009F，即 `C2 80`-`C2 9F`）、原始单字节 `0x80`-`0x9F` 以及非法 UTF-8；合法的多字节 UTF-8 路径仍然允许。
 
 ## 检查顺序
 
@@ -8,8 +8,8 @@
 
 1. 运行内核版本无效时报告构建目录不可用。
 2. 路径包含控制字符时报告 `Build directory path must not contain newlines or control characters`，不再继续检查目录或调用 `make`。
-3. 构建目录存在时先用 `readlink -f` 解析符号链接目标，目标路径包含控制字符时以同一条消息失败，不再打印解析后的路径，也不继续检查目录或调用 `make`。
-4. 其余情况继续检查目录、Makefile 和 Module.symvers。
+3. 构建目录存在时用 `cd -P` 解析物理路径。路径中的 `..` 指向符号链接目标的上级目录。目标路径包含控制字符（包括末尾换行）时以同一条消息失败，不打印该路径，也不调用 `make`。
+4. Step 4 检查 Makefile 和 Module.symvers，Step 8 使用同一物理路径试编译，避免检查和编译落在不同的构建树。
 
 `setup.sh`：
 

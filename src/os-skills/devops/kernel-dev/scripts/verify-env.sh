@@ -223,44 +223,46 @@ if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
         "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
     esac
 fi
-ABS_BUILD_DIR="$BUILD_DIR"
+ABS_BUILD_DIR=""
 BUILD_DIR_VALID=1
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     fail_build_dir "Build directory unavailable (running kernel version invalid)"
 elif contains_control_char "$BUILD_DIR"; then
     fail_build_dir "Build directory path must not contain newlines or control characters"
 elif [ -d "$BUILD_DIR" ]; then
-    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
-    if contains_control_char "$REAL_PATH"; then
+    # Resolve symlinks before "..", just as the filesystem checks do.
+    # NUL framing preserves trailing newlines for the control character check.
+    cd_target="$BUILD_DIR"
+    case "$cd_target" in
+        /*) ;;
+        *) cd_target="./$cd_target" ;;
+    esac
+    if ! IFS= read -r -d '' ABS_BUILD_DIR < <(
+        CDPATH= cd -P -- "$cd_target" 2>/dev/null && printf '%s\0' "$PWD"
+    ); then
+        fail_build_dir "Build directory is not accessible: $BUILD_DIR"
+    elif contains_control_char "$ABS_BUILD_DIR"; then
         fail_build_dir "Build directory path must not contain newlines or control characters"
-    elif [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
-        fail_build_dir "Build directory is not accessible: $REAL_PATH"
+    elif [ ! -r "$ABS_BUILD_DIR" ] || [ ! -x "$ABS_BUILD_DIR" ]; then
+        fail_build_dir "Build directory is not accessible: $ABS_BUILD_DIR"
     else
-        cd_target="$BUILD_DIR"
-        case "$cd_target" in
-            /*) ;;
-            *) cd_target="./$cd_target" ;;
-        esac
-        if resolved_build_dir=$(CDPATH= cd -- "$cd_target" 2>/dev/null && pwd); then
-            ABS_BUILD_DIR="$resolved_build_dir"
-        fi
-        check_pass "Build directory exists: $REAL_PATH"
-        
+        check_pass "Build directory exists: $ABS_BUILD_DIR"
+
         # Check Makefile
-        if [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
+        if [ -f "$ABS_BUILD_DIR/Makefile" ] && [ -r "$ABS_BUILD_DIR/Makefile" ]; then
             check_pass "Kbuild Makefile exists"
-        elif [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+        elif [ -L "$ABS_BUILD_DIR/Makefile" ] && [ ! -e "$ABS_BUILD_DIR/Makefile" ]; then
             fail_build_dir "Kbuild Makefile symlink is broken"
-        elif [ -f "$BUILD_DIR/Makefile" ]; then
+        elif [ -f "$ABS_BUILD_DIR/Makefile" ]; then
             fail_build_dir "Kbuild Makefile is not readable"
         else
             fail_build_dir "Kbuild Makefile missing"
         fi
         
         # Check Module.symvers
-        if [ -f "$BUILD_DIR/Module.symvers" ] && [ -r "$BUILD_DIR/Module.symvers" ]; then
+        if [ -f "$ABS_BUILD_DIR/Module.symvers" ] && [ -r "$ABS_BUILD_DIR/Module.symvers" ]; then
             check_pass "Module.symvers exists"
-        elif [ -f "$BUILD_DIR/Module.symvers" ]; then
+        elif [ -f "$ABS_BUILD_DIR/Module.symvers" ]; then
             check_warn "Module.symvers is not readable (may affect some modules)"
         else
             check_warn "Module.symvers missing (may affect some modules)"
@@ -272,12 +274,6 @@ elif [ -e "$BUILD_DIR" ]; then
     fail_build_dir "Build directory is not a directory: $BUILD_DIR"
 else
     fail_build_dir "Build directory not found: $BUILD_DIR"
-fi
-if [ "$KERNEL_VER_VALID" -eq 1 ] && [ "$BUILD_DIR_VALID" -eq 1 ]; then
-    case "$ABS_BUILD_DIR" in
-        /*) ;;
-        *) ABS_BUILD_DIR="${PWD%/}/$ABS_BUILD_DIR" ;;
-    esac
 fi
 echo ""
 

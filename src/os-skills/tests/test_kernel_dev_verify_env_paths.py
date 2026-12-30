@@ -250,6 +250,29 @@ class TestKernelDevVerifyEnvPaths(unittest.TestCase):
                 )
                 self.assertEqual(list(tmpdir.iterdir()), [])
 
+    def test_symlink_parent_builds_in_the_tree_checked_in_step4(self) -> None:
+        for absolute in (False, True):
+            with self.subTest(absolute=absolute), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                caller = root / "caller"
+                target = root / "releases" / "current"
+                target.mkdir(parents=True)
+                expected = target.parent / "build"
+                _populate_mock_kbuild(expected)
+                # Both trees can build. An exit-code check alone would miss the mix-up.
+                _populate_mock_kbuild(caller / "build")
+                (caller / "active").symlink_to(target, target_is_directory=True)
+                override = Path("active/../build")
+                if absolute:
+                    override = caller / override
+                env, curdir_log, _ = _prepare_base_env(root, kernel_build_dir=str(override))
+
+                proc = _run_verify(self.bash, VERIFY_ENV_SH, caller, env)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"Build directory exists: {expected}", proc.stdout)
+                self.assertEqual(curdir_log.read_text(encoding="utf-8"), str(expected))
+
     def test_kernel_build_dir_injection_payloads_stay_literal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -349,7 +372,7 @@ class TestKernelDevVerifyEnvPaths(unittest.TestCase):
                     self.assertEqual(list(tmpdir.iterdir()), [])
 
     def test_newline_in_kernel_build_dir_fails_in_step4_and_skips_make(self) -> None:
-        cases = ("injected_make_rule", "existing_newline_dir")
+        cases = ("injected_make_rule", "existing_newline_dir", "symlink_to_trailing_newline")
         for label in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -363,6 +386,12 @@ class TestKernelDevVerifyEnvPaths(unittest.TestCase):
                         "pwn:\n"
                         f"\ttouch {sentinel}\n"
                     )
+                elif label == "symlink_to_trailing_newline":
+                    # The name without the final newline is also a valid, different tree.
+                    _populate_mock_kbuild(root / "build")
+                    _populate_mock_kbuild(root / "build\n")
+                    (root / "active").symlink_to(root / "build\n", target_is_directory=True)
+                    bad_build_dir = str(root / "active")
                 else:
                     nl_dir = root / "line1\nline2"
                     _populate_mock_kbuild(nl_dir)
