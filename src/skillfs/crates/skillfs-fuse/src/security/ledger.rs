@@ -45,9 +45,8 @@
 //! * `decision == "fallback"` **requires** `target` AND `targetKind`,
 //!   and the only currently accepted `targetKind` is
 //!   `"relative_to_skill_dir"`. The `target` is further restricted to
-//!   a relative path under `.skill-meta/versions/` with at least one
-//!   non-empty component after the prefix (e.g. `v000001.snapshot`,
-//!   `v000001/snapshot/`). Absolute paths and `..` traversal are
+//!   a relative path under `.skill-meta/versions/` ending in a named
+//!   snapshot (e.g. `v000001.snapshot`). Absolute paths and `..` traversal are
 //!   rejected so a malicious or buggy ledger cannot point SkillFS at an
 //!   arbitrary location.
 //! * `decision == "current"` ignores any `target` field (the entry is
@@ -480,7 +479,8 @@ pub(crate) fn validate_skill_name_component(name: &str) -> Result<(), LedgerErro
 ///   `.skill-meta/versions`;
 /// * has at least one component beyond the prefix (so a bare
 ///   `.skill-meta/versions` is rejected — that is a directory, not a
-///   snapshot).
+///   snapshot);
+/// * ends with a non-empty version name followed by `.snapshot`.
 ///
 /// The check is lexical only — the consumer is still responsible for
 /// joining the result onto the real skill directory and refusing the
@@ -568,6 +568,13 @@ fn validate_snapshot_target(raw: &str) -> Result<PathBuf, LedgerError> {
         return Err(LedgerError::InvalidField {
             field: "target",
             reason: format!("must be under '{LEDGER_SNAPSHOT_PREFIX}/<snapshot>', got '{raw}'"),
+        });
+    }
+    let leaf = raw.rsplit('/').next().unwrap_or_default();
+    if !leaf.ends_with(".snapshot") || leaf == ".snapshot" {
+        return Err(LedgerError::InvalidField {
+            field: "target",
+            reason: "must end in <version>.snapshot".to_string(),
         });
     }
     Ok(path.to_path_buf())
@@ -1426,6 +1433,10 @@ mod tests {
         // Bare prefix is rejected — no snapshot component.
         for bad in [
             ".skill-meta/versions",
+            ".skill-meta/versions/v1.snapshot.txt",
+            ".skill-meta/versions/v1snapshot",
+            ".skill-meta/versions/v1.SNAPSHOT",
+            ".skill-meta/versions/.snapshot",
             "/abs/path",
             ".skill-meta/other/v1",
             "scripts/v000001.snapshot",
