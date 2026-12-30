@@ -23,7 +23,6 @@ import json
 import math
 import os
 import queue
-import shutil
 import stat
 import subprocess
 import sys
@@ -71,6 +70,7 @@ from .infra import (check_gateway, cleanup_mock_services,
 from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
+from .pipeline import copy_session_archive
 from .preflight import (
     _extract_declared_fixtures,
     _resolve_fixture_path,
@@ -1071,10 +1071,7 @@ def _run_batch(
     def _preserve_session(session_file, task_id, trial):
         """Copy session file to trace_dir so subsequent trial cleanups can't destroy it."""
         stem = f"{task_id}_t{trial}_{os.urandom(4).hex()}"
-        safe_path = os.path.join(trace_dir, "sessions", f"{stem}.session.jsonl")
-        os.makedirs(os.path.dirname(safe_path), exist_ok=True)
-        shutil.copy2(session_file, safe_path)
-        return safe_path
+        return copy_session_archive(session_file, trace_dir, stem)
 
     def _execute_one(task_yaml, task_dir, trial, task_slots):
         """Execute a single task run (agent phase). Runs in thread pool."""
