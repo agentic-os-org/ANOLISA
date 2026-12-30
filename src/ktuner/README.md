@@ -278,6 +278,34 @@ A readable block directory with no matching devices returns `{"disks":[]}`
 and exit code 0. If the directory cannot be listed completely, the command
 exits with code 2 and writes a JSON error to stderr.
 
+### pressure output
+
+Measure recent CPU, memory and I/O stalls without root access or tuning writes.
+
+```bash
+ktuner pressure
+ktuner pressure --interval-ms 500
+```
+
+The command reads Linux [Pressure Stall Information](https://docs.kernel.org/accounting/psi.html)
+twice, with one wait of `interval_ms` milliseconds (default 1000, minimum 1).
+The scope is the system visible through `/proc/pressure`. A container may see
+host pressure here. The sample does not affect the check score.
+
+For example, an I/O reading of `{"elapsed_us":500120,"some_us":8200,"full_us":1300}`
+means at least one task waited for I/O for 8,200 microseconds during the
+measured interval. The 1,300 microseconds when all active tasks waited
+are already part of that time.
+
+The JSON contains `scope` (`system`), `interval_ms` and one reading each for
+`cpu`, `memory` and `io`. Each reading uses its own monotonic elapsed time and
+the change in cumulative stall counters. A missing or decreasing `some`
+counter makes that reading `null`. A missing or decreasing `full` counter
+makes only `full_us` null. System CPU full pressure is undefined, so its
+`full_us` is always null. Zero means no recorded increase. Exit 0 requires
+at least one usable reading. With none, the command prints a JSON error on
+stderr and exits 2.
+
 ### why output
 
 `ktuner why <param>` explains one parameter. A parameter the rules recommend

@@ -262,7 +262,7 @@ These are link speeds. KTuner does not measure throughput.
 | Command | Root | Effect |
 |---------|------|--------|
 | `diff` | No | Reads only the two named reports |
-| `check`, `why` | No | Read-only diagnosis; never writes the kernel |
+| `check`, `why`, `pressure` | No | Read-only diagnosis; never writes the kernel |
 | `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
 | `tune`, `fix`, `rollback` | Yes (`sudo`) | Writes `/proc/sys`; refuses to run if not root. `rollback --list` is read-only but shares the root gate (the ledger is 0600 under a 0700 root-owned dir) |
 
@@ -308,6 +308,18 @@ The command exits `0` when all three objects are empty and `1` on any change.
 Use complete `check` output. An unreadable file, missing required report or
 advice field, empty parameter name or repeated name within a report gives
 exit `2` and a JSON error on stderr with no stdout.
+
+---
+
+## Sample resource pressure
+
+Run `ktuner pressure --interval-ms 500` to measure system-wide CPU, memory
+and I/O stalls across one wait. Omit the option for a one-second sample.
+Compare each `some_us` with its own measured `elapsed_us`. The `full_us`
+value is included in `some_us` and is always null for system CPU.
+A null resource has no usable pair of readings. Zero means the counter
+did not advance. A container may see host pressure. The command changes
+no settings and exits 2 with a JSON error when all readings are unavailable.
 
 ---
 

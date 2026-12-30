@@ -8,6 +8,9 @@ use serde_json::json;
 #[path = "ktuner/diff.rs"]
 mod diff;
 
+#[path = "ktuner/pressure.rs"]
+mod pressure;
+
 #[derive(Parser)]
 #[command(name = "ktuner", version, about = "Deterministic kernel-tuning engine")]
 struct Cli {
@@ -56,6 +59,12 @@ enum Commands {
         /// Apply only this parameter; may be repeated
         #[arg(long)]
         only: Vec<String>,
+    },
+    /// Measure system-wide CPU, memory and I/O stalls without changing settings
+    Pressure {
+        /// Time between counter reads in milliseconds (at least one)
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..))]
+        interval_ms: u32,
     },
     /// Fix a single parameter
     Fix {
@@ -146,6 +155,10 @@ fn main() {
             exclude,
             only,
         } => cmd_tune(dry_run, conservative, cats, exclude, only),
+        Commands::Pressure { interval_ms } => pressure::sample(interval_ms).and_then(|body| {
+            print_json(&body)?;
+            Ok(0)
+        }),
         Commands::Fix { param, dry_run } => cmd_fix(&param, dry_run),
         Commands::Why { params } => cmd_why(&params),
         Commands::Disks => cmd_disks(),
