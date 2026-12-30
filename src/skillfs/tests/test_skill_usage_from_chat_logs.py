@@ -139,12 +139,38 @@ class TestSkillArguments(ChatLogsTestCase):
         self.assertIn("Total skill invocations: 4", proc.stdout)
 
 
+class TestChatDecoding(ChatLogsTestCase):
+    def test_only_possible_calls_need_json_decoding(self) -> None:
+        self.write_log([
+            event([{"text": "question"}]),
+            event([skill_call("triage")]),
+            event([{"functionResponse": {"name": "skill", "response": [1, 2]}}]),
+            event([{"text": "done"}]),
+        ])
+        parse = runpy.run_path(str(SCRIPT))["parse_function_calls"]
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(list(parse(self.log)), [("skill", "triage", TS)])
+        self.assertEqual(loads.call_count, 1)
+
+    def test_escaped_keys_count_but_lookalikes_do_not(self) -> None:
+        self.write_log([
+            event([{"text": "functionCall"}]),
+            event([{"functionResponse": skill_call("nested")}]),
+            event([skill_call("alpha")]).replace("functionCall", r"function\u0043all"),
+            event([skill_call("beta")]).replace("functionCall", r"\u0066unctionCall"),
+        ])
+        parse = runpy.run_path(str(SCRIPT))["parse_function_calls"]
+        self.assertEqual(
+            list(parse(self.log)), [("skill", "alpha", TS), ("skill", "beta", TS)]
+        )
+
+
 class TestMalformedEntries(ChatLogsTestCase):
     @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
     def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
         cases = {
-            "integer": '{"n":' + "9" * 4301 + "}",
-            "nesting": "[" * 2000 + "]" * 2000,
+            "integer": '{"functionCall":' + "9" * 4301 + "}",
+            "nesting": '{"functionCall":' + "[" * 2000 + "]" * 2000 + "}",
         }
         for case, line in cases.items():
             with self.subTest(case=case):
