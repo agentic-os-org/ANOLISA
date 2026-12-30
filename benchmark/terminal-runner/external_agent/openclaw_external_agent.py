@@ -2498,25 +2498,40 @@ class OpenClawExternalAgent(BaseAgent):
         return candidates[0] if candidates else None
 
     @staticmethod
-    def _skip_invalid_record(text: str, start: int) -> int:
+    def _skip_invalid_record(text: str, start: int, unclosed: set[int]) -> int:
         """Find the end of a log value without decoding it or recursing."""
         depth = 0
+        # Recovery restarts by line. Track the outermost open container of
+        # each later line, even when it follows a balanced prefix like [info].
+        openers: dict[int, int] = {}
+        track = False
         quoted = False
         pos = start
         while pos < len(text):
             char = text[pos]
             pos += 1
+            if char == "\n":
+                track = True
             if quoted and char == "\\":
                 pos += 1  # Escaped quote or backslash.
             elif char == '"':
                 quoted = not quoted
             elif not quoted:
                 if char in "[{":
+                    if pos - 1 in unclosed:
+                        break
                     depth += 1
+                    if track:
+                        openers[depth] = pos - 1
+                        track = False
                 elif char in "]}":
+                    if openers.pop(depth, None) is not None:
+                        track = True
                     depth -= 1
                     if depth == 0:
                         return pos
+        # Each remaining opener would scan to EOF again on its own.
+        unclosed.update(openers.values())
         # A truncated log may precede a valid reply on the next line.
         newline = text.find("\n", start)
         return len(text) if newline == -1 else newline + 1
@@ -2530,6 +2545,7 @@ class OpenClawExternalAgent(BaseAgent):
 
         results: list[dict[str, Any]] = []
         decoder = json.JSONDecoder(strict=False, object_pairs_hook=_reply_object)
+        unclosed: set[int] = set()
         pos = 0
         while match := _JSON_CONTAINER_RE.search(cleaned, pos):
             start = match.start()
@@ -2544,7 +2560,7 @@ class OpenClawExternalAgent(BaseAgent):
                 if isinstance(exc, json.JSONDecodeError) and exc.pos == start + 1:
                     pos = start + 1
                 else:
-                    pos = OpenClawExternalAgent._skip_invalid_record(cleaned, start)
+                    pos = OpenClawExternalAgent._skip_invalid_record(cleaned, start, unclosed)
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
