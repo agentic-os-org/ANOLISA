@@ -370,7 +370,10 @@ class TestAliyunEcsMetadata(unittest.TestCase):
         return any(argv[i : i + 2] == [flag, value] for i in range(len(argv) - 1))
 
     def test_v2_fails_closed_on_empty_or_invalid_token(self) -> None:
-        bad = ("", "\n", "\r\n", "   ", "\t ", "tok1\ntok2", "tok1\r\ntok2\r\n", "a b", "a\x01b")
+        bad = (
+            "", "\n", "\r\n", "   ", "\t ", "tok1\ntok2", "tok1\r\ntok2\r\n",
+            "tok1\n\n", "tok1\r\n\n", "a b", "a\x01b",
+        )
         for token_output in bad:
             with self.subTest(token=token_output), tempfile.TemporaryDirectory() as tmp:
                 proc, calls = run_metadata(
@@ -419,8 +422,13 @@ class TestAliyunEcsMetadata(unittest.TestCase):
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("/latest/api/token", calls[0])
 
-    def test_v2_strips_trailing_cr_from_token(self) -> None:
-        for token_output in ("test-token\r\n", "test-token\r"):
+    def test_v2_preserves_token_when_stripping_line_ending(self) -> None:
+        cases = (
+            ("test-token\r\n", "test-token"),
+            ("test-token\r", "test-token"),
+            ("test-token.\n", "test-token."),
+        )
+        for token_output, expected_token in cases:
             with self.subTest(token=token_output), tempfile.TemporaryDirectory() as tmp:
                 proc, _, argv_calls = run_metadata_with_argv(
                     Path(tmp).resolve(), self.bash, "--v2", "instance-id", token_output=token_output
@@ -428,7 +436,7 @@ class TestAliyunEcsMetadata(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stdout.strip(), "i-123456")
                 self.assertEqual(len(argv_calls), 2)
-                self.assertIn("X-aliyun-ecs-metadata-token: test-token", argv_calls[1])
+                self.assertIn(f"X-aliyun-ecs-metadata-token: {expected_token}", argv_calls[1])
 
     def test_v2_validates_token_ttl_and_v1_unaffected(self) -> None:
         for bad_ttl in ("0", "21601", "-1", "abc", "01", "100000"):
