@@ -231,6 +231,40 @@ fn markdown_text_table_keeps_escaped_pipes_inside_cells() {
 }
 
 #[test]
+fn markdown_table_keeps_literal_backslashes_in_cells() {
+    // (cell source, rendered cell); GitHub renders the same text.
+    let cells = [
+        (r"`grep -E '\.log$'`", r"grep -E '\.log$'"),
+        (r"C:\Users\bob", r"C:\Users\bob"),
+        (r"SELECT \*", "SELECT *"),
+        (r"`ps \| wc`", "ps | wc"),
+        (r"ps \| wc -l", "ps | wc -l"),
+        (r"`a\\|b`", r"a\|b"),
+        (r"tail\", r"tail\"),
+        (r"`end\`", r"end\"),
+    ];
+    let mut markdown = "| Source | Next |\n| --- | --- |".to_string();
+    for (source, _) in cells {
+        markdown.push_str(&format!("\n| {source} | next |"));
+    }
+
+    let plain = RatatuiInlineRenderer::plain_with_width(70).markdown_text_lines(&markdown);
+    let rows = plain
+        .iter()
+        .filter_map(|line| line.strip_prefix("| ")?.strip_suffix("| next |"))
+        .map(str::trim_end)
+        .collect::<Vec<_>>();
+    assert_eq!(rows, cells.map(|(_, rendered)| rendered), "{plain:?}");
+
+    let rich = RatatuiInlineRenderer::with_width(70)
+        .markdown_text_lines(&markdown)
+        .join("\n");
+    for (source, rendered) in cells {
+        assert!(rich.contains(rendered), "{source}: {rich}");
+    }
+}
+
+#[test]
 fn plain_markdown_text_keeps_ascii_table_fallback() {
     let markdown = "| 命令 | 说明 |\n\
         | --- | --- |\n\
