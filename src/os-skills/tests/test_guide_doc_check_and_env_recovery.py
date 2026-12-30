@@ -101,12 +101,12 @@ class TestCLocaleEncodingSafety(unittest.TestCase):
         self.assertEqual(raw_chk.getvalue().decode("utf-8"), "[警告] 路径异常\n")
 
     def test_setup_env_subprocess_handles_ascii_locale_output(self) -> None:
-        home_dir = self.root / "home"
-        _make_fake_venv(home_dir / ".cache" / "anolisa" / ".venv")
+        home_dir = self.root / os.fsdecode("测试用户".encode("utf-8"))
+        venv_python = _make_fake_venv(home_dir / ".cache" / "anolisa" / ".venv")
         driver = (
             "import sys, subprocess\n"
             "sys.dont_write_bytecode = True\n"
-            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "sys.path.insert(0, sys.argv[1])\n"
             "import setup_env\n"
             "setup_env.subprocess.run = lambda *a, **kw: "
             "subprocess.CompletedProcess(a[0], 0, b'', b'')\n"
@@ -126,11 +126,15 @@ class TestCLocaleEncodingSafety(unittest.TestCase):
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
-        proc = subprocess.run([sys.executable, "-c", driver], capture_output=True, env=env, timeout=15)
+        proc = subprocess.run(
+            [sys.executable, "-c", driver, str(SCRIPTS_DIR)],
+            capture_output=True, env=env, timeout=15,
+        )
         stdout = proc.stdout.decode("utf-8", errors="strict")
         stderr = proc.stderr.decode("utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, f"stderr={stderr!r} stdout={stdout!r}")
         self.assertIn("[跳过]", stdout)
+        self.assertIn(os.fsencode(venv_python), proc.stdout)
 
     def test_check_docs_subprocess_handles_ascii_locale_and_utf8_child_pipes(self) -> None:
         fake_scripts = self.root / "scripts"
@@ -146,20 +150,20 @@ class TestCLocaleEncodingSafety(unittest.TestCase):
             "    sys.exit(1)\n",
             encoding="utf-8",
         )
-        static_dir = self.root / "static"
+        static_dir = self.root / os.fsdecode("静态文档".encode("utf-8"))
         _write_pages(static_dir, "**爬取时间**: 2020-01-01 00:00:00", count=PAGE_COUNT)
         cache_dir = self.root / "cache" / "reference"
         driver = (
             "import sys\n"
             "from pathlib import Path\n"
             "sys.dont_write_bytecode = True\n"
-            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "sys.path.insert(0, sys.argv.pop(1))\n"
             "import check_docs\n"
-            f"check_docs.SCRIPT_DIR = Path({str(fake_scripts)!r})\n"
-            f"check_docs.STATIC_DIR = Path({str(static_dir)!r})\n"
-            f"check_docs.USER_CACHE_DIR = Path({str(self.root / 'cache')!r})\n"
-            f"check_docs.CACHE_DIR = Path({str(cache_dir)!r})\n"
-            f"check_docs.VENV_DIR = Path({str(self.root / 'missing_venv')!r})\n"
+            "check_docs.SCRIPT_DIR = Path(sys.argv[1])\n"
+            "check_docs.STATIC_DIR = Path(sys.argv[2])\n"
+            "check_docs.CACHE_DIR = Path(sys.argv[3])\n"
+            "check_docs.USER_CACHE_DIR = check_docs.CACHE_DIR.parent\n"
+            "check_docs.VENV_DIR = Path(sys.argv[4])\n"
             "sys.exit(check_docs.main())\n"
         )
         env = dict(os.environ)
@@ -173,20 +177,26 @@ class TestCLocaleEncodingSafety(unittest.TestCase):
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
-        proc = subprocess.run([sys.executable, "-c", driver], capture_output=True, env=env, timeout=20)
+        proc = subprocess.run(
+            [
+                sys.executable, "-c", driver, str(SCRIPTS_DIR), str(fake_scripts),
+                str(static_dir), str(cache_dir), str(self.root / "missing_venv"),
+            ],
+            capture_output=True, env=env, timeout=20,
+        )
         stdout = proc.stdout.decode("utf-8", errors="strict")
         stderr = proc.stderr.decode("utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, f"stderr={stderr!r} stdout={stdout!r}")
         self.assertIn("无法连接镜像源", stdout)
         self.assertIn("[兜底]", stdout)
-        self.assertEqual(stdout.strip().splitlines()[-1], str(static_dir))
+        self.assertEqual(stdout.strip().splitlines()[-1].encode("utf-8"), os.fsencode(static_dir))
 
     def test_check_docs_subprocess_calls_pass_explicit_utf8_encoding(self) -> None:
         fake_scripts = self.root / "scripts"
         fake_scripts.mkdir()
         shutil.copy2(SCRIPTS_DIR / "setup_env.py", fake_scripts / "setup_env.py")
         (fake_scripts / "crawl_docs.py").write_text("# stub\n", encoding="utf-8")
-        cache_dir = self.root / "cache" / "reference"
+        cache_dir = self.root / "cache" / os.fsdecode("参考资料".encode("utf-8"))
         cache_dir.mkdir(parents=True)
         fail_proc = subprocess.CompletedProcess(args=[], returncode=1, stdout="[失败] 模拟错误\n", stderr="")
 
@@ -206,9 +216,11 @@ class TestCLocaleEncodingSafety(unittest.TestCase):
             mock.patch.object(check_docs, "USER_CACHE_DIR", self.root / "cache"),
             mock.patch.object(check_docs, "ensure_venv", return_value=Path(sys.executable)),
             mock.patch.object(check_docs.subprocess, "run", return_value=fail_proc) as run_mock,
-            redirect_stdout(io.StringIO()),
+            redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")) as output,
         ):
             self.assertFalse(check_docs.run_crawl(cache_dir))
+            output.flush()
+            self.assertIn(os.fsencode(cache_dir), output.buffer.getvalue())
             self.assertEqual(run_mock.call_args[1].get("encoding"), "utf-8")
             self.assertEqual(run_mock.call_args[1].get("errors"), "replace")
 

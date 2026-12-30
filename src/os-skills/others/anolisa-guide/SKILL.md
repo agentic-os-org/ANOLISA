@@ -16,6 +16,8 @@ description: Use this skill when the user asks about ANOLISA, Alibaba Cloud Linu
 python3 <skill-dir>/scripts/check_docs.py
 ```
 
+检查成功后，输出的最后一行是所选文档目录。即使在 `LC_ALL=C` 且禁用 Python UTF-8 模式时，UTF-8 编码的中文路径也会按原样输出。`setup_env.py --check` 成功时同样返回可用的虚拟环境解释器路径。
+
 ### 文档选择优先级
 
 脚本按以下优先级选择文档：

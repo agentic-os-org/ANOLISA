@@ -118,6 +118,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = SCRIPT_DIR.parent / "reference"
 
 
+def _output_path(path: Path) -> str:
+    """Recover UTF-8 path bytes decoded with surrogateescape under LC_ALL=C."""
+    if sys.getfilesystemencoding() == "ascii":
+        try:
+            return os.fsencode(path).decode("utf-8")
+        except UnicodeError:
+            pass
+    return str(path)
+
+
 def _configure_stdio_utf8() -> None:
     """Ensure stdout/stderr can emit UTF-8 diagnostics under ASCII locales."""
     for stream in (sys.stdout, sys.stderr):
@@ -571,7 +581,7 @@ def run_crawl(output_dir: Path) -> bool:
             if fresh:
                 print(f"[复用缓存] 其他进程已完成文档更新（{msg}）")
                 return True
-        print(f"[爬取] 正在更新文档到: {output_dir}")
+        print(f"[爬取] 正在更新文档到: {_output_path(output_dir)}")
         sub_env = _build_subprocess_env()
         run_kwargs = {}
         if lock_fd >= 0:
@@ -702,7 +712,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if fresh:
             # 静态文档新鲜，直接使用
             print(f"[使用静态] {msg}")
-            print(STATIC_DIR)
+            print(_output_path(STATIC_DIR))
             return 0
         
         # 静态文档过期，进入更新流程
@@ -740,7 +750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if fresh:
                 # 缓存文档新鲜，使用缓存
                 print(f"[使用缓存] {msg}")
-                print(CACHE_DIR)
+                print(_output_path(CACHE_DIR))
                 return 0
 
             # 缓存过期，更新缓存
@@ -756,13 +766,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[失败] 无法创建缓存目录: {e}")
 
     if cache_ready and run_crawl(CACHE_DIR):
-        print(CACHE_DIR)
+        print(_output_path(CACHE_DIR))
         return 0
     
     # 4. 爬取失败，使用静态文档兜底
     if _has_usable_static_fallback(STATIC_DIR):
         print("[兜底] 使用静态文档")
-        print(STATIC_DIR)
+        print(_output_path(STATIC_DIR))
         return 0
     
     # 5. 完全失败

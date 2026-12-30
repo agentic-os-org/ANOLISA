@@ -207,6 +207,16 @@ def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
         return True, exc
 
 
+def _output_path(path: Path) -> str:
+    """Recover UTF-8 path bytes decoded with surrogateescape under LC_ALL=C."""
+    if sys.getfilesystemencoding() == "ascii":
+        try:
+            return os.fsencode(path).decode("utf-8")
+        except UnicodeError:
+            pass
+    return str(path)
+
+
 def _configure_stdio_utf8() -> None:
     """Ensure stdout/stderr can emit UTF-8 diagnostics under ASCII locales."""
     for stream in (sys.stdout, sys.stderr):
@@ -507,13 +517,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # 仅检查
     if args.check:
         if check_venv():
-            print(str(get_venv_python()))
+            print(_output_path(get_venv_python()))
             sys.exit(0)
         else:
             print("NOT_READY")
             sys.exit(1)
     if not args.force and check_venv():
-        print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
+        print(f"[跳过] 虚拟环境已就绪: {_output_path(get_venv_python())}")
         sys.exit(0)
     _ensure_safe_parent_dir(VENV_DIR.parent)
     if _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR):
@@ -579,7 +589,7 @@ def _run_locked_setup(args):
                     sys.exit(1)
                 clean_partial = True
             # 创建虚拟环境
-            print(f"[创建] {VENV_DIR}")
+            print(f"[创建] {_output_path(VENV_DIR)}")
             if not create_venv():
                 failure_message = "创建虚拟环境失败"
             else:
@@ -597,7 +607,7 @@ def _run_locked_setup(args):
 
     if ready_before_setup:
         _cleanup_venv_backup(backup_dir)
-        print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
+        print(f"[跳过] 虚拟环境已就绪: {_output_path(get_venv_python())}")
         sys.exit(0)
     if failure_message is not None:
         _restore_or_cleanup_failed_venv(
@@ -609,7 +619,7 @@ def _run_locked_setup(args):
     _cleanup_venv_backup(backup_dir)
 
     # 输出 Python 路径供后续使用
-    print(f"[完成] {get_venv_python()}")
+    print(f"[完成] {_output_path(get_venv_python())}")
     sys.exit(0)
 
 
