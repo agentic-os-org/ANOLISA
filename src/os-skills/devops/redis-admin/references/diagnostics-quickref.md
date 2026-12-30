@@ -77,7 +77,7 @@ large output and never open an interactive shell or run `MONITOR`.
 | `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago\|master_link_down_since_seconds\|master_sync_in_progress'` | Replica link and sync state. When down, use a nonnegative `master_link_down_since_seconds` for duration. Last I/O can stay at `-1`. |
 | `reply=$(redis-cli -p 26379 -2 -e --json SENTINEL masters) && python3 scripts/redis_sentinel.py <<<"$reply"` | Up to 20 monitored masters, flagged rows first |
 | `reply=$(redis-cli -p 26379 -2 -e --json SENTINEL replicas "$master") && python3 scripts/redis_sentinel.py <<<"$reply"` | Up to 20 replicas of the selected master, flagged rows first |
-| `redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name "$master"` | Current promoted master address per Sentinel |
+| `reply=$(redis-cli -p 26379 -2 -e --json SENTINEL get-master-addr-by-name "$master") && python3 scripts/redis_sentinel.py --master-addr <<<"$reply"` | Host and port on separate lines. An unknown master name fails the check |
 
 Run the [Sentinel checks](../SKILL.md#replication-health-read-only) from
 the `redis-admin` directory in Bash with Python 3 and redis-cli 7.x. Set

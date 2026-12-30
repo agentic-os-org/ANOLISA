@@ -1,8 +1,9 @@
-"""Summarize redis-cli -2 --json SENTINEL masters or replicas on stdin."""
+"""Read a redis-cli -2 --json Sentinel listing or master address from stdin."""
 
+import argparse
 import json
 import sys
-from typing import Dict
+from typing import Dict, Sequence
 
 LIMIT = 20
 IDENTITY = ("name", "ip", "port", "flags")
@@ -47,10 +48,38 @@ def load_reply(stream=None):
     return json.loads(raw.lstrip("\ufeff"))
 
 
-def main() -> int:
+def master_address(reply: object) -> str:
+    # RESP2 encodes both the advertised host and port as bulk strings.
+    if not isinstance(reply, list) or len(reply) != 2:
+        raise ValueError
+    host, port = reply
+    if not isinstance(host, str) or not host or not host.isprintable() or " " in host:
+        raise ValueError
+    if not (
+        isinstance(port, str)
+        and 1 <= len(port) <= 5
+        and all("0" <= digit <= "9" for digit in port)
+        and 1 <= int(port) <= 65535
+    ):
+        raise ValueError
+    return f"{host}\n{port}"
+
+
+def main(argv: Sequence[str] = ()) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--master-addr", action="store_true", help="read a master address reply"
+    )
+    args = parser.parse_args(argv)
     alerts, others = [], []
     try:
         reply = load_reply(sys.stdin)
+        if args.master_addr:
+            if reply is None:
+                print("Sentinel reported an unknown master name", file=sys.stderr)
+                return 1
+            print(master_address(reply))
+            return 0
         if not isinstance(reply, list):
             raise ValueError
         # Check every row before displaying a bounded view of the reply.
@@ -62,7 +91,8 @@ def main() -> int:
             else:
                 others.append(row)
     except (ValueError, OSError, RecursionError):
-        print("Expected a Sentinel list from redis-cli -2 --json", file=sys.stderr)
+        kind = "master address" if args.master_addr else "list"
+        print(f"Expected a Sentinel {kind} from redis-cli -2 --json", file=sys.stderr)
         return 1
 
     shown = (alerts + others)[:LIMIT]
@@ -73,4 +103,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

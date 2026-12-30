@@ -436,21 +436,31 @@ from 26379. Set `master` to the monitored name for the last two commands.
 ```bash
 reply=$(redis-cli -p 26379 -2 -e --json SENTINEL masters) && python3 scripts/redis_sentinel.py <<<"$reply"
 reply=$(redis-cli -p 26379 -2 -e --json SENTINEL replicas "$master") && python3 scripts/redis_sentinel.py <<<"$reply"
-redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name "$master"
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL get-master-addr-by-name "$master") && python3 scripts/redis_sentinel.py --master-addr <<<"$reply"
 ```
 
 One instance can fill 40 raw lines. The helper reads the entire RESP2
 JSON reply and shows up to 20 complete summaries. It puts instances with
 `s_down`, `o_down`, `disconnected`, `master_down`, `failover_in_progress`
 or a replica link error first. Check `flagged` and `omitted` against the
-total. If any rows were omitted, report partial coverage. If either step
-fails, report the diagnostic and leave the topology unknown.
+total. If any rows were omitted, report partial coverage.
+
+The address lookup prints the host and port on separate lines. An unknown
+master name returns a null reply. The helper rejects that reply and
+incomplete addresses. If the client or helper fails, report the diagnostic
+and leave the topology unknown.
 
 `redis_sentinel.py` accepts the reply from a binary or text stdin stream
-and ignores a leading UTF-8 BOM. When stdin is missing or unreadable, or
-the reply is not a JSON list of RESP2 instance arrays, it prints
+and ignores a leading UTF-8 BOM. In listing mode, if stdin is missing or
+unreadable, or the reply is not a JSON list of RESP2 instance arrays,
+it prints
 `Expected a Sentinel list from redis-cli -2 --json` to stderr and exits
 non-zero without a traceback.
+
+In `--master-addr` mode, missing or unreadable stdin and malformed replies
+produce `Expected a Sentinel master address from redis-cli -2 --json`.
+A JSON `null` reply produces `Sentinel reported an unknown master name`.
+Both diagnostics go to stderr with a non-zero exit and no address on stdout.
 
 Never run `SENTINEL FAILOVER`, `SENTINEL RESET`, `SENTINEL REMOVE`,
 `SENTINEL MONITOR`, or `SENTINEL SET` - failover and monitor changes

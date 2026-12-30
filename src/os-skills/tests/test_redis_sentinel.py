@@ -1,4 +1,4 @@
-"""Exercise the read-only Sentinel listings shipped with redis-admin."""
+"""Exercise the read-only Sentinel checks shipped with redis-admin."""
 
 import json
 import shutil
@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from typing import Optional
 
 SKILL = Path(__file__).resolve().parents[1] / "devops" / "redis-admin"
 
@@ -27,9 +28,9 @@ def record(name: str, flags: str = "master", **details: str) -> list:
     return [value for pair in row.items() for value in pair]
 
 
-def summarize(reply: str) -> subprocess.CompletedProcess:
+def summarize(reply: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "scripts/redis_sentinel.py"],
+        [sys.executable, "scripts/redis_sentinel.py", *args],
         cwd=SKILL,
         input=reply,
         capture_output=True,
@@ -39,7 +40,7 @@ def summarize(reply: str) -> subprocess.CompletedProcess:
 
 
 def listing(
-    doc: str, verb: str, records: list, status: int
+    doc: str, verb: str, records: Optional[list], status: int
 ) -> subprocess.CompletedProcess:
     text = (SKILL / doc).read_text(encoding="utf-8")
     (line,) = (
@@ -50,11 +51,14 @@ def listing(
     if line.startswith("|"):
         line = line.split("`")[1].replace(r"\|", "|")
     line = line.replace("<name>", '"$master"').replace("<master-name>", '"$master"')
+    rows = records or []
+    if verb == "get-master-addr-by-name":
+        rows = [rows]
     return subprocess.run(
         ["bash", "-c", CLI + line],
         env={
             "PYTHON": sys.executable,
-            "RAW": "\n".join(value for row in records for value in row),
+            "RAW": "\n".join(value for row in rows for value in row),
             "REPLY": json.dumps(records),
             "STATUS": str(status),
             "master": "main db",
@@ -94,6 +98,53 @@ class SentinelTests(unittest.TestCase):
                     failed = listing(doc, verb, records, 7)
                     self.assertEqual(failed.returncode, 7)
                     self.assertEqual(failed.stdout, "")
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_master_address_in_both_guides(self) -> None:
+        verb = "get-master-addr-by-name"
+        address = ["2001:db8::7", "6380"]
+        for doc in ("SKILL.md", "references/diagnostics-quickref.md"):
+            with self.subTest(doc=doc):
+                missing = listing(doc, verb, None, 0)
+                self.assertEqual(missing.returncode, 1)
+                self.assertEqual(missing.stdout, "")
+                self.assertIn("unknown master", missing.stderr)
+
+                found = listing(doc, verb, address, 0)
+                self.assertEqual(found.returncode, 0, found.stderr)
+                self.assertEqual(found.stdout, "2001:db8::7\n6380\n")
+                self.assertEqual(
+                    found.stderr.splitlines(),
+                    ["-p", "26379", "-2", "-e", "--json", "SENTINEL", verb, "main db"],
+                )
+
+                failed = listing(doc, verb, address, 7)
+                self.assertEqual(failed.returncode, 7)
+                self.assertEqual(failed.stdout, "")
+
+    def test_master_address_requires_a_complete_pair(self) -> None:
+        found = summarize('["db.example.test", "6379"]', "--master-addr")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertEqual(found.stdout, "db.example.test\n6379\n")
+
+        for reply in (
+            [],
+            ["db"],
+            ["db", "6379", "extra"],
+            ["", "6379"],
+            ["db\nextra", "6379"],
+            ["db", 6379],
+            ["db", ""],
+            ["db", "６３７９"],
+            ["db", "0"],
+            ["db", "65536"],
+            ["db", "err"],
+        ):
+            with self.subTest(reply=reply):
+                result = summarize(json.dumps(reply), "--master-addr")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("master address", result.stderr)
 
     def test_instance_limit_prioritizes_link_errors_and_failover(self) -> None:
         rows = [record(str(i)) for i in range(21)]
