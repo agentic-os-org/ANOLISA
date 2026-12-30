@@ -1179,6 +1179,15 @@ fn markdown_code_fence_ignores_info_string_and_closes_on_longer_fence() {
 }
 
 #[test]
+fn markdown_inline_code_preserves_literal_emphasis_markers() {
+    let model = MarkdownRenderModel::parse("Call `__init__` with `**kwargs` or use `2 ** 3`.", 80);
+    let expected = "Call __init__ with **kwargs or use 2 ** 3.";
+
+    assert_eq!(model.plain_text_lines(), [expected]);
+    assert_eq!(model.rich_text_lines(), [expected]);
+}
+
+#[test]
 fn markdown_stream_does_not_flush_early_on_nested_info_string_fence() {
     let renderer = RatatuiInlineRenderer::plain_with_width(80);
     let mut stream = renderer.stream_markdown_agent();
