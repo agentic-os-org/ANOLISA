@@ -434,6 +434,47 @@ print('{{"meta":{{"aborted":true}}}}')
     assert os.environ["OPENCLAW_CONFIG"] == str(tmp_path / "host-legacy.json")
 
 
+@pytest.mark.parametrize("host_key", [None, ""])
+def test_declared_model_keeps_inherited_api_in_both_trial_files(
+    runner: Any, tmp_path: Path, host_key: str | None
+) -> None:
+    models = [
+        {"id": "trial", "name": "Trial", "maxTokens": 4096},
+        {"id": "other", "name": "Other", "api": "openai-responses"},
+    ]
+    provider: dict[str, Any] = {
+        "api": "anthropic-messages",
+        "baseUrl": "https://host.invalid",
+        "headers": {"X-Host-Only": "fixture"},
+        "models": models,
+    }
+    if host_key is not None:
+        provider["apiKey"] = host_key
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    original = _write_json(host, {"models": {"providers": {"custom": provider}}})
+    cache = Path("agents/main/agent/models.json")
+    cached = _write_json(host.parent / cache, {"providers": {}})
+    env = {"CUSTOM_API_KEY": "trial", "CUSTOM_BASE_URL": "https://trial.invalid"}
+    agent = runner.OpenClawExternalAgent(model_name="custom/trial", extra_env=env)
+    agent._profile_name = "inherited-api"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stop"))
+
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    trial = Path(result["openclaw_profile_dir"])
+    config = json.loads((trial / "openclaw.json").read_text(encoding="utf-8"))
+    synced = json.loads((trial / cache).read_text(encoding="utf-8"))
+    expected = {
+        "baseUrl": "https://trial.invalid",
+        "apiKey": "trial",
+        "api": "anthropic-messages",
+        "models": models,
+    }
+    assert config["models"]["providers"]["custom"] == expected
+    assert synced["providers"]["custom"] == expected
+    assert host.read_text(encoding="utf-8") == original
+    assert (host.parent / cache).read_text(encoding="utf-8") == cached
+
+
 @pytest.mark.parametrize("override_url", [False, True])
 @pytest.mark.parametrize("host_key", ["", "fixture"])
 def test_new_model_inherits_provider_api(

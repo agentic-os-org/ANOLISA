@@ -1298,7 +1298,13 @@ class OpenClawExternalAgent(BaseAgent):
                 # Filtering removed a provider without a host key. The trial
                 # supplies its own credentials, so recover model declarations
                 # without importing the discarded endpoint or provider headers.
-                declaration = _dict_or_empty(_dict_or_empty(raw_providers).get(provider_name))
+                declaration = _dict_or_empty(
+                    _dict_or_empty(raw_providers).get(provider_name)
+                )
+                # Existing models can inherit their protocol from the provider.
+                api = declaration.get("api")
+                if isinstance(api, str) and api.strip():
+                    prov["api"] = api.strip()
             prov["models"] = _ensure_provider_models(
                 declaration.get("models"), model_id, declaration.get("api")
             )
