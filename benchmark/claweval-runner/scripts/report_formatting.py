@@ -22,6 +22,7 @@ import os
 import posixpath
 import sys
 import unicodedata
+from itertools import zip_longest
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -641,11 +642,17 @@ def _display_width(text: str) -> int:
     )
 
 
+def _cell_lines(cell: str) -> list[str]:
+    # Keep empty cells and trailing blank lines in the physical row count.
+    return str(cell).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
 def col_widths(rows: list[list[str]]) -> list[int]:
     widths = [0] * len(rows[0])
     for row in rows:
         for i, cell in enumerate(row):
-            widths[i] = max(widths[i], _display_width(str(cell)))
+            for line in _cell_lines(cell):
+                widths[i] = max(widths[i], _display_width(line))
     return widths
 
 
@@ -653,18 +660,15 @@ def render_table(rows: list[list[str]]) -> str:
     widths = col_widths(rows)
     sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
 
-    def format_row(row: list[str]) -> str:
-        cells = []
-        for i, cell in enumerate(row):
-            text = str(cell)
-            padding = " " * (widths[i] - _display_width(text))
-            cells.append(f" {text}{padding} ")
-        return "|" + "|".join(cells) + "|"
-
-    lines = [sep, format_row(rows[0]), sep]
-    for row in rows[1:]:
-        lines.append(format_row(row))
-        # Add separator after each task's last trial
+    lines = [sep]
+    for row in rows:
+        columns = [_cell_lines(cell) for cell in row]
+        for line in zip_longest(*columns, fillvalue=""):
+            cells = []
+            for text, width in zip(line, widths):
+                padding = " " * (width - _display_width(text))
+                cells.append(f" {text}{padding} ")
+            lines.append("|" + "|".join(cells) + "|")
         lines.append(sep)
 
     return "\n".join(lines)

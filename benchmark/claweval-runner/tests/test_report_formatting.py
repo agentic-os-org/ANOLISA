@@ -381,6 +381,27 @@ def test_table_pads_by_display_columns(entrypoint: ModuleType) -> None:
     )
 
 
+def test_table_keeps_continuations_in_their_columns(entrypoint: ModuleType) -> None:
+    rows = [
+        ["Task", "Trial", "Reason"],
+        ["查天气\r\nCafe\u0301", "#1", "retry\n\n超时\r"],
+        ["", "#2", "OK"],
+    ]
+    border = "+--------+-------+--------+"
+    assert entrypoint.render_table(rows).split("\n") == [
+        border,
+        "| Task   | Trial | Reason |",
+        border,
+        "| 查天气 | #1    | retry  |",
+        "| Cafe\u0301   |       |        |",
+        "|        |       | 超时   |",
+        "|        |       |        |",
+        border,
+        "|        | #2    | OK     |",
+        border,
+    ]
+
+
 def test_csv_rendering_preserves_quoting_and_newlines(entrypoint: ModuleType) -> None:
     rows = [["Task", "Reason"], ["T001", 'comma, quote" and\n新行']]
     assert (
