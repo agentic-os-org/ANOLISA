@@ -413,3 +413,95 @@ class TestBuildPrompt:
             "Use the available tools to inspect source files, make the minimal source change, and verify the fix."
             not in prompt
         )
+
+
+class TestPromptTextRendering:
+    """Exercise the two free-text sections of the Docker prompt."""
+
+    def test_statement_preserves_both_sides_of_every_nul(self) -> None:
+        for statement, rendered in (
+            ("\x00", r"\x00"),
+            ("\x00first", r"\x00first"),
+            ("last\x00", r"last\x00"),
+            ("a\x00\x00b", r"a\x00\x00b"),
+            ("a\x00b\x00c", r"a\x00b\x00c"),
+        ):
+            instance = _make_instance().model_copy(update={"problem_statement": statement})
+            prompt = build_prompt(instance, Path("/testbed"), "case-1")
+
+            assert f"Base Commit: abc123\n\n{rendered}\n</pr_description>" in prompt
+            assert "\x00" not in prompt
+            assert instance.problem_statement == statement
+
+    def test_nul_rendering_leaves_code_and_line_endings_intact(self) -> None:
+        for newline in ("\n", "\r\n", "\r"):
+            lines = [
+                "复现 🐍",
+                "~~~python",
+                r"record = b'a\x00b'",
+                "~~~",
+                'Actual bytes: "a\x00b"',
+                "\tKeep trailing spaces  ",
+            ]
+            instance = _make_instance().model_copy(update={"problem_statement": newline.join(lines)})
+            prompt = build_prompt(instance, Path("/testbed"), "example")
+
+            lines[4] = r'Actual bytes: "a\x00b"'
+            assert f"\n\n{newline.join(lines)}\n</pr_description>" in prompt
+
+    def test_literal_backslashes_are_never_interpreted(self) -> None:
+        for literal in (r"\0", r"\x00", r"\u0000", r"\\x00", r"\n\t", r"\N{NULL}"):
+            statement = f"Search for {literal} in " + r"C:\new\tests"
+            instance = _make_instance().model_copy(update={"problem_statement": statement})
+            with patch("swe_runner.run.prompting.prompts.logger.warning") as warning:
+                prompt = build_prompt(instance, Path("/testbed"), "example")
+
+            assert f"\n\n{statement}\n</pr_description>" in prompt
+            warning.assert_not_called()
+
+    def test_custom_text_uses_the_same_rendering_as_the_statement(self) -> None:
+        for text, expected in (
+            ("\x00", r"\x00"),
+            ("step 1\x00step 2", r"step 1\x00step 2"),
+            ("左\x00右\nend", "左\\x00右\nend"),
+        ):
+            instance = _make_instance().model_copy(update={"problem_statement": text})
+            with patch("swe_runner.run.prompting.prompts.load_custom_prompt", return_value=text):
+                prompt = build_prompt(instance, Path("/testbed"), "case-1", use_per_case_prompt=True)
+
+            prefix = f"<custom_instructions>\n\n{expected}\n\n</custom_instructions>\n\n"
+            assert prompt.startswith(prefix + "<pr_description>")
+            assert f"Base Commit: abc123\n\n{expected}\n</pr_description>" in prompt
+            assert prompt.count(expected) == 2
+
+    def test_statement_does_not_change_skill_selection(self) -> None:
+        instruction = "Use the `swe-bench-patch-generation` skill for this task."
+        for available in (False, True):
+            instance = _make_instance().model_copy(update={"problem_statement": "Read\x00write"})
+            with patch("swe_runner.run.prompting.prompts.builtin_skill_available", return_value=available):
+                prompt = build_prompt(instance, Path("/testbed"), "case-1", use_skill=True)
+
+            prefix = f"{instruction}\n\n" if available else ""
+            assert prompt.startswith(prefix + "<pr_description>")
+            assert r"Read\x00write" in prompt
+            assert "<custom_instructions>" not in prompt
+
+    def test_only_the_statement_changes_in_the_full_prompt(self) -> None:
+        instance = _make_instance()
+        for directory in ("/work/repo", "/work/project (2)", "/work/a$b"):
+            original = build_prompt(instance, Path(directory), "container-1")
+            updated = instance.model_copy(update={"problem_statement": "before\x00after"})
+            rendered = build_prompt(updated, Path(directory), "container-1")
+
+            assert rendered == original.replace(instance.problem_statement, r"before\x00after")
+            assert rendered == build_prompt(updated, Path(directory), "container-1")
+
+    def test_unused_reference_patches_are_not_rendered(self) -> None:
+        instance = _make_instance()
+        original = build_prompt(instance, Path("/testbed"), "case-1")
+        for field in ("patch", "test_patch"):
+            updated = instance.model_copy(update={field: "binary\x00fixture"})
+            with patch("swe_runner.run.prompting.prompts.logger.warning") as warning:
+                assert build_prompt(updated, Path("/testbed"), "case-1") == original
+
+            warning.assert_not_called()
