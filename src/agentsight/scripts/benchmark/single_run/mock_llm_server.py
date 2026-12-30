@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
+from cli_inputs import validate_host, validate_port
+
 INPUT_TOKENS = 12
 OUTPUT_TOKENS = 8
 TOTAL_TOKENS = INPUT_TOKENS + OUTPUT_TOKENS
@@ -484,6 +486,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    validate_host(args.host, allow_ipv6=False)
+    validate_port(args.port)
     if (
         args.chunks < 1
         or args.chunk_bytes < 1

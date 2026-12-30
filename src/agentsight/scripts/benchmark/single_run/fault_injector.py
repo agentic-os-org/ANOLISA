@@ -12,6 +12,7 @@ import ssl
 import time
 from pathlib import Path
 
+from cli_inputs import validate_host, validate_port, validate_process_id
 from collect_metrics import ProcessIdentity, read_process_identity, read_status
 
 
@@ -220,6 +221,10 @@ def main() -> int:
     parser.add_argument("--watch-pid", type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    validate_host(args.host)
+    validate_port(args.port)
+    if args.watch_pid is not None:
+        validate_process_id(args.watch_pid)
     if (
         args.count < 1
         or args.oversized_bytes < 1
