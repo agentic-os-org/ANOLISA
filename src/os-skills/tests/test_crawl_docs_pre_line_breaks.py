@@ -292,6 +292,41 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         for expected in ("## Usage", "> Note", "#123", "`> run`", "n > 0"):
             self.assertIn(expected, content)
 
+    def test_task_control_wrappers_keep_the_following_caption(self) -> None:
+        text = self._saved(
+            '<ul><li><label><input type="checkbox" checked></label> Install</li>'
+            '<li><span><input type="checkbox"></span><!--hint--> Restart</li>'
+            '<li><p><label><span><input type="checkbox" checked></span></label>'
+            "<br><strong>Verify</strong></p></li></ul>"
+        )
+        for step in ("[x] Install", "[ ] Restart", "[x] **Verify**"):
+            self.assertIn("- " + step, text.splitlines())
+
+    def test_task_control_wrappers_stop_at_blocks_and_other_controls(self) -> None:
+        text = self._saved(
+            '<ul><li><p><span><input type="checkbox"></span></p><p>Next</p></li>'
+            '<li><label><input type="checkbox" checked></label>'
+            "<ul><li>Nested</li></ul></li>"
+            '<li><span><input type="checkbox"></span>A<input type="checkbox">B</li>'
+            '<li>Prefix <span><input type="checkbox"></span>Tail</li></ul>'
+        )
+        self.assertNotIn("[x]", text)
+        self.assertNotIn("[ ]", text)
+        for label in ("Next", "Nested", "Prefix", "Tail"):
+            self.assertIn(label, text)
+
+    def test_wrapped_checkboxes_identify_visible_inline_captions(self) -> None:
+        text = self._saved(
+            '<ul><li><span><input type="checkbox" checked></span>'
+            "<kbd>Enter</kbd> to confirm</li>"
+            '<li><label><input type="checkbox"></label>'
+            "<span></span><br><samp>Ready</samp></li>"
+            '<li><span><input type="checkbox" checked></span><span></span></li></ul>'
+        )
+        self.assertIn("- [x] `Enter` to confirm", text.splitlines())
+        self.assertIn("- [ ] `Ready`", text.splitlines())
+        self.assertEqual(text.count("[x]"), 1)
+
     def test_task_list_retains_checked_and_pending_steps(self) -> None:
         text = self._saved(
             '<ul><li><input type="checkbox" checked disabled> Install</li>'
