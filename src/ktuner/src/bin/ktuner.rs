@@ -3683,6 +3683,34 @@ mod tests {
     }
 
     #[test]
+    fn selecting_all_keeps_the_same_findings_and_preview() {
+        let recs = [rec("vm.swappiness", false), rec("fs.file-max", true)];
+        // Keep the input fixed and name the parameters in reverse order.
+        for scope in [&recs[..1], &recs[..]] {
+            let names: Vec<_> = scope.iter().rev().map(|r| r.param.clone()).collect();
+            let only = Selection::Only(&names);
+            let (kept, unmatched) = apply_check_selection(scope.to_vec(), only);
+            assert!(unmatched.is_none());
+            let rows =
+                |entries: &[Recommendation]| entries.iter().map(rec_json).collect::<Vec<_>>();
+            assert_eq!(rows(&kept), rows(scope));
+
+            let preview = |selection: Selection<'_>| {
+                let applicable: Vec<_> = scope
+                    .iter()
+                    .filter(|r| skip_reason(r, selection).is_none())
+                    .cloned()
+                    .collect();
+                if let Some((body, code)) = tune_short_circuit(scope, applicable.len(), selection) {
+                    return (dry_run_preview(body, scope, selection), code);
+                }
+                (dry_run_output(scope, &applicable, selection), 0)
+            };
+            assert_eq!(preview(only), preview(Selection::All));
+        }
+    }
+
+    #[test]
     fn check_selection_reports_names_against_the_in_scope_list() {
         // The inert-name report is computed on the list the selection could
         // actually act on (after the category/conservative filters), so a
