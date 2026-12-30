@@ -489,6 +489,22 @@ async fn registry_skills(
     }
 }
 
+// Like hooks: a corrupt skills.json must not be reported as an empty
+// disabled set, which would show disabled skills as enabled.
+fn load_disabled_skills() -> Result<std::collections::HashSet<String>, String> {
+    crate::state::load_disabled_checked(crate::state::SKILLS_STATE).map_err(|error| {
+        let advice = match &error {
+            crate::state::DisabledStateError::Corrupt { .. } => {
+                "repair it, or remove it to reset every skill to enabled, before managing skills again"
+            }
+            crate::state::DisabledStateError::Unreadable { .. } => {
+                "make it readable again before managing skills; it was not modified"
+            }
+        };
+        format!("skill {}; {advice}", error.summary())
+    })
+}
+
 fn handle_skills(
     request_id: &str,
     action: &str,
@@ -497,7 +513,10 @@ fn handle_skills(
 ) -> OutputMessage {
     match action {
         "list" => {
-            let disabled = crate::state::load_disabled(crate::state::SKILLS_STATE);
+            let disabled = match load_disabled_skills() {
+                Ok(disabled) => disabled,
+                Err(error) => return registry_error(request_id, &error),
+            };
             let skills: Vec<Value> = skills
                 .iter()
                 .map(|s| {
@@ -521,7 +540,10 @@ fn handle_skills(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             match skills.iter().find(|skill| skill.name == name) {
                 Some(skill) => {
-                    let disabled = crate::state::load_disabled(crate::state::SKILLS_STATE);
+                    let disabled = match load_disabled_skills() {
+                        Ok(disabled) => disabled,
+                        Err(error) => return registry_error(request_id, &error),
+                    };
                     let is_disabled = disabled.contains(&skill.name);
                     let detail = serde_json::json!({
                         "name": skill.name,
@@ -830,6 +852,35 @@ mod tests {
             file_path: PathBuf::from(format!("/{name}/SKILL.md")),
             base_dir: PathBuf::from(format!("/{name}")),
             content_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn skills_list_and_detail_fail_closed_on_corrupt_state() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _states =
+            crate::sls::tests::EnvVarGuard::set("COSH_STATES_DIR", states.path().to_str().unwrap());
+        crate::state::add_disabled(crate::state::SKILLS_STATE, "demo").unwrap();
+        let state_path = states.path().join(crate::state::SKILLS_STATE);
+        std::fs::write(&state_path, r#"{"disabled":["de"#).unwrap();
+
+        // A corrupt skills.json must not make the disabled skill look enabled.
+        let skills = [runtime_skill("demo")];
+        for (action, params) in [
+            ("list", Value::Null),
+            ("detail", serde_json::json!({"name": "demo"})),
+        ] {
+            let OutputMessage::RegistryResponse { success, error, .. } =
+                handle_skills("test-1", action, &params, &skills)
+            else {
+                panic!("{action}: unexpected response type");
+            };
+            assert!(!success, "{action}");
+            assert!(
+                error.unwrap_or_default().contains("skills.json"),
+                "{action}"
+            );
         }
     }
 
