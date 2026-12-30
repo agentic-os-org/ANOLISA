@@ -27,6 +27,7 @@ CASES = (
     ("os.md", "## 方法二：tar 全量系统打包", "system/system_*.tar.gz", "tar", "system_20261227_120000.tar.gz"),
     ("os.md", "## /etc 配置目录单独备份", "etc/etc_*.tar.gz", "tar", "etc_20261227_120000.tar.gz"),
 )
+SYSTEM_TAR = "## 方法二：tar 全量系统打包"
 STUBS = {
     "date": "echo 20261227_120000",
     "df": "echo 1000",
@@ -35,6 +36,7 @@ STUBS = {
     "sudo": 'exec "$@"',
     "tar": r"""case "$1" in
     -czf|-czpf)
+        if [ "${TAR_RC:-0}" = changed ]; then "$REAL_TAR" "$@" || exit; exit 1; fi
         if [ "${TAR_RC:-0}" != 0 ]; then printf partial > "$2"; exit "$TAR_RC"; fi
         exec "$REAL_TAR" "$@" ;;
     -tzf)
@@ -102,9 +104,9 @@ class BackupArchivePublishTests(unittest.TestCase):
         script = script.replace("/path/to/backups", f"{root}/backups")
         script = script.replace("/path/to/project", str(source or root / "project"))
         script = script.replace("/path/to/database.db", str(root / "app.db"))
-        if heading == "## 方法二：tar 全量系统打包":
+        if heading == SYSTEM_TAR:
             script = re.sub(r"(--exclude='?)/", rf"\g<1>{root}/", script)
-            script, count = re.subn(r"(?m)^    /$", f"    {root}/source", script)
+            script, count = re.subn(r"(?m)^    /( \|\||$)", rf"    {root}/source\1", script)
             self.assertEqual(count, 1)
         if heading == "## /etc 配置目录单独备份":
             script = script.replace('"$TMP_BACKUP" /etc', f'"$TMP_BACKUP" {root}/etc')
@@ -130,6 +132,27 @@ class BackupArchivePublishTests(unittest.TestCase):
                 rc = {"tar_rc": 2} if tool == "tar" else {"sqlite_rc": 1}
                 result, old, archives, staged = self._run(doc, heading, pattern, seed=final, **rc)
                 self.assertEqual(result.returncode, 2 if tool == "tar" else 1, result.stdout + result.stderr)
+                self.assertEqual(old.read_bytes(), b"previous")
+                self.assertEqual(archives, [old])
+                self.assertEqual(staged, [])
+
+    def test_system_backup_is_kept_when_files_change_during_the_run(self) -> None:
+        (case,) = [case for case in CASES if case[1] == SYSTEM_TAR]
+        doc, heading, pattern, _, final = case
+        result, old, archives, staged = self._run(doc, heading, pattern, seed=final, tar_rc="changed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[WARN]", result.stderr)
+        self.assertEqual(archives, [old])
+        self.assertEqual(staged, [])
+        with tarfile.open(old) as package:
+            self.assertTrue(any(name.endswith("etc/kept") for name in package.getnames()))
+
+        # An unreadable archive, as left by a failed sudo, still exits 1.
+        for options in ({"tar_rc": 1}, {"tar_rc": "changed", "verify_rc": 2}):
+            with self.subTest(options=options):
+                result, old, archives, staged = self._run(doc, heading, pattern, seed=final, **options)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("校验", result.stderr)
                 self.assertEqual(old.read_bytes(), b"previous")
                 self.assertEqual(archives, [old])
                 self.assertEqual(staged, [])
