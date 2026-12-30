@@ -107,17 +107,36 @@ def test_damaged_object_invalidates_live_history(tmp_path: Path, linked: bool, m
     assert "private" not in str(error.value)
 
 
-def test_decoder_limit_cannot_restore_the_previous_answer(tmp_path: Path) -> None:
+def test_decoder_limit_cannot_restore_the_previous_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session = tmp_path / "session.jsonl"
-    depth = max(10000, 2 * sys.getrecursionlimit())
-    nested = "[" * depth + "]" * depth
     session.write_text(
         '{"message":{"role":"assistant","content":"old"}}\n'
-        '{"message":{"role":"user","content":"revise","extra":' + nested + '}}',
+        '{"message":{"role":"user","content":"revise","extra":[[]]}}',
         encoding="utf-8",
     )
-    assert _parse_assistant_response(str(session)) == ""
-    assert agent._build_conversation_for_user_agent(str(session)) == []
+    path = str(session)
+    assert agent._build_conversation_for_user_agent(path) == [
+        {"role": "assistant", "text": "old"},
+        {"role": "user", "text": "revise"},
+    ]
+
+    # A fixed JSON nesting depth can succeed on some Python builds.
+    decode = agent.session_order.decode_event
+
+    def limited_decode(line: str, line_number: int) -> object:
+        if line_number == 2:
+            raise RecursionError("decoder limit")
+        return decode(line, line_number)
+
+    monkeypatch.setattr(agent.session_order, "decode_event", limited_decode)
+    assert _parse_assistant_response(path) == ""
+    assert agent._build_conversation_for_user_agent(path) == []
+    with pytest.raises(
+        agent.session_order.InvalidHistory, match="Invalid session JSON object at line 2"
+    ):
+        list(agent.session_order.dialogue_messages(path))
 
 
 def test_late_header_preserves_previous_trace(tmp_path: Path) -> None:
