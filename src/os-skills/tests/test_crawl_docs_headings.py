@@ -64,6 +64,35 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_section_hashes_survive_heading_cleanup(self) -> None:
+        for raw, expected in (
+            ("## Show ##", r"## Show \##"),
+            ("### #", r"### \#"),
+            ("## **Show ##**", r"## Show \##"),
+            ("> ## Option ###", r"> ## Option \###"),
+            ("## C#", "## C#"),
+            ("  ##", "  ##"),
+            ("- ### End ##", r"- ### End \##"),
+            ("##  More ###", r"## More \###"),
+            ("## Run `echo #`", "## Run `echo #`"),
+            ("## [API](https://example.org/#)", "## [API](https://example.org/#)"),
+            ("```\n## Show ##\n```", "```\n## Show ##\n```"),
+        ):
+            with self.subTest(raw=raw):
+                clean = self.crawl_docs.post_process_markdown(raw)
+                self.assertEqual(clean, expected)
+                self.assertEqual(self.crawl_docs.post_process_markdown(clean), clean)
+
+    def test_hash_only_section_renders_as_a_nonempty_heading(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        text = self.crawl_docs.post_process_markdown("## Show ##\n\n### #")
+        rendered = MarkdownIt().render(text)
+        self.assertIn("<h2>Show ##</h2>", rendered)
+        self.assertIn("<h3>#</h3>", rendered)
+
     def test_fenced_code_block_hash_comments_are_not_rewritten(self):
         doc = (
             "## **配置** 示例\n\n"
@@ -82,6 +111,14 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
             "### 后续 步骤\n"
         )
         self.assertEqual(self.crawl_docs.post_process_markdown(doc), expected)
+
+    def test_heading_preserves_link_destination_and_title(self) -> None:
+        target = '(https://example.org/a(b)?pattern=**/*.py "keep **  here")'
+        raw = f"## **Use** [**files**]{target}  `**` **now**"
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(raw),
+            f"## Use [files]{target} `**` now",
+        )
 
     def test_heading_inline_code_keeps_literal_markers_and_spacing(self) -> None:
         cases = [
@@ -155,6 +192,48 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         raw = '[guide \n](url)\n\n## **Run** `**/*.log`'
         expected = '[guide](url)\n\n## Run `**/*.log`'
         self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_preserves_escaped_brackets_and_odd_backslash_labels(self) -> None:
+        cases = [
+            (
+                r'## **Read** [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+                r'## Read [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+            ),
+            (
+                r'## **Read** [foo\\ ](https://example.com/guide) and \\[bar ](https://example.com/lit)',
+                r'## Read [foo\\](https://example.com/guide) and \\[bar](https://example.com/lit)',
+            ),
+            (
+                r'### **Check** \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+                r'### Check \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+            ),
+            (
+                r'## **Match** \[bar ](https://example.com/x) `**/*.log` [ok ](https://example.com/ok)',
+                r'## Match \[bar ](https://example.com/x) `**/*.log` [ok](https://example.com/ok)',
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_boundaries_stop_unmatched_backticks_while_prose_spans_wrap(self) -> None:
+        cases = [
+            (
+                "## **Use** `unmatched\nSee [guide ](https://example.com/after-heading) and `ok`",
+                "## Use `unmatched\nSee [guide](https://example.com/after-heading) and `ok`",
+            ),
+            (
+                "Intro `unmatched\n## **Next** [guide ](https://example.com/in-heading) and `ok`",
+                "Intro `unmatched\n## Next [guide](https://example.com/in-heading) and `ok`",
+            ),
+            (
+                "## **Guide**\nRun `cmd\n[keep ](https://example.com/code)` and [clean ](https://example.com/prose)",
+                "## Guide\nRun `cmd\n[keep ](https://example.com/code)` and [clean](https://example.com/prose)",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
 
 if __name__ == "__main__":

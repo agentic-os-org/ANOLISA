@@ -46,9 +46,12 @@ export const pluginState = {
 export function beginWorkspaceSetup(source: "config" | "session"): () => void {
   let complete!: () => void;
   const done = new Promise<void>((resolve) => { complete = resolve; });
-  pluginState.workspaceSetup = { source, done };
+  const setup = { source, done };
+  pluginState.workspaceSetup = setup;
   return () => {
-    pluginState.workspaceSetup = null;
+    if (pluginState.workspaceSetup === setup) {
+      pluginState.workspaceSetup = null;
+    }
     complete();
   };
 }
@@ -128,6 +131,9 @@ export function cwdInsideWorkspace(workspace: string): { inside: boolean; cwd: s
     return { inside: false, cwd: "" };
   }
   const ws = resolveExistingPath(workspace);
+  if (hasDotDotSegment(ws) || hasDotDotSegment(cwd)) {
+    return { inside: false, cwd };
+  }
   const relative = path.relative(ws, cwd);
   const inside = relative === "" || (
     relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
@@ -135,14 +141,92 @@ export function cwdInsideWorkspace(workspace: string): { inside: boolean; cwd: s
   return { inside, cwd };
 }
 
+function isWindowsPathMode(): boolean {
+  return path.sep === "\\";
+}
+
+function hasTrailingSep(value: string): boolean {
+  return isWindowsPathMode()
+    ? value.endsWith("/") || value.endsWith("\\")
+    : value.endsWith("/");
+}
+
+function splitPathSegments(relativePath: string): string[] {
+  return relativePath.split(isWindowsPathMode() ? /[\\/]+/ : /\/+/);
+}
+
+function anchorRawPath(value: string): string {
+  if (!value) return process.cwd();
+  if (path.isAbsolute(value)) return value;
+  const cwd = process.cwd();
+  return hasTrailingSep(cwd) ? `${cwd}${value}` : `${cwd}${path.sep}${value}`;
+}
+
+function hasDotDotSegment(value: string): boolean {
+  const parsed = path.parse(value);
+  return splitPathSegments(value.slice(parsed.root.length)).includes("..");
+}
+
+function joinSegment(base: string, segment: string): string {
+  const sep = isWindowsPathMode() && base.includes("/") && !base.includes("\\") ? "/" : path.sep;
+  return hasTrailingSep(base) ? `${base}${segment}` : `${base}${sep}${segment}`;
+}
+
 function resolveExistingPath(value: string): string {
-  const absolute = path.resolve(value);
-  try {
-    return fs.realpathSync(absolute);
-  } catch {
-    // A workspace may not exist yet, before its first init command.
-    return absolute;
+  const rawPath = anchorRawPath(value);
+  const parsed = path.parse(rawPath);
+  const segments = splitPathSegments(rawPath.slice(parsed.root.length))
+    .filter((segment) => segment.length > 0 && segment !== ".");
+
+  let needsNative = segments.includes("..");
+  if (!needsNative) {
+    let probe = parsed.root;
+    for (const segment of segments) {
+      probe = joinSegment(probe, segment);
+      try {
+        if (fs.lstatSync(probe).isSymbolicLink()) {
+          needsNative = true;
+          break;
+        }
+      } catch {
+        // Missing leaf with no symlinked ancestors and no "..": lexical form is exact.
+        break;
+      }
+    }
   }
+
+  if (!needsNative) {
+    let clean = parsed.root;
+    for (const segment of segments) {
+      clean = joinSegment(clean, segment);
+    }
+    return clean;
+  }
+
+  try {
+    return fs.realpathSync.native(rawPath);
+  } catch {
+    // Walk raw prefixes so ".." across existing symlinks resolves with native
+    // filesystem semantics while ".." across missing/broken nodes stays unresolved.
+  }
+
+  for (let k = segments.length - 1; k >= 0; k--) {
+    let prefix = parsed.root;
+    for (let i = 0; i < k; i++) {
+      prefix = joinSegment(prefix, segments[i]);
+    }
+    try {
+      let resolved = fs.realpathSync.native(prefix);
+      for (let j = k; j < segments.length; j++) {
+        resolved = joinSegment(resolved, segments[j]);
+      }
+      return resolved;
+    } catch {
+      // Keep walking up raw prefixes until an existing ancestor resolves.
+    }
+  }
+
+  return rawPath;
 }
 
 /** Resolve parent aliases without following the mutable workspace symlink. */

@@ -1,5 +1,7 @@
 //! Bounded metadata chains using the existing durable journal storage contract.
 
+pub(crate) mod query;
+mod retention;
 pub(crate) mod shadow;
 pub(crate) mod source;
 mod stop;
@@ -23,10 +25,8 @@ use std::{
 
 use crate::{rejected, Result};
 
-const MAX_AUDIT_QUERY_BYTES: u64 = 1024 * 1024;
-
 pub(crate) struct Audit {
-    journal: Mutex<FileJournal>,
+    journal: Mutex<retention::Journal>,
     pub(crate) shadow: shadow::Journal,
     directory: PathBuf,
     pub(crate) source_id: String,
@@ -54,7 +54,7 @@ pub(crate) struct Audit {
 impl Audit {
     /// Hold durable mutation while testing admission across delayed writes.
     #[cfg(test)]
-    pub(crate) fn hold_journal(&self) -> std::sync::MutexGuard<'_, FileJournal> {
+    pub(crate) fn hold_journal(&self) -> std::sync::MutexGuard<'_, retention::Journal> {
         self.journal.lock().unwrap()
     }
 
@@ -65,15 +65,21 @@ impl Audit {
     }
 
     pub(crate) fn new(directory: &Path) -> Result<Self> {
+        Self::open(directory, retention::MAX_RETAINED)
+    }
+
+    fn open(directory: &Path, max_retained: usize) -> Result<Self> {
         // Compile contracts before admission so schema setup cannot consume Hook budgets.
         crate::public_projection::registry()?;
         check_directory(directory)?;
         let journal = FileJournal::new(directory).map_err(|_| rejected("audit_open"))?;
+        let source_id = source::initialize(directory)?;
+        let (journal, shadow) = retention::Journal::open(directory, journal, max_retained)?;
         Ok(Self {
             journal: Mutex::new(journal),
-            shadow: shadow::Journal::new(directory.join("shadow")),
+            shadow,
             directory: directory.into(),
-            source_id: source::initialize(directory)?,
+            source_id,
             failed: AtomicBool::new(false),
             recent: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -98,7 +104,7 @@ impl Audit {
     fn mutate(
         &self,
         lifecycle: bool,
-        action: impl FnOnce(&mut FileJournal) -> std::result::Result<Value, JournalError>,
+        action: impl FnOnce(&mut retention::Journal) -> std::result::Result<Value, JournalError>,
     ) -> Result<Value> {
         let mut journal = self
             .journal
@@ -116,24 +122,6 @@ impl Audit {
         })
     }
 
-    pub(crate) fn claim(&self, key: &str, record: Value) -> Result<Value> {
-        self.mutate(false, |journal| journal.claim(key, &record))
-    }
-
-    /// Reserve a stable lifecycle identity within this Service/instance generation.
-    /// The already-required journal is the exact receipt after its lease is retired.
-    pub(crate) fn lifecycle_claimed(&self, key: &str) -> Result<bool> {
-        match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(crate) fn claim_lifecycle(&self, key: &str, record: Value) -> Result<Value> {
-        self.mutate(true, |journal| journal.claim(key, &record))
-    }
-
     pub(crate) fn obligation(
         &self,
         key: &str,
@@ -149,20 +137,12 @@ impl Audit {
         )
     }
 
-    // Optional chains can fail independently of the synchronous execution journal.
-    pub(crate) fn claim_observation(&self, key: &str, record: Value) -> Result<Value> {
-        self.journal
-            .lock()
-            .map_err(|_| rejected("observation_audit_unavailable"))?
-            .claim(key, &record)
-            .map_err(|_| rejected("observation_audit_unavailable"))
-    }
-
     pub(crate) fn append_observation(&self, key: &str, mut record: Value) -> Result<Value> {
         record["createdAt"] = json!(crate::runtime::facts::timestamp()?);
         self.journal
             .lock()
             .map_err(|_| rejected("observation_audit_unavailable"))?
+            .file
             .append(key, &record)
             .map_err(|_| rejected("observation_audit_unavailable"))
     }
@@ -195,7 +175,7 @@ impl Audit {
             if failure == 1 {
                 return Err(std::io::Error::other("terminal audit write failed").into());
             }
-            let written = journal.append(key, &record)?;
+            let written = journal.file.append(key, &record)?;
             #[cfg(test)]
             if failure == 2 {
                 return Err(std::io::Error::other("terminal audit acknowledgement failed").into());
@@ -223,51 +203,6 @@ impl Audit {
             .lock()
             .map_err(|_| rejected("audit_unavailable"))?;
         Ok(json!({"scope":"service_generation","limit":20,"items":*recent}))
-    }
-
-    pub(crate) fn release(&self, key: &str) {
-        if let Ok(mut journal) = self.journal.lock() {
-            journal.release(key);
-        }
-    }
-
-    pub(crate) fn read(&self, key: &str) -> Result<Value> {
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(rejected("invalid_audit_key"));
-        }
-        // A well-formed key without a journal is an unknown handle, not a
-        // service failure; every other stat error keeps propagating as one.
-        let metadata = match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(rejected("unknown_audit_key"));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_AUDIT_QUERY_BYTES {
-            return Err(rejected("audit_query_limit"));
-        }
-        let records = self
-            .journal
-            .lock()
-            .map_err(|_| rejected("audit_unavailable"))?
-            .read(key)
-            .map_err(|_| rejected("audit_invalid"))?;
-        let terminal = records
-            .last()
-            .is_some_and(|record| record["record"]["phase"] == "closed");
-        let mut result = json!({"records": records, "terminal": terminal});
-        if let Some(records) = self
-            .shadow
-            .read(key, MAX_AUDIT_QUERY_BYTES - metadata.len())
-        {
-            result["shadow_records"] = json!(records);
-        }
-        Ok(result)
     }
 }
 

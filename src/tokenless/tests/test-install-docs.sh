@@ -801,6 +801,10 @@ QODER_ADAPTER_UNINSTALL="$TOKENLESS_ROOT/adapters/tokenless/qoder/scripts/uninst
 for f in "$CODEX_ADAPTER_UNINSTALL" "$HERMES_ADAPTER_UNINSTALL" "$QODER_ADAPTER_UNINSTALL"; do
   [ -f "$f" ] || { echo "FAIL missing file: $f" >&2; exit 1; }
 done
+has "$OPENCLAW_ADAPTER_UNINSTALL" '$OPENCLAW_STATE_DIR/openclaw.json' \
+  "openclaw checks its profile even when plugin directories are absent"
+has "$OPENCLAW_ADAPTER_UNINSTALL" "registration cannot be confirmed gone" \
+  "openclaw keeps the receipt when the CLI cannot confirm deregistration"
 has "$CODEX_ADAPTER_UNINSTALL" 'CODEX_HOME:-$HOME/.codex' \
   "codex checks its own config when the CLI cannot be queried"
 has "$CODEX_ADAPTER_UNINSTALL" "registration cannot be confirmed gone" \

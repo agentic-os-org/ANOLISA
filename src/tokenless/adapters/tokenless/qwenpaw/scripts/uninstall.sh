@@ -104,6 +104,12 @@ def bundle_entries(root):
                 entries[relative] = None
                 directories.append(path)
             elif stat.S_ISREG(mode):
+                # install.sh adds this receipt marker to published bundles. It
+                # is local ownership metadata, not part of the adapter bundle,
+                # so it must not make an otherwise matching plugin appear
+                # foreign during uninstall.
+                if relative == Path(".tokenless-owner"):
+                    continue
                 entries[relative] = path
             else:
                 raise ValueError(f"Bundle contains a non-regular entry: {path}")

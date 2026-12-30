@@ -2,12 +2,12 @@
 
 [中文版](../../../zh/aw/providers/sec-core.md)
 
-Use this reference to build, wire, tune, and diagnose `aw-provider-sec-core` (`--transport cli` or `--transport daemon`) across code scanning, user submission checks, tool PII masking, Skill verification, and Linux session binding.
+Use this reference to build, wire, tune, and diagnose `aw-provider-sec-core` (`--transport cli` or `--transport daemon`) across code scanning, user submission checks, tool PII masking, Skill verification, session directory checks, and Linux session binding.
 For quick setup and daily usage, see [Use sec-core](../../../../user-guide/en/aw/security.md).
 
 ## Prerequisites and build
 
-Prerequisites:
+For operations that use a backend, prepare the following components.
 - Running Rust V2 `agent-sec-core` daemon reachable at `--socket` (see [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md)).
 - For `--transport cli` (default), `check_skill`, or `sandbox_bash`: Rust V2 `agent-sec-cli` (`--cli`) supporting `--socket`, `--timeout-ms`, and `scan-code --code --language --mode` (legacy Python CLI is unsupported).
 
@@ -22,15 +22,61 @@ cargo build --locked -p aw-host --example host
 2. Use `../../providers/agent-sec-core/target/debug/aw-provider-sec-core` with this CLI syntax:
 
 ```text
+aw-provider-sec-core [--transport cli|daemon]
 aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABSOLUTE_PATH [--wait-for-backend]
 ```
 
 | Flag | Requirement | Behavior |
 | --- | --- | --- |
 | `--transport cli\|daemon` | Optional (default `cli`) | `daemon` talks directly to `--socket` (checking `SO_PEERCRED` UID 0, `DaemonRequest`, `TraceCarrierV1`) without spawning `agent-sec-cli`. Switch back to `cli` to roll back. |
-| `--socket ABSOLUTE_PATH` | Required | Existing V2 daemon Unix socket. |
-| `--cli ABSOLUTE_PATH` | Required for `cli`, `check_skill`, `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill` and `sandbox_bash` from `describe`). |
+| `--socket ABSOLUTE_PATH` | Required for backend operations | Absolute path to the V2 daemon Unix socket. |
+| `--cli ABSOLUTE_PATH` | Required for backend calls in `cli` mode, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
 | `--wait-for-backend` | Optional | Waits for absent socket within the invoke budget during parallel startup. |
+
+## Check session directories before tool calls
+
+Use `session_dir_isolation` to check explicit paths on every `tool.before` event.
+Give each session a separate directory. Set the Host working directory to that
+directory. For this check alone, set `transport.argv` to the absolute path of
+`aw-provider-sec-core` as its only entry. The Provider needs no CLI or daemon.
+Refresh the deployment manifest and apply this [short policy](../configuration.md).
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    session_dir_isolation: enforce
+```
+
+| Policy mode | Private `session_dir.mode` | Path outside the root | Provider error |
+| --- | --- | --- | --- |
+| `enforce` | `block` | Block the call | `on_error: block` |
+| `best_effort` | `observe` | Report the path violation | `on_error: report` |
+
+The policy binds only `check_session_dir`. It needs no session lifecycle Hook.
+With `session.registry_path`, an active binding for the root instance and session
+sets the directory boundary. A Host directory outside that boundary is a violation.
+Without an active binding, the Provider uses `event.cwd` from the Host.
+The root must resolve to an existing absolute directory. Invalid roots and
+unreadable registries cause Provider errors.
+
+The check reads nested path fields, local `file:` URIs and literal shell paths,
+including executable paths and redirections. It resolves relative paths from
+the working directory, including an in-root `workdir`, `cwd` or `working_directory`.
+It follows existing symbolic links even for new files. It treats dangling links
+and home shortcuts such as `~/file` as violations. Shell device exceptions include
+`/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/zero` and numeric `/dev/fd/` entries.
+
+From the root, compare `cat ./notes` with `cat ../other/notes`.
+Expect `session_directory_pass` and `session_directory_escape`, respectively.
+The check covers the arguments available before execution. Shell expansion,
+paths computed by programs and later filesystem changes remain outside its scope.
+Use [Bash sandboxing](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
+for runtime restrictions.
+
+You can combine this check with `shell_scan` and output masking.
+Keep the backend arguments for those operations. To disable the check, remove
+`session_dir_isolation` from the policy.
 
 ## Bind Linux tool sessions
 
@@ -60,12 +106,56 @@ session.start:
 Registry contract (`aw-sec-session-registry/v1alpha2`):
 - Keys join root `identity.instance.instance_id` and native session ID with `\u0000` (callback scopes create no extra rows; reads `v1alpha1` and upgrades on next write—drain active sessions before upgrades or rollbacks).
 - Starts return `session_bound` (idempotent on identical metadata; conflicting metadata or re-opening a retired ID returns `session_binding_conflict`); ends return `session_ended`. Stores `session_binding_epoch` (fallback `session_epoch`) as `session_epoch`.
-- With `notify_daemon: true`, calls V2 daemon `session.bind` using `identity.session.binding_generation`, holding new slots as `pending: true, active: false` until confirmed (if a reply is lost after rename, replay the exact event with the same ownership and epoch).
+- With `notify_daemon: true`, the Provider calls V2 daemon `session.bind` with `identity.session.binding_generation`. New slots stay `pending: true, active: false` until confirmation. After a lost reply, check the binding even if the event reports `coverage=checked`. If the event has closed, retry on a fresh Task under the same registration with the original session ID, ownership and epoch. Reusing the closed event returns `native_event_closed`.
 - See [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h) and [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
 
 ### Attribute custom SDK tools
 
-Run trusted application code in the host PID namespace with an acknowledged `availability: required` SDK Task. Emit `session.start` with `session_id` and a fresh `session_epoch` (kept through `session.end`), invoke the carrier inside the tool body after `tool.before`, and keep Task, session, and BPF pin alive until all attributed children finish.
+Use a trusted Linux application and an acknowledged SDK Task with
+`availability: required`. Send `session.start` with a fresh `session_epoch` for
+the `session_id`. Keep that epoch through `session.end`. Call the carrier inside
+the tool body after `tool.before`. Keep the Task, session and map available
+until all attributed children finish.
+
+If [`ProfileSource`](../deployment/native-sdk.md#mark-synchronous-profile-tools)
+wraps the admitted `call: "sync"` tool, pass the host's `TidCarrier` and dispatch
+epoch to `probe()` as `thread_carrier` and `session_epoch` (Python) or
+`threadCarrier` and `sessionEpoch` (TypeScript). Omit the manual carrier call
+shown below for that tool. Return a completed result. Native fallback and
+asynchronous or iterator targets skip publication.
+
+The SDK writes the process and thread IDs visible to the worker. Use the host
+PID namespace for consumers that compare host IDs. To use a different PID
+namespace, the launcher must supply a separate, zeroed map for each process
+instance. The consumer must select that map by process instance and compare
+IDs in the worker's namespace. A PID alone can recur across workers or restarts.
+
+A trusted launcher can pass a writable BPF array descriptor (`fd`) to a worker
+that cannot open the pin. The launcher must verify the association between the
+map, worker and consumer. The SDK checks the [array layout](../../../../../providers/agent-sec-core/include/tid_session_abi.h)
+through `/proc/self/fdinfo` or a BPF information query if procfs is unavailable.
+For userspace tests only, both descriptor factories also accept a 16384-byte
+regular file with mode `0600` owned by the worker. Keep the file size fixed.
+File tests verify publication and cleanup only. Kernel enforcement requires
+a BPF consumer with the corresponding session policy.
+
+| Map source | Python | Node.js |
+| --- | --- | --- |
+| Launcher descriptor | `TidCarrier.from_fd(fd, resolver)` | `TidCarrier.fromFd(fd, registryPath)` |
+| BPF pin | `TidCarrier.from_bpf_pin(pin, resolver)` | `TidCarrier.fromBpfPin(pin, registryPath)` |
+| Test file | `TidCarrier.from_mmap_file(file, resolver)` | `TidCarrier.fromMmapFile(file, registryPath)` |
+
+Use absolute paths. Set `resolver` to `SessionSlotResolver(registry_path)`.
+Keep the descriptor open during construction. The caller owns the original
+descriptor and can close it when the factory returns or raises an error.
+Node.js opens a path on the first admitted call. Both SDKs reuse the mapping
+until `carrier.close()`, even if the path or descriptor number changes.
+Each tool call still checks the session binding. After a fork, create a new
+carrier with the child's own map. Drain outstanding work before closing.
+An active thread marker prevents close and raises `tid_carrier_busy`.
+A suspended Python coroutine can have no active marker. Wait for all such
+coroutines to finish before closing. Repeated closes are safe.
+After close, a new call raises `tid_carrier_closed`.
 
 **Python** (for `async def` tools, `await carrier.run_tool(...)`; call `carrier.close()` after draining):
 
@@ -78,7 +168,11 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
 
-**Node.js** (compile the optional native addon once; set `NODE_INCLUDE` if `node_api.h` is outside `/usr/include/node`):
+Return the completed result from the tool. Python `run_tool` rejects async iterables with `tid_carrier_unsupported_tool`.
+
+**Node.js**. Compile the optional native addon in the application directory
+after each SDK upgrade. Set `NODE_INCLUDE` if `node_api.h` is outside
+`/usr/include/node`.
 
 ```bash
 sdk="$(npm root)/@anolisa/aw-sdk/dist"
@@ -97,7 +191,32 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 Use synchronous leaf callbacks only (for `spawn()`, return the child and await outside; never return a Promise or call `fs.promises` inside `runToolSync`).
 
+#### Read files on a Node.js worker
+
+Use the [file worker example](../../../../../src/aw/sdk/typescript/examples/file-worker.mjs)
+to keep the caller asynchronous. In the worker, connect an SDK instance and
+create its carrier. Call `await serveFileReads(instance, carrier)`. Close the
+carrier and instance when the function returns or throws.
+
+After the session binding is active for that instance, send
+`worker.postMessage({ sessionId, sessionEpoch, path })` from the trusted host.
+Use the original dispatch epoch and an approved absolute path to a small
+regular file. Keep the application's directory and size checks inside the
+synchronous callback. The worker opens, checks, reads and closes the file
+on one thread. It returns `{ bytes }` or a file error `{ error }` in request
+order. Wait for the reply before sending the next request. Send `null` to stop.
+
+If the worker reports an error or exits before the reply, fail the pending
+request and retire the worker. A new worker needs its own binding.
+
 ## Overlap backend and Agent startup
+
+With `--transport daemon`, `scan_tool_output` waits for a missing socket
+before the first request of each scan. By default, all scans for one tool
+result share up to 200 ms of wait time within the original invocation
+deadline. If the path cannot fit in a Unix socket address, the Provider
+returns `daemon_transport_error` immediately. With `--wait-for-backend`,
+the wait can use the full remaining budget.
 
 Append `--wait-for-backend` to `transport.argv` to start `agent-sec-core` in parallel with the Agent while keeping AW readiness before protected work:
 
@@ -106,7 +225,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - Waits only while `--socket` is absent (sharing the invoke budget; `describe`, `validate_config`, `observe_tool`, unmapped `observe` tools, plain Pi input, and empty prompts never wait).
-- In `--transport daemon`, PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only on `scan_busy` before scan admission within the original deadline; `--transport cli` never retries.
+- With `--transport daemon`, the four PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only if `scan_busy` confirms that the daemon rejected the request before scan admission.
+  The retry uses the original deadline and skips the socket wait.
+  The Provider does not retry after a connection failure, a lost reply or an unknown outcome.
+  With `--transport cli`, the Provider never retries.
 
 ## External backend and explicit health diagnostics
 
@@ -158,12 +280,16 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | --- | --- |
 | `version` | Required: `1` |
 | `mode` | Required: `observe` or `block` (controls `scan_code` and `check_skill`) |
+| `session_dir.mode` | Optional. Set `observe` or `block` for `check_session_dir` independently of `mode` and `pii`. |
 | `unmapped_tool` | Optional: `error` (default -> `tool_unmapped`) or `observe` (-> `observe/tool_unmapped`) |
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | Optional. Use `warn` (default) for both `warn` and `deny` findings. Use `deny` for `deny` findings only. |
+| `pii.output_exempt_tools`, `pii.output_exempt_url_hosts` | Optional exact tool names and trusted hosts. See [Preserve signed download links](#preserve-signed-download-links). |
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
-| `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash` |
-| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`bash_sandbox` set) |
+| `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
+| `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
+| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` set) |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input` resolving to a string (`""` = root, `/command`, `/items/0`) |
 
@@ -171,12 +297,42 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 
 | Operation | Event | Result |
 | --- | --- | --- |
-| `sandbox_bash` | `tool.before` | Returns `replace_input` after sandbox auth (returns `block` when out of scope and `block` admitted) |
+| `sandbox_bash_approval` | `tool.before` | Requires `bash_sandbox_approval: true`; `ask` when the PDP requires approval (command, directory and permission summary; returns `block` when out of scope and `block` admitted), otherwise empty effects to continue the chain |
+| `sandbox_bash` | `tool.before` | Single-step by default: evaluates once, pins one decision and returns `replace_input` for `allow`/`modify` while `step_up` fails closed. With `bash_sandbox_approval: true`, consumes the one-time approval from the confirm step and returns `replace_input` (returns `block` when out of scope and `block` admitted) |
+| `check_session_dir` | `tool.before` | Observe `session_directory_pass`. Observe or block `session_directory_escape` per `session_dir.mode`. |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`; `warn`/`deny` -> `observe/code_risk` or `block/code_risk` (runs `--mode regex`; never executes code) |
 | `check_skill` | `tool.before`, `input.submit` | `pass` -> `observe/skill_pass`; untrusted states observe or block per `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed` (no backend call) |
 
-Missing/non-string mapped inputs fail with `invalid_tool_input` even under `mode: observe` or `unmapped_tool: observe`. CLI stdout caps at `1 MiB`, stderr at `64 KiB`, and invoke budget at `60 s`.
+Missing/non-string mapped inputs fail with `invalid_tool_input` even under `mode: observe` or `unmapped_tool: observe`. For CLI invocations, the usual stdout limit is `1 MiB`. The Provider allows `32 KiB` for `sandbox prepare-shell` and `4 MiB` for PII redaction. The stderr limit is `64 KiB` and the invoke budget is capped at `60 s`.
+
+### Bash approval display
+
+Upgrade the sec-core Provider, CLI and daemon together. Use the two-step profile only when
+the host preserves the session, native call ID and entire tool input between confirm and wrap.
+Use a fresh call ID for every retry, even after expiry. The daemon rejects duplicates while a
+decision is pending. Once it is gone, the input digest alone cannot distinguish identical calls.
+Even a change to the tool timeout prevents resumption and leaves the original decision intact.
+Keep `approval_timeout_ms` below 300000 and discard late replies. When AW stops at the approval
+step, the Provider receives no further call.
+
+For [Pi Bash approvals](../agents/pi.md#single-use-bash-approvals), use `onApprovalRequested`
+to show the session, native call ID, working directory and verbatim
+`request.toolCall.rawInputJson` together with **both** `request.reason` and
+`request.toolCall.requestedPermissions`. The command after policy changes can differ from the
+original input. The reason shows the resolved executable path, the full argument vector
+(including `argv[0]`) and the working directory (`cwd`). It also includes any filesystem entries
+that exceed the list limits of 32 entries or 512 characters per entry. Permission to enter
+a private `cwd` does not grant read access to the host directory. Only separately authorized
+host subpaths are visible there.
+
+Show the full reason (up to 4096 characters) and every permission before offering `allow_once`.
+Cancel if the UI cannot display them or the signal aborts.
+
+Missing policy prose is allowed. An incomplete CLI response, such as a missing reason or network
+mode, produces `incomplete_shell_approval` without an `ask`. Keep `on_error: block` on both steps.
+See the [Bash sandbox guide](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
+for the pending approval limit and expiry behavior.
 
 ## User submission checks
 
@@ -209,12 +365,81 @@ input.submit:
 
 ## Tool PII policy
 
+### Select an output capability
+
+For an [`aw/v1alpha2` short policy](../configuration.md), select the output capabilities under `providers.sec-core`.
+For example, set `shell_output_mask: enforce` to mask results from the mapped Shell tools.
+Other tools, including MCP tools outside that mapping, skip this check.
+Use `tool_output_mask` for all tools. If you enable both masks, AW checks Shell results twice.
+Refresh the deployment binding if its manifest lacks the selected capability.
+
+| Shell tools only | All tools | Action | Minimum severity |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | Report risk and keep the result | `warn` |
+| `shell_output_mask` | `tool_output_mask` | Mask detected spans | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | Replace the entire text slot with a notice | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | Mask detected spans | `deny` |
+
+Use `best_effort` for observation. For masking or withholding, use `enforce` to withhold the result if the check fails.
+With `best_effort`, a recoverable failure preserves the input to that step. This can expose unmasked text.
+You can also enable `shell_scan` to check commands before execution.
+
+To mask output before compression on the same target, list `sec-core` before `tokenless` under `providers`.
+Set `sec-core.tool_output_mask` to `enforce` and `tokenless.tool_output_compression` to `best_effort`.
+Check that `aw config show` lists `scan_tool_output` before `post_tool` under `tool.after`.
+If masking fails, AW skips compression. If compression fails with a recoverable Provider error, AW keeps the masked result.
+
+### Preserve signed download links
+
+For `aw/v1alpha1`, edit `spec.providers.security.config` in [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml).
+Keep `on_error: withhold_result` on the output step. To preserve only download links, use `output_exempt_url_hosts` alone. List only hosts whose download service you trust.
+
+```yaml
+pii:
+  input_mode: block
+  output_mode: mask
+  output_exempt_url_hosts: [downloads.example.com]
+```
+
+For example, `scan_tool_output` can keep `https://downloads.example.com/file?token=Synthetic_1234567` intact while it masks a separate secret on the same line. If a rescan still detects a risk, the Provider withholds the entire text slot.
+The Provider substitutes only the query key during scanning. The scanner still checks the value, path and surrounding text.
+The host list applies to every tool in this step. The Provider does not verify the signature or the origin of the text.
+
+- Use an exact lowercase ASCII DNS name with at least two labels and up to 253 characters. Each label accepts 1–63 letters, digits or internal hyphens. Start the last label with a letter.
+- Use a standalone `https://host/path?key=value` delimited by ASCII whitespace, double quotes or text boundaries. With an ideographic space (U+3000) or a non-breaking space (U+00A0) as the delimiter, the Provider scans the link as usual.
+- Use one key from `token`, `access_token` or `sig`. The path and nonempty value accept ASCII letters, digits and `-._~`. The path also accepts `/`.
+- Other forms, including credentials in the authority, ports, fragments and additional parameters, receive the normal scan. An existing `?~` marker disables substitution for that scan. If masking changes a marked link or the marker sequence, the Provider returns `unsupported_pii_result`.
+
+Use `output_exempt_tools: [mcp__files__link]` under `pii` only if you trust **all** output from that tool.
+The Provider checks `event.tool.name` before it checks the host list. An exact, case-sensitive match skips the entire output scan and returns `observe` with `pii_tool_exempt`.
+Even if the host also matches, this step leaves the entire result unchanged, including any secrets next to the link.
+Use up to 256 ASCII characters per name, with at least one letter or digit. The other permitted characters are `_.:-`.
+
+Each list accepts up to 128 entries and defaults to empty. Remove both lists to restore normal output scanning.
+The lists affect only `scan_tool_output`. Input and final output checks still apply. In `replace_result` mode, a remaining finding at the configured threshold withholds the entire slot.
+
+### Set the PII threshold
+
+In `aw/v1alpha1`, set `config.pii.min_severity` for user input, tool input, tool output and final output checks.
+For example, `pii: {input_mode: block, output_mode: mask, min_severity: deny}` lets a warning pass with `pii_pass`.
+The backend rules determine the severity. Omit `min_severity` to restore the default threshold.
+
+In `mask` mode, a `deny` finding triggers V2 masking of all detected spans, including warnings.
+If the authorized slot contains the entire JSON result, this includes email addresses in other fields.
+If masking changes a retained field such as `stderr`, even for a warning, the Provider returns `unsupported_pii_result` without a replacement.
+This rule applies to single and paired text paths even when only the decoded text triggers `deny`.
+
+For `shell_secret_mask` and `tool_secret_mask`, `best_effort` reports this error and keeps the original result, including the credential.
+To prevent delivery of the original result, use `enforce` on an entrypoint that supports withholding.
+In `aw/v1alpha1`, set `on_error: withhold_result` on the output step for the same protection.
+
 Start from [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml) (`scan_tool_input` with `on_error: block`; `scan_tool_output` with `on_error: withhold_result`).
 
 - Structured inputs/results are scanned both as JSON and per decoded string/key within the shared invoke budget.
 - `pii.output_mode: mask` requires a V2 backend returning a consistent nonempty `summary.ruleset_id` across every scan (missing -> `missing_ruleset_id`, changed -> `ruleset_changed`). V1 backends still work with `observe` and `replace_result`.
 - On a risk, the Provider clears authorized text slot(s) (supporting dual `text_paths`) and scans retained metadata/stderr. Risks outside authorized slots return `unsupported_pii_result`.
 - `replace_result` writes `Sensitive data detected by AW; content withheld.`; `mask` adopts the backend's masked text only after verifying the full-JSON redaction is confined to the slot and the reconstructed result passes rescanning (otherwise falls back to the withheld message when risk is slot-only).
+- JSON escapes or field context can change a match boundary. Whenever a full-JSON redaction differs from the masked slot, including warning-only full-JSON redactions triggered by a decoded `deny`, the Provider checks the V2 finding types and character ranges against the decoded slot. If the findings are incomplete or a match has no decoded counterpart, the Provider withholds the slot. It also rescans the masked text in its decoded field context.
 - Size `max_output_bytes` for expected masked output (e.g. `65536`–`524288`). Remove duplicate native PreToolUse/PostToolUse PII hooks when AW owns those phases.
 
 ## Validate Skills before loading

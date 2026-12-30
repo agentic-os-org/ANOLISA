@@ -15,6 +15,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsFd;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
@@ -105,15 +106,26 @@ pub struct TaskSummary {
 }
 
 impl Task {
-    fn to_summary(&self) -> TaskSummary {
+    fn into_summary(self) -> TaskSummary {
         TaskSummary {
-            id: self.id.clone(),
-            title: self.title.clone(),
+            id: self.id,
+            title: self.title,
             status: self.status.to_string(),
             progress: self.progress,
             next_steps_count: self.next_steps.len(),
             files_count: self.files_modified.len(),
-            updated_at: self.updated_at.clone(),
+            updated_at: self.updated_at,
+        }
+    }
+
+    fn list_mut(&mut self, key: &str) -> Option<&mut Vec<String>> {
+        match key {
+            "next_steps" => Some(&mut self.next_steps),
+            "blockers" => Some(&mut self.blockers),
+            "files_modified" => Some(&mut self.files_modified),
+            "decisions" => Some(&mut self.decisions),
+            "session_history" => Some(&mut self.session_history),
+            _ => None,
         }
     }
 
@@ -214,18 +226,17 @@ fn validate_task_id(id: &str) -> Result<()> {
 
 /// Parse a task from markdown content with YAML frontmatter.
 fn parse_task(content: &str) -> Result<Task> {
-    // Split frontmatter and body.
-    let (frontmatter, body) = content
-        .strip_prefix("---\n")
-        .and_then(|rest| {
-            rest.find("\n---\n")
-                .map(|pos| (&rest[..pos], &rest[pos + 5..]))
-        })
+    let (frontmatter, body) = super::frontmatter::split_task(content)
         .ok_or_else(|| MemoryError::Other("invalid task file: missing frontmatter".into()))?;
 
-    // Parse frontmatter as YAML (using serde_yaml via serde_json roundtrip).
-    // We use a simple line-by-line parser for the known fields since we
-    // don't want to add a yaml dependency.
+    let mut task = parse_task_header(frontmatter);
+    task.context = body.to_owned();
+    Ok(task)
+}
+
+// Listing only needs the header. Share the field parser with resume and save
+// without copying the Markdown context for every task in the directory.
+fn parse_task_header(frontmatter: &str) -> Task {
     let mut task = Task {
         id: String::new(),
         title: String::new(),
@@ -238,7 +249,7 @@ fn parse_task(content: &str) -> Result<Task> {
         session_history: Vec::new(),
         created_at: String::new(),
         updated_at: String::new(),
-        context: body.to_string(),
+        context: String::new(),
     };
 
     let mut current_list: Option<&mut Vec<String>> = None;
@@ -251,8 +262,19 @@ fn parse_task(content: &str) -> Result<Task> {
         }
         current_list = None;
 
-        // Try "key: value" (with space after colon) for scalar fields.
         if let Some((key, value)) = line.split_once(": ") {
+            // AMA import writes a single JSON array when any list item needed
+            // flattening. Each string still carries the task writer's YAML quotes.
+            if let Some(list) = task.list_mut(key) {
+                if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
+                    for item in items {
+                        // Decoding JSON escapes can reintroduce control characters.
+                        let flat = super::memory_import::sanitize_scalar(&item);
+                        list.push(unquote_yaml(&flat));
+                    }
+                }
+                continue;
+            }
             let value = unquote_yaml(value.trim());
             match key {
                 "id" => task.id = value,
@@ -281,28 +303,23 @@ fn parse_task(content: &str) -> Result<Task> {
 
         // Try "key:" (no space, no value) for list fields.
         if let Some(key) = line.strip_suffix(':') {
-            current_list = match key {
-                "next_steps" => Some(&mut task.next_steps),
-                "blockers" => Some(&mut task.blockers),
-                "files_modified" => Some(&mut task.files_modified),
-                "decisions" => Some(&mut task.decisions),
-                "session_history" => Some(&mut task.session_history),
-                _ => None,
-            };
+            current_list = task.list_mut(key);
         }
     }
 
-    Ok(task)
+    task
 }
 
-/// Load all tasks from the tasks/ directory.
-fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
+fn load_task_summaries(
+    svc: &MemoryService,
+    status_filter: Option<TaskStatus>,
+) -> Result<Vec<TaskSummary>> {
     let mut tasks = Vec::new();
     let tasks_path = std::path::Path::new(TASKS_DIR);
 
     let entries = match std::fs::read_dir(svc.mount.root.join(tasks_path)) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(tasks),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
 
@@ -345,22 +362,45 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
             Ok(c) => c,
             Err(_) => continue,
         };
-        let Ok(mut task) = parse_task(&content) else {
+        let Some((header, _)) = super::frontmatter::split_task(&content) else {
             continue;
         };
-        task.id = stem.to_string();
-        tasks.push(task);
+        let mut task = parse_task_header(header);
+        let selected = match status_filter {
+            Some(status) => task.status == status,
+            None => matches!(task.status, TaskStatus::InProgress | TaskStatus::Blocked),
+        };
+        if selected {
+            task.id = stem.to_owned();
+            tasks.push((parse_created_at(&task.updated_at), task.into_summary()));
+        }
     }
 
-    // Sort by updated_at descending (most recent first).
-    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(tasks)
+    tasks.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.updated_at, &left.id),
+            (right_time, &right.updated_at, &right.id),
+        )
+    });
+    Ok(tasks.into_iter().map(|(_, task)| task).collect())
 }
 
 /// Save a task to the tasks/ directory. Task IO is anchored to the mount's
 /// `root_fd` like every other content tool (see `safe_fs`'s module doc): a
 /// symlink planted at `tasks/<id>.md` must fail with `PathOutsideMount`,
 /// never redirect the write outside the mount.
+fn parse_task_status(s: &str) -> Result<TaskStatus> {
+    match s {
+        "in-progress" => Ok(TaskStatus::InProgress),
+        "blocked" => Ok(TaskStatus::Blocked),
+        "done" => Ok(TaskStatus::Done),
+        "cancelled" => Ok(TaskStatus::Cancelled),
+        _ => Err(MemoryError::InvalidArgument(format!(
+            "unknown status '{s}'; expected in-progress, blocked, done, or cancelled"
+        ))),
+    }
+}
+
 fn save_task(svc: &MemoryService, task: &Task) -> Result<()> {
     let rel = std::path::Path::new(TASKS_DIR).join(format!("{}.md", task.id));
     // Same pattern as tools/write.rs: validate the parent path against
@@ -475,17 +515,7 @@ pub fn memory_task_save(
         task.title = title.to_string();
     }
     if let Some(s) = status {
-        task.status = match s {
-            "in-progress" => TaskStatus::InProgress,
-            "blocked" => TaskStatus::Blocked,
-            "done" => TaskStatus::Done,
-            "cancelled" => TaskStatus::Cancelled,
-            _ => {
-                return Err(MemoryError::InvalidArgument(format!(
-                    "unknown status '{s}'; expected in-progress, blocked, done, or cancelled"
-                )));
-            }
-        };
+        task.status = parse_task_status(s)?;
     }
     if let Some(p) = progress {
         task.progress = p.min(100);
@@ -594,20 +624,8 @@ pub fn memory_task_resume(svc: &MemoryService, id: &str) -> Result<String> {
 
 /// List tasks, optionally filtered by status.
 pub fn memory_task_list(svc: &MemoryService, status_filter: Option<&str>) -> Result<String> {
-    let tasks = load_all_tasks(svc)?;
-
-    let filtered: Vec<TaskSummary> = tasks
-        .iter()
-        .filter(|t| {
-            if let Some(filter) = status_filter {
-                t.status.to_string() == filter
-            } else {
-                // Default: show active tasks (in-progress + blocked).
-                matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
-            }
-        })
-        .map(|t| t.to_summary())
-        .collect();
+    let parsed_status = status_filter.map(parse_task_status).transpose()?;
+    let filtered = load_task_summaries(svc, parsed_status)?;
 
     svc.audit_log(
         AuditEntry::new("memory_task_list")
@@ -711,6 +729,145 @@ mod tests {
     }
 
     #[test]
+    fn export_crlf_task_keeps_fields_and_context_separate() {
+        use crate::tools::memory_export::{ExportFilter, memory_export};
+
+        let (_tmp, svc) = setup();
+        let header = "---\r\nid: release\r\nstatus: blocked\r\nprogress: 65\r\n---\r\n";
+        let body = "First line\r\n---\r\nSecond line\r\n";
+        let content = format!("{header}{body}");
+        svc.write("tasks/release.md", &content, false).unwrap();
+        svc.write("notes/release.md", &content, false).unwrap();
+
+        let archive: serde_json::Value =
+            serde_json::from_str(&memory_export(&svc, &ExportFilter::default()).unwrap()).unwrap();
+        let task = &archive["tasks"][0];
+        assert_eq!(task["frontmatter"]["id"], "release");
+        assert_eq!(task["frontmatter"]["status"], "blocked");
+        assert_eq!(task["frontmatter"]["progress"], "65");
+        assert_eq!(task["content"], body);
+        let note = archive["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "notes/release.md")
+            .unwrap();
+        assert_eq!(note["content"], content);
+    }
+
+    #[test]
+    fn crlf_task_stays_listed_and_resumable() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Release checklist",
+            Some("blocked"),
+            Some(65),
+            Some(vec!["Check logs".into()]),
+            None,
+            None,
+            None,
+            Some("First line\nSecond line"),
+            Some("release"),
+        )
+        .unwrap();
+        let path = svc.mount.root.join("tasks/release.md");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, saved.replace('\n', "\r\n")).unwrap();
+
+        let listed = memory_task_list(&svc, Some("blocked")).unwrap();
+        let tasks: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(tasks[0]["id"], "release");
+        assert_eq!(tasks[0]["progress"], 65);
+        let resumed = memory_task_resume(&svc, "release").unwrap();
+        assert!(resumed.contains("blocked — 65%"));
+        assert!(resumed.contains("Check logs"));
+        assert!(resumed.contains("First line\r\nSecond line"));
+        memory_task_close(&svc, "release", Some("Shipped")).unwrap();
+        let done = memory_task_list(&svc, Some("done")).unwrap();
+        assert!(done.contains("release"));
+        let closed = memory_task_resume(&svc, "release").unwrap();
+        assert!(closed.contains("First line\r\nSecond line"));
+        assert!(closed.contains("**Closed**: Shipped"));
+    }
+
+    #[test]
+    fn update_crlf_task_with_utf8_bom_preserves_existing_fields() {
+        let (_tmp, svc) = setup();
+        svc.write(
+            "tasks/release.md",
+            "\u{feff}---\r\nid: release\r\nstatus: blocked\r\n---\r\nFirst\r\nSecond\r\n",
+            false,
+        )
+        .unwrap();
+        memory_task_save(
+            &svc,
+            "Release",
+            None,
+            Some(80),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let updated = read_task(&svc, "release").unwrap();
+        assert_eq!(updated.progress, 80);
+        assert_eq!(updated.status, TaskStatus::Blocked);
+        assert!(updated.context.contains("First\r\nSecond\r\n"));
+    }
+
+    #[test]
+    fn task_fences_accept_mixed_endings_but_require_complete_lines() {
+        for header in ["---\ntitle: Plan\r\n---\r\n", "---\r\ntitle: Plan\n---\n"] {
+            let body = "context\r\n---\nnext section\n";
+            let task = parse_task(&format!("{header}{body}")).unwrap();
+            assert_eq!(task.title, "Plan");
+            assert_eq!(task.context, body);
+        }
+        assert!(parse_task("---\r\ntitle: Plan\r\n---extra\r\n").is_err());
+        assert!(parse_task("---\r\ntitle: Plan\r\n").is_err());
+    }
+
+    #[test]
+    fn list_tasks_rejects_unknown_status() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Documented status",
+            Some("in-progress"),
+            Some(40),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let listed = memory_task_list(&svc, Some("in-progress")).unwrap();
+        assert!(listed.contains("Documented status"));
+
+        let active = memory_task_list(&svc, None).unwrap();
+        assert!(active.contains("Documented status"));
+
+        for bad in ["in_progress", "inprogress", "IN-PROGRESS", "unknown"] {
+            let err = memory_task_list(&svc, Some(bad)).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(&format!("unknown status '{bad}'")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn list_tasks_filters_active() {
         let (_tmp, svc) = setup();
         // Create two tasks.
@@ -731,6 +888,74 @@ mod tests {
         // List done (should be empty JSON array, per documented schema).
         let list_done = memory_task_list(&svc, Some("done")).unwrap();
         assert_eq!(list_done, "[]");
+    }
+
+    #[test]
+    fn list_tasks_reports_only_matching_headers_but_validates_the_whole_file() {
+        let (_tmp, svc) = setup();
+        let header = concat!(
+            "---\nid: stale\ntitle: \"Release\"\nstatus: blocked\nprogress: 65\n",
+            "next_steps:\n  - \"Verify\"\n  - \"Ship\"\nfiles_modified:\n  - \"plan.md\"\n",
+            "updated_at: 2026-12-02T02:00:00Z\n---\n",
+        );
+        let context = "status: done\n---\n  - not a step\n".repeat(1024);
+        svc.write("tasks/release.md", &format!("{header}{context}"), false)
+            .unwrap();
+        svc.write("tasks/done.md", "---\nstatus: done\n---\nFinished", false)
+            .unwrap();
+        // A readable header alone is not enough to make a task resumable.
+        let mut corrupt = format!("{header}{context}").into_bytes();
+        corrupt.push(0xff);
+        std::fs::write(svc.mount.root.join("tasks/corrupt.md"), corrupt).unwrap();
+
+        for filter in [None, Some("blocked")] {
+            let rows = memory_task_list(&svc, filter).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&rows).unwrap(),
+                serde_json::json!([{
+                    "id": "release",
+                    "title": "Release",
+                    "status": "blocked",
+                    "progress": 65,
+                    "next_steps_count": 2,
+                    "files_count": 1,
+                    "updated_at": "2026-12-02T02:00:00Z",
+                }])
+            );
+        }
+        assert_eq!(memory_task_list(&svc, Some("cancelled")).unwrap(), "[]");
+        assert_eq!(read_task(&svc, "release").unwrap().context, context);
+    }
+
+    #[test]
+    fn list_tasks_orders_updates_by_instant_before_text_and_id() {
+        let (_tmp, svc) = setup();
+        for (id, updated) in [
+            ("old", "2026-12-02T09:00:00+08:00"),
+            ("recent", "2026-12-02T02:00:00Z"),
+            ("b", "2026-12-02T02:00:00.250Z"),
+            ("a", "2026-12-02T02:00:00.250Z"),
+            ("unknown", "yesterday"),
+        ] {
+            svc.write(
+                &format!("tasks/{id}.md"),
+                &format!("---\nstatus: blocked\nupdated_at: {updated}\n---\n\nPlan\n"),
+                false,
+            )
+            .unwrap();
+        }
+        for filter in [None, Some("blocked")] {
+            let listed = memory_task_list(&svc, filter).unwrap();
+            let rows: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            let ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["a", "b", "recent", "old", "unknown"]);
+            assert_eq!(rows[3]["updated_at"], "2026-12-02T09:00:00+08:00");
+        }
     }
 
     #[test]
@@ -817,6 +1042,100 @@ mod tests {
         let (_tmp, svc) = setup();
         let result = memory_task_resume(&svc, "nonexistent");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn imported_task_lists_survive_a_progress_update() {
+        use crate::tools::memory_export::{ExportFilter, memory_export};
+        use crate::tools::memory_import::{ImportStrategy, memory_import};
+
+        let (_from, source) = setup();
+        let (_to, target) = setup();
+        memory_task_save(
+            &source,
+            "Release",
+            Some("blocked"),
+            None,
+            Some(vec![
+                "package\tlinux".into(),
+                r#"publish "stable", then tag"#.into(),
+            ]),
+            Some(vec!["review".into()]),
+            Some(vec!["release\tnotes.md".into(), r"docs\guide.md".into()]),
+            Some(vec!["ship\tFriday".into()]),
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+        memory_import(&target, &archive, ImportStrategy::Merge, false).unwrap();
+
+        let list: serde_json::Value =
+            serde_json::from_str(&memory_task_list(&target, None).unwrap()).unwrap();
+        assert_eq!(list[0]["next_steps_count"], 2);
+        assert_eq!(list[0]["files_count"], 2);
+        let resume = memory_task_resume(&target, "release").unwrap();
+        assert!(resume.contains("package linux"));
+        assert!(resume.contains("ship Friday"));
+
+        memory_task_save(
+            &target,
+            "Release",
+            None,
+            Some(75),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let updated = read_task(&target, "release").unwrap();
+        assert_eq!(updated.progress, 75);
+        assert_eq!(
+            updated.next_steps,
+            ["package linux", r#"publish "stable", then tag"#]
+        );
+        assert_eq!(
+            updated.files_modified,
+            ["release notes.md", r"docs\guide.md"]
+        );
+        assert_eq!(updated.decisions, ["ship Friday"]);
+        assert_eq!(updated.blockers, ["review"]);
+
+        // Closing can be the first write after import.
+        let (_tmp, fresh) = setup();
+        memory_import(&fresh, &archive, ImportStrategy::Merge, false).unwrap();
+        memory_task_close(&fresh, "release", Some("Shipped")).unwrap();
+        let closed = read_task(&fresh, "release").unwrap();
+        assert_eq!(closed.status, TaskStatus::Done);
+        assert_eq!(closed.next_steps, updated.next_steps);
+        assert_eq!(closed.files_modified, updated.files_modified);
+        assert_eq!(closed.decisions, updated.decisions);
+    }
+
+    #[test]
+    fn task_reader_accepts_only_string_arrays_for_inline_lists() {
+        let task = parse_task(
+            r#"---
+title: "[\"ordinary title\"]"
+next_steps: ["one, two","three\nfour"]
+blockers: ["partial",42]
+decisions: not a list
+files_modified:
+  - "lib.rs"
+session_history: ["first","second"]
+---
+body"#,
+        )
+        .unwrap();
+        assert_eq!(task.title, r#"["ordinary title"]"#);
+        assert_eq!(task.next_steps, ["one, two", "three four"]);
+        assert!(task.blockers.is_empty());
+        assert!(task.decisions.is_empty());
+        assert_eq!(task.files_modified, ["lib.rs"]);
+        assert_eq!(task.session_history, ["first", "second"]);
     }
 
     #[test]
@@ -952,7 +1271,7 @@ mod tests {
         // must not be listed either.
         std::fs::write(tasks_dir.join("bad.id.md"), "---\nid: bad.id\n---\n").unwrap();
 
-        let tasks = load_all_tasks(&svc).unwrap();
+        let tasks = load_task_summaries(&svc, None).unwrap();
         assert_eq!(tasks.len(), 1, "only the addressable task is listed");
         assert_eq!(
             tasks[0].id, "real-id",

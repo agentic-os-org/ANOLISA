@@ -102,22 +102,23 @@ fn descriptor_path(directory: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
+fn open_directory(path: impl AsRef<Path>) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
 fn pin_parent(path: &Path) -> Result<File> {
     paths::parent(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| crate::Error::Invalid("configuration path has no parent".into()))?;
     let expected = parent.metadata()?;
-    let mut held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open("/")?;
+    let mut held = open_directory("/")?;
     for component in parent.components() {
         if let Component::Normal(name) = component {
-            held = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(descriptor_path(&held).join(name))?;
+            held = open_directory(descriptor_path(&held).join(name))?;
         }
     }
     let current = held.metadata()?;
@@ -269,10 +270,7 @@ fn publish_using(
     let staging = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
-    let staging_directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(staging.path())?;
+    let staging_directory = open_directory(staging.path())?;
     check_parent(&staging_directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(staging.path())?;
     // Inherited named ACL entries must not become readable when the mode is restored.
@@ -322,6 +320,22 @@ fn unchanged(path: &Path, held: &mut File, original: &Snapshot) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn test_directory() -> tempfile::TempDir {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
+        fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap()
+    }
+
+    fn staged_config(dir_mode: u32, mode: u32) -> (tempfile::TempDir, PathBuf, Snapshot) {
+        let directory = test_directory();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(dir_mode)).unwrap();
+        let path = directory.path().join("aw.yaml");
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let original = read(&path).unwrap();
+        (directory, path, original)
+    }
+
     #[test]
     fn procfs_is_not_a_deployment_input_filesystem() {
         let proc_dir = File::open("/proc/self").unwrap();
@@ -330,15 +344,9 @@ mod tests {
 
     #[test]
     fn acl_probes_support_pinned_directory_descriptors() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let directory = test_directory();
         let writable = File::open(directory.path()).unwrap();
-        let pinned = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(directory.path())
-            .unwrap();
+        let pinned = open_directory(directory.path()).unwrap();
         let attribute = c"user.aw-test-directory-acl";
         reject_acl(&pinned, attribute).unwrap();
         let bytes = b"directory-only ACE";
@@ -363,9 +371,7 @@ mod tests {
 
     #[test]
     fn acl_presence_is_rejected_even_for_empty_attributes() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let directory = test_directory();
         let path = directory.path().join("aw.yaml");
         fs::write(&path, b"original").unwrap();
         let file = File::open(&path).unwrap();
@@ -395,16 +401,9 @@ mod tests {
 
     #[test]
     fn new_hard_links_during_staging_abort_publication() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        let alias = directory.path().join("backup.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let mut held = open(&path, false).unwrap();
+        let alias = directory.path().join("backup.yaml");
         fs::hard_link(&path, &alias).unwrap();
         assert!(snapshot(&path, &mut held, &original.parent).is_err());
         fs::remove_file(&alias).unwrap();
@@ -421,14 +420,7 @@ mod tests {
 
     #[test]
     fn mutations_use_write_capable_locks_and_noops_share_read_locks() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let published = publish_using(&path, &original, Some(b"new document"), |file, bytes| {
             let held = fs::read_dir("/proc/self/fd")?
                 .filter_map(|entry| entry.ok())
@@ -456,14 +448,7 @@ mod tests {
 
     #[test]
     fn failed_staging_preserves_original_and_removes_temporary_file() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o750, 0o640);
         let result = publish_using(&path, &original, Some(b"new document"), |file, _| {
             file.write_all(b"partial")?;
             for entry in fs::read_dir(directory.path())? {
@@ -484,14 +469,7 @@ mod tests {
 
     #[test]
     fn noncooperating_replacement_during_staging_is_detected() {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = directory.path().join("aw.yaml");
-        fs::write(&path, b"original").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let original = read(&path).unwrap();
+        let (directory, path, original) = staged_config(0o700, 0o600);
         let result = publish_using(&path, &original, Some(b"our edits"), |file, bytes| {
             file.write_all(bytes)?;
             let replacement = directory.path().join("other.yaml");

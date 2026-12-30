@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .model import ReportError, Row, count, digest, number, read_json
+from .terms import L3_NATIVE, L3_OVERLAY
 
 
 def latency(value, scale=1):
@@ -69,6 +70,15 @@ def aggregate_row(layer, side, category, values, mode="unknown", tokenizer="unkn
     return row
 
 
+def bind_aggregate_source(rows, doc):
+    """同一份源报告的所有类别和两侧结果共用一个数据集标识。"""
+    if rows:
+        dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
+        for row in rows:
+            row.dataset = dataset
+    return rows
+
+
 def legacy_l1(doc):
     rows = []
     source = doc.get("legacy_estimates") or doc
@@ -80,10 +90,9 @@ def legacy_l1(doc):
         if value is not None and value > 100:
             raise ReportError("L1 源汇总节省率不能大于 100%")
         row.source_aggregate["rate"] = value / 100 if value is not None else None
-        row.dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
         row.notes.append("历史 bytes/4 辅助估算，不作为主计数或账单")
         rows.append(row)
-    return rows
+    return bind_aggregate_source(rows, doc)
 
 
 def legacy_l2(doc):
@@ -106,21 +115,29 @@ def legacy_l2(doc):
                     mode if side == "tokenless" else "router",
                     "o200k_base",
                 )
-                row.dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
                 rows.append(row)
-    return rows
+    return bind_aggregate_source(rows, doc)
 
 
-def resolve_text(doc, raw, field):
+def l2_fingerprint(doc, raw, field, index, verified_refs):
+    declared = raw.get("payload_hash" if field == "input" else "output_hash")
     reference = raw.get(f"{field}_ref")
     if reference is None:
-        return raw.get(field)
+        return fingerprint(declared, raw.get(field))
     if not isinstance(reference, str) or not isinstance(doc.get("text_store"), dict):
-        raise ReportError(f"L2 text_store 的 {field} 引用无效")
+        raise ReportError(f"L2 行 {index} 的 {field} 引用无效")
     text = doc["text_store"].get(reference)
-    if not isinstance(text, str) or digest(text) != reference:
-        raise ReportError(f"L2 text_store 的 {field} 引用或指纹无效")
-    return text
+    if reference not in verified_refs:
+        if not isinstance(text, str) or digest(text) != reference:
+            raise ReportError(f"L2 行 {index} 的 {field} 引用或指纹无效")
+        verified_refs.add(reference)
+    # Only the stored bytes are shared. Each row makes its own claims.
+    inline = raw.get(field)
+    if inline is not None and inline != text:
+        raise ReportError(f"L2 行 {index} 的 {field} 引用与行内正文不一致")
+    if declared is not None and declared != reference:
+        raise ReportError("声明指纹与实际正文不一致或指纹格式无效")
+    return reference
 
 
 def joined_flags(value, layer, index, field):
@@ -192,6 +209,7 @@ def l2(path):
     if not isinstance(doc.get("rows"), list):
         return legacy_l2(doc)
     result = []
+    verified_refs = set()
     for index, entry in enumerate(doc["rows"]):
         if not isinstance(entry, dict) or not isinstance(entry.get("row"), dict):
             raise ReportError(f"L2 行 {index} 的 row 必须是对象")
@@ -211,8 +229,8 @@ def l2(path):
             text_field(entry.get("category"), "l2", index, "category", "unknown"),
             count(raw.get("tokens_before")),
             count(raw.get("tokens_after")),
-            input_hash=fingerprint(raw.get("payload_hash"), resolve_text(doc, raw, "input")),
-            output_hash=fingerprint(raw.get("output_hash"), resolve_text(doc, raw, "output")),
+            input_hash=l2_fingerprint(doc, raw, "input", index, verified_refs),
+            output_hash=l2_fingerprint(doc, raw, "output", index, verified_refs),
             tokenizer="o200k_base",
             disposition=post.get("disposition", "unknown"),
             recovery=post.get("recoverability", "unknown"),
@@ -271,6 +289,21 @@ def conversation_hash(document):
     return digest("\n".join(parts))
 
 
+def l3_origin(raw, index):
+    for flag in ("headroom_native", "capability_overlay"):
+        if flag in raw and not isinstance(raw[flag], bool):
+            raise ReportError(f"L3 行 {index} 的 {flag} 必须是布尔值")
+    native = raw.get("headroom_native")
+    overlay = raw.get("capability_overlay")
+    if overlay is None:
+        if native is None:
+            return ""
+        overlay = not native
+    elif overlay == native:
+        raise ReportError(f"L3 行 {index} 的场景来源标记不一致")
+    return L3_OVERLAY if overlay else L3_NATIVE
+
+
 def l3(path):
     path = Path(path)
     doc = read_json(path)
@@ -309,6 +342,7 @@ def l3(path):
             text_field(raw.get("scenario"), "l3", index, "scenario"),
         )
         sample = "/".join(identity)
+        dataset = l3_origin(raw, index)
         before = count(raw.get("tokens_before"))
         tl_mode = mode
         details = raw.get("tokenless_lifecycle") or {}
@@ -331,7 +365,7 @@ def l3(path):
                 "headroom",
                 "pure_stage",
                 "headroom_pure_rate",
-                None,
+                "headroom_pure_ms",
                 None,
             ),
         ]
@@ -350,6 +384,7 @@ def l3(path):
                 after,
                 input_hash=hashes.get((*identity, side, variant)),
                 output_hash=output_hashes.get((*identity, side, variant)),
+                dataset=dataset,
                 tokenizer="o200k_base",
                 disposition=joined_flags(details.get("dispositions"), "l3", index, "dispositions")
                 if side == "tokenless"
@@ -382,9 +417,15 @@ def l3(path):
                     )
             if side == "headroom":
                 if variant == "pure_stage":
-                    row.notes.append("基础会话流程未独立测量时延和重要信息；不借用内容分派流程成绩")
-                else:
+                    row.notes.append(
+                        "基础会话流程单独计时，未测量重要信息保持率"
+                        if row.latency_ms
+                        else "基础会话流程未独立测量时延和重要信息；不借用内容分派流程成绩"
+                    )
+                elif not latency(raw.get("headroom_pure_ms")):
                     row.notes.append("原报告共享参考流程时延；不是本分支独立计时")
+                elif row.latency_ms:
+                    row.notes.append("参考进程内内容分派计时，不含进程启动、管道传输或JSON封装")
             result.append(row)
     return result
 

@@ -1,6 +1,6 @@
 //! Parsing for the user-owned capability policy, without deployment discovery.
 
-use crate::{parse_value, Error};
+use crate::{parsing, Error};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -10,6 +10,7 @@ pub const SHORT_SCHEMA: &str = include_str!("../schemas/configuration-v1alpha2.s
 /// A validated `aw/v1alpha2` document and its original bytes.
 pub struct ShortPolicy {
     document: Value,
+    pub(super) order: parsing::ProviderOrder,
     bytes: Vec<u8>,
 }
 
@@ -31,7 +32,8 @@ impl ShortPolicy {
             })
             .as_ref()
             .map_err(|_| Error::InvalidSchema)?;
-        let document = parse_value(input)?;
+        let mut order = Vec::new();
+        let document = parsing::parse_ordered(input, Some(&mut order))?;
         validator
             .validate(&document)
             .map_err(|error| Error::Shape {
@@ -41,6 +43,7 @@ impl ShortPolicy {
             })?;
         Ok(Self {
             document,
+            order,
             bytes: input.to_vec(),
         })
     }

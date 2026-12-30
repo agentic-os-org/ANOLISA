@@ -251,12 +251,8 @@ fn cancelled_unconfirmed_install_retains_bridge_until_confirmed_cleanup() {
         .as_u64()
         .unwrap() as u32;
     let identity = aw_service::ProcessIdentity::read(pid).unwrap();
-    let mut command = fixture.command();
-    command
-        .args(["connect", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--pid"])
-        .arg(pid.to_string());
+    let mut command = fixture.agent_command("connect", "qoder");
+    command.arg("--pid").arg(pid.to_string());
     let installer = Process::spawn(&fixture, command);
     let deadline = Instant::now() + TIMEOUT;
     while service.status()["bindings"] != 1 {
@@ -638,8 +634,7 @@ fn empty_interrupted_claim_is_recoverable_without_stealing_a_live_lock() {
 #[test]
 fn killed_installer_during_bind_preparation_releases_binding_and_allows_retry() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let document = fixture.with_provider();
     let service = Service::start(&fixture, &document);
     let (initial, _) = native(&fixture);
     drop(initial);
@@ -655,12 +650,8 @@ fn killed_installer_during_bind_preparation_releases_binding_and_allows_retry() 
         .as_u64()
         .unwrap() as u32;
     let identity = aw_service::ProcessIdentity::read(pid).unwrap();
-    let mut command = fixture.command();
-    command
-        .args(["connect", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--pid"])
-        .arg(pid.to_string());
+    let mut command = fixture.agent_command("connect", "qoder");
+    command.arg("--pid").arg(pid.to_string());
     let installer = Process::spawn(&fixture, command);
     let provider = wait(&fixture.root.join("preparing.pid")).as_u64().unwrap();
     installer.signal(libc::SIGKILL);

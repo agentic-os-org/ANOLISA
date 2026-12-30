@@ -53,9 +53,16 @@ fn service_groups_preserve_runtime_arguments() {
     assert_eq!(value.config, "aw.yaml");
     assert_eq!(value.state_dir, "/private/state");
     for action in ["status", "stop"] {
-        for (selection, config, socket) in [
-            ("--config aw.yaml", Some("aw.yaml"), None),
-            ("--socket /socket", None, Some("/socket")),
+        for (selection, config, socket, binding) in [
+            ("--config aw.yaml", Some("aw.yaml"), None, None),
+            ("--socket /socket", None, Some("/socket"), None),
+            (
+                "--config p.yaml --binding b.json",
+                Some("p.yaml"),
+                None,
+                Some("b.json"),
+            ),
+            ("--binding b.json", Some("aw.yaml"), None, Some("b.json")),
         ] {
             let Command::Service(Service::Status(value) | Service::Stop(value)) =
                 parse(&format!("service {action} {selection}")).unwrap()
@@ -64,14 +71,15 @@ fn service_groups_preserve_runtime_arguments() {
             };
             assert_eq!(value.config.as_deref(), config);
             assert_eq!(value.socket.as_deref(), socket);
+            assert_eq!(value.binding.as_deref(), binding);
+        }
+        assert!(parse(&format!("service {action}")).is_err());
+        for other in ["--config x", "--binding b.json"] {
+            let error = parse(&format!("service {action} --socket /socket {other}")).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
-    for command in [
-        "service",
-        "service start",
-        "service install",
-        "service status --config x --socket /socket",
-    ] {
+    for command in ["service", "service start", "service install"] {
         assert!(parse(command).is_err(), "{command}");
     }
 }

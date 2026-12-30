@@ -246,6 +246,9 @@ impl RequestDispatcher for SkillFsDispatcher {
     fn dispatch_timeout(&self, payload: &[u8]) -> Option<std::time::Duration> {
         self.ordinary.dispatch_timeout(payload)
     }
+    fn dispatch_options(&self, payload: &[u8]) -> asc_daemon_service::DispatchOptions {
+        self.ordinary.dispatch_options(payload)
+    }
     fn dispatch(
         &self,
         request: DispatchRequest,

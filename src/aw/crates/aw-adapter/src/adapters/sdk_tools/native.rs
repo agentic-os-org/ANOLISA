@@ -74,3 +74,30 @@ pub(in crate::adapters) fn normalize_tools(
     }
     Ok(value)
 }
+
+pub(in crate::adapters) fn normalize_final(
+    binding: &NativeContext,
+    native: &Value,
+    adapter: &str,
+    error: &str,
+) -> Result<Value> {
+    if native["hook_event_name"] != "AWFinalToolResult"
+        || native.get("aw_source").is_some()
+        || !native["tool_response"]["isError"].is_boolean()
+        || !native["tool_response"]["content"]
+            .as_array()
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| item["type"] == "text" && item["text"].is_string())
+            })
+    {
+        return Err(error.into());
+    }
+    let mut payload = native.clone();
+    payload["hook_event_name"] = json!("PostToolUse");
+    let mut event = normalize_tools(binding, "tool.after", &payload, adapter)?;
+    event["name"] = json!("security.violation");
+    event["native"] = native.clone();
+    Ok(event)
+}

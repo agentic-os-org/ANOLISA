@@ -19,22 +19,44 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, cast
+
+import json5
+
+from swe_runner.common.path_validation import resolve_io_path
 
 logger = logging.getLogger(__name__)
 
 _REDACTED = "<redacted>"
+# Match these names as whole words even when prefixed (e.g. proxy_auth,
+# but not oauth). The prefix can itself contain a separator.
+_CREDENTIAL_NAMES = (
+    "access_key",
+    "auth",
+    "auth_header",
+    "bearer",
+    "client_key",
+    "credential",
+    "encryption_key",
+    "passphrase",
+    "passwd",
+    "private_key",
+    "secret_key",
+    "signing_key",
+    "ssh_key",
+)
 _SENSITIVE_EXACT_KEYS = frozenset(
     {
+        *_CREDENTIAL_NAMES,
         "api_key",
         "apikey",
-        "auth",
         "authorization",
-        "bearer",
         "cookie",
-        "credential",
         "credentials",
         "password",
         "secret",
@@ -43,17 +65,28 @@ _SENSITIVE_EXACT_KEYS = frozenset(
 )
 _SENSITIVE_KEY_SUFFIXES = (
     "_api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "password",
+    "passwords",
     "secret",
+    "secrets",
     "token",
+    "_cookie",
+    "_cookies",
+    "_authorization",
+    "_credentials",
+    "access_tokens",
+    "refresh_tokens",
+    "auth_tokens",
+    "bearer_tokens",
+    *("_" + name for name in _CREDENTIAL_NAMES),
 )
 # A credential mapping or list is routinely named in the plural ("tokens",
 # "secrets"); only whole words are generalised, so a numeric limit such as
 # "max_tokens" keeps its value.
-_SENSITIVE_KEY_FORMS = _SENSITIVE_EXACT_KEYS | frozenset(
-    key + "s" for key in _SENSITIVE_EXACT_KEYS
-)
+_SENSITIVE_KEY_FORMS = _SENSITIVE_EXACT_KEYS | frozenset(key + "s" for key in _SENSITIVE_EXACT_KEYS)
 # Split camelCase and acronym runs, so "APIKey" and "authToken" keep their
 # word boundaries instead of turning into one letter per underscore.
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -96,7 +129,7 @@ def file_record(path: Path | str | None) -> dict[str, Any]:
     if path is None:
         return {"path": None, "exists": False}
 
-    file_path = Path(path)
+    file_path = resolve_io_path(path, label="file_record path")
     record: dict[str, Any] = {
         "path": str(file_path),
         "exists": file_path.is_file(),
@@ -114,22 +147,37 @@ def file_record(path: Path | str | None) -> dict[str, Any]:
     return record
 
 
+def _tree_files(root: Path) -> list[Path]:
+    """Collect regular files without suppressing directory or entry errors."""
+    pending = [root]
+    files: list[Path] = []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                mode = child.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(child)
+                elif stat.S_ISREG(mode):
+                    files.append(child)
+    return sorted(files)
+
+
 def directory_tree_record(path: Path | str | None) -> dict[str, Any]:
     if path is None:
         return {"path": None, "exists": False}
 
-    root = Path(path)
-    record: dict[str, Any] = {
-        "path": str(root),
-        "exists": root.is_dir(),
-    }
-    if not root.is_dir():
+    root = resolve_io_path(path, label="directory_tree_record path")
+    try:
+        exists = stat.S_ISDIR(root.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        exists = False
+    record: dict[str, Any] = {"path": str(root), "exists": exists}
+    if not exists:
         return record
 
     entries: list[dict[str, Any]] = []
-    for child in sorted(root.rglob("*")):
-        if not child.is_file():
-            continue
+    for child in _tree_files(root):
         relative_path = child.relative_to(root).as_posix()
         digest, size = _file_digest_and_size(child)
         entries.append(
@@ -161,9 +209,7 @@ def _is_sensitive_key(key: str) -> bool:
     """
     snake = _CAMEL_BOUNDARY_RE.sub("_", key)
     normalized = re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
-    return normalized in _SENSITIVE_KEY_FORMS or normalized.endswith(
-        _SENSITIVE_KEY_SUFFIXES
-    )
+    return normalized in _SENSITIVE_KEY_FORMS or normalized.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
 def _redact_sensitive(value: Any, *, key: str = "") -> Any:
@@ -179,16 +225,29 @@ def _redact_sensitive(value: Any, *, key: str = "") -> Any:
     return value
 
 
+def _finite_float(raw: str) -> float:
+    """Reject both explicit non-finite constants and overflow before redaction."""
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite number in manifest input")
+    return value
+
+
 def redacted_json_file(path: Path | str | None) -> dict[str, Any] | None:
     if path is None:
         return None
-    file_path = Path(path)
+    file_path = resolve_io_path(path, label="redacted_json_file path")
     if not file_path.is_file():
         return None
     try:
-        parsed: Any = json.loads(file_path.read_text(encoding="utf-8"))
+        text = file_path.read_text(encoding="utf-8-sig")
+        try:
+            parsed = json.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+        except json.JSONDecodeError:
+            # OpenClaw also accepts JSON5 comments, unquoted keys and trailing commas.
+            parsed = json5.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
         redacted = _redact_sensitive(parsed)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         logger.warning("INPUT_MANIFEST_JSON_REDACTION_FAILED file=%s", file_path)
         return None
     if not isinstance(redacted, dict):

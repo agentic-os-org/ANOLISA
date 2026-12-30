@@ -48,6 +48,7 @@ function mockFailure(code: number, stderr = "", stdout = "") {
 describe("CommandExecutor", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    CommandExecutor.resetCheckpointVersionForTests("ws-ckpt 0.8.0");
   });
 
   describe("init", () => {
@@ -61,6 +62,25 @@ describe("CommandExecutor", () => {
   });
 
   describe("checkpoint", () => {
+    it.each(["ws-ckpt 0.7.9", "invalid"])("blocks %s before any write", async (version) => {
+      CommandExecutor.resetCheckpointVersionForTests();
+      mockSuccess(version);
+      const r = await new CommandExecutor().checkpoint("/ws", "snap");
+      expect(r.exitCode).not.toBe(0);
+      expect(r.stderr).toContain("0.8.0");
+      expect(promisifiedMock.mock.calls.map((call) => call[1])).toEqual([["--version"]]);
+    });
+
+    it("shares one version probe across concurrent executors", async () => {
+      CommandExecutor.resetCheckpointVersionForTests();
+      mockSuccess("ws-ckpt 0.8.0\n");
+      await Promise.all(["first", "second"].map((id) => new CommandExecutor().checkpoint("/ws", id)));
+      const calls = promisifiedMock.mock.calls.map((call) => call[1]);
+      expect(calls.map((args) => args[0])).toEqual(["--version", "checkpoint", "checkpoint"]);
+      expect(calls[1]).toContain("--json");
+      expect(calls[2]).toContain("--json");
+    });
+
     it("basic call", async () => {
       mockSuccess("ok");
       const exec = new CommandExecutor();
@@ -343,6 +363,36 @@ describe("CommandExecutor", () => {
     it("throws when neither target nor numAncestors", async () => {
       const exec = new CommandExecutor();
       await expect(exec.rollback("/ws")).rejects.toThrow("Either");
+    });
+
+    it.each([false, true])(
+      "rejects target together with numAncestors without running the CLI (preview=%s)",
+      async (preview) => {
+        mockSuccess("rolled back");
+        const exec = new CommandExecutor();
+        await expect(exec.rollback("/ws", "snap-1", 2, preview)).rejects.toThrow(
+          "'target' and 'numAncestors' are mutually exclusive",
+        );
+        expect(promisifiedMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("passes only --snapshot when only target is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "snap-1");
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--snapshot", "snap-1",
+      ]);
+    });
+
+    it("treats an empty target as absent when numAncestors is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "", 2);
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--num-ancestors", "2",
+      ]);
     });
 
     it("uses numAncestors when target is undefined", async () => {

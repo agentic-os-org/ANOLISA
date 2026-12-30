@@ -8,6 +8,7 @@
 ## 选择接入模式
 
 - **AW 托管启动**（`aw run --config aw.yaml --agent <target>`）：适用于 CLI Agent 及受管 worker。详见[配置与启动](configuration.md)。
+- **[直接启动](cli-reference.md#aw-instance-exec)**（`aw instance exec`）让服务管理器通过原 PID 监管 Python 或 Node.js 应用。SDK Profile 自动连接服务。
 - **协作式 PID 挂接**（`aw connect --config aw.yaml --sdk-pid <PID>`）：适用于应用自启动的常驻 Claude、Pi、Qoder 与 QwenPaw worker。详见[协作式控制](../../../developer-guide/zh/aw/deployment/native-sdk.md#协作式-attach-与-detach)、[Claude Python 工厂](../../../developer-guide/zh/aw/agents/claude-sdk.md)与 [Pi TypeScript 工厂](../../../developer-guide/zh/aw/deployment/native-sdk.md#pi-worker-接入)。
 - **无框架通用 SDK（`sdk/application`）**（Python 或 TypeScript 的 `LanguageSource` / `SourceSession`）：适用于需要输入、工具、生命周期或模型发送检查的自研 Python / Node.js Agent。详见[通用应用接入](../../../developer-guide/zh/aw/deployment/native-sdk.md#通用应用接入)与[模型发送检查](../../../developer-guide/zh/aw/deployment/native-sdk.md#在模型发送前检查每次尝试)。
 - **声明式 Python Profile（`aw_sdk.profile_source`）**（`ProfileSource.probe()` -> `install()` -> `verify()` -> `activate()`）：适用于为 `session.start`、`input.submit`、`tool.before`、`tool.after`、`turn.stop`、`session.end` 声明调用点的 Python 应用。详见 [Python SDK](../../../developer-guide/zh/aw/deployment/python-sdk.md)。
@@ -15,7 +16,8 @@
 关键接入约定：
 
 - **由应用启动和管理的 QwenPaw App 与 Qoder Query**：可通过 [Python SDK](../../../developer-guide/zh/aw/deployment/python-sdk.md) 或 [TypeScript SDK](../../../developer-guide/zh/aw/deployment/native-sdk.md) 在支持处显式启用原生回退；公开 Hook 覆盖范围独立于 `aw run` 记录。
-- **常驻 Claude 与 Pi SDK 挂接监听**：在受保护任务启动前始终要求 AW 可用，覆盖已配置的 `input.submit`、`tool.before`（含 `replace_input`）与 `tool.after`（含 `replace_result`）。Claude 原生清理无法确认时，AW 会终止其进程组；Pi 严格结果保护覆盖 `0.84.2`–`1.5.2` 版本区间。
+- **常驻 Claude 与 Pi SDK 挂接监听**：在受保护任务启动前始终要求 AW 可用，覆盖已配置的 `input.submit`、`tool.before`（含 `replace_input`）与 `tool.after`（含 `replace_result`）。Pi 严格结果保护覆盖 `0.84.2`–`1.5.2` 版本区间。
+- **常驻清理**：Pi 会退役关闭失败的会话，同一 worker 可创建新会话。若 Claude CLI 未退出或回调未排空，协作式挂接仅关闭受影响的客户端并报错。在 `aw run` 下，只有原生工作无法排空才会在断开时触发进程组终止。原生工作排空后，AW 单独报告未获确认的清理，保留原生结果。
 - **`sdk/application` 与 `ProfileSource` 数据要求**：流式严格替换或扣留需先完成有界缓冲。使用 `ProfileSource` 时，每个业务请求通过 `async with profile.request()`（或已有 SDK Session）绑定；懒加载迭代器需声明对应流式形态；工具输入须为 JSON 对象或其 JSON 字符串；可写路径支持内置字典、列表和元组，已存储对象属性为只读。启用 `model.before_request` 时，应用在每次发送（含重试）前须遵守 `block` 决策。
 
 ## Hook 支持矩阵
@@ -25,7 +27,7 @@
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `model.before_request` / `observe` | `model.before_request` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -34,7 +36,7 @@
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
 > `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
@@ -60,14 +62,15 @@
 
 - `tool.before` 支持 `observe` 或 `block`；`tool.after` 通过结构化 Provider 支持 `observe` 或 `replace_result`。布尔脚本与原生命令不能请求结果替换。
 - 步骤可按[工具选择器](configuration.md#为-hook-步骤选择工具)过滤工具；原生权限与拒绝始终优先。
-- Qoder CLI 尚未接入失败工具的 Post 回调。
+- Qoder CLI 将失败工具调用交给 `tool.after` 做[审计](../../../developer-guide/zh/aw/agents/qoder.md)。下文的 Bash 失败结果替换需要 Qoder SDK。
 
 各 Adapter 专项说明：
 
+- **`model.before_request`** 逐次检查选定的模型和缓冲 JSON 请求体的 SHA-256 摘要。[AgentScope 2.0.6 工厂](../../../developer-guide/zh/aw/agents/agentscope.md#在发送前检查-chat-completions)和[QwenPaw 2.2.2.post1 常驻 App](../../../developer-guide/zh/aw/agents/qwenpaw.md#检查模型请求)覆盖主回复的 Chat Completions 请求、重试和备用模型切换。要在启动或空闲更新时启用此 Hook，AgentScope worker 需使用工厂指南中指定的客户端版本。直接调用和后台摘要在范围外。[Codex 受控 Responses 网关](../../../developer-guide/zh/aw/agents/codex.md#在发送前检查-responses)需要应用自管的 SDK 会话，单独计入 SDK 接入范围。
 - **Codex（`0.163.0`、`0.166.0`）**：在关闭 Code Mode、无其他 `PostToolUse` Hook 且（`0.166.0`）配置静态直接工具模型目录时，已验收通过 `PostToolUse` 替换普通模型可见文本；策略前捕获、遥测与 Hook 故障不在保护范围。必需的 `tool.before` 会拒绝其他原生 `PreToolUse` Hook（防止其在 AW 检查后改参）。本地 `app-server` stdio 在线程/轮次 `cwd` 与配置不变时具备同等效果；`0.166.0` 网关限制为新建固定 cwd 线程，支持模型出口独立凭证检查及[初始化后挂接](../../../developer-guide/zh/aw/agents/codex.md#在-app-server-初始化后挂接)。Shell 与 MCP 通知仍可能携带原文。详见 [Codex 指南](../../../developer-guide/zh/aw/agents/codex.md)。
 - **各 Adapter 的 `input.submit`**：普通 resident Qoder SDK 与 QwenPaw、Claude SDK 前台/常驻工厂、Pi worker、AgentScope `2.0.6`（`reply` / `reply_stream`，见[输入合同](../../../developer-guide/zh/aw/agents/agentscope.md#在回复前检查用户输入)）、DeepSeek Harness headless 轮次及本地 Codex CLI headless 轮次支持模型派发前的 `observe` 与 `block`。Claude 接受字符串或单条异步文本消息，拒绝或取消后完成清理再复用；Pi 要求 `runWorker` 与字面量交互文本（拒绝媒体、`input`/`context`/`before_provider_request` 处理器、展开斜杠命令、队列输入与直接改写）；DeepSeek 启用后拒绝非文本提交（Web/SDK/ACP 路径待原生验收）。受限 reloadable 模式和不支持该能力的 Adapter 拒绝此事件。详见[用户提交检查](security.md#检查用户提交)。
 - **工具 PII（`Qoder SDK` / `QwenPaw`）**：已在 Qoder SDK `1.0.56` / Worker `1.1.78` 普通常驻 Query 和 QwenPaw `2.2.2.post1` / AgentScope `2.0.10` App 回复上验收。输入检查先于工具派发；输出检查替换一个获准文本槽，必需检查失败时扣留结果。QwenPaw 在 SSE/模型交付前缓冲选中工具流。Qoder SDK `--reloadable` 拒绝结果替换；多块/媒体、受管 MCP 与后台 PII 需单独验收。详见 [PII 配置](security.md#在-qoder-sdk-或-qwenpaw-中检查工具-pii)与[原生验收用例](../../../../contribute/zh/aw/testing.md#工具-pii-验收)。
-- **Qoder SDK `Read`、前台 Bash 失败与最终结果门禁**：前台 `Read` 文本结果支持 PII 内容替换并保留文件元数据（图像等非文本需单独验收）。[前台 Bash 非零退出](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)时，Worker 会截断含退出码首行在内超过 10,000 UTF-16 代码单元的诊断，导致替换检查失败（`best_effort` 下可能交付原文）。Qoder SDK `1.0.57` / Worker `1.1.81` 在 Linux `arm64`/`x64` 上另提供单次前台 Bash Query 的必需[最终结果门禁](../../../developer-guide/zh/aw/agents/qoder-sdk.md#最终工具结果检查)。
+- **Qoder SDK `Read`、前台 Bash 失败与最终结果门禁**：前台 `Read` 文本结果支持 PII 内容替换并保留文件元数据（图像等非文本需单独验收）。[前台 Bash 非零退出](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)时，Worker 会截断含退出码首行在内超过 10,000 UTF-16 代码单元的诊断，导致替换检查失败（`best_effort` 下可能交付原文）。受保护结果配置 `on_error: report` 时，诊断截断或可恢复的 Provider 故障只会让该结果保留退出码和固定提示。当前 Query 可继续运行。Qoder SDK `1.0.57` / Worker `1.1.81` 在 Linux `arm64`/`x64` 上另提供单次前台 Bash Query 的必需[最终结果门禁](../../../developer-guide/zh/aw/agents/qoder-sdk.md#最终工具结果检查)。
 
 ### 按 Agent 的 16 Hook 覆盖
 
@@ -78,7 +81,7 @@
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
@@ -87,7 +90,7 @@
 | `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
-| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | o b | × |
 <!-- aw-hook-coverage:end -->
 
@@ -139,7 +142,7 @@ AgentScope 与 QwenPaw 要求应用具备明确的关闭动作（回复结束、
 | `subagent.stop` | 规划中 |
 | `turn.stop` | 观察能力见生命周期接点；Claude Python 与显式 SDK 接入支持阻断 |
 | `session.end` | 观察能力见生命周期接点 |
-| `model.before_request` | 显式 `sdk/application` 发送方支持 `observe` 与 `block`；内置 Adapter 待验收 |
+| `model.before_request` | 上述 AgentScope 和 QwenPaw 入口以及显式 `sdk/application` 发送方支持 `observe` 与 `block` |
 | `runtime.observed` | 规划中 |
 | `runtime.exited` | 规划中 |
 | `security.violation` | 固定版本 DeepSeek Harness `0.2.1-rc.5` 已实现；OpenClaw `2026.9.5`–`2026.9.7` 已验证 Gateway（显式 OpenAI-completions）提供实验性支持（`observe` 与 `block`） |
@@ -172,7 +175,7 @@ Python 与 Node.js 应用可在启动配置中选择内置 Profile，为现有 M
 
 | 入口 | 受管 MCP | 空闲策略更新 |
 | --- | --- | --- |
-| Qoder SDK | 进程内 handler，带 Query 身份 | 普通或已准备的原生工厂；全部 Query 关闭后更新 |
+| Qoder SDK | AW 将每次进程内或远端 MCP 调用绑定到单个 Query。[`createQoderRemoteMcpServer`](../../../developer-guide/zh/aw/agents/qoder-sdk.md#远端-mcp-客户端) 仅适用于普通或已准备的常驻 Query 工厂。`--reloadable`、公开 Hook 和最终结果 Profile 均不支持该接口。 | 普通或已准备的原生工厂；全部 Query 关闭后更新 |
 | QwenPaw App | 显式包装 MCP 客户端调用 | 普通或已准备的原生 App；全部 reply 与清理排空后更新 |
 | AgentScope SDK | 覆盖已暴露的原生工具回调 | 普通或已准备的原生工厂；reply、工具与 Scope 清理完成后更新 |
 | Claude SDK resident | 进程内 handler；单文本结果压缩（`report` 故障保留原文） | 已准备的原生工厂；全部客户端断开并完成清理后更新 |

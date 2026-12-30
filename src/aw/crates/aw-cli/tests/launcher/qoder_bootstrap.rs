@@ -1,5 +1,10 @@
 //! Native exec-form startup uses the real service over a deterministic Qoder host.
 
+#[path = "qoder_bootstrap/native_only.rs"]
+mod native_only;
+#[path = "qoder_bootstrap/occupancy.rs"]
+mod occupancy;
+
 use super::{
     attachment::{action, native_command, send_action, success, wait},
     support::{Fixture, Process, Service},
@@ -58,8 +63,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     let fixture = Fixture::new();
     prepare(&fixture);
     let original = fs::read(fixture.root.join("home/.qoder/settings.json")).unwrap();
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["events"] = json!({});
     for event in ["session.start", "session.end"] {
         document["spec"]["events"][event] = json!({"enabled":true,"required":true,
@@ -97,12 +101,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     assert_eq!(blocked_tool[1]["code"], 2);
     let update = |document: &Value| {
         fixture.save(document);
-        let mut command = fixture.command();
-        command
-            .args(["update", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
-        success(fixture.run(command));
+        success(fixture.run(fixture.agent_command("update", "qoder")));
     };
     document["spec"]["events"]["tool.before"]["steps"] = json!([]);
     document["spec"]["events"]["input.submit"] = json!({"enabled":true,"required":true,
@@ -167,7 +166,7 @@ fn native_print_startup_updates_and_releases_without_aw_run() {
     );
 }
 
-fn start(fixture: &Fixture, work: &Path) -> Process {
+fn spawn(fixture: &Fixture, work: &Path) -> Process {
     fs::create_dir_all(work).unwrap();
     let mut command = native_command(fixture);
     command
@@ -177,7 +176,11 @@ fn start(fixture: &Fixture, work: &Path) -> Process {
         .env("HOME", fixture.root.join("home"))
         .env("FAKE_ROOT", work)
         .env("FAKE_NATIVE_START", "1");
-    let process = Process::spawn(fixture, command);
+    Process::spawn(fixture, command)
+}
+
+fn start(fixture: &Fixture, work: &Path) -> Process {
+    let process = spawn(fixture, work);
     let result = wait(&work.join("native-start.json"));
     assert!(
         result
@@ -229,8 +232,7 @@ fn failed_end_observation_releases_binding_before_the_next_session() {
 
 fn held_session_end(fixture: &Fixture) -> (Service, Process, Value, i32) {
     prepare(fixture);
-    let mut document = fixture.document();
-    fixture.provider(&mut document);
+    let mut document = fixture.with_provider();
     document["spec"]["execution"]["default_event_budget_ms"] = json!(15000);
     document["spec"]["providers"]["policy"]["timeout_ms"] = json!(12000);
     document["spec"]["events"] = json!({"session.end":{"enabled":true,
@@ -285,14 +287,7 @@ fn killed_callback_allows_idle_update_after_its_provider_drains() {
     assert_eq!(action(&fixture, 1, "join-close")["code"], -libc::SIGKILL);
     document["spec"]["execution"]["default_event_budget_ms"] = json!(14000);
     fixture.save(&document);
-    let update = || {
-        let mut command = fixture.command();
-        command
-            .args(["update", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
-        fixture.run(command)
-    };
+    let update = || fixture.run(fixture.agent_command("update", "qoder"));
     let busy = update();
     assert!(!busy.status.success());
     assert!(String::from_utf8_lossy(&busy.stderr).contains("busy"));
@@ -416,6 +411,19 @@ fn rejected_configuration_keeps_active_policy_and_exit_independent_of_disk() {
     setup(&fixture, true);
 }
 
+fn locators(fixture: &Fixture) -> Vec<std::path::PathBuf> {
+    fs::read_dir(fixture.root.join("startup"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("owner-")
+        })
+        .collect()
+}
+
 #[test]
 fn shared_profile_owners_reject_missing_stale_and_cross_owner_locators() {
     let fixture = Fixture::new();
@@ -428,16 +436,7 @@ fn shared_profile_owners_reject_missing_stale_and_cross_owner_locators() {
     let second = start(&fixture, &second_work);
     assert_eq!(service.status()["instances"].as_array().unwrap().len(), 2);
     let pid = wait(&first_work.join("native-pid.json")).as_u64().unwrap();
-    let locators: Vec<_> = fs::read_dir(fixture.root.join("startup"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("owner-")
-        })
-        .collect();
+    let locators = locators(&fixture);
     assert_eq!(locators.len(), 2);
     let path = locators
         .iter()
@@ -525,8 +524,7 @@ fn single_use_approval_requires_a_supported_native_source() {
         ),
     ] {
         let fixture = Fixture::new();
-        let mut document = fixture.document();
-        fixture.provider(&mut document);
+        let mut document = fixture.with_provider();
         document["spec"]["events"] = if event == "permission.request" {
             json!({event: {"enabled": true, "steps": []}})
         } else {

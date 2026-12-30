@@ -10,7 +10,9 @@ from .privacy import anonymous, safe_choice
 from .statistics import describe, independent, percentile, summary
 from .terms import (
     CATEGORIES,
+    COMPONENT_OPERATIONS,
     DISPOSITIONS,
+    L3_ORIGINS,
     MODES,
     OPERATIONS,
     PRODUCTS,
@@ -48,7 +50,10 @@ def mode_name(row):
 
 
 def dataset_name(row):
-    name = anonymous(row.dataset) if row.dataset else "未记录数据集"
+    if row.layer == "l3":
+        name = safe_choice(row.dataset, L3_ORIGINS, "场景来源未记录")
+    else:
+        name = anonymous(row.dataset) if row.dataset else "未记录数据集"
     return name + ("／来源：" + anonymous(row.source_run) if row.source_run else "")
 
 
@@ -69,7 +74,14 @@ def joined_choices(value, choices):
 
 
 def operation_name(row):
-    names = [title for key, title in OPERATIONS.items() if key in row.mechanism]
+    markers = row.mechanism
+    if row.layer == "l1" and row.side == "tokenless" and isinstance(markers, str):
+        component, _, details = markers.partition(" [")
+        tags, separator, _ = details.partition("]:")
+        aliases = COMPONENT_OPERATIONS.get(component)
+        if aliases and separator:
+            markers = {aliases.get(tag, tag) for tag in tags.split("+")}
+    names = [title for key, title in OPERATIONS.items() if key in markers]
     return "；".join(names) or "原测量未提供已知处理标记；需查看私有原始记录"
 
 
@@ -79,6 +91,7 @@ def limitations(row):
         "显式手动 RTK 路径，不代表默认执行前处理",
         "处理后 Token 由原报告比例还原；不是新增实测",
         "原报告共享参考流程时延；不是本分支独立计时",
+        "基础会话流程单独计时，未测量重要信息保持率",
         "模型测题作答不完整，保持率不作为完整成绩",
         "模型测题缺来源运行标识；不绑定或发布成绩",
         "模型测题来源运行与本报告不一致；不绑定或发布成绩",
@@ -92,6 +105,7 @@ def limitations(row):
         "未记录模型计量",
         "选定任务的实例计量缺失",
         "逐回合计量与总量不一致",
+        "aggregate_agrees 字段非法，计量不可用",
         "计量字段缺失或非法，不作为零费用",
         "实例计量可读；不认证完整费用",
         "官方评分只证明补丁任务结果；不证明压缩已生效或语义保持率",
@@ -101,7 +115,7 @@ def limitations(row):
         "历史 bytes/4 辅助估算，不作为主计数或账单",
         "生产入口不适用或恢复能力不可用；保留原计量，不参与节省率或配对统计",
         "运行标识未记录；仅作本次输入定位，不能跨采集关联",
-        "输入标识由采集证据原始字节摘要派生；不是生产端记录的运行标识",
+        "输入标识由采集证据的字节摘要派生（忽略开头的单个 UTF-8 BOM），仅用于定位输入窗口",
         "该输入目录合并了多次运行；本行是累计窗口，不是单次运行",
         "同一采集窗口被多次导入；任务与计量仅计一次",
         "同一运行存在不同采集窗口；任务与计量不可直接累加",
@@ -370,6 +384,11 @@ def comparisons(rows):
             pairs = [key for key in keys if tl[key].before == hr[key].before]
             if not pairs:
                 continue
+            # Independent pairs share positive input counts. Only the differences
+            # need a bootstrap interval, so compute both weighted totals directly.
+            before = sum(tl[key].before for key in pairs)
+            tl_after = sum(tl[key].after for key in pairs)
+            hr_after = sum(hr[key].after for key in pairs)
             differences = [tl[key].rate - hr[key].rate for key in pairs]
             desc = describe(differences) or {}
             interval = desc.get("ci95")
@@ -379,8 +398,8 @@ def comparisons(rows):
                     mode_name(groups[a][0]),
                     mode_name(groups[b][0]),
                     len(pairs),
-                    pct(summary([tl[key] for key in pairs])["weighted"]),
-                    pct(summary([hr[key] for key in pairs])["weighted"]),
+                    pct(1 - tl_after / before),
+                    pct(1 - hr_after / before),
                     fixed(desc.get("mean") * 100 if desc else None),
                     f"[{interval[0] * 100:.1f}, {interval[1] * 100:.1f}]"
                     if interval

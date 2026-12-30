@@ -10,6 +10,7 @@ use crate::PdpError;
 const SUBJECT_ID: &str = "request";
 
 pub(crate) struct Query {
+    pub action: &'static str,
     pub request: Request,
     pub entities: Entities,
 }
@@ -94,14 +95,14 @@ pub(crate) fn network(
 fn query(
     request: &OsAuthorizationRequest,
     schema: &Schema,
-    action: &str,
+    action: &'static str,
     resource_type: &str,
     resource_id: &str,
     attributes: &Value,
     context: Value,
 ) -> Result<Query, PdpError> {
-    let action = uid("Action", action)?;
-    let context = Context::from_json_value(context, Some((schema, &action)))
+    let action_uid = uid("Action", action)?;
+    let context = Context::from_json_value(context, Some((schema, &action_uid)))
         .map_err(|error| PdpError::Evaluation(error.to_string()))?;
     let mut subject_attributes = serde_json::Map::new();
     if let Some(agent_type) = &request.context.agent.agent_type {
@@ -119,13 +120,17 @@ fn query(
     .map_err(|error| PdpError::Evaluation(error.to_string()))?;
     let request = Request::new(
         uid("Subject", SUBJECT_ID)?,
-        action,
+        action_uid,
         uid(resource_type, resource_id)?,
         context,
         Some(schema),
     )
     .map_err(|error| PdpError::Evaluation(error.to_string()))?;
-    Ok(Query { request, entities })
+    Ok(Query {
+        action,
+        request,
+        entities,
+    })
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid, PdpError> {

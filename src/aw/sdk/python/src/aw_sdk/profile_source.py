@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -13,9 +14,10 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from time import monotonic
 from types import ModuleType
-from typing import Any, Callable, Self, TypeVar
+from typing import Any, Self, TypeVar
 
-from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
+from aw_sdk import _profile_carrier
+from aw_sdk._profile_call import Invocation, SessionIdentity, _BridgeTimeout, build_wrapper
 from aw_sdk._profile_eval import (
     CallFields,
     bind_release,
@@ -27,6 +29,8 @@ from aw_sdk._profile_patch import (
     ProfileFinder,
     Seam,
     function_code_sha256,
+    loaded_module,
+    probe_targets,
 )
 from aw_sdk._profile_stream import _Request
 from aw_sdk._source_helpers import validate_identity
@@ -34,13 +38,14 @@ from aw_sdk._source_profile import (
     PROFILE_EVENTS,
     check_profile_binding,
     check_source_capabilities,
+    confirm_profile_routes,
     profile_capabilities,
 )
+from aw_sdk.admission import _check_attach_timeout
 from aw_sdk.client import Instance
 from aw_sdk.sources import (
     LanguageSource,
     SourceSession,
-    confirm_source_routes,
 )
 from aw_sdk.transport import AwError
 
@@ -70,6 +75,8 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        thread_carrier: _profile_carrier.ThreadCarrier | None = None,
+        session_epoch: _profile_carrier.Epoch | None = None,
         on_approval_requested: Callable | None = None,
         _binding: dict | None = None,
     ) -> None:
@@ -93,24 +100,11 @@ class ProfileSource:
         if availability not in ("required", "native_fallback"):
             raise AwError("availability_required")
         self._availability = availability
+        self.last_bridge_code: str | None = None
         self._session_id = None if session_id is None else validate_identity(session_id)
         self._session_id_context = session_id_context
-        self._targets: dict[str, list[dict[str, Any]]] = {}
-        for target in targets:
-            fields = target["fields"]
-            if "permission.request" in target["hooks"] and "input" not in fields:
-                raise AwError("source_probe_field_unsupported")
-            if ("input" in fields and fields["input"]["codec"] == "text") or (
-                "turn.stop" in target["hooks"] and "output" in fields
-            ):
-                raise AwError("source_probe_field_unsupported")
-            self._targets.setdefault(target["module"], []).append(target)
-            module = sys.modules.get(target["module"])
-            if target["module"] in sys.modules:
-                if not isinstance(module, ModuleType):
-                    raise AwError("source_probe_target_unavailable")
-                Seam.resolve(module, target)
-
+        self._run_tool = _profile_carrier.bind(thread_carrier, session_epoch)
+        self._targets = probe_targets(targets)
         self._capabilities = profile_capabilities(self._hooks, on_approval_requested)
         if _binding is not None:
             check_profile_binding(_binding, self._capabilities)
@@ -120,7 +114,7 @@ class ProfileSource:
         self._sync_closer = None
         self._state = "probed"
         self._activation_epoch = 0
-        self._requests: set[asyncio.Task[BaseException | None]] = set()
+        self._requests: set[asyncio.Task[None]] = set()
         self._finder = ProfileFinder(
             set(self._targets), self._check_import, self._loaded, self._import_failed
         )
@@ -129,9 +123,7 @@ class ProfileSource:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._drain_task: asyncio.Task[BaseException | None] | None = None
         self._source: LanguageSource | None = None
-        self._request_context: ContextVar[_Request | None] = ContextVar(
-            "aw_profile_request"
-        )
+        self._request_context: ContextVar[_Request | None] = ContextVar("aw_profile_request")
         self._timeout_ms = 5000
         self._owns_source = False
         self._poisoned = False
@@ -145,14 +137,16 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        thread_carrier: _profile_carrier.ThreadCarrier | None = None,
+        session_epoch: _profile_carrier.Epoch | None = None,
         on_approval_requested: Callable | None = None,
     ) -> ProfileSource:
         """Validate without importing the declared target modules or patching them."""
         return cls(
             profile,
             availability=availability,
-            session_id=session_id,
-            session_id_context=session_id_context,
+            session_id=session_id, session_id_context=session_id_context,
+            thread_carrier=thread_carrier, session_epoch=session_epoch,
             on_approval_requested=on_approval_requested,
         )
 
@@ -257,16 +251,10 @@ class ProfileSource:
             try:
                 loaded = []
                 for name in self._targets:
-                    module = sys.modules.get(name)
-                    if name not in sys.modules:
+                    module = loaded_module(name)
+                    if module is None or self._finder.loading(module):
                         continue
-                    if not isinstance(module, ModuleType):
-                        raise AwError("source_probe_target_unavailable")
-                    if self._finder.loading(module):
-                        continue
-                    if getattr(
-                        getattr(module, "__spec__", None), "_initializing", False
-                    ):
+                    if getattr(getattr(module, "__spec__", None), "_initializing", False):
                         raise AwError("source_probe_target_import_in_progress")
                     loaded.append((name, module))
                 self._patch(loaded)
@@ -348,19 +336,7 @@ class ProfileSource:
             except Exception:
                 self._fail()
                 raise
-        # The reserved observation step has no configured provider failure action.
-        return confirm_source_routes(self._capabilities, routes) and all(
-            (
-                route.get("step") == "$aw.permission"
-                and "ask" in self._capabilities["events"].get("permission.request", ())
-            )
-            or (
-                route.get("step") == "$aw.observe" and route.get("on_error") == "report"
-            )
-            or route.get("on_error", "report")
-            in self._hooks[route["event"]]["failure_actions"]
-            for route in routes["hooks"]
-        )
+        return confirm_profile_routes(self._capabilities, self._hooks, routes)
 
     async def activate(
         self,
@@ -384,19 +360,16 @@ class ProfileSource:
                 self._fail()
                 raise AwError("source_profile_state_invalid")
             if self._state != "verified":
-                raise AwError(
-                    "source_unavailable"
-                    if self._poisoned
-                    else "source_profile_state_invalid"
-                )
+                code = "source_unavailable" if self._poisoned else "source_profile_state_invalid"
+                raise AwError(code)
             self._state = "activating"
             self._loop = loop
         try:
             with self._lock:
                 self._check_patches()
-            if type(timeout_ms) is not int or not 100 <= timeout_ms <= 60000:
-                raise AwError("invalid_attach_timeout")
-            if source is None:
+            _check_attach_timeout(timeout_ms)
+            owns_source = source is None
+            if owns_source:
                 if endpoint is None or target is None:
                     raise AwError("source_endpoint_and_target_required")
                 source = LanguageSource(
@@ -413,7 +386,6 @@ class ProfileSource:
                     ),
                     owns_instance=True,
                 )
-                owns_source = True
             else:
                 if cooperative or any(
                     option is not None for option in (endpoint, target, config)
@@ -422,7 +394,6 @@ class ProfileSource:
                 if source.instance.availability != self.availability:
                     raise AwError("source_availability_mismatch")
                 check_source_capabilities(self._capabilities, source.instance.capabilities)
-                owns_source = False
 
             self._source, self._owns_source = source, owns_source
             self._timeout_ms = timeout_ms
@@ -460,12 +431,14 @@ class ProfileSource:
         """Bind one child Scope to a business request on the activation loop.
 
         The caller owns a supplied session and closes it after its last use.
-        Otherwise this context opens and closes a session. Await all calls and
-        exhaust their iterators in the same request. Explicit close/aclose can
-        release an iterator from another context. Request exit closes remaining
-        synchronous iterators in the context of their first read. After a deferred
-        target selects native fallback, this context yields the supplied session
-        or None and the application continues natively.
+        Otherwise this context opens a session and schedules its release.
+        Await all calls and exhaust their iterators in the same request.
+        Await teardown to confirm cleanup. Explicit close/aclose can
+        release an iterator from another context. Automatic sync cleanup
+        preserves the first reader's context but may run on another thread.
+        Exhaust or close thread-bound iterators on their owning thread.
+        After a deferred target selects native fallback, this context yields
+        the supplied session or None and the application continues natively.
         """
         if asyncio.get_running_loop() is not self._loop:
             raise AwError("source_activation_loop_required")
@@ -494,7 +467,6 @@ class ProfileSource:
             cleanup = self._loop.create_task(self._finish_request(request, owned))
             self._requests.add(cleanup)
             cleanup.add_done_callback(self._requests.discard)
-        interrupted = False
         try:
             await session.prepare()
             if (
@@ -510,51 +482,34 @@ class ProfileSource:
                 yield session
             finally:
                 self._request_context.reset(token)
-        except (asyncio.CancelledError, TimeoutError):
-            interrupted = True
-            raise
         finally:
             with self._lock:
                 request.ended = True
                 for stream in request.sync_streams:
                     stream.schedule_close()
                 self._check_drained(request)
-            # Teardown retains pending cleanup past cancellation or the request deadline.
-            done, _ = await asyncio.wait(
-                {cleanup}, timeout=session.admission.timeout_ms / 1000
-            )
-            if not interrupted:
-                if not done:
-                    raise AwError("source_close_pending")
-                if failure := cleanup.result():
-                    raise failure
 
     async def _install_request_routes(self, routes: dict[str, Any]) -> bool:
         if not self._owns_source:
             await self._source.instance.installed(routes)
         return self._confirm_routes(routes)
 
-    async def _finish_request(
-        self, request: _Request, owned: bool
-    ) -> BaseException | None:
+    async def _finish_request(self, request: _Request, owned: bool) -> None:
         try:
             await request.drained.wait()
+            if request.cleanup_error is not None:
+                self._cleanup_unconfirmed = True
             if owned:
                 try:
                     await request.session.close()
                 except AwError as error:
                     if error.code != "source_close_pending":
                         raise
-                    # Session.close keeps draining an already admitted SDK operation.
-                    if failure := await request.session._closing:
-                        raise failure
-            if request.cleanup_error is not None:
-                self._cleanup_unconfirmed = True
-                return request.cleanup_error
-        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001
+                    # Retain the Scope until the session finishes its own drain.
+                    self._cleanup_unconfirmed = True
+                    await request.session._closing
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001
             self._cleanup_unconfirmed = True
-            return error
-        return None
 
     def _current_request(self) -> _Request | None:
         return self._request_context.get(None)
@@ -589,8 +544,7 @@ class ProfileSource:
         self,
         request: _Request,
         seam: Seam,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+        fields: CallFields,
     ) -> Iterator[Invocation | None]:
         call = None
         with self._lock:
@@ -601,15 +555,15 @@ class ProfileSource:
                     call = Invocation(
                         current.session,
                         seam.target,
-                        CallFields(seam.signature, seam.receiver, args, kwargs),
+                        fields,
                         self._session_id_context,
                     )
                 request.calls += 1
         try:
             yield call
         finally:
-            if call is not None and call.settled is not None:
-                self._loop.call_soon_threadsafe(call.settled.set_result, None)
+            if call is not None:
+                self._loop.call_soon_threadsafe(call.settle)
             with self._lock:
                 if current is not None:
                     request.calls -= 1
@@ -619,7 +573,9 @@ class ProfileSource:
         if request.ended and request.calls == 0 and not request.sync_streams:
             self._loop.call_soon_threadsafe(request.drained.set)
 
-    def _sync(self, hook: Coroutine[Any, Any, _Result]) -> _Result:
+    def _sync(
+        self, hook: Coroutine[Any, Any, _Result], call: Invocation, *, after: bool = False
+    ) -> _Result:
         loop = self._loop
         try:
             current = asyncio.get_running_loop()
@@ -631,12 +587,53 @@ class ProfileSource:
         if loop is None or not loop.is_running():
             hook.close()
             raise AwError("source_unavailable")
+        request = self._current_request()
+        budget = request.wait_budget(self._timeout_ms, call.hooks, after)
+        deadline = monotonic() + budget
+        task = None
+        pending: Future[_Result] = Future()
+
+        def completed(done: asyncio.Task[_Result]) -> None:
+            if done.cancelled():
+                hook.close()
+                pending.cancel()
+            elif (error := done.exception()) is not None:
+                pending.set_exception(error)
+            else:
+                pending.set_result(done.result())
+
+        async def start() -> _Result:
+            # A ready callback can stall the loop after create_task returns.
+            if call.pending is pending or monotonic() >= deadline:
+                hook.close()
+                raise _BridgeTimeout("source_unavailable")
+            return await hook
+
+        def dispatch() -> None:
+            nonlocal task
+            scheduled = start()
+            try:
+                task = loop.create_task(scheduled)
+                task.add_done_callback(completed)
+            except Exception as error:
+                scheduled.close()
+                hook.close()
+                pending.set_exception(error)
+
         try:
-            pending = asyncio.run_coroutine_threadsafe(hook, loop)
+            loop.call_soon_threadsafe(dispatch)
         except RuntimeError:
             hook.close()
             raise AwError("source_unavailable") from None
-        return pending.result()
+        try:
+            return pending.result(timeout=budget)
+        except TimeoutError:
+            if pending.done():
+                return pending.result()  # Preserve a TimeoutError from the Hook itself.
+            call.pending = pending
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(lambda: task and task.cancel())
+            raise _BridgeTimeout("source_unavailable") from None
 
     def _check_stream_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -650,8 +647,7 @@ class ProfileSource:
 
     async def teardown(self, timeout_ms: int = 5000) -> None:
         """Gate new calls, drain admitted requests, then restore targets and close AW."""
-        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:
-            raise AwError("invalid_attach_timeout")
+        _check_attach_timeout(timeout_ms, minimum=1)
         deadline = monotonic() + timeout_ms / 1000
         loop = asyncio.get_running_loop()
         with self._lock:
@@ -666,15 +662,15 @@ class ProfileSource:
         )
         if not done:
             with self._lock:
+                self._cleanup_unconfirmed = True
                 if self.availability == "required":
-                    self._poisoned = self._cleanup_unconfirmed = True
-                    raise AwError("source_cleanup_unconfirmed")
-            return
+                    self._poisoned = True
+            raise AwError("source_cleanup_unconfirmed")
         failure = self._drain_task.result()
-        if self.availability == "required" and (
-            failure is not None or self._cleanup_unconfirmed
-        ):
-            raise AwError("source_cleanup_unconfirmed") from failure
+        with self._lock:
+            self._cleanup_unconfirmed |= failure is not None
+            if self._cleanup_unconfirmed:
+                raise AwError("source_cleanup_unconfirmed") from failure
 
     async def _drain(self, timeout_ms: int) -> BaseException | None:
         if self._requests:

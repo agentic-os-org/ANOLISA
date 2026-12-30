@@ -57,6 +57,7 @@ fn approval_provenance_round_trips_and_older_decisions_default_to_no_items() {
         ApprovalTarget::Filesystem {
             path: "/work".into(),
             right: FileRight::Write,
+            scope: None,
             excluded_paths: vec!["/work/input".into()],
         }
     );

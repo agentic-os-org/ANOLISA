@@ -10,6 +10,8 @@ import {
 
 import { fakeSource } from "./source-fixture.mjs";
 
+const allowChecked = async () => ({ decision: "continue", coverage: "checked" });
+
 test("sourceCapabilities and confirmSourceRoutes enforce aw-hook-source/v1", () => {
   const caps = sourceCapabilities(["tool.before", "tool.after", "tool.before"]);
   assert.equal(caps.adapter, "sdk");
@@ -184,10 +186,7 @@ test("tool exception, early async generator exit and AbortSignal preserve single
 });
 
 test("instrument rejects conflicts, double patching and rolls back partial failures", async () => {
-  const { source } = fakeSource(async () => ({
-    decision: "continue",
-    coverage: "checked",
-  }));
+  const { source } = fakeSource(allowChecked);
   class Sample {
     async a(text) {
       return text;
@@ -281,10 +280,7 @@ test("validation, closed session and native_fallback work without AW", async () 
 });
 
 test("narrowed session cannot skip admitted tool.before route and concurrent mutation aborts", async () => {
-  const { source, tasks } = fakeSource(async () => ({
-    decision: "continue",
-    coverage: "checked",
-  }));
+  const { source, tasks } = fakeSource(allowChecked);
   const origTask = source.instance.task;
   source.instance.task = async () => {
     const task = await origTask();
@@ -371,10 +367,7 @@ test("mid-stream abort, session.close stream teardown, chunk snapshot, __proto__
   );
 
   // Mid-stream abort and session.close teardown + chunk isolation + stream factory.
-  const { source: s2, tasks: t2 } = fakeSource(async () => ({
-    decision: "continue",
-    coverage: "checked",
-  }));
+  const { source: s2, tasks: t2 } = fakeSource(allowChecked);
   let closed = 0;
   function makeStream() {
     return (async function* () {
@@ -427,10 +420,7 @@ test("mid-stream abort, session.close stream teardown, chunk snapshot, __proto__
 });
 
 test("instrument rejects accessors and closes Admission even if restore fails on frozen target", async () => {
-  const { source, tasks } = fakeSource(async () => ({
-    decision: "continue",
-    coverage: "checked",
-  }));
+  const { source, tasks } = fakeSource(allowChecked);
   const withSetter = {
     _fn: () => "orig",
     get run() {
@@ -479,9 +469,7 @@ test(
   async () => {
     for (const kind of ["wrapTool", "wrapInput"]) {
       for (const cooperative of [true, false]) {
-        const { source, tasks } = fakeSource(async () => ({
-          decision: "continue",
-        }));
+        const { source, tasks } = fakeSource();
         const session = source.session({ timeoutMs: 100 });
         const caller = new AbortController();
         const entered = Promise.withResolvers();
@@ -580,7 +568,7 @@ test("result collection follows the admitted after route and skips native fallba
 });
 
 test("errors during result extraction and chunk collection carry the execution flag", async () => {
-  const { source } = fakeSource(async () => ({ decision: "continue" }));
+  const { source } = fakeSource();
   let calls = 0;
   function tool() {
     calls++;
@@ -622,7 +610,7 @@ test("errors during result extraction and chunk collection carry the execution f
 });
 
 test("session close reports native cleanup failure after caller abort between reads", async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   const session = source.session();
   const caller = new AbortController();
   const cleaned = Promise.withResolvers();
@@ -646,7 +634,7 @@ test("session close reports native cleanup failure after caller abort between re
 });
 
 test("a cooperative async tool aborts without emitting tool.after during close", { timeout: 3000 }, async () => {
-  const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+  const { source, tasks } = fakeSource();
   const session = source.session();
   const entered = Promise.withResolvers();
   const tool = session.wrapTool(async function native(signal) {
@@ -666,7 +654,7 @@ test("a cooperative async tool aborts without emitting tool.after during close",
 });
 
 test("ordinary generator factories support awaited and explicit stream calls", async () => {
-  const { source } = fakeSource(async () => ({ decision: "continue" }));
+  const { source } = fakeSource();
   async function* chunks(text) { yield text; }
   const factory = (text) => chunks(text);
   await source.withSession({}, async (session) => {

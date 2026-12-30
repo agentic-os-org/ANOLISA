@@ -24,20 +24,26 @@ pub fn is_automatic_source(policy: &PreparedPolicy) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Group {
     backend: DeploymentBackend,
-    matcher: ProcessMatcher,
+    selector: ScopeSelector,
     uid: Option<u32>,
 }
 
 impl Group {
-    fn matches_target(&self, matcher: &ProcessMatcher, uid: Option<u32>) -> bool {
-        self.matcher == *matcher && (uid.is_none() || uid == self.uid)
+    fn matches_target(&self, selector: &ScopeSelector, uid: Option<u32>) -> bool {
+        self.selector == *selector && (uid.is_none() || uid == self.uid)
     }
 
     fn id(&self) -> Result<ResourceId, PapError> {
         // Include all selection criteria, allowing retries to find the same candidate
         // even if the initial admission failed before any Scope was persisted.
-        let key = serde_json::to_vec(&(self.backend, &self.matcher, self.uid))
-            .map_err(|_| PapError::Persistence)?;
+        // Keep the byte representation of all pre-existing process groups.
+        let key = match &self.selector {
+            ScopeSelector::Process { matcher } => {
+                serde_json::to_vec(&(self.backend, matcher, self.uid))
+            }
+            selector => serde_json::to_vec(&(self.backend, selector)),
+        }
+        .map_err(|_| PapError::Persistence)?;
         let digest = Sha224::digest(key);
         // Credential Scope IDs are DNS labels and must fit within 63 bytes.
         ResourceId::new(format!("auto-{digest:x}"))
@@ -45,8 +51,10 @@ impl Group {
     }
 }
 
+pub(super) type AgentMatchers = BTreeMap<String, BTreeSet<ProcessMatcher>>;
 type Members = BTreeMap<usize, BTreeSet<String>>;
 type Groups = BTreeMap<Group, (Members, BTreeSet<Grant>)>;
+type Skipped = BTreeMap<usize, Vec<(Group, SkippedStatement)>>;
 
 pub(super) struct Candidate {
     group: Group,
@@ -56,7 +64,7 @@ pub(super) struct Candidate {
 
 struct Include {
     backend: DeploymentBackend,
-    target: Option<(ProcessMatcher, Option<u32>)>,
+    target: Option<(ScopeSelector, Option<u32>)>,
     policy: usize,
     statement: String,
 }
@@ -67,7 +75,7 @@ impl Include {
             && self
                 .target
                 .as_ref()
-                .is_none_or(|(matcher, uid)| group.matches_target(matcher, *uid))
+                .is_none_or(|(selector, uid)| group.matches_target(selector, *uid))
     }
 }
 
@@ -76,9 +84,10 @@ pub(super) struct Derived {
     views: crate::selection::DeploymentViews,
     source_bytes: Vec<usize>,
     includes: Vec<Include>,
-    skipped: BTreeMap<usize, Vec<(Group, SkippedStatement)>>,
+    skipped: Skipped,
     pub sources: Vec<(ResourceId, Revision)>,
     pub scopes: BTreeMap<ResourceId, Candidate>,
+    pub container_unavailable: bool,
     pub(super) diagnostics: Vec<AutomaticDiagnostic>,
 }
 
@@ -114,7 +123,7 @@ impl Derived {
             .flatten()
             .filter_map(move |(target, statement)| {
                 (group.backend == target.backend
-                    && group.matches_target(&target.matcher, target.uid))
+                    && group.matches_target(&target.selector, target.uid))
                 .then_some(statement)
             })
     }
@@ -283,9 +292,7 @@ impl Derived {
         }
         let candidate = PreparedScope {
             scope_id: id.clone(),
-            selector: ScopeSelector::Process {
-                matcher: scope.group.matcher.clone(),
-            },
+            selector: scope.group.selector.clone(),
             policy_snapshots: snapshots,
             owner_uid: scope.group.uid,
             status: ScopeStatus::Active,
@@ -384,8 +391,9 @@ impl Derived {
 
 pub(super) fn derive(
     policies: Arc<Vec<PreparedPolicy>>,
-    matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
+    matchers: Result<&AgentMatchers, &String>,
     views: crate::selection::DeploymentViews,
+    discovery: Option<&dyn crate::ScopeDiscovery>,
 ) -> Result<Derived, PapError> {
     let mut diagnostics = Vec::new();
     let mut sources = Vec::new();
@@ -393,7 +401,10 @@ pub(super) fn derive(
     // Each bound statement creates a group. Other statements can only add rules
     // to groups already established by a backend selector.
     let mut groups = Groups::new();
-    let mut skipped = BTreeMap::<_, Vec<_>>::new();
+    // A single pass must not see different target identities for siblings.
+    let container = std::cell::OnceCell::new();
+    let mut container_unavailable = false;
+    let mut skipped = Skipped::new();
     let mut includes = Vec::new();
     for (index, policy) in policies
         .iter()
@@ -409,7 +420,7 @@ pub(super) fn derive(
                 continue;
             };
             let backend = selector.backend;
-            for (rule, row) in parsed.statements.iter().zip(selections) {
+            for (rule, row) in parsed.statements().zip(selections) {
                 let mut diagnose = |state: &str, reason: String| {
                     diagnostics.push(AutomaticDiagnostic {
                         policy_id: policy.policy_id.clone(),
@@ -431,31 +442,46 @@ pub(super) fn derive(
                     }
                     continue;
                 }
-                let target = resolve_target(backend, &placement, matchers);
+                let targets = resolve_targets(backend, &placement, matchers, || {
+                    container.get_or_init(|| {
+                        discovery
+                            .ok_or(PapError::Unavailable)?
+                            .configured_container()
+                    })
+                });
                 if let SelectedStatement::Skipped(code) = row.selected {
                     diagnose("skipped", code.into());
-                    if let (Placement::Bind(_), Ok(Some(group))) = (placement, target) {
-                        skipped.entry(index).or_default().push((
-                            group,
-                            SkippedStatement {
-                                statement_id: rule.id.clone(),
-                                code: code.into(),
-                            },
-                        ));
+                    if let (Placement::Bind(_), Ok(targets)) = (placement, targets) {
+                        record_skipped(&mut skipped, targets, index, rule, code);
                     }
                     continue;
                 }
-                match (placement, target) {
-                    (Placement::Bind(_), Ok(Some(group))) => {
-                        bind_rule(&mut groups, group, index, policy, rule);
+                let include = |target| Include {
+                    backend,
+                    target,
+                    policy: index,
+                    statement: rule.id.clone(),
+                };
+                match (placement, targets) {
+                    (Placement::Bind(_), Ok(targets)) => {
+                        for group in targets {
+                            bind_rule(&mut groups, group, index, policy, rule);
+                        }
                     }
-                    (Placement::Include(_), Ok(target)) => includes.push(Include {
-                        backend,
-                        target: target.map(|group| (group.matcher, group.uid)),
-                        policy: index,
-                        statement: rule.id.clone(),
-                    }),
-                    (_, Err(reason)) => diagnose("unassigned", reason),
+                    (Placement::Include(None), Ok(_)) => includes.push(include(None)),
+                    (Placement::Include(Some(_)), Ok(targets)) => {
+                        for group in targets {
+                            includes.push(include(Some((group.selector, group.uid))));
+                        }
+                    }
+                    (_, Err(TargetError::Unassigned(reason))) => diagnose("unassigned", reason),
+                    (_, Err(TargetError::ContainerUnavailable)) => {
+                        container_unavailable = true;
+                        diagnose(
+                            "failed",
+                            "Kubernetes container configuration unavailable".into(),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -469,35 +495,104 @@ pub(super) fn derive(
         skipped,
         sources,
         scopes: index_candidates(groups)?,
+        container_unavailable,
         diagnostics,
     })
 }
 
-fn resolve_target(
+enum TargetError {
+    Unassigned(String),
+    ContainerUnavailable,
+}
+
+fn resolve_targets<'a>(
     backend: DeploymentBackend,
     placement: &Placement<'_>,
-    matchers: Result<&BTreeMap<String, ProcessMatcher>, &String>,
-) -> Result<Option<Group>, String> {
-    if matches!(placement, Placement::Ignore) {
-        return Ok(None);
-    }
-    let matchers = matchers.map_err(Clone::clone)?;
+    matchers: Result<&AgentMatchers, &String>,
+    configured_container: impl FnOnce() -> &'a Result<ScopeSelector, PapError>,
+) -> Result<Vec<Group>, TargetError> {
+    use TargetError::Unassigned;
+    use asc_policy_cedar::deployment::SubjectSelector;
     let subject = match placement {
         Placement::Bind(subject) | Placement::Include(Some(subject)) => subject,
-        Placement::Unassigned(reason) => return Err(reason.clone()),
-        Placement::Include(None) | Placement::Ignore => return Ok(None),
+        Placement::Unassigned(reason) => return Err(Unassigned(reason.clone())),
+        Placement::Include(None) | Placement::Ignore => return Ok(Vec::new()),
     };
-    let matcher = matchers.get(&subject.agent_type).ok_or_else(|| {
-        format!(
-            "no process matcher configured for agentType {}",
-            subject.agent_type
-        )
-    })?;
-    Ok(Some(Group {
+    let selector = match subject {
+        SubjectSelector::Process {
+            agent_type,
+            owner_uid,
+        } => {
+            let selectors = matchers
+                .map_err(|error| Unassigned(error.clone()))?
+                .get(agent_type)
+                .ok_or_else(|| {
+                    Unassigned(format!(
+                        "no process matcher configured for agentType {agent_type}"
+                    ))
+                })?;
+            return Ok(selectors
+                .iter()
+                .map(|matcher| Group {
+                    backend,
+                    selector: ScopeSelector::Process {
+                        matcher: matcher.clone(),
+                    },
+                    uid: *owner_uid,
+                })
+                .collect());
+        }
+        _ if backend != DeploymentBackend::ActPlane => {
+            return Err(Unassigned(
+                "cgroup targets require AgentSight file protection".into(),
+            ));
+        }
+        SubjectSelector::CgroupId(id) => ScopeSelector::CgroupId { cgroup_id: *id },
+        SubjectSelector::Kubernetes {
+            pod_uid,
+            container_name,
+        } => {
+            let configured = match configured_container() {
+                Ok(selector) => selector,
+                Err(PapError::NotFound) => {
+                    return Err(Unassigned("Kubernetes discovery is not configured".into()));
+                }
+                Err(_) => return Err(TargetError::ContainerUnavailable),
+            };
+            if !matches!(configured, ScopeSelector::KubernetesContainerCgroup {
+                pod_uid: uid, container_name: name,
+            } if container_name == name && pod_uid.as_ref().is_none_or(|expected| expected == uid))
+            {
+                return Err(Unassigned(
+                    "Kubernetes selector is outside the configured Pod or container".into(),
+                ));
+            }
+            configured.clone()
+        }
+    };
+    Ok(vec![Group {
         backend,
-        matcher: matcher.clone(),
-        uid: subject.owner_uid,
-    }))
+        selector,
+        uid: None,
+    }])
+}
+
+fn record_skipped(
+    skipped: &mut Skipped,
+    targets: Vec<Group>,
+    index: usize,
+    rule: &StatementTarget,
+    code: &str,
+) {
+    for group in targets {
+        skipped.entry(index).or_default().push((
+            group,
+            SkippedStatement {
+                statement_id: rule.id.clone(),
+                code: code.into(),
+            },
+        ));
+    }
 }
 
 fn bind_rule(

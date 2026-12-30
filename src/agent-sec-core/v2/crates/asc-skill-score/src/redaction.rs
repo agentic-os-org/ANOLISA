@@ -85,7 +85,9 @@ fn sensitive(key: &str) -> bool {
             | "cookie"
             | "setcookie"
             | "apikey"
+            | "xapikey"
             | "apitoken"
+            | "authtoken"
             | "agentsecmodelapikey"
             | "anthropicapikey"
             | "anthropicauthtoken"
@@ -381,6 +383,24 @@ mod tests {
             text("if not api_key:\n  stop()"),
             "if not api_key:\n  stop()"
         );
+    }
+
+    #[test]
+    fn structured_redaction_covers_auth_token_and_x_api_key() -> Result<()> {
+        let mut evidence = json!({
+            "auth_token": "plain-secret-value",
+            "auth-token": "hyphen-secret",
+            "x-api-key": "another-secret",
+            "X_API_KEY": "upper-secret",
+            "api_key": "control-secret",
+        });
+        value(&mut evidence)?;
+        assert_eq!(evidence["auth_token"], "[REDACTED]");
+        assert_eq!(evidence["auth-token"], "[REDACTED]");
+        assert_eq!(evidence["x-api-key"], "[REDACTED]");
+        assert_eq!(evidence["X_API_KEY"], "[REDACTED]");
+        assert_eq!(evidence["api_key"], "[REDACTED]");
+        Ok(())
     }
 
     #[test]

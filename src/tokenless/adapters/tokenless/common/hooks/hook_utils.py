@@ -92,6 +92,8 @@ _FALLBACK_SKIP_TOOLS = [
     "NotebookRead",
     "notebook_read",
     "notebookread",
+    "Write",
+    "Edit",
 ]
 _FALLBACK_SHELL_TOOLS = [
     "PowerShell",
@@ -107,6 +109,7 @@ _FALLBACK_SHELL_TOOLS = [
     "get_terminal_output",
     "execute_command",
     "process",
+    "run_command",
 ]
 
 
@@ -478,6 +481,9 @@ def unwrap_string_json(raw: str) -> str | None:
 
 def is_skill_file(text: str) -> bool:
     """Detect YAML frontmatter markdown (skill files) that must not be compressed."""
+    # Only the first mark is a BOM. Any subsequent mark is content.
+    if text.startswith("\ufeff"):
+        text = text[1:]
     if not text.startswith("---"):
         return False
     lines = text.split("\n", 20)

@@ -116,19 +116,22 @@ fn prepare(
     service.prepare_scope(&scope).unwrap();
     service.enable().unwrap();
     fixture.host.log().fence = Some((
-        seed.scope.process.boot_id.clone(),
-        seed.scope.process.pid_namespace.clone(),
+        seed.scope.instance.process().unwrap().boot_id.clone(),
+        seed.scope.instance.process().unwrap().pid_namespace.clone(),
     ));
     let mut process = TestProcess::new(0);
-    process.start = seed.scope.process.start_time;
+    process.start = seed.scope.instance.process().unwrap().start_time;
     fixture
         .host
         .log()
         .processes
-        .insert(seed.scope.process.pid, process);
+        .insert(seed.scope.instance.process().unwrap().pid, process);
     let binding = fixture
         .repository
-        .sync_scope_instances(&scope.scope_id, &[seed.scope.process])
+        .sync_scope_instances(
+            &scope.scope_id,
+            &[seed.scope.instance.process().unwrap().clone()],
+        )
         .unwrap()
         .remove(0)
         .spec
@@ -149,7 +152,7 @@ fn reconciler(
             requests,
             host: fixture.host.clone(),
         },
-        Identity(binding.scope.process.clone()),
+        Identity(binding.scope.instance.process().unwrap().clone()),
     ));
     let gateway = Arc::new(GatewayBindingClient::new(service));
     let mut expected = self::fixture()["expectedGatewayNetwork"].clone();

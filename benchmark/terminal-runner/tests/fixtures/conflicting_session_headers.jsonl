@@ -1,0 +1,4 @@
+{"type": "session", "id": "active"}
+{"type": "message", "message": {"role": "assistant", "usage": {"input": 8, "output": 2, "totalTokens": 10}}}
+{"type": "session", "id": "other"}
+{"type": "message", "message": {"role": "assistant", "usage": {"input": 90, "output": 1, "totalTokens": 91}}}

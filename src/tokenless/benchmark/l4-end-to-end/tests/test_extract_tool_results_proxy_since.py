@@ -64,3 +64,28 @@ def test_proxy_since_excludes_missing_malformed_and_non_string_timestamps(tmp_pa
         "later_naive_utc",
         "later_z",
     ]
+
+
+def test_invalid_since_is_a_usage_error_without_traceback(tmp_path: Path) -> None:
+    out_path = tmp_path / "results.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--arm",
+            "c",
+            "--since",
+            "not-a-date",
+            "--proxy-log",
+            str(tmp_path / "missing.jsonl"),
+            "--output",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 2
+    assert "Traceback" not in res.stderr
+    assert "--since" in res.stderr
+    assert not out_path.exists()

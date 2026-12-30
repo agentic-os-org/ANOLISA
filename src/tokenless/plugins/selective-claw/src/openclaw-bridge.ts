@@ -10,6 +10,15 @@ export type AgentMessage = {
   isError?: boolean;
 };
 
+/** Map a host message to the role used by archival storage and turn grouping. */
+export function normalizeMessageRole(role: string): "system" | "user" | "assistant" | "tool" {
+  if (role === "toolResult" || role === "tool_result") return "tool";
+  if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
+    return role;
+  }
+  return "user";
+}
+
 export type ContextEngineInfo = {
   id: string;
   name: string;

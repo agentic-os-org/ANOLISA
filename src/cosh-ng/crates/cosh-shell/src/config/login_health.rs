@@ -27,7 +27,7 @@ pub(crate) fn read_login_health_config() -> io::Result<HealthLoginConfig> {
         projection.language = config.language;
     }
     if let Ok(value) = std::env::var("COSH_SHELL_AI") {
-        projection.ai_enabled = value != "off";
+        projection.ai_enabled = super::parse::parse_ai_env_value(&value);
     }
     Ok(projection)
 }
@@ -104,6 +104,35 @@ mod tests {
             }
         }
         assert_eq!(result.unwrap().language, "zh-CN");
+    }
+
+    library_tests! {
+        #[test]
+        fn ai_override_accepts_canonical_false_values() {
+            let _guard = crate::diagnostics::test_env::env_guard();
+            let directory = tempfile::tempdir().unwrap();
+            let previous = ["HOME", "COSH_SHELL_AI"].map(|name| (name, std::env::var_os(name)));
+            std::env::set_var("HOME", directory.path());
+            let mut results = Vec::new();
+            for value in ["0", "false", "no", "off", "OFF", "on", "1"] {
+                std::env::set_var("COSH_SHELL_AI", value);
+                results.push((value, read_login_health_config().map(|config| config.ai_enabled)));
+            }
+            for (name, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            for (value, enabled) in results {
+                let enabled = enabled.unwrap();
+                assert_eq!(
+                    enabled,
+                    matches!(value, "on" | "1"),
+                    "COSH_SHELL_AI={value}"
+                );
+            }
+        }
     }
 
     #[test]

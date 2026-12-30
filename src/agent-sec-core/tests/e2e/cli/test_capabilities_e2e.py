@@ -14,6 +14,7 @@ _CAPABILITY_ENV_NAMES = (
     "ASC_INTENT_DRIFT_AUDIT",
     "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
     "AGENT_SEC_COSH_SANDBOX_ALL_SHELL",
+    "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE",
     "CODE_SCANNER_HOOK_ENABLED",
     "CODE_SCANNER_MODE",
     "CODE_SCANNER_TIMEOUT",
@@ -672,6 +673,7 @@ def test_capabilities_cosh_sandbox_reports_command_source() -> None:
     with _EnvPatch(
         AGENT_SEC_COSH_SANDBOX_ALL_SHELL=" TRUE ",
         AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE="command",
+        AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE="shadow",
         AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS="/Run time/Runtime.Cedar",
     ):
         result = run_cli("capabilities", "--capability", "sandbox", "--output", "json")
@@ -692,6 +694,10 @@ def test_capabilities_cosh_sandbox_reports_command_source() -> None:
         "default": "",
     }
     assert "AGENT_SEC_COSH_SANDBOX_PERMISSIONS" not in records[0]["env"]
+    assert records[0]["env"]["AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE"] == {
+        "effective": "shadow",
+        "default": "manual",
+    }
 
 
 def test_capabilities_table_keeps_the_documented_column_order() -> None:

@@ -66,6 +66,7 @@ Linux npm binaries support glibc only. musl systems such as Alpine require a Lin
 | `No input provided` | No `--file` and stdin is a terminal | Use `-f <path>` or a pipe |
 | `Input exceeds 64 MiB limit` | One input exceeds the cap | Split the input; do not bypass it by raising system memory limits |
 | `JSON parse error` | Invalid JSON | Run `jq . < input.json` first |
+| `Failed to save config: ... is not a valid JSON object` | `stats enable` / `stats disable` found an invalid `config.json` and left it unchanged | Run `jq . ~/.tokenless/config.json` and fix the file |
 | `Expected a JSON array for --batch mode` | `--batch` input is not an array | Remove `--batch` or fix the input structure |
 | Output is still the original | Compression had no estimated saving | Normal behavior; inspect the stderr notice |
 
@@ -195,6 +196,16 @@ anolisa adapter enable tokenless openclaw \
 ```
 
 The npm/manual install script differs in *how* it consents, not *whether*: it adds `--dangerously-force-unsafe-install` automatically whenever the installer still advertises that option as effective, because the plugin launches the fixed `tokenless` child process. Hosts that mark the option a deprecated no-op (OpenClaw 2026.6.5+) never receive it — there the safety scan is decided by `security.installPolicy`, so a rejection must be resolved by the operator relaxing that policy, not by re-running the script. Review the adapter and policy; do not enable it where that override is prohibited.
+
+## RPM removal warns about a missing QwenPaw helper
+
+If the QwenPaw uninstall script is missing, removing `tokenless-plugins`
+leaves even an empty plugin directory in place. The warning covers only
+nonempty directories visible to the RPM script under its configured working
+directory or its own home (usually root's). Each user should check their own
+installation and run `qwenpaw/scripts/uninstall.sh` before package removal
+if available. Review any reported path and
+keep any local files before removing leftover plugin files.
 
 ## QwenPaw install reports an unavailable SDK wheel
 

@@ -22,6 +22,13 @@ jobs:
           'ci-sccache-writer' || 'ci-sccache-reader' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/ws-ckpt/
+            /.github/actions/setup-sccache/
+            /distribution/anolisa/manifests/components/ws-ckpt/
+            /LICENSE
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@1.98.0
         with:

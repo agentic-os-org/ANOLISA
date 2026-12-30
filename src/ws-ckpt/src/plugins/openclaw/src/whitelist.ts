@@ -10,10 +10,10 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import type { OpenClawPluginApi } from "../types-shim.js";
+import { resolveOpenClawStateDir } from "./state-dir.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -85,10 +85,7 @@ function resolveOpenClawConfigPath(): string | null {
     if (explicitPath) {
       return path.resolve(explicitPath);
     }
-    const stateDir =
-      env.OPENCLAW_STATE_DIR?.trim() ||
-      path.join(os.homedir(), ".openclaw");
-    return path.join(stateDir, "openclaw.json");
+    return path.join(resolveOpenClawStateDir(), "openclaw.json");
   } catch {
     return null;
   }

@@ -22,13 +22,22 @@ result rather than raising, and record the path they inspected.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import stat
-from collections.abc import Iterator
-from dataclasses import dataclass
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
+
+from swe_runner.agents.openclaw.identifiers import safe_session_component
+from swe_runner.common.path_validation import has_control_chars, resolve_io_path
+
+logger = logging.getLogger(__name__)
 
 
 def string_bool(value: bool) -> str:
@@ -89,6 +98,10 @@ def _json_line_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream nonblank records, using None for each malformed record."""
     with path.open("rb") as handle:
         while raw_line := handle.readline():
+            if isinstance(raw_line, bytes) and raw_line.startswith(b"\xef\xbb\xbf"):
+                raw_line = raw_line[3:]
+            elif isinstance(raw_line, str) and raw_line.startswith("\ufeff"):
+                raw_line = raw_line[1:]
             if not raw_line.strip():
                 continue
             try:
@@ -126,6 +139,45 @@ def read_json_lines(path: Path | None) -> JsonlReadResult:
         items=tuple(items),
         malformed_lines=malformed_lines,
     )
+
+
+def _id_conflicts(actual: object, expected: str | None) -> bool:
+    if not expected or actual is None:
+        return False
+    return not isinstance(actual, str) or actual.strip() not in ("", expected)
+
+
+def read_session_jsonl(
+    path: Path | None, *, session_id: str | None, agent_id: str | None, instance_id: str | None
+) -> JsonlReadResult:
+    """Keep session evidence scoped to the run even when transcripts share a file."""
+    result = read_json_lines(path)
+    expected = {
+        "session_id": session_id,
+        "sessionId": session_id,
+        "agent_id": agent_id,
+        "agentId": agent_id,
+        "instance_id": instance_id,
+        "instanceId": instance_id,
+    }
+    selected = []
+    in_session = True
+    for item in result.items:
+        # A header scopes subsequent untagged turns. An event ID only
+        # identifies that event and must never switch sessions.
+        if item.get("type") == "session" and session_id:
+            header = item.get("id")
+            if header not in (None, ""):
+                in_session = header == session_id
+        if not in_session:
+            continue
+        if any(_id_conflicts(item.get(key), wanted) for key, wanted in expected.items()):
+            continue
+        selected.append(item)
+
+    if len(selected) == len(result.items):
+        return result
+    return replace(result, status="partial", items=tuple(selected))
 
 
 def iter_json_line_objects(path: Path | None) -> Iterator[dict[str, Any]]:
@@ -189,8 +241,8 @@ def read_json_file(path: Path | None) -> dict[str, object]:
     if path is None or not exists:
         return summary
     try:
-        content = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        content = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return summary
     if isinstance(content, dict):
         summary["content"] = content
@@ -215,8 +267,8 @@ def plugin_config_probe(config_path: Path | None, plugin_id: str) -> dict[str, o
     if config_path is None or not exists:
         return summary
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return summary
     if not isinstance(config, dict):
         return summary
@@ -276,3 +328,87 @@ def plugin_trajectory_probe(path: Path | None, plugin_id: str) -> dict[str, obje
             summary["explicitly_enabled"] = entry.get("explicitlyEnabled")
             return summary
     return summary
+
+
+def _resolve_evidence_path(evidence_dir: Path, instance_id: str) -> Path:
+    stem = safe_session_component(instance_id)
+    primary = evidence_dir / f"{stem}.json"
+    if _safe_is_symlink(primary):
+        return primary
+
+    stat_result = _safe_stat(primary)
+    needs_disambiguation = False
+    if stat_result is not None and stat.S_ISDIR(stat_result.st_mode):
+        needs_disambiguation = True
+    elif stat_result is not None and stat.S_ISREG(stat_result.st_mode):
+        existing = read_json_file(primary).get("content")
+        if isinstance(existing, dict):
+            existing_id = existing.get("instance_id")
+            if existing_id is not None and existing_id != instance_id:
+                needs_disambiguation = True
+
+    if not needs_disambiguation:
+        return primary
+    digest = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()[:8]
+    return evidence_dir / f"{stem}-{digest}.json"
+
+
+def _validate_evidence_subdir(subdir: str) -> str:
+    separators = tuple(sep for sep in ("/", "\\", ":", os.sep, os.altsep) if sep)
+    if (
+        not isinstance(subdir, str)
+        or not subdir.strip()
+        or has_control_chars(subdir)
+        or subdir in {".", ".."}
+        or any(sep in subdir for sep in separators)
+    ):
+        raise ValueError(f"evidence subdir must be a single safe directory name: {subdir!r}")
+    return subdir
+
+
+def write_evidence_json(
+    output_dir: Path | str,
+    subdir: str,
+    instance_id: str,
+    evidence: Mapping[str, Any],
+) -> Path | None:
+    """Atomically write an evidence JSON file without following symlinks or clobbering collisions."""
+    resolved_output_dir = resolve_io_path(output_dir, label="output_dir")
+    validated_subdir = _validate_evidence_subdir(subdir)
+    if _safe_is_symlink(resolved_output_dir):
+        logger.warning("Refusing to write evidence into symlinked output directory: %s", resolved_output_dir)
+        return None
+    evidence_dir = resolved_output_dir / validated_subdir
+    if _safe_is_symlink(evidence_dir):
+        logger.warning("Refusing to write evidence into symlinked evidence directory: %s", evidence_dir)
+        return None
+
+    tmp_path: Path | None = None
+    try:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        if _safe_is_symlink(evidence_dir) or not evidence_dir.is_dir():
+            raise OSError(f"evidence directory is not a regular directory: {evidence_dir}")
+        target = _resolve_evidence_path(evidence_dir, instance_id)
+        serialized = json.dumps(dict(evidence), indent=2)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=evidence_dir,
+            prefix=f".{target.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(serialized)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+        return target
+    except OSError as exc:
+        logger.warning("Failed to write OpenClaw evidence for %s under %s: %s", instance_id, evidence_dir, exc)
+        return None
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)

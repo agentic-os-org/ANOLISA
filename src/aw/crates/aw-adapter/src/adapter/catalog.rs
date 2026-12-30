@@ -145,7 +145,7 @@ pub(crate) const QODER_SDK: Profile = Profile {
 pub(crate) const OPENCLAW: Profile = Profile {
     name: "openclaw",
     result: ResultDelivery::None,
-    additional_failure_events: &[],
+    additional_failure_events: &["tool.before"],
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[
@@ -202,6 +202,7 @@ pub(crate) const QWENPAW: Profile = Profile {
     events: &[
         ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
+        ("model.before_request", &["observe", "block"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),
@@ -251,6 +252,7 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
         ("compact.before", &["observe"]),
+        ("model.before_request", &["observe", "block"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),

@@ -145,8 +145,13 @@ sudo agentsight audit --last 1 --exclude agent-sec-cli --exclude observability_h
 AgentSight enforcement unavailable: enforcer I/O failed: No such file or directory (os error 2)
 ```
 
-采集与分析不受影响，只是风险拦截页面和 `/api/enforcement/*` 端点会消失。需要单独启动 enforcer 守护进程。
-源码运行见[源码构建](deployment.md#源码构建)。
+采集与分析不受影响；风险拦截页面和 `/api/enforcement/*` 端点不可用。在 Linux 7.0.x 上，即使单独启动
+systemd unit，随包安装的启动脚本也会跳过 enforcer。兼容性限制见[安装包 + systemd](deployment.md#安装包--systemd推荐)，
+源码安装见[源码构建](deployment.md#源码构建)。
+
+独立部署的 `cgroup-only` worker 仅接受 `cgroup` 命令。通过 `cgroup.get_capabilities`
+核对能力，并检查具体策略回执中的 `coverage_ready`。普通 `health`、PID 绑定和事件订阅
+请求会返回 `unsupported_environment`。需要这些接口时请使用对应的 PID profile。
 
 ActPlane 策略下发支持宿主的初始 PID namespace，也支持容器的默认 PID namespace。
 当 enforcer 与目标进程共享容器 PID namespace 时，无需设置 `hostPID: true` / `--pid=host`，

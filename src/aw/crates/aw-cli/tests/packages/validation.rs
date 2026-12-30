@@ -200,6 +200,29 @@ fn validation_reports_target_projection_without_private_values_or_runtime_work()
 }
 
 #[test]
+fn validation_rejects_a_relative_daemon_endpoint_before_launch() {
+    let f = Fixture::new();
+    let mut config = minimal_configuration();
+    config["spec"]["daemon"]["state_dir"] = json!(f.state);
+    config["spec"]["daemon"]["endpoint"] = json!("rel/aw.sock");
+    fs::write(&f.config, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let output = invoke(&validate(&f));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("/spec/daemon/endpoint"));
+    assert!(!diagnostic.contains("rel/aw.sock"));
+
+    let output = invoke(validate(&f).arg("--json"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "invalid_configuration");
+    assert!(!f.state.exists());
+}
+
+#[test]
 fn validation_failures_mask_private_fields_and_keep_the_source() {
     let f = Fixture::new();
     fs::write(&f.config, "private-api-key: private-api-key").unwrap();

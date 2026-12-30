@@ -11,7 +11,8 @@ use asc_policy_types::{
     policy::{DeploymentBackend, DeploymentSelection},
 };
 
-const HEAD: &str = r#"@id("reports") forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+const HEAD: &str = r#"@id("reports") @message("Reports are protected")
+    forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
     when { principal has agentType && principal.agentType == "qoder" }"#;
 
 fn source(clauses: &str) -> CedarPolicySource {
@@ -59,6 +60,7 @@ fn original_branch_path_and_combined_guards_survive_deployment() {
     assert_eq!(id.to_string(), "policy0");
     assert!(text.contains("delete") && text.contains("/b") && text.contains("/excluded"));
     assert!(text.contains("reports") && text.contains("unless"));
+    assert!(text.contains("Reports are protected"));
     assert!(!text.contains(r#""/a""#) && !text.contains("agentType"));
     assert!(!text.contains(r#"WriteOperation::"write""#));
 }

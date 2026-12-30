@@ -11,10 +11,10 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             && decision == ApprovalDecision::Approve
             && self.active.as_ref().is_some_and(|active| {
                 active.scheduled.actor.actor_id == *actor_id
-                    && active.pending_brokered.as_ref().is_some_and(|pending| {
-                        pending.approval.approval_id == approval.approval_id
-                            && pending.resolution.is_none()
-                    })
+                    && active
+                        .pending_brokered
+                        .as_ref()
+                        .is_some_and(|pending| pending.approval.approval_id == approval.approval_id)
             })
             && matches!(
                 self.coordinator
@@ -79,29 +79,34 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         {
             return Err(GatewayDaemonError::Unauthorized);
         }
-        let resolution = match self.brokered_driver.resolve(
-            &mut self.coordinator.store,
-            BrokeredResolutionContext {
-                approval: &approval,
-                request: &request,
-                brokered: &pending.brokered,
-                lease: &lease,
-                idempotency_key: &idempotency_key,
-                decision,
-                now_ms,
-            },
-        ) {
-            Ok(resolution) => resolution,
-            Err(error) => return self.shutdown_after_brokered_failure(error, now_ms),
+        let resolution = if let Some(cached) = pending.resolution.clone() {
+            cached
+        } else {
+            let resolved = match self.brokered_driver.resolve(
+                &mut self.coordinator.store,
+                BrokeredResolutionContext {
+                    approval: &approval,
+                    request: &request,
+                    brokered: &pending.brokered,
+                    lease: &lease,
+                    idempotency_key: &idempotency_key,
+                    decision,
+                    now_ms,
+                },
+            ) {
+                Ok(resolution) => resolution,
+                Err(error) => return self.shutdown_after_brokered_failure(error, now_ms),
+            };
+            validate_resolution(&approval, decision, &resolved)?;
+            self.active
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .pending_brokered
+                .as_mut()
+                .ok_or_else(no_active_run)?
+                .resolution = Some(resolved.clone());
+            resolved
         };
-        validate_resolution(&approval, decision, &resolution)?;
-        self.active
-            .as_mut()
-            .ok_or_else(no_active_run)?
-            .pending_brokered
-            .as_mut()
-            .ok_or_else(no_active_run)?
-            .resolution = Some(resolution.clone());
         let payload_digest = digest_json(&resolution.delivery)?;
         let prepare_command = brokered_dispatch_command(
             actor_id,
@@ -111,6 +116,12 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             0,
             now_ms,
         )?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_brokered_result_prepare) {
+            return Err(GatewayDaemonError::Protocol(
+                "injected transient brokered result prepare failure".to_owned(),
+            ));
+        }
         let prepared_outcome = match &resolution.source {
             BrokeredResolutionSource::ApprovalDenied { approval_id } => self
                 .coordinator

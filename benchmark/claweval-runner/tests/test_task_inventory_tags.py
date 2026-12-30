@@ -3,6 +3,7 @@
 import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -68,6 +69,38 @@ def test_cli_filters_existing_grouped_view(inventory, monkeypatch, capsys, tag):
         assert "T002" not in output
     else:
         assert "No tasks found" in output
+
+
+@pytest.mark.parametrize(
+    "selector,expected",
+    [
+        (" general", ["T004"]),
+        ("general ", ["T005"]),
+        (" general ", []),
+        ("general", ["T001"]),
+    ],
+)
+def test_cli_preserves_nonblank_tag_boundaries(
+    inventory: tuple[ModuleType, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selector: str,
+    expected: list[str],
+) -> None:
+    module, tasks = inventory
+    for name, tag in (("T004", " general"), ("T005", "general ")):
+        directory = tasks / name
+        directory.mkdir()
+        (directory / "task.yaml").write_text(
+            f"task_id: {name}\ntags: ['{tag}']\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_tasks.py", "--tag", selector, "--prefix", "T", "--format", "names"],
+    )
+    module.main()
+    assert capsys.readouterr().out.splitlines() == expected
 
 
 @pytest.mark.parametrize("tag", ["", "   "])

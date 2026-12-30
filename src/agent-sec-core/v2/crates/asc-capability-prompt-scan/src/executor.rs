@@ -28,6 +28,7 @@ pub trait ScannerProvider: Send + Sync {
     /// `model` is the caller's optional L2 backend override after blank
     /// trimming; `None` selects the preset's built-in backend. It is part of
     /// the cache identity because a different backend is a different scanner.
+    /// A request-specific service origin must not reuse or populate the default cache.
     ///
     /// # Errors
     ///
@@ -37,6 +38,7 @@ pub trait ScannerProvider: Send + Sync {
         &self,
         mode: ScanMode,
         model: Option<&str>,
+        base_url: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError>;
 }
 
@@ -58,6 +60,7 @@ fn canonical_cache_model(
             Some(name) => crate::models::canonical_l2_model(name)
                 .map(Some)
                 .ok_or_else(|| {
+                    let name = name.escape_debug();
                     ScannerError::Config(format!("unsupported L2 classifier model: {name}"))
                 }),
         },
@@ -79,8 +82,16 @@ impl ScannerProvider for CachingScannerProvider {
         &self,
         mode: ScanMode,
         model: Option<&str>,
+        base_url: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError> {
         let canonical_model = canonical_cache_model(mode, model)?;
+        // Addresses are caller-controlled. Caching them would allow unbounded
+        // growth, and reusing the default scanner would silently ignore them.
+        if mode != ScanMode::Fast
+            && let Some(url) = base_url
+        {
+            return PromptScanner::with_endpoint(mode, canonical_model, Some(url)).map(Arc::new);
+        }
         let key = ScannerKey {
             mode,
             model: canonical_model,
@@ -162,12 +173,13 @@ impl CapabilityWarmup for PromptScanWarmup {
             ));
         };
         let model = normalize_model(request.model.as_deref());
-        let scanner = match self.provider.scanner(mode, model) {
+        let base_url = request.model_service_base_url.as_deref();
+        let scanner = match self.provider.scanner(mode, model, base_url) {
             Ok(scanner) => scanner,
             Err(error) => {
-                // A configuration error names a caller mistake (an unknown
-                // model); anything else is a backing-service failure.
-                return if matches!(error, ScannerError::Config(_)) {
+                return if matches!(error, ScannerError::Config(_))
+                    || (base_url.is_some() && matches!(error, ScannerError::ModelService(_)))
+                {
                     WarmupStatus::InvalidParameter(error.to_string())
                 } else {
                     WarmupStatus::Unavailable(error.to_string())
@@ -186,7 +198,7 @@ impl CapabilityWarmup for PromptScanWarmup {
 /// `multi_turn` runs the L4 conversation-triple pipeline; it accepts the same
 /// request shape, with `history`/`assistantResponse` carrying the triple.
 fn parse_mode(literal: &str) -> Option<ScanMode> {
-    match literal {
+    match literal.to_ascii_lowercase().as_str() {
         "fast" => Some(ScanMode::Fast),
         "standard" => Some(ScanMode::Standard),
         "strict" => Some(ScanMode::Strict),
@@ -243,7 +255,16 @@ fn error_scan_value(message: &str) -> Value {
 impl CapabilityExecutor for PromptScanExecutor {
     type Request = PromptScanRequest;
 
-    fn execute(&self, _: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+    fn execute(&self, control: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+        if control.cancelled {
+            return error_outcome("scan_cancelled", "scan cancelled".to_owned());
+        }
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         let mode_literal = request.mode.as_deref().unwrap_or("standard");
         let Some(mode) = parse_mode(mode_literal) else {
             return error_outcome(
@@ -260,8 +281,12 @@ impl CapabilityExecutor for PromptScanExecutor {
         // cache identity) sees the same normalized value; it stays inert in
         // modes without `ml_classifier`, matching the V1 CLI behaviour.
         let model = normalize_model(request.model.as_deref());
-        let scanner = match self.provider.scanner(mode, model) {
+        let base_url = request.model_service_base_url.as_deref();
+        let scanner = match self.provider.scanner(mode, model, base_url) {
             Ok(scanner) => scanner,
+            Err(error @ ScannerError::ModelService(_)) if base_url.is_some() => {
+                return project_scan(Err(error));
+            }
             Err(error) => {
                 let error_type = if matches!(error, ScannerError::Config(_)) {
                     "ErrInvalidModel"
@@ -271,6 +296,12 @@ impl CapabilityExecutor for PromptScanExecutor {
                 return error_outcome(error_type, format!("prompt scanner unavailable: {error}"));
             }
         };
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         if mode == ScanMode::MultiTurn {
             // A malformed turn degrades to the UNKNOWN role inside `Turn`'s
             // tolerant serde decode, so history decoding cannot fail here.
@@ -357,6 +388,7 @@ mod tests {
             &self,
             mode: ScanMode,
             model: Option<&str>,
+            _base_url: Option<&str>,
         ) -> Result<Arc<PromptScanner>, ScannerError> {
             self.requested
                 .lock()
@@ -372,7 +404,7 @@ mod tests {
 
     fn control() -> ExecutionControl {
         ExecutionControl {
-            deadline: std::time::Instant::now(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
             cancelled: false,
         }
     }
@@ -383,6 +415,7 @@ mod tests {
             mode: mode.map(str::to_owned),
             source: source.map(str::to_owned),
             model: None,
+            model_service_base_url: None,
             assistant_response: None,
             history: None,
         }
@@ -394,6 +427,7 @@ mod tests {
             mode: Some("multi_turn".to_owned()),
             source: None,
             model: None,
+            model_service_base_url: None,
             assistant_response: Some("previous answer".to_owned()),
             history,
         }
@@ -401,6 +435,42 @@ mod tests {
 
     fn execute(executor: &PromptScanExecutor, request: &PromptScanRequest) -> ActionOutcome {
         executor.execute(&control(), request)
+    }
+
+    #[test]
+    fn stopped_scan_skips_backend() {
+        let provider = Arc::new(ModeRecordingProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
+        let request = request("hello", Some("fast"), None);
+        let now = std::time::Instant::now();
+        for (cancelled, deadline, kind, message) in [
+            (
+                true,
+                now + std::time::Duration::from_secs(30),
+                "scan_cancelled",
+                "scan cancelled",
+            ),
+            (
+                false,
+                now,
+                "scan_deadline_exceeded",
+                "scan deadline exceeded",
+            ),
+        ] {
+            let result = executor.execute(
+                &ExecutionControl {
+                    cancelled,
+                    deadline,
+                },
+                &request,
+            );
+            assert!(!result.success);
+            assert_eq!(result.exit_code, 1);
+            assert_eq!(result.error_type, kind);
+            assert_eq!(result.error.as_deref(), Some(message));
+            assert!(result.data.is_empty());
+        }
+        assert!(provider.requested.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -451,6 +521,52 @@ mod tests {
     }
 
     #[test]
+    fn mode_names_are_case_insensitive_for_scan_and_warmup() {
+        for (literal, expected) in [
+            ("fast", ScanMode::Fast),
+            ("FAST", ScanMode::Fast),
+            ("Fast", ScanMode::Fast),
+            ("standard", ScanMode::Standard),
+            ("STANDARD", ScanMode::Standard),
+            ("StAnDaRd", ScanMode::Standard),
+            ("strict", ScanMode::Strict),
+            ("STRICT", ScanMode::Strict),
+            ("Strict", ScanMode::Strict),
+            ("multi_turn", ScanMode::MultiTurn),
+            ("MULTI_TURN", ScanMode::MultiTurn),
+            ("Multi_Turn", ScanMode::MultiTurn),
+        ] {
+            let provider = Arc::new(ModeRecordingProvider::default());
+            let executor = PromptScanExecutor::new(provider.clone());
+            let outcome = execute(&executor, &request("hello", Some(literal), None));
+            assert!(outcome.success, "{literal}: {:?}", outcome.error);
+            let warmup = PromptScanWarmup::new(provider.clone());
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+                model_service_base_url: None,
+            });
+            assert_eq!(status, WarmupStatus::Ready);
+            assert_eq!(
+                *provider.requested.lock().expect("test mode log lock"),
+                vec![(expected, None), (expected, None)]
+            );
+        }
+        for literal in ["turbo", "FASTEST", ""] {
+            assert_eq!(parse_mode(literal), None);
+            let outcome = execute(&executor(), &request("hello", Some(literal), None));
+            assert_eq!(outcome.error_type, "ErrInvalidMode");
+            let warmup = PromptScanWarmup::new(Arc::new(CachingScannerProvider::default()));
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+                model_service_base_url: None,
+            });
+            assert!(matches!(status, WarmupStatus::InvalidParameter(_)));
+        }
+    }
+
+    #[test]
     fn a_model_override_is_trimmed_and_forwarded() {
         let provider = Arc::new(ModeRecordingProvider::default());
         let executor = PromptScanExecutor::new(provider.clone());
@@ -480,24 +596,28 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_model_is_rejected_as_invalid_model() {
-        struct RejectingModelProvider;
-        impl ScannerProvider for RejectingModelProvider {
-            fn scanner(
-                &self,
-                _mode: ScanMode,
-                _model: Option<&str>,
-            ) -> Result<Arc<PromptScanner>, ScannerError> {
-                Err(ScannerError::Config(
-                    "Unsupported L2 model: \"gpt-4o\"".to_owned(),
-                ))
-            }
-        }
-        let executor = PromptScanExecutor::new(Arc::new(RejectingModelProvider));
+    fn unsupported_model_diagnostics_escape_controls_in_scan_and_warmup() {
+        let provider = Arc::new(CachingScannerProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
         let mut request = request("hello", Some("standard"), None);
-        request.model = Some("gpt-4o".to_owned());
+        request.model = Some("bad\nline\r\x1b[31mred".to_owned());
+        let expected = r"unsupported L2 classifier model: bad\nline\r\u{1b}[31mred";
+
         let outcome = execute(&executor, &request);
         assert_eq!(outcome.error_type, "ErrInvalidModel");
+        assert_eq!(outcome.exit_code, 1);
+        let error = outcome.error.unwrap();
+        assert!(error.ends_with(expected));
+        assert!(!error.chars().any(char::is_control));
+
+        let warmup = PromptScanWarmup::new(provider);
+        let status = warmup.warmup(&PromptScanWarmupRequest {
+            mode: Some("strict".to_owned()),
+            model: request.model,
+            model_service_base_url: None,
+        });
+        let diagnostic = format!("invalid scanner configuration: {expected}");
+        assert_eq!(status, WarmupStatus::InvalidParameter(diagnostic));
     }
 
     #[test]
@@ -568,17 +688,30 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_overrides_are_isolated_from_the_default_cache() {
+        let provider = CachingScannerProvider::default();
+        let mode = ScanMode::Standard;
+        let default = provider.scanner(mode, None, None).unwrap();
+        let endpoint = Some("http://127.0.0.1:18434");
+        let custom = provider.scanner(mode, None, endpoint).unwrap();
+        assert!(!Arc::ptr_eq(&default, &custom));
+        let again = provider.scanner(mode, None, None).unwrap();
+        assert!(Arc::ptr_eq(&default, &again));
+        assert_eq!(provider.scanners.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn caching_provider_builds_one_scanner_per_mode_and_model() {
         let provider = CachingScannerProvider::default();
         let first = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         let second = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         assert!(Arc::ptr_eq(&first, &second));
         let standard = provider
-            .scanner(ScanMode::Standard, None)
+            .scanner(ScanMode::Standard, None, None)
             .expect("standard scanner");
         assert!(!Arc::ptr_eq(&first, &standard));
         // A different L2 backend is a different scanner, so the override is
@@ -587,7 +720,7 @@ mod tests {
         // macOS against an unreachable Ollama (availability is checked at scan
         // time), keeping this test deterministic.
         let overridden = provider
-            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN), None)
             .expect("overridden scanner");
         assert!(!Arc::ptr_eq(&standard, &overridden));
     }
@@ -613,6 +746,7 @@ mod tests {
                 &self,
                 _mode: ScanMode,
                 _model: Option<&str>,
+                _base_url: Option<&str>,
             ) -> Result<Arc<PromptScanner>, ScannerError> {
                 Err(ScannerError::LayerNotAvailable("no rules".to_owned()))
             }
@@ -628,30 +762,32 @@ mod tests {
     fn caching_provider_bounds_cache_keys_against_arbitrary_model_strings() {
         let provider = CachingScannerProvider::default();
         let baseline = provider
-            .scanner(ScanMode::Fast, None)
+            .scanner(ScanMode::Fast, None, None)
             .expect("fast scanner");
         for i in 0..32 {
             let attacker_model = format!("attacker-model-{i}-{}", "x".repeat(64));
             let reused = provider
-                .scanner(ScanMode::Fast, Some(&attacker_model))
+                .scanner(ScanMode::Fast, Some(&attacker_model), None)
                 .expect("fast mode ignores model override");
             assert!(Arc::ptr_eq(&baseline, &reused));
         }
         assert_eq!(provider.scanners.lock().unwrap().len(), 1);
 
         // Case variations of a supported L2 model share one canonical entry.
+        let upper_name = MODEL_WARDEN_GEN.to_uppercase();
         let upper = provider
-            .scanner(ScanMode::Standard, Some(&MODEL_WARDEN_GEN.to_uppercase()))
+            .scanner(ScanMode::Standard, Some(&upper_name), None)
             .expect("supported model");
         let canonical = provider
-            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN), None)
             .expect("canonical model");
         assert!(Arc::ptr_eq(&upper, &canonical));
         assert_eq!(provider.scanners.lock().unwrap().len(), 2);
 
         // Unsupported models fail closed without polluting the cache.
+        let invalid = Some("not-a-supported-model");
         assert!(matches!(
-            provider.scanner(ScanMode::Standard, Some("not-a-supported-model")),
+            provider.scanner(ScanMode::Standard, invalid, None),
             Err(ScannerError::Config(_))
         ));
         assert_eq!(provider.scanners.lock().unwrap().len(), 2);

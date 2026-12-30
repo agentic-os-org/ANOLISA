@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { LanguageSource, SourceDenied } from "../src/sources.mjs";
 import {
   BINARY,
   readProviderLog,
   startAwService,
+  mutationSource,
+  startPolicy,
 } from "./source-mutation-fixture.mjs";
 
 const NATIVE_HOOK_SCRIPT = `import json, sys
@@ -29,10 +29,12 @@ if cmd == "native_forge_withhold":
 sys.exit(0)
 `;
 
-const REPORT_PROVIDER_SCRIPT = `import json, sys
+const REPORT_PROVIDER_SCRIPT = `import json, sys, time
 r = json.load(sys.stdin)
 out = {"api_version": r["api_version"], "request_id": r["request_id"], "status": "ok"}
 if r["method"] == "describe":
+    if "--slow-describe" in sys.argv:
+        time.sleep(1.2)
     out["operations"] = [
         {"name": "filter", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
@@ -50,50 +52,73 @@ elif r["method"] == "invoke":
 print(json.dumps(out))
 `;
 
-async function startCustomService(root, { afterSteps, providers }) {
-  const state = path.join(root, "s");
-  mkdirSync(state, { mode: 0o700 });
-  const config = {
-    apiVersion: "aw/v1alpha1",
-    kind: "AWConfiguration",
-    metadata: { name: "layer1-edge-js" },
-    spec: {
-      daemon: { startup: "external", endpoint: "auto", state_dir: state },
-      execution: { guarantee: "native_hook", default_event_budget_ms: 4000 },
-      audit: { enabled: true, payload: "metadata_only" },
-      agents: { app: { adapter: "sdk", argv: ["/bin/true"] } },
-      providers,
-      events: {
-        "tool.after": {
-          enabled: true,
-          required: true,
-          steps: afterSteps,
+function startCustomService(root, { afterSteps, providers }) {
+  return startPolicy(root, "layer1-edge-js", {
+    "tool.after": { enabled: true, required: true, steps: afterSteps },
+  }, providers);
+}
+
+async function slowDiscoverySource(t, options = {}) {
+  const root = mkdtempSync("/tmp/aw-discovery-");
+  const provider = path.join(root, "provider.py");
+  let service, source;
+  t.after(async () => {
+    try {
+      await source?.close();
+    } finally {
+      await service?.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  writeFileSync(provider, REPORT_PROVIDER_SCRIPT);
+  service = await startCustomService(root, {
+    providers: {
+      p: {
+        protocol: "aw-provider/v1alpha2",
+        transport: {
+          type: "stdio",
+          location: "agent",
+          argv: ["python3", provider, "--slow-describe"],
         },
+        timeout_ms: 2500,
+        max_output_bytes: 4096,
+        config: {},
       },
     },
-  };
-  const cfgPath = path.join(root, "aw.json");
-  writeFileSync(cfgPath, JSON.stringify(config));
-  const endpoint = path.join(state, "aw.sock");
-  const child = spawn(
-    BINARY,
-    ["service", "serve", "--config", cfgPath, "--state-dir", state],
-    { stdio: "ignore" },
-  );
-  const deadline = Date.now() + 10000;
-  while (!existsSync(endpoint)) {
-    if (child.exitCode !== null || Date.now() > deadline)
-      throw new Error("aw service failed to start");
-    await delay(10);
-  }
-  return {
-    endpoint,
-    async stop() {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => child.once("exit", resolve));
-    },
-  };
+    afterSteps: [
+      {
+        id: "filter",
+        provider: "p",
+        operation: "filter",
+        effects: ["observe"],
+        on_error: "report",
+      },
+    ],
+  });
+  source = LanguageSource.create({ endpoint: service.endpoint, target: "app", ...options });
+  return source;
 }
+
+test("Registration and the first tool wait for Provider discovery", { skip: !BINARY, timeout: 15000 }, async (t) => {
+  const source = await slowDiscoverySource(t);
+  assert.equal(await source.connect(), true);
+  assert.equal(source.instance.options.timeoutMs, 1000);
+  let calls = 0;
+  await source.withSession({}, async (session) => {
+    const echo = session.wrapTool(async ({ text }) => {
+      calls++;
+      return text;
+    }, { name: "echo" });
+    assert.equal(await echo({ text: "ok" }), "ok");
+  });
+  assert.equal(calls, 1);
+});
+
+test("Registration honors an explicit timeout", { skip: !BINARY, timeout: 15000 }, async (t) => {
+  const source = await slowDiscoverySource(t, { timeoutMs: 250 });
+  await assert.rejects(source.connect(), { code: "ETIMEDOUT" });
+  assert.equal(source.instance.options.timeoutMs, 250);
+});
 
 function makeDepth32Array() {
   let node = "leaf";
@@ -108,14 +133,7 @@ test(
     const root = mkdtempSync(path.join("/tmp", "awje1-"));
     const service = await startAwService(root);
     try {
-      const source = LanguageSource.create({
-        endpoint: service.endpoint,
-        target: "app",
-        availability: "required",
-        replaceInput: true,
-        replaceResult: true,
-        withholdResult: true,
-      });
+      const source = mutationSource(service.endpoint);
       await source.connect();
       try {
         await source.withSession({ sessionId: "js-edge-1" }, async (session) => {

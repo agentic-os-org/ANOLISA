@@ -107,23 +107,14 @@ fn neutral_final(adapter: &str, value: &Value) -> bool {
     if fields.is_empty() {
         return true;
     }
-    match adapter {
-        "pi" => {
-            fields
-                .keys()
-                .all(|key| matches!(key.as_str(), "block" | "reason"))
-                && fields.get("block").is_none_or(|block| block == false)
-                && fields.get("reason").is_none_or(Value::is_string)
-        }
-        "openclaw" => {
-            fields
-                .keys()
-                .all(|key| matches!(key.as_str(), "block" | "blockReason"))
-                && fields.get("block").is_none_or(|block| block == false)
-                && fields.get("blockReason").is_none_or(Value::is_string)
-        }
-        _ => false,
-    }
+    let reason = match adapter {
+        "pi" => "reason",
+        "openclaw" => "blockReason",
+        _ => return false,
+    };
+    fields.keys().all(|key| key == "block" || key == reason)
+        && fields.get("block").is_none_or(|block| block == false)
+        && fields.get(reason).is_none_or(Value::is_string)
 }
 
 #[cfg(test)]

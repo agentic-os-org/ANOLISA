@@ -219,15 +219,20 @@ def execute(args):
                           binary_sha256=hashlib.sha256((args.bin / "aw").read_bytes()).hexdigest())
             control("service", "stop", "--config", "/probe/aw.json")
         finally:
-            docker("rm", "-f", name)
-            if child is not None:
-                child.wait(timeout=10)
-            if other_child is not None:
-                other_child.wait(timeout=10)
-            if other_master is not None:
-                os.close(other_master)
-            if master is not None:
-                os.close(master)
+            try:
+                docker("rm", "-f", name)
+            finally:
+                # Neither terminal is drained while the Docker clients exit.
+                for fd in (master, other_master):
+                    if fd is not None:
+                        os.close(fd)
+                for client in (child, other_child):
+                    if client is not None:
+                        try:
+                            client.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            client.kill()
+                            client.wait(timeout=10)
             assert not docker("ps", "-aq", "--filter", f"name=^{name}$").strip()
             report["runtime_removed"] = True
             (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")

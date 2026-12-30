@@ -43,7 +43,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
 - **Tokenless PreTool 与 PostTool**：复制
   [SDK 生命周期示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)，
   替换路径并在 `sec-core` 映射 Toolkit 的准确工具名和参数指针。安全检查先于 Tokenless PreTool；
-  完成观察器和自定义 Hook 放在唯一最终 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
+  完成观察器和自定义 Hook 放在末尾的 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
   PreTool 拒绝原调用并返回完整重试参数，使新尝试重新经过原生权限与 `sec-core`；带 RTK 归属的重试不会重复压缩。
   无效替换指令报告故障并保留原结果。详见 [Tokenless 行为](../../../../user-guide/zh/aw/tokenless.md)。
 - **上下文压缩（`compact.before`）**：受管 `2.0.6` 工厂在 AgentScope 选出非空历史前缀、生成摘要前触发
@@ -99,6 +99,14 @@ subprocess.run(
 )
 ```
 
+如果所有适用事件均为可选，且所有步骤都使用 `best_effort`，已注册的 worker 在 Service 失联后可继续运行。
+工具登记或收尾失败时，原生结果仍可用。AW 跳过本轮回复的后续工具检查。
+同一 Service 恢复后，下一轮回复可重新使用 AW。私有执行仍需有效租约。
+
+如需添加强制检查，先释放可选实例，再准备新实例。直接热更新会返回 `native_fallback_policy_conflict`。
+如果 Service 无响应，原 worker 可以释放本地绑定文件。AW 会提示 Service 未确认清理。
+仍在运行的 Service 可在 worker 退出后回收注册。
+
 ## 在回复前检查用户输入
 
 启用 [生命周期配置](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)
@@ -138,6 +146,31 @@ except SubmissionDenied as error:
   Scope 关闭未确认时会阻塞后续分配，直到有界清理重试成功。
 - **严格工具后扣留**：`tool.after` 配置 `on_error: withhold_result` 时，AW 抑制中间工具分片，
   待全部检查和清理完成后向 `reply_stream` 和模型交付受检终稿或扣留占位结果。
+
+## 在发送前检查 Chat Completions
+
+要检查 `reply` 和 `reply_stream` 的主回复推理，请使用上面的工厂和
+`agentscope==2.0.6`、`openai==3.46.0`、`httpx2==2.17.0`。主模型和备用模型均需使用
+原生 `OpenAIChatModel` 和默认异步客户端。该入口覆盖流式和非流式请求，暂不支持
+自定义 HTTP 客户端、认证 Hook 和重定向。自动压缩摘要和直接模型调用不经过主回复推理入口。
+
+`aw run` 和 `aw instance prepare` 都会检查所配置的 Python 环境中的包版本。
+如果缺少模型客户端依赖或版本不符，AW 会拒绝启用 `model.before_request` 的策略。
+空闲更新被拒绝后，原策略继续生效。安装指定版本并重启 worker 后，再次提交更新。
+
+为 `model.before_request` 配置 Provider。例如，使用[模型白名单](../../../../../providers/model-policy/README_zh.md)
+示例，在 `config` 中设置 `{"allow":{"chat-completions":["primary"]}}`，将
+`primary` 换成允许使用的准确模型名。要强制检查，请启用具有 `block` 能力且设置了
+`on_error: block` 的步骤，或使用示例的 `admission: enforce`。采用 `report` 时，
+AW 报告 Provider 或回调故障后，会在 Scope 有效且尚有剩余时间时执行后续步骤。
+一次发送的所有回调共用一个截止时间。超时后，AW 直接按剩余步骤的 `on_error` 处理，
+停止启动新回调。强制检查失败会停止发送。
+
+AW 按最终模型名和序列化请求体的 SHA-256 摘要逐次检查发送，包括 SDK 重试和备用模型。
+同一次推理沿用请求 ID，尝试编号递增。拒绝时，工厂在本次发送前抛出
+`aw_submission.ModelRequestDenied`，停止后续重试和备用模型调用。检查期间取消会停止本次发送。
+按 AgentScope 默认设置，回复以 `interrupted` 结束，同一任务可以继续发起新回复。
+空闲时更新策略后，新建和已有 Agent 均按每轮确认的策略执行。移除该路由即可恢复原生发送。
 
 ## 任务私有工具凭据
 

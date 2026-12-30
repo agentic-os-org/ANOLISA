@@ -497,6 +497,7 @@
           ],
           "default": "aw-hook/v1alpha1"
         },
+        "reply": { "const": "decision" },
         "transport": {
           "$ref": "#/$defs/transport"
         },
@@ -510,6 +511,7 @@
           "type": "object"
         },
         "include_compaction_context": { "const": true },
+        "include_process_identity": { "const": true },
         "view": {
           "type": "object",
           "additionalProperties": false,
@@ -547,6 +549,7 @@
             }
           },
           "then": {
+            "properties": { "reply": false },
             "required": [
               "config"
             ]

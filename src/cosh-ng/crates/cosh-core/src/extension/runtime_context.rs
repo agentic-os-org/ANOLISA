@@ -45,16 +45,26 @@ impl ExtensionContextSnapshot {
 
         for extension in extensions {
             let extension_start_bytes = total_bytes;
+            // A linked payload is mutable out-of-band, so an untrusted
+            // workspace only accepts the exact bytes the link consent bound:
+            // the manager already breaks identity and capability changes, so
+            // the remaining untrusted-workspace risk is content drift past the
+            // consented record (`extension_link_stale`), which is withheld
+            // here instead of loading unreviewed content.
             let link_trust_failure = matches!(extension.source, ExtensionSourceKind::Link)
                 && !settings
                     .as_ref()
                     .map(|settings| settings.workspace_trusted())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                && extension
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "extension_link_stale");
             if link_trust_failure {
                 let diagnostic = ExtensionDiagnostic::new(
                     "extension_workspace_untrusted",
                     format!(
-                        "linked extension {} is not loaded for an untrusted workspace",
+                        "linked extension {} is withheld because its content changed after consent in an untrusted workspace",
                         extension.name
                     ),
                 );
@@ -213,7 +223,10 @@ fn source_label(source: ExtensionSourceKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::extension::installer::ExtensionInstaller;
     use crate::extension::EXTENSION_CONFIG_FILENAME;
     use serde_json::json;
 
@@ -384,5 +397,72 @@ mod tests {
             "extension_context_path_escape"
         );
         assert!(!manager.list()[0].is_active);
+    }
+
+    fn linked_manager_with_context(root: &Path) -> (ExtensionManager, PathBuf) {
+        let source = root.join("source");
+        let user = root.join("extensions");
+        let system = root.join("system");
+        let states = root.join("states");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        fs::write(
+            source.join(EXTENSION_CONFIG_FILENAME),
+            serde_json::to_vec_pretty(&json!({
+                "schemaVersion": 1,
+                "name": "example.dev",
+                "version": "1.0.0",
+                "compatibility": {"cosh": ">=0.12.0"},
+                "contextFiles": [{"id": "runbook", "path": "context.md", "required": true}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(source.join("context.md"), "LINKED CONTEXT").unwrap();
+        let installer = ExtensionInstaller::new(user.clone(), states.clone());
+        let preflight = installer.preflight_link(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            root.join("workspace"),
+            Some(user),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+        (manager, source)
+    }
+
+    #[test]
+    fn linked_context_matching_consent_loads_in_untrusted_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut manager, _source) = linked_manager_with_context(temporary.path());
+
+        let snapshot = ExtensionContextSnapshot::build(&mut manager);
+
+        assert_eq!(snapshot.diagnostics(), Vec::new());
+        assert!(manager.list()[0].is_active);
+        assert!(snapshot
+            .rendered()
+            .is_some_and(|context| context.contains("LINKED CONTEXT")));
+    }
+
+    #[test]
+    fn drifted_linked_context_is_withheld_in_untrusted_workspace() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (mut manager, source) = linked_manager_with_context(temporary.path());
+        fs::write(source.join("context.md"), "DRIFTED CONTEXT").unwrap();
+        manager.refresh();
+
+        let snapshot = ExtensionContextSnapshot::build(&mut manager);
+
+        assert_eq!(snapshot.rendered(), None);
+        assert!(!manager.list()[0].is_active);
+        assert_eq!(manager.list()[0].health, ExtensionHealth::Broken);
+        assert_eq!(
+            snapshot.diagnostics()[0].code,
+            "extension_workspace_untrusted"
+        );
     }
 }

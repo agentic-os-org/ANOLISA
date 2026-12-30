@@ -630,7 +630,34 @@ fn handle_hooks(
 ) -> OutputMessage {
     match action {
         "list" => {
-            let disabled = crate::state::load_disabled(crate::state::HOOKS_STATE);
+            let disabled = match crate::state::load_disabled_checked(crate::state::HOOKS_STATE) {
+                Ok(disabled) => disabled,
+                Err(error) => {
+                    // A corrupt hooks.json must not be reported as an empty
+                    // disabled set: that would silently re-enable hooks the
+                    // user disabled. Surface the failure instead, and keep
+                    // "corrupt" for confirmed parse failures so an unreadable
+                    // file is not mistaken for one that should be discarded.
+                    let reason = match &error {
+                        crate::state::DisabledStateError::Corrupt { .. } => format!(
+                            "{}; repair it, or remove it to reset every hook to enabled, \
+                             before managing hooks again",
+                            error.summary()
+                        ),
+                        crate::state::DisabledStateError::Unreadable { .. } => format!(
+                            "{}; make it readable again before managing hooks; \
+                             it was not modified",
+                            error.summary()
+                        ),
+                    };
+                    return OutputMessage::RegistryResponse {
+                        request_id: request_id.to_string(),
+                        success: false,
+                        data: None,
+                        error: Some(format!("hook {reason}")),
+                    };
+                }
+            };
             let mut hooks_list: Vec<Value> = Vec::new();
             for ext in ext_manager.list() {
                 if !ext.is_active || ext.config.hooks.is_empty() {

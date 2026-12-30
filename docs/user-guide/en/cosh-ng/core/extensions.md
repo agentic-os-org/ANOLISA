@@ -37,7 +37,11 @@ Operations that add or change executable capabilities may wait for consent:
 /extensions cancel <operation-id>
 ```
 
-Inspect the source and capability diff before consenting. Use
+Inspect the source and capability diff before consenting. `cancel` only
+discards an operation that is still waiting for consent: cancelling an
+already-committed operation id returns `extension_operation_already_committed`,
+and an operation id that never existed returns
+`extension_operation_not_found`. Use
 `/extensions enable <name>`, `/extensions disable <name>`, and
 `/extensions reload` to control an installed package. If the same Extension is
 found in system and user stores, choose one explicitly:

@@ -2149,6 +2149,7 @@ export async function fetchSkillMetrics(
 
 export type AppCapability =
   | 'agent_observability'
+  | 'resource_anomalies'
   | 'sessions'
   | 'reuse_labels'
   | 'token_savings'

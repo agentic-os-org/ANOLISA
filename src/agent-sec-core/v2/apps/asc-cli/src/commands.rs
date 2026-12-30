@@ -97,6 +97,8 @@ pub enum LocalCommand<'a> {
     Capabilities(&'a CapabilitiesCommand),
     /// Local fake credential generation.
     Key(&'a KeyCommand),
+    /// Qwen disk skill lookup without Ledger access.
+    QwenSkill(&'a skill_ledger::QwenSkillQuery),
 }
 
 impl LocalCommand<'_> {
@@ -113,6 +115,7 @@ impl LocalCommand<'_> {
         match self {
             Self::Capabilities(command) => command.render(env, stdout, stderr),
             Self::Key(command) => command.run(),
+            Self::QwenSkill(command) => command.render(stdout),
         }
     }
 }
@@ -290,6 +293,9 @@ impl Command {
         match self {
             Self::Capabilities(command) => Some(LocalCommand::Capabilities(command)),
             Self::Key(command) => Some(LocalCommand::Key(command)),
+            Self::SkillLedger(skill_ledger::SkillLedgerCommand::ResolveQwenSkill(query)) => {
+                Some(LocalCommand::QwenSkill(query))
+            }
             _ => None,
         }
     }

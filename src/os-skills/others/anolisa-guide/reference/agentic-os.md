@@ -13,12 +13,12 @@ ANOLISA是阿里云基于自研的操作系统Alibaba Cloud Linux为Agent设计�
 | **层级** | **组件** | **说明** |
 | --- | --- | --- |
 | 封装交互层 | Copilot Shell（cosh） | 替代默认 Shell，支持自然语言 + bash 双模交互 |
-| OS Skills | 内置技能包机制，Agent 通过 Skill 说明书与运行时层、基础系统层交互获得部署、运维、诊断、可观测等"动手能力" |
+| 封装交互层 | OS Skills | 内置技能包机制，Agent 通过 Skill 说明书与运行时层、基础系统层交互获得部署、运维、诊断、可观测等"动手能力" |
 | 运行时层 | AgentSecCore | AgentSecCore 是专门为 AI Agent 打造的安全产品，聚焦Prompt注入、动态代码执行、Skill安全、意图偏离、系统环境风险等Agent生命周期的核心威胁，构建“感知-决策-阻断-溯源” 的OS 侧多维度、纵深、闭环防御机制，支持无侵入式集成到Cosh、OPENCLAW 等 Agent 框架。 |
-| AgentSight | 一款基于eBPF技术的 AI Agent 可观测性工具，能够在无侵入、零修改前提下**，**对运行在 Linux 系统上的 AI Agent 进行实时监控，捕获其LLM API 调用、Token 消耗及进程行为。 |
-| Tokenless | Tokenless 是ANOLISA的 Token 优化组件，旨在不侵入业务逻辑的前提下，通过自动压缩工具定义与模型响应内容，显著降低 LLM 推理 Token 消耗。 |
-| ws-ckpt | AI Agent 工作区快照与回滚工具，用户可在关键操作前手动创建快照，或开启每轮问答结束自动快照，支持一键回退至任意历史状态，保障执行过程的可回退性 |
-| Skill Optimizer | Skill 智能优化引擎，通过环境感知按需加载与离线预编译，减少无关 Skill 干扰，提升 Agent 任务完成率并降低 Token 消耗 |
+| 运行时层 | AgentSight | 一款基于eBPF技术的 AI Agent 可观测性工具，能够在无侵入、零修改前提下**，**对运行在 Linux 系统上的 AI Agent 进行实时监控，捕获其LLM API 调用、Token 消耗及进程行为。 |
+| 运行时层 | Tokenless | Tokenless 是ANOLISA的 Token 优化组件，旨在不侵入业务逻辑的前提下，通过自动压缩工具定义与模型响应内容，显著降低 LLM 推理 Token 消耗。 |
+| 运行时层 | ws-ckpt | AI Agent 工作区快照与回滚工具，用户可在关键操作前手动创建快照，或开启每轮问答结束自动快照，支持一键回退至任意历史状态，保障执行过程的可回退性 |
+| 运行时层 | Skill Optimizer | Skill 智能优化引擎，通过环境感知按需加载与离线预编译，减少无关 Skill 干扰，提升 Agent 任务完成率并降低 Token 消耗 |
 | 基础系统层 | Alinux4 | 兼容 Alinux4 所有能力（内核优化、云原生支持等） |
 
 ## 适用范围

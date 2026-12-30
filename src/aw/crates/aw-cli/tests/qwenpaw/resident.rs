@@ -33,6 +33,96 @@ fn events(fixture: &Fixture) -> Vec<Value> {
 }
 
 #[test]
+fn mismatched_model_stack_rejects_startup_and_idle_update_but_preserves_tools() {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    let root = &fixture.root;
+    let console = root.join("console");
+    fs::write(&console, format!(
+        "#!{}\nimport sys\nfrom qwenpaw.cli.main import cli\nif __name__ == '__main__':\n    sys.exit(cli())\n",
+        fixture.python.display()
+    )).unwrap();
+    fs::set_permissions(&console, fs::Permissions::from_mode(0o700)).unwrap();
+    document["spec"]["agents"]["qwenpaw"]["argv"][0] = json!(console);
+    document["spec"]["providers"]["policy"]["transport"]["argv"] =
+        json!([fixture.python, action(), root, "provider", "policy"]);
+    let package = root.join("qwenpaw");
+    for (name, body) in [
+        ("__init__.py", ""),
+        ("__version__.py", "__version__ = '2.2.2.post1'"),
+        ("plugins/api.py", "class PluginApi: pass"),
+        (
+            "plugins/loader.py",
+            "class PluginLoader: load_all_plugins = None",
+        ),
+        ("runtime/builder.py", "class AgentBuilder: build = None"),
+        (
+            "cli/main.py",
+            include_str!("../fixtures/qwenpaw/native_resident_console.py"),
+        ),
+    ] {
+        let path = package.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    for (name, version) in [
+        ("qwenpaw", "2.2.2.post1"),
+        ("agentscope", "2.0.10"),
+        ("openai", "0"),
+        ("httpx", "0.29.0"),
+    ] {
+        let info = root.join(format!("{name}-{version}.dist-info"));
+        fs::create_dir(&info).unwrap();
+        fs::write(
+            info.join("METADATA"),
+            format!("Name: {name}\nVersion: {version}\n"),
+        )
+        .unwrap();
+    }
+    let mut candidate = document.clone();
+    candidate["spec"]["events"] =
+        json!({"model.before_request": document["spec"]["events"]["tool.before"]});
+    fixture.save(&candidate);
+    let rejected = |output: std::process::Output, message: &str| {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(message),
+            "{error}"
+        );
+    };
+    rejected(fixture.run(launch(&fixture)), "lacks an enabled event");
+    assert!(!root.join("state").exists());
+    let service = Service::start(&fixture, &document);
+    let mut app = support::Process::spawn(&fixture, launch(&fixture));
+    app.wait_until("idle after tools", TIMEOUT, |_| {
+        Ok((root.join("idle").exists(), String::new()))
+    })
+    .unwrap();
+    let revision = service.status()["instances"][0]["policy_revision"].clone();
+    assert!(revision.is_string());
+    fs::write(root.join("candidate.json"), candidate.to_string()).unwrap();
+    let mut update = fixture.agent_command("update", "qwenpaw");
+    update.args(["--policy", "candidate.json"]);
+    rejected(fixture.run(update), "native_policy_unsupported");
+    assert_eq!(
+        service.status()["instances"][0]["policy_revision"],
+        revision
+    );
+    fs::write(root.join("resume"), "").unwrap();
+    let output = app.finish();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("tool-executed")).unwrap(),
+        "call-0\ncall-1\ncall-0\ncall-1\n"
+    );
+    service.released(&fixture);
+}
+
+#[test]
 fn first_reply_observes_session_before_any_tool() {
     let fixture = Fixture::new();
     let mut document = resident(&fixture, "report");
@@ -99,23 +189,11 @@ fn check_withhold_failure(boolean: bool) {
         .unwrap();
     assert_eq!(after["failure_action"], "withhold_result");
     assert_eq!(after["failure"], if boolean { "protocol" } else { "exit" });
-    let durable_withhold = fs::read_dir(fixture.root.join("state/journal"))
-        .unwrap()
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
-        })
-        .any(|entry| {
-            fs::read_to_string(entry.unwrap().path())
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .any(|record| record["record"]["failure_action"] == "withhold_result")
-        });
+    let durable_withhold = fixture.journals().any(|text| {
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|record| record["record"]["failure_action"] == "withhold_result")
+    });
     assert!(
         durable_withhold,
         "strict failure must reach the durable audit"
@@ -249,6 +327,45 @@ fn reloadable_entry_rejects_withhold_before_service_or_plugin_creation() {
     assert!(!fixture.root.join("state").exists());
     assert!(!fixture.root.join("tool-executed").exists());
     preserved(&fixture);
+}
+
+fn maximum_command_denial(event: &str) -> Value {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    document["spec"]["providers"] = json!({"gate":{
+        "reply":"decision","timeout_ms":1000,"max_output_bytes":65536,
+        "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3","-c",
+            "import sys; sys.stdin.read(); sys.stderr.write('x' * 65536); sys.exit(2)"]}
+    }});
+    document["spec"]["events"] = json!({event:{"enabled":true,"steps":[
+        {"id":"check","provider":"gate","effects":["block"],"on_error":"report"}
+    ]}});
+    let service = Service::start(&fixture, &document);
+    let mut command = launch(&fixture);
+    if event == "input.submit" {
+        command.env("FAKE_QWENPAW_SUBMIT", "1");
+    }
+    let result = fixture.successful(command);
+    assert!(!fixture.root.join("model-request").exists());
+    assert!(!fixture.root.join("tool-executed").exists());
+    service.released(&fixture);
+    result
+}
+
+#[test]
+fn maximum_command_denial_prevents_tool_execution() {
+    let result = maximum_command_denial("tool.before");
+    assert_eq!(result["results"][0]["state"], "denied");
+    assert_eq!(
+        result["results"][0]["content"][0]["text"],
+        "x".repeat(65536)
+    );
+}
+
+#[test]
+fn maximum_command_denial_prevents_submission() {
+    let result = maximum_command_denial("input.submit");
+    assert_eq!(result["failure"], "SubmissionDenied");
 }
 
 #[test]

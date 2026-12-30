@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.2.0");
+        assert_eq!(result.summary.scanner_version, "2.2.4");
         assert!(
             result
                 .findings
@@ -48,6 +48,23 @@ fn frozen_v1_builtin_responses_match() {
         }
         upgrade_aliyun_expectation(case["text"].as_str().unwrap(), &mut expected);
         upgrade_cjk_expectation(case["text"].as_str().unwrap(), &mut expected);
+        // Eight historical 16-character credentials kept both ends in V1.
+        // Classify only their evidence change without rewriting the oracle.
+        if matches!(
+            case["text"].as_str().unwrap(),
+            "\u{1e4d0}Bearer abcdefghijklmnop"
+                | "\u{1e4d0}password=abcdefghijklmnop"
+                | "apİ_key=abcdefghijklmnop"
+                | "apı_key=abcdefghijklmnop"
+                | "clİent_secret=abcdefghijklmnop"
+                | "authorİzatİon=abcdefghijklmnop"
+                | "authorızatıon=abcdefghijklmnop"
+                | "\u{a7cb}password=abcdefghijklmnop"
+        ) {
+            let evidence = &mut expected["findings"][0]["evidence_redacted"];
+            assert_eq!(evidence, "abcd...[REDACTED]...mnop");
+            *evidence = serde_json::json!("[REDACTED]");
+        }
         // Engine provenance is intentionally versioned; all remaining fields match.
         for finding in expected["findings"].as_array_mut().unwrap() {
             finding["metadata"]["engine"] = serde_json::json!("regex_v2");
@@ -251,6 +268,27 @@ fn long_invalid_email_domains_do_not_hide_later_addresses() {
 }
 
 #[test]
+fn short_credentials_hide_both_ends_in_evidence_and_output() {
+    let scanner = PiiScanner::new().unwrap();
+    let options = PiiScanOptions {
+        redact_output: true,
+        ..Default::default()
+    };
+    for (value, masked) in [
+        ("abcdefghi", "[REDACTED]"),
+        ("abcdefghijklmnop", "[REDACTED]"),
+        ("abcdefghijklmnopq", "abcd...[REDACTED]...nopq"),
+    ] {
+        let prefix = "ALIBABA_CLOUD_ACCESS_KEY_ID=";
+        let report = scanner.scan(&format!("{prefix}{value}"), &options).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].pii_type, "aliyun_access_key_id");
+        assert_eq!(report.findings[0].evidence_redacted, masked);
+        assert_eq!(report.redacted_text.unwrap(), format!("{prefix}{masked}"));
+    }
+}
+
+#[test]
 fn candidate_search_preserves_versioned_boundaries_and_redacted_spans() {
     let scanner = PiiScanner::new().unwrap();
     let padding = "x".repeat(8192);
@@ -264,15 +302,9 @@ fn candidate_search_preserves_versioned_boundaries_and_redacted_spans() {
             "🙂bEaReR\u{1c}",
             token,
             "",
-            Some("İabc...[REDACTED]...lmno"),
+            Some("[REDACTED]"),
         ),
-        (
-            "bearer_token",
-            "中Bearer ",
-            token,
-            "",
-            Some("İabc...[REDACTED]...lmno"),
-        ),
+        ("bearer_token", "中Bearer ", token, "", Some("[REDACTED]")),
         ("aliyun_access_key_id", "\u{11f02}", key, "!", None),
         ("aliyun_access_key_id", "_", key, "", None),
         ("aliyun_access_key_id", "", key, "中", None),
@@ -281,7 +313,7 @@ fn candidate_search_preserves_versioned_boundaries_and_redacted_spans() {
             "\u{11f02}ALIBABA_CLOUD_ACCESS_KEY_ID=",
             key,
             "",
-            Some("LTAI...[REDACTED]...ijkl"),
+            Some("[REDACTED]"),
         ),
         ("cn_id", "中", id, "!", Some("１１０***********００２Ｘ")),
         ("cn_id", "９", id, "", None),
@@ -350,18 +382,16 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 
 #[test]
 fn scanner_version_reflects_detection_semantics() {
-    // CJK token boundaries change findings and spans; version the report and
-    // ruleset digest while retaining the previously added token prefixes.
-    assert_eq!(SCANNER_VERSION, "2.2.0");
-    let report = PiiScanner::new()
-        .unwrap()
-        .scan(
-            "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
-            &PiiScanOptions::default(),
-        )
-        .unwrap();
-    assert_eq!(report.summary.scanner_version, "2.2.0");
-    assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    assert_eq!(SCANNER_VERSION, "2.2.4");
+    let scanner = PiiScanner::new().unwrap();
+    for token in [
+        "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
+        "ASIAA1B2C3D4E5F6G7H8",
+    ] {
+        let report = scanner.scan(token, &PiiScanOptions::default()).unwrap();
+        assert_eq!(report.summary.scanner_version, "2.2.4");
+        assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    }
 }
 
 #[test]

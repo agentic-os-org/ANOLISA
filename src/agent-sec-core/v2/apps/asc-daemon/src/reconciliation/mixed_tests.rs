@@ -183,7 +183,10 @@ fn setup(source: &str) -> (Arc<SqlitePolicyRepository>, PreparedBinding) {
         })
         .unwrap();
     repository
-        .sync_scope_instances(&seed.scope.scope_id, &[seed.scope.process])
+        .sync_scope_instances(
+            &seed.scope.scope_id,
+            &[seed.scope.instance.process().unwrap().clone()],
+        )
         .unwrap();
     let bindings = repository.list_bindings(10, 0).unwrap();
     assert_eq!(bindings.total, 1, "one mixed Policy creates one Binding");
@@ -376,7 +379,7 @@ fn lua_rejects_a_retained_agentsight_selection_for_a_new_binding() {
     let bindings = repo
         .sync_observed_scope_instances(
             &saved.scope_id,
-            &[seed.scope.process],
+            &[seed.scope.instance.process().unwrap().clone()],
             &BTreeMap::new(),
             repo.automatic_scope_generation(&saved.scope_id).unwrap(),
         )
@@ -483,7 +486,7 @@ impl FileUpdate {
         let scope = pap.list_scopes(1, 0).unwrap().items.pop().unwrap();
         assert_eq!(scope.owner_uid, Some(1000));
         let seed: PreparedBinding = serde_json::from_value(fixture()["binding"].clone()).unwrap();
-        let process = seed.scope.process;
+        let process = seed.scope.instance.process().unwrap().clone();
         let binding = repo
             .sync_observed_scope_instances(
                 &scope.scope_id,
@@ -528,13 +531,13 @@ impl FileUpdate {
     fn observe(&self, uid: Option<u32>) -> Vec<BindingIntentReceipt> {
         let scope = &self.binding.scope;
         let uids = uid
-            .map(|uid| (scope.process.clone(), uid))
+            .map(|uid| (scope.instance.process().unwrap().clone(), uid))
             .into_iter()
             .collect();
         self.repo
             .sync_observed_scope_instances(
                 &scope.scope_id,
-                std::slice::from_ref(&scope.process),
+                std::slice::from_ref(scope.instance.process().unwrap()),
                 &uids,
                 self.repo
                     .automatic_scope_generation(&scope.scope_id)
@@ -727,7 +730,7 @@ fn queue_rejection_withdraws_only_old_file_targets_and_keeps_the_binding() {
         .with_reconcile_enqueuer(Arc::new(FullQueue));
     pap.sync_observed_instances(
         &scope.scope_id,
-        std::slice::from_ref(&scope.process),
+        std::slice::from_ref(scope.instance.process().unwrap()),
         &BTreeMap::new(),
         update
             .repo

@@ -101,8 +101,7 @@ class Coordinator:
         self._entries[tool_call.id] = entry
         try:
             await self._run_tool_with_hooks(next_handler, tool_call, entry)
-            await self._finalize_completed(entry)
-            yield entry.final_response
+            yield await self._finalize_completed(entry)
         finally:
             self._entries.pop(tool_call.id, None)
 
@@ -120,7 +119,7 @@ class Coordinator:
                     return
 
     async def _finalize_completed(self, entry):
-        pass
+        return entry.final_response
 
     async def _supervise(self, entry, processor):
         raise AssertionError("background execution is outside this fixture")

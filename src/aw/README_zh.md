@@ -86,10 +86,12 @@ AW core 可独立运行；需要安全扫描时安装 `sec-core`，需要输出�
 
 ✓ 已声明且有契约测试覆盖；× 尚不支持。矩阵由[回归清单](tests/regression-matrix.json)生成。原生结果替换限制、Skill 校验、MCP、策略更新范围见[完整能力表](../../docs/user-guide/zh/aw/capabilities.md)，测试框架版本见[已验证基线](../../docs/developer-guide/zh/aw/native-agents.md)。
 
+AgentScope 2.0.6 工厂和 QwenPaw 2.2.2.post1 常驻 App 支持在主回复的每次 Chat Completions 发送前检查模型。应用自管的 [Codex Responses 网关](../../docs/developer-guide/zh/aw/agents/codex.md#在发送前检查-responses)需单独启用 SDK 检查。
+
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `model.before_request` / `observe` | `model.before_request` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -98,7 +100,7 @@ AW core 可独立运行；需要安全扫描时安装 `sec-core`，需要输出�
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
 > `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
@@ -130,7 +132,7 @@ AW core 可独立运行；需要安全扫描时安装 `sec-core`，需要输出�
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
@@ -139,7 +141,7 @@ AW core 可独立运行；需要安全扫描时安装 `sec-core`，需要输出�
 | `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
-| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | o b | × |
 <!-- aw-hook-coverage:end -->
 

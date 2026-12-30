@@ -236,7 +236,7 @@ fn scenario(
         let accepted = repo
             .sync_scope_instances(
                 &scope.scope_id,
-                std::slice::from_ref(&fixture.scope.process),
+                std::slice::from_ref(fixture.scope.instance.process().unwrap()),
             )
             .unwrap();
         ids.push(accepted[0].spec.binding_id.clone());

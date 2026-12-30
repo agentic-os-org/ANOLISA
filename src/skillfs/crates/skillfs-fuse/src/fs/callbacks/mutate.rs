@@ -20,6 +20,31 @@ use crate::sys::{
 };
 
 impl SkillFs {
+    // Discovery skips dot-prefixed directories. Only configured staging
+    // roots need an exact path here without becoming visible skills.
+    fn enforce_skill_dir_target(
+        &self,
+        req: &Request,
+        target: &PathType,
+        kind: SkillEventKind,
+    ) -> Option<i32> {
+        let PathType::SkillDir { skill_name } = target else {
+            return None;
+        };
+        if !skill_name.starts_with('.') || self.is_staging_skill_root(skill_name) {
+            return None;
+        }
+        self.emit_op_event(
+            req,
+            target,
+            kind,
+            SkillEventAction::Rejected,
+            Some(libc::EINVAL),
+            None,
+        );
+        Some(libc::EINVAL)
+    }
+
     pub(in crate::fs) fn mkdir_impl(
         &mut self,
         req: &Request,
@@ -85,6 +110,11 @@ impl SkillFs {
         {
             reply.error(errno);
             return;
+        }
+
+        if let Some(errno) = self.enforce_skill_dir_target(req, &path_type, SkillEventKind::Create)
+        {
+            return reply.error(errno);
         }
 
         // I4/H3: reject mkdir on hidden skills unless the path
@@ -1300,6 +1330,12 @@ impl SkillFs {
         } else {
             false
         };
+
+        if let Some(errno) =
+            self.enforce_skill_dir_target(req, &new_path_type, SkillEventKind::Rename)
+        {
+            return reply.error(errno);
+        }
 
         let old_physical = match self.resolve_physical_path(&old_path) {
             Some(p) => p,

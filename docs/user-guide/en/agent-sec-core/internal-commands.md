@@ -138,9 +138,9 @@ The first five land on the Security Event as correlation columns. `agent_name` i
 the exception: it is carried as Observability metadata (`component.agent_name`)
 and is not stored on the event, so do not expect to filter events by it.
 
-It must appear before the subcommand — it is a process-level option, parsed
-ahead of the command so that a subcommand's own flags keep their meaning.
-Malformed JSON is rejected loudly: the CLI prints `Error: invalid trace context
+Place `--trace-context` before the subcommand and any `--` separator. It can
+come before or after `--socket <path>`, `--timeout-ms <ms>`, or `--otel-context <JSON>`.
+For malformed JSON, the CLI prints `Error: invalid trace context
 JSON` to stderr and exits `1` without running the subcommand. An empty value is
 treated as absent.
 

@@ -19,6 +19,7 @@ import subprocess
 import sys
 from typing import Any
 
+import intent_drift_hook
 from sandbox_authorization import (
     BLOCK_PATTERNS,
     all_shell_enabled,
@@ -120,10 +121,65 @@ LINUX_SANDBOX = _find_linux_sandbox()
 
 # 替换为沙箱执行的命令（文件系统/权限/服务类）- 网络隔离
 # 注意：sudo 不在此列表，由 strip_sudo() 预处理后对底层命令评估
+_DANGEROUS_RM_PATTERN = (
+    r"\brm\b[\s\S]*(?:"
+    r"(?:^|[\s(]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$[0-9@*#?])"
+    r"-(?=[a-zA-Z]*[rf])[a-zA-Z]+(?=[\s;&|)<>=]|[$]|[{}]|$)"
+    r"|(?:^|[\s(]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$[0-9@*#?])"
+    r"--(?:recursive|force)(?=[\s;&|)<>=]|[$]|[{}]|$)"
+    r")"
+)
+
+
+def _shell_segments(command: str) -> list:
+    """Split a command on unquoted shell separators while keeping quoted text intact."""
+    segments = []
+    current = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            current.append(char)
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                index += 1
+                current.append(command[index])
+            elif char == quote:
+                quote = ""
+        elif char == "\\" and index + 1 < len(command):
+            current.append(char)
+            index += 1
+            current.append(command[index])
+        elif char in "'\"":
+            quote = char
+            current.append(char)
+        elif char in ";&|\n()":
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    segments.append("".join(current))
+    return segments
+
+
+def _has_dangerous_rm_option(command: str) -> bool:
+    # Match standalone rm options per shell segment after removing quoting/escaping.
+    for segment in _shell_segments(command):
+        normalized = segment.replace('"', "").replace("'", "").replace("\\", "")
+        if re.search(_DANGEROUS_RM_PATTERN, normalized, re.IGNORECASE):
+            return True
+    return False
+
+
 DANGEROUS_PATTERNS = [
-    # rm 危险操作：-rf、-fr、-r -f、--recursive、--force 各种写法
-    (r"\brm\b.*(-[a-zA-Z]*[rf]|-[a-zA-Z]*[fr]|--recursive|--force)", "递归/强制删除"),
-    (r"\bchmod\s+[0-7]{3,4}\s+/", "修改系统路径权限"),
+    # rm 危险操作：仅匹配独立的递归/强制选项 token，避免把连字符文件名当成选项
+    (_has_dangerous_rm_option, "递归/强制删除"),
+    # chmod 允许在模式前后带选项：-R、--recursive、-- 等
+    (
+        r"\bchmod\s+(?:-[-a-zA-Z]+\s+)*[0-7]{3,4}\s+(?:-[-a-zA-Z]+\s+)*/",
+        "修改系统路径权限",
+    ),
     (r"\bchown\b", "修改文件所有者"),
     (r"\b(cp|mv)\s+.*\s+/etc/", "cp/mv 操作 /etc"),
     (r"\b(cp|mv)\s+.*\s+/usr/", "cp/mv 操作 /usr"),
@@ -267,7 +323,12 @@ def detect_patterns(command: str, patterns: list) -> list:
     """检测命令中的危险模式，返回匹配的原因列表"""
     reasons = []
     for pattern, reason in patterns:
-        if re.search(pattern, command, re.IGNORECASE):
+        matched = (
+            pattern(command)
+            if callable(pattern)
+            else re.search(pattern, command, re.IGNORECASE)
+        )
+        if matched:
             reasons.append(reason)
     return reasons
 
@@ -328,7 +389,23 @@ def main() -> None:
             )
         )
         return
-    command = tool_input["command"]
+    # Cosh runs all matching pre-tool hooks, even after a block. Keep both
+    # stages in one hook so a conflicting command never reaches authorization.
+    blocked, notice = intent_drift_hook.check_shell(input_data)
+    if blocked:
+        result = {"decision": "block", "reason": notice, "systemMessage": notice}
+    else:
+        result = _prepare_shell(input_data, tool_input["command"], all_shell)
+        if notice:
+            result["systemMessage"] = "\n".join(
+                filter(None, (notice, result.get("systemMessage")))
+            )
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def _prepare_shell(
+    input_data: dict[str, Any], command: str, all_shell: bool
+) -> dict[str, Any]:
     cwd = input_data.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         cwd = "/tmp"
@@ -364,13 +441,11 @@ def main() -> None:
         if all_shell:
             message = f"Explicit sandbox policy blocked execution: {reasons_str}"
             result = authorization_error(message)
-        print(json.dumps(result, ensure_ascii=False))
-        return
+        return result
 
     if all_shell:
         # Authorization, native approval and execution must bind the original command.
-        print(json.dumps(prepare_authorized(input_data, command), ensure_ascii=False))
-        return
+        return prepare_authorized(input_data, command)
 
     # 第二优先级：替换为沙箱执行（文件系统/权限类风险）
     sandbox_reasons = detect_patterns(eval_command, DANGEROUS_PATTERNS)
@@ -394,11 +469,8 @@ def main() -> None:
                 ),
                 "hookSpecificOutput": {"tool_input": {"command": stripped_command}},
             }
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            # 安全命令（含非 root 的合法 sudo），直接放行
-            print(json.dumps({"decision": "allow"}))
-        return
+            return result
+        return {"decision": "allow"}
 
     # 底层命令危险：进沙箱隔离。
     # 沙箱内不支持 sudo/pkexec 等提权机制，因此始终以剥离后的命令入沙箱，
@@ -449,7 +521,7 @@ def main() -> None:
         cwd=cwd,
     )
 
-    print(json.dumps(result, ensure_ascii=False))
+    return result
 
 
 if __name__ == "__main__":

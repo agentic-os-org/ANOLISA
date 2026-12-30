@@ -76,8 +76,9 @@ Do NOT trigger this skill for:
    table names, current vs proposed value) and get user confirmation.
 3. **No interactive sessions** - Agent runtimes are non-interactive. Never
    open a bare `mysql` shell; run every statement as one bounded batch
-   invocation: `mysql --batch --raw -e "SELECT ..."`. Never use `pager` or
-   other blocking client commands.
+   invocation such as `mysql --batch --raw -e "SELECT ..."`. The replica
+   helper keeps batch escaping enabled so tabs and newlines in error
+   messages stay in one field. Never use `pager` or other blocking commands.
 4. **Never guess credentials or paths** - Connect with whatever the
    environment provides (socket + current user, `~/.my.cnf`, or a
    user-supplied defaults file). If authentication fails, ask the user how
@@ -124,15 +125,16 @@ systemctl is-active mysqld mysql mariadb 2>/dev/null
 mysql --batch --raw -e "
 SELECT @@version, @@version_comment, @@hostname, @@port, @@socket;
 SELECT @@datadir, @@tmpdir;
-SELECT @@read_only, @@super_read_only;
+SHOW GLOBAL VARIABLES WHERE Variable_name IN ('read_only', 'super_read_only');
 "
 ```
 
 If the user provides a defaults file, use it explicitly:
 `mysql --defaults-extra-file=/path/extra.cnf --batch --raw -e "..."`.
-`@@read_only` matters immediately: on a read-only primary or a replica,
-write attempts fail by design - report it instead of working around it with
-`SUPER`-style escalation.
+Use the returned `read_only` value when describing write behavior; do not
+try to work around it through elevated privileges. Some servers do not
+expose `super_read_only` (for example, MariaDB 10.8). A missing row means
+the variable is not exposed, not that its value is `OFF`.
 
 **Privilege probe** - several core diagnostics silently degrade without the
 right privileges; probe before concluding anything:
@@ -152,13 +154,13 @@ unavailable - report the gap instead of diagnosing from partial data.
 The capacity tables `information_schema.files` and
 `innodb_tablespaces` also require `PROCESS` (FILES since 8.0.21) -
 without it, disk analysis falls back to `df -h` on `@@datadir` plus `du`.
-Without `REPLICATION CLIENT`: `SHOW REPLICA STATUS` returns an empty set -
-that means "cannot see replication", not "replication is not configured".
+On MySQL, `SHOW REPLICA STATUS` needs `REPLICATION CLIENT` (or the
+deprecated `SUPER` privilege). An access error such as 1227 means the
+status is unknown. Report it and check grants. A successful query with
+zero rows only says no replication status rows were returned.
 `SHOW REPLICAS` (listing the replicas attached to this source) needs
-`REPLICATION SLAVE` instead. Treat anomalously empty results as a
-permission question first - with one exception: a replication-status grep
-that returns nothing may also be a field-name version difference
-(`Replica_*` vs `Slave_*`), not a permission gap.
+`REPLICATION SLAVE` instead. On current MariaDB, check for
+`REPLICA MONITOR` when inspecting replica status.
 
 **Processlist source gate** - `performance_schema.processlist` (the
 preferred source below) requires MySQL 8.0.22+ with
@@ -184,7 +186,7 @@ mysql --batch --raw -e "SELECT @@performance_schema_max_thread_instances, @@max_
 | MySQL 8.0 form | MariaDB equivalent |
 |----------------|--------------------|
 | `performance_schema.processlist` | `SHOW FULL PROCESSLIST` / `information_schema.processlist` |
-| `performance_schema.data_locks` / `data_lock_waits` | `information_schema.innodb_locks` / `innodb_lock_waits` |
+| `performance_schema.data_locks` / `data_lock_waits` | `information_schema.innodb_locks` / `innodb_lock_waits` (different join columns, see Lock waits) |
 | `SHOW REPLICA STATUS` (and its `Replica_*` field names) | `SHOW SLAVE STATUS` / `SHOW ALL SLAVES STATUS` (fields are `Slave_*` / `Seconds_Behind_Master`) |
 | `performance_schema.replication_connection_status` / `replication_applier_status_by_worker` | `SHOW SLAVE STATUS` |
 | `sys.schema_redundant_indexes` / `schema_unused_indexes` | not shipped - probe `SHOW TABLES FROM sys LIKE 'schema_%indexes';`, report the gap if absent |
@@ -201,15 +203,17 @@ mysql --batch --raw -e "SELECT @@performance_schema_max_thread_instances, @@max_
 # What is running right now (bounded, unformatted listing of long runners)
 mysql --batch --raw -e "SHOW PROCESSLIST;" | head -40
 
-# Long-running queries only (> 60s), oldest first. Prefer
-# performance_schema.processlist (no global mutex - probe it in step
-# zero); where unavailable (pre-8.0.22, P_S off, MariaDB) fall back to
+# Long-running statements with visible SQL (processlist TIME > 60s).
+# Idle event schedulers and binlog senders can have a high TIME but NULL
+# INFO. Exclude them before LIMIT so they cannot hide active statements.
+# Prefer performance_schema.processlist (no global mutex, probe in step
+# zero). When unavailable (pre-8.0.22, P_S off, MariaDB), fall back to
 # information_schema.processlist and note it is deprecated and takes a
 # global mutex on busy servers - exactly when this query is needed
 mysql --batch --raw -e "
 SELECT id, user, host, db, TIME AS seconds, state, LEFT(info, 120) AS query
 FROM performance_schema.processlist
-WHERE command <> 'Sleep' AND TIME > 60
+WHERE command <> 'Sleep' AND info IS NOT NULL AND TIME > 60
 ORDER BY TIME DESC LIMIT 20;"
 
 # Connection picture: current load plus the high-water mark. Count via
@@ -225,8 +229,13 @@ mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Threads_connected';"
 mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Max_used_connections%';"
 ```
 
-**Lock waits** (who blocks whom - the authoritative source is
-`performance_schema`, not guessing from processlist states):
+**Lock waits**. Use the version and `@@performance_schema` probes above
+to pick one query for current InnoDB row lock waits. All three need
+`PROCESS` for `innodb_trx`. If it is missing, report the visibility gap.
+An idle transaction can hold a lock even when `blocking_query` is NULL.
+
+On MySQL 8 with Performance Schema enabled and `SELECT` on
+`performance_schema.data_lock_waits`, match each waiter to its blocker:
 
 ```sql
 SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
@@ -234,7 +243,33 @@ SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
        r.trx_wait_started
 FROM performance_schema.data_lock_waits w
 JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID
-JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID;
+JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID
+ORDER BY r.trx_wait_started LIMIT 20;
+```
+
+On MariaDB, use the InnoDB wait table and its shorter join keys.
+This works with Performance Schema on or off:
+
+```sql
+SELECT r.trx_mysql_thread_id AS waiting_thread, r.trx_query AS waiting_query,
+       b.trx_mysql_thread_id AS blocking_thread, b.trx_query AS blocking_query,
+       r.trx_wait_started
+FROM information_schema.innodb_lock_waits w
+JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_TRX_ID
+JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_TRX_ID
+ORDER BY r.trx_wait_started LIMIT 20;
+```
+
+On MySQL 8 with Performance Schema off, `data_lock_waits` can be empty
+during a live wait. In that case, or if access to that table is denied,
+list the waiters only. Report the blocker as unknown:
+
+```sql
+SELECT trx_mysql_thread_id AS waiting_thread, trx_query AS waiting_query,
+       trx_wait_started
+FROM information_schema.innodb_trx
+WHERE trx_state = 'LOCK WAIT'
+ORDER BY trx_wait_started LIMIT 20;
 ```
 
 **Deadlocks**: the last recorded deadlock is inside
@@ -349,19 +384,18 @@ data, OS, cloud snapshots). This section governs the MySQL-specific
 mechanics: consistency, binlog positions, and disk safety.
 
 ```bash
-# Preconditions - all read-only (binlog_format and gtid_mode via SHOW
-# VARIABLES where noted: the @@variable form errors on 8.4+ /
-# deprecated since 8.0.34, and @@gtid_mode does not exist on MariaDB)
+# Check server and dump client versions separately. Use SHOW for
+# binlog_format so a missing variable does not abort the preflight.
+mysqldump --version
 mysql --batch --raw -e "
-SELECT @@log_bin, @@server_id;
+SELECT VERSION(), @@log_bin, @@server_id;
 SHOW VARIABLES LIKE 'binlog_format';
 SELECT @@datadir;"
 mysql --batch --raw -e "SELECT @@gtid_mode;"   # MariaDB: ERROR 1193 - see mapping table
 
-# Long write transactions in flight? --source-data waits (via FTWRL) for
-# them to finish - check before dumping, not after the server stalls
-# (needs the PROCESS privilege; an ERROR 1227 here means report the
-# permission gap, do not conclude "no transactions")
+# Before either dump, check the processlist for long statements and the
+# query below for old transactions. Even a read can delay the table flush.
+# This query needs PROCESS. On ERROR 1227 report the permission gap.
 mysql --batch --raw -e "
 SELECT trx_mysql_thread_id, trx_started,
        TIMESTAMPDIFF(SECOND, trx_started, NOW()) AS age_s, LEFT(trx_query, 120) AS q
@@ -375,34 +409,75 @@ SELECT table_schema,
        ROUND(SUM(data_length+index_length)/1024/1024/1024, 1) AS gb
 FROM information_schema.tables
 GROUP BY table_schema ORDER BY SUM(data_length+index_length) DESC;"
-df -h "$(mysql --batch --raw -N -e 'SELECT @@datadir;')"   # free space where data lives
-df -h .                                                    # free space where the dump lands
 ```
 
-**Logical backup** (InnoDB; `--single-transaction` gives the lock-free
-consistent snapshot - the dump options below decide whether it stays
-lock-free):
+Run both disk checks below on the database host, from the intended dump
+directory. Confirm that the shell sees the server's filesystem and that
+`mysql` connects to the same instance as above. Replace `<skill-dir>` with
+the directory containing this `SKILL.md`. If you used a defaults file, pass
+`--defaults-extra-file=/path/extra.cnf` after the script name.
 
 ```bash
-# GTID server (gtid_mode=ON), MySQL 8.0.32+, restore target is a fresh or
-# empty-gtid_executed instance (seeding): no FTWRL at all
-mysqldump --single-transaction --set-gtid-purged=ON \
-  --routines --triggers --events <db> > dump_$(date +%F).sql
+dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir" && df -h .
+```
+
+The helper prints one absolute path only if `SELECT @@datadir` succeeds and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed).
+Stop the preflight if the lookup or either disk check fails. For a remote
+dump, check the data directory on the database host and the destination
+on the host writing the dump. A local `df` cannot verify a remote path.
+
+**Logical backup** (InnoDB). Both MySQL examples below take a global
+read lock at startup. Schedule the dump off-peak and confirm the source
+can tolerate a write pause. Choose the command by the restore target.
+
+For `--source-data`, match the client to the server series (8.0 or 8.4).
+The 8.0 client requests `SHOW MASTER STATUS` and the 8.4 client requests
+`SHOW BINARY LOG STATUS`. A mismatched client can fail **after** taking
+the lock. Discard the failed dump and check versions before retrying.
+
+Set `DB` to the reviewed database and run **one** command from the checked
+dump directory. Pass `--defaults-extra-file=/path/extra.cnf` before the
+mode if needed. These commands use Oracle MySQL clients. For `filepos`
+use mysqldump 8.0.26 or later.
+
+```bash
+# GTID server (gtid_mode=ON), mysqldump 8.0.32+, fresh target or empty
+# gtid_executed (seeding). The GTID set is the recovery anchor.
+bash "<skill-dir>/scripts/mysql_dump.sh" gtid "$DB"
 
 # Non-GTID server, or GTID server with an existing restore target:
 # takes the short FTWRL window described below
-mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
-  --routines --triggers --events <db> > dump_$(date +%F).sql
+bash "<skill-dir>/scripts/mysql_dump.sh" filepos "$DB"
 ```
 
-- `--single-transaction` alone gives a consistent snapshot without table
-  locks (InnoDB only; MyISAM tables are NOT covered by its consistency).
-- **Combined with `--source-data=N`, mysqldump executes
-  `FLUSH TABLES WITH READ LOCK` at the start of the dump**: it reads the
-  binlog position, then releases the lock. FTWRL queues ALL writes behind
-  it, and it waits for in-flight long write transactions to finish first -
-  the whole-server write stall window. This is why the preflight above
-  checks for them, and why the dump runs off-peak.
+The helper runs `mysqldump --single-transaction --routines --triggers --events`.
+It adds `--set-gtid-purged=ON` for `gtid` or
+`--source-data=2 --set-gtid-purged=OFF` for `filepos`. It enables comments
+and the dump date for the checklist's footer check. Only a successful
+export with that footer is published; on `HUP`/`INT`/`TERM` it sends `TERM`
+to the `mysqldump` process group (falling back to the leader PID before
+`setsid` creates the group), waits for it to exit, and after a
+positive-integer `TERM_GRACE_SECONDS` grace period (default 5; empty or
+invalid values exit 2 before any dump work) sends `KILL` to the process
+group or leader PID so descendants are cleaned up even if the leader exits
+first; it removes the staged temporary file, publishes nothing, and exits
+with `129`/`130`/`143`. Each dump runs in its own session/process group
+(util-linux `setsid`, falling back to `set -m`). Record the printed path,
+which includes the date, database, mode and a unique suffix. The
+destination must support hard links.
+
+- `--single-transaction` gives a consistent snapshot for InnoDB. MyISAM
+  tables are outside that snapshot. The initial table flush can wait for
+  active queries. Once acquired, the global read lock
+  (`FLUSH TABLES WITH READ LOCK`, FTWRL) blocks writes across the server
+  while mysqldump aligns the snapshot with the GTID set or binlog position.
+  Both examples release it before streaming table data.
+- MySQL mysqldump 8.0.32 requests FTWRL with `--single-transaction`
+  even without `--source-data`. [8.0.33 narrowed the conditions](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-33.html).
+  With `gtid_mode=ON`, plan for FTWRL and check for `RELOAD` or
+  `FLUSH_TABLES` when using `--set-gtid-purged=ON` or the default
+  `AUTO`. Clients 8.0.33 and 8.4 also request it with `COMMENTED`.
+  Independently, `--source-data` requests FTWRL even with GTID purging off.
 - `--source-data=2` (`--master-data=2` on MariaDB and MySQL < 8.0.26 -
   the two options are identical in effect, the boundary is the client
   version) records the binlog file and position as a comment in the dump -
@@ -410,10 +485,9 @@ mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
   non-GTID server. **Exception**: on a GTID server seeding via
   `--set-gtid-purged=ON`, the anchor is the dump's
   `SET @@GLOBAL.gtid_purged` set and `--source-data` is deliberately
-  omitted - adding it back would re-introduce the FTWRL window on the one
-  command form that exists to avoid it.
-- **`--set-gtid-purged=ON` is the FTWRL-free GTID form, gated on three
-  conditions**: (a) MySQL 8.0.32+ - before that, combining it with
+  omitted because the seed uses GTIDs instead of file coordinates.
+- **Use `--set-gtid-purged=ON` for seeding under three conditions**:
+  (a) MySQL mysqldump 8.0.32+ - before that, combining it with
   `--single-transaction` could produce inconsistent dump output per the
   manual, so on 8.0.0-8.0.31 either accept the short FTWRL window of
   `--source-data=2` or use `--set-gtid-purged=ON --lock-all-tables`:
@@ -470,11 +544,13 @@ mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
 ## Instance health: replication, tablespaces, key variables
 
 ```bash
-# Replication health. The grep matches BOTH field-name generations:
-# Replica_* (8.0.22+) and Slave_* (earlier 8.0, MariaDB) - a filter that
-# only knows one name returns empty on the other and looks like a
-# permission problem
-mysql --batch --raw -e "SHOW REPLICA STATUS\G" | grep -Ei '(Replica|Slave)_(IO|SQL)_Running|Seconds_Behind|Last_.*Error'
+# Use the version from step zero. For MySQL 8.0.22+:
+bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql
+# Set the last argument to mysql-legacy on earlier 8.0 (SHOW SLAVE STATUS),
+# or mariadb for all MariaDB connections (SHOW ALL SLAVES STATUS).
+# Append --defaults-extra-file=PATH if supplied. The helper keeps batch
+# escaping enabled for multi-line errors. Check each channel's thread
+# states, lag and errors separately. NULL lag is unknown.
 
 # This instance AS A REPLICA: its I/O thread's connection to the upstream
 # source (empty on a pure source - that is not an error)

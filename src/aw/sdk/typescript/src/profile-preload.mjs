@@ -7,7 +7,7 @@ import { PROFILE_MAX_BYTES, parseProfileJson } from "./profile-eval.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { SOURCE_PROTOCOL } from "./source-profile.mjs";
 import { ProfileSource } from "./profile-source.mjs";
-import { AwError } from "./transport.mjs";
+import { AwError, diagnostics } from "./transport.mjs";
 
 const sameFile = (a, b) =>
   ["dev", "ino", "uid", "mode", "size", "mtimeNs", "ctimeNs"].every(
@@ -174,14 +174,25 @@ async function bootstrap(path) {
     ) {
       await source.activate(connection, { waitForAttach: false });
       if (ready) await receipt(ready);
+      const warning = "AW: source_cleanup_unconfirmed\n";
+      let warned = false;
+      function warnCleanup() {
+        if (warned) return;
+        warned = true;
+        diagnostics.write(warning);
+      }
       process.once("beforeExit", async () => {
+        // An unreferenced close can outlive the host.
+        if (source._hasCleanupFailure) warnCleanup();
         try {
-          await source.teardown();
+          await source.teardown(undefined, { ref: Boolean(ready) });
           if (ready) await receipt(ready, true);
         } catch {
-          process.stderr.write("AW: source_cleanup_unconfirmed\n");
-          process.exitCode = 1;
+          warnCleanup();
         }
+      });
+      process.once("exit", () => {
+        if (source._hasCleanupFailure) warnCleanup();
       });
     }
     return source;

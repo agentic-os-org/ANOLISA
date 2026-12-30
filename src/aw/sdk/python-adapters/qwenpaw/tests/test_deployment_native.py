@@ -3,16 +3,17 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
-from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import os
 from aw_sdk import AwError
-from test_qwenpaw import Response
+from native_fixture import native_modules
+
+with patch.object(sys, "path", [*sys.path, str(Path(__file__).resolve().parents[3] / "python/tests")]):
+    from deployment_fixture import descriptor_bytes
 
 MULTI_ADAPTER = json.loads(
     (Path(__file__).resolve().parents[3] / "tests/fixtures/target-availability.json").read_text()
@@ -22,18 +23,6 @@ BINARY = os.environ["AW_TEST_BINARY"]
 
 class NativeDeployment(unittest.IsolatedAsyncioTestCase):
     async def test_packaged_from_config_uses_descriptor_before_native_registration(self) -> None:
-        modules = {}
-        for name, values in {
-            "agentscope": {},
-            "agentscope.middleware": {"MiddlewareBase": object},
-            "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("Chunk", (), {})},
-            "agentscope.message": {
-                "TextBlock": dict,
-                "ToolResultState": SimpleNamespace(DENIED="denied"),
-            },
-        }.items():
-            modules[name] = ModuleType(name)
-            modules[name].__dict__.update(values)
         with tempfile.TemporaryDirectory(prefix="aw-plugin-descriptor-") as temporary:
             root = Path(temporary)
             config, descriptor = root / "config.json", root / "descriptor.json"
@@ -41,25 +30,10 @@ class NativeDeployment(unittest.IsolatedAsyncioTestCase):
             document["spec"]["events"]["session.start"] = {"enabled": True, "steps": []}
             config.write_text(json.dumps(document))
             config.chmod(0o600)
-            result = subprocess.run(
-                [
-                    BINARY,
-                    "config",
-                    "descriptor",
-                    "--config",
-                    str(config),
-                    "--agent",
-                    "app",
-                    "--profile",
-                    "qwenpaw-installed-native-hooks",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-            descriptor.write_bytes(result.stdout)
+            raw = descriptor_bytes(config, "qwenpaw-installed-native-hooks")
+            descriptor.write_bytes(raw)
             descriptor.chmod(0o600)
-            with patch.dict(sys.modules, modules):
+            with native_modules():
                 from aw_sdk.qwenpaw import QwenPawPlugin
 
                 with patch(
@@ -84,14 +58,14 @@ class NativeDeployment(unittest.IsolatedAsyncioTestCase):
                         key: plugin.instance.capabilities[key]
                         for key in ("adapter", "version", "entrypoint")
                     },
-                    json.loads(result.stdout)["profile"],
+                    json.loads(raw)["profile"],
                 )
-                value = json.loads(result.stdout)
+                value = json.loads(raw)
                 value["availability"] = "native_fallback"
                 descriptor.write_text(json.dumps(value))
                 with self.assertRaisesRegex(AwError, "sdk_descriptor_profile_mismatch"):
                     QwenPawPlugin.from_config(str(config), descriptor_file=str(descriptor))
-                descriptor.write_bytes(result.stdout)
+                descriptor.write_bytes(raw)
                 document["spec"]["events"] = {}
                 config.write_text(json.dumps(document))
                 legacy = QwenPawPlugin.from_config(str(config), executable=BINARY, cwd=str(root))

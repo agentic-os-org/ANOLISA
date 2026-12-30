@@ -68,7 +68,7 @@ Tokenless 写入配置文件时会把权限限制为 `0600`。手动创建文件
 chmod 600 ~/.tokenless/config.json
 ```
 
-`stats` 子命令只修改 `stats_enabled`：
+`stats` 子命令只修改 `stats_enabled`。其他键按 JSON 值保留，不是逐字原文：数字会重新序列化，重复的键保留最后一个值：
 
 ```bash
 tokenless stats status
@@ -77,6 +77,18 @@ tokenless stats disable
 ```
 
 执行这些命令后，环境变量覆盖仍然优先。例如 `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` 会把文件保存为 `true`，但带有该环境变量的进程仍会关闭统计。
+
+这些命令仅在完整写入并同步配置成功后才替换原文件。写入或替换失败会报告错误，
+旧文件保持不变，已有的压缩、SLS、保留期和命令排除设置仍可用于重试。保存不会
+修复已经损坏的文件，也不保证断电后的持久性。
+
+保存需要对已有文件及其父目录具有写权限。最终路径的符号链接会保留，并更新其
+目标。Unix 保存时创建私有 `0600` 文件，目标有多个硬链接时会拒绝更新。原子替换
+会改变文件身份，不复制自定义所有者、ACL 或扩展属性。在 Windows 上请使用普通
+配置文件，不要依赖自定义文件 ACL 或硬链接关系。并发保存仍会发布完整快照，不会
+合并彼此独立的编辑。
+
+若 `config.json` 不是合法的 JSON 对象，`stats enable` / `stats disable` 不改动文件并以状态码 1 退出（`Failed to save config: ... is not a valid JSON object`）。请先修复文件；在此之前使用默认值，可用 `TOKENLESS_STATS_ENABLED=0` 在当前会话关闭统计。
 
 ## 可选 Git Diff 压缩
 
@@ -186,6 +198,17 @@ complementary 的元素、表单控件（`button`、`input`、`select`、`textar
 嵌套深度二次方增长，这类页面不做解析。仅在字符数减少、且计入说明和恢复指令后至少节省 16 个
 估算 token 时采用。
 
+行内代码的文本以反引号开头或结尾时，在定界符内两端各补一个空格；CommonMark
+渲染时会去掉这两个空格。相邻行内代码之间插入空 HTML 注释（`<!-- -->`），
+防止定界符合并，同时不增加可见空格。纯文本消费者会看到填充空格和注释标记；
+禁用原始 HTML 的渲染器会原样显示注释，但行内代码仍保持分离。消费者可以将
+这个生成的分隔符作为标记忽略。紧邻生成的行内代码起始定界符的字面反斜杠会加倍，
+即使这串反斜杠从链接外延伸到链接的回退文本中也是如此。这样 CommonMark
+既能保留反斜杠，也能将后面的内容识别为行内代码。JSON 字符串值中的 HTML
+转写为 Markdown 时也使用这些规则。普通文本中的字面反引号仍未转义，
+紧邻行内代码时仍可能干扰 Markdown 解析。
+如果它们形成意外的行内代码，即使启用了原始 HTML，分隔符也可能作为代码内容原样显示。
+
 采用后的操作名为 `html_extraction`，恢复等级是 `retrievable`，而非 `lossless`：
 标记和被移除的元素不在可见输出中。原文仍在 Stash 时，可按输出中的 shell 或工具
 指令取回收到的原始内容。页面通过脚本加载的内容在视图中不可见。内容来源由
@@ -202,9 +225,10 @@ adapter 分类：文件读取工具的结果透传；shell 工具的结果附带
 
 同一开关也作用于 JSON 结果中携带的 HTML，例如 API 记录的 `content` 或 `body` 字段中的
 富文本或 UI 卡片。判断不依赖字段名：字符串值至少 256 个字符、以受支持的 HTML5 或 SVG
-标签、注释或 `<!doctype html` 开头并以 `>` 结尾时才会考虑。打印本地文件（`file_read`）的
-结果中的 HTML 与上文一样保持原样。结果仍是 JSON，因此不要求文本替换槽位；但要求 Stash
-与受支持的恢复方式可用。
+标签、注释或 `<!doctype html` 开头并以 `>` 结尾时才会考虑。文档类型名后须紧跟 `>` 或
+ASCII 空白字符（包括换页符）。例如，HTML 提取会跳过以 `<!doctype html5>` 开头的字段。
+打印本地文件（`file_read`）的结果中的 HTML 与上文一样保持原样。结果仍是 JSON，因此
+不要求文本替换槽位，但要求 Stash 与受支持的恢复方式可用。
 
 只替换该值。字段名、其他值、JSON 类型、精确数字字面量以及该值在记录中的位置都保持不变。
 新值以类似 `[HTML rendered as Markdown; removed 1 style. If needed, run in shell: tokenless
@@ -372,6 +396,10 @@ trailer（`Fixes` / `Closes` / `Resolves` / `Refs` / `Supplements` / `Revert` /
 `yes`（不区分大小写）表示开启。此开关独立于总压缩开关，不是 `config.json` 字段。
 开启时，设置 `TOKENLESS_COMPRESSION_ENABLED=0` 会测量候选，但仍返回原文。
 
+对于已识别的差异补丁、构建日志和搜索结果，即使对应的压缩功能已关闭或不处理当前输入来源，
+混合压缩也会跳过整个结果。例如，设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 后，
+混合压缩会保留补丁上下文行中的 JSON 数组，确保补丁仍能应用。
+
 Python `TokenlessConfig` 默认读取该环境变量，显式传入的 `mixed_content_enabled` 参数
 优先。Rust 与直接使用原生绑定的调用方将 `RuntimeConfig.mixed_content_enabled` 设为
 `true`，或传入原生 `TokenlessRuntime(mixed_content_enabled=True)` 参数。
@@ -381,10 +409,31 @@ Python `TokenlessConfig` 默认读取该环境变量，显式传入的 `mixed_co
 3 个空格，由同标记且长度不小于开 fence 的闭合 fence 终结），以及在首 3 列内以 `{` 或
 `[` 开始且括号平衡的裸 JSON 文档——并让每个区域走与独立路由完全相同的压缩器和策略。
 区域周围的散文、日志和分隔符逐字节保留；压缩器拒绝的区域保持原样；选择 TOON 的
-fenced JSON 区域其 fence label 改写为 `toon`（仅改写 info word，其余属性保留原文与顺序）；未闭合的 fence 或不平衡的文档保护其余输出。区域只在与其他领域相同的
+fenced JSON 区域其 fence label 改写为 `toon`（仅改写 info word，其余属性保留原文与顺序）；未闭合的 fence 或不平衡的文档保护其余输出。
+
+按行截取网页时，请包含起始标签。混合压缩会保留 `script`、`style`、`textarea`、
+`title`、`xmp`、`noscript`、`iframe`、`noembed` 和 `noframes` 内的原文，
+也会跳过 HTML 注释和 CDATA 区段。
+脚本和带引号的属性（如 `data-products`）里的 JSON 即使跨行也会逐字节保留。
+属性前有 `@click` 或 `[hidden]` 等模板绑定，或自定义元素名包含非 ASCII
+字符（如 `x-café`）时也适用。
+注释或带引号的属性中出现的 `<script>` 不会阻止后续行的独立数据压缩。
+扫描从结束标记的下一行继续。找不到结束标记或遇到 `<plaintext>`
+时，剩余内容保持原样。
+
+区域只在与其他领域相同的
 64 KiB / 200 行检测窗口内识别；开在窗口之外的区域逐字节保留。仅当输出既不来自 Grep
 工具、也不来自已识别的 Shell `grep`/`rg` 命令，且宿主可以用文本替换输出时，区域才会
-运行。关闭搜索路径共享也不会让搜索输出进入该路由。整个候选仍需通过 Pipeline 的字符与
+运行。关闭搜索路径共享也不会让搜索输出进入该路由。
+
+混合压缩跳过识别为 `source_code` 的输出。例如，Python 列表可能符合 JSON 语法，
+转为 TOON 后却会破坏脚本。源码检测仅查看开头 64 KiB 内的前 200 行。开头的 `#!`、
+围栏外至少五行声明标记，或前三个非空行都是简单 Python 导入且至少一行采用
+`from … import …` 形式，均可触发识别。每条导入语句须从行首开始，只导入一个模块或
+成员，可以使用 `as` 别名并在行尾添加 `#` 注释。Markdown 报告用围栏引用代码时，其他独立
+数据区域仍可压缩。缺少这些特征的脚本仍可能被当作普通文本。
+
+整个候选仍需通过 Pipeline 的字符与
 token 仲裁；没有区域发生变化、未产生暂存 Stash 写入且没有 Stash 错误时直接透传；
 携带暂存写入的未变化候选按 `no_savings` 处置并回滚写入。任一区域写入 Stash 失败时，
 会回滚本次请求的全部暂存写入，包括其他区域成功的写入，再由 Runtime 报告存储错误。
@@ -471,7 +520,12 @@ SQLite sidecar 不会被 `git add -A` 暂存。Adapter 不会修改自定义路�
 - API 返回的业务数据。
 - 日志中的访问令牌、Cookie 或凭证。
 
-`tokenless` CLI 的 SQLite Recorder 每次打开 `stats.db` 时都会尝试设置 `0600`。随包提供的 RTK 统计补丁也可以直接创建或打开同一个文件，但它本身不会执行该权限修改。不要依赖进程 umask，应检查数据库及 sidecar 文件：
+在 Unix 上，两条写入路径都会在 SQLite 打开文件之前将 `stats.db` 及其已存在的 `-wal`、`-shm` 和 `-journal` sidecar 收紧为 `0600`，避免新建数据库或 SQLite 派生的 sidecar 暴露给其他用户：
+
+- `tokenless` CLI 的 SQLite Recorder 会在打开 SQLite 之前创建或收紧 `stats.db` 及已存在的 sidecar，在 WAL 初始化之后再次检查 sidecar（并在空间回收时尽力重新收紧已存在文件），随后的常规记录写入直接复用已打开的连接。如果打开前无法收紧 `stats.db` 或已存在的 sidecar，或 WAL 初始化后的 sidecar 检查失败，打开流程会 fail-closed 拒绝写入（`tokenless stats` 命令返回错误，压缩路径发出告警并跳过统计写入）。
+- 随包提供的 RTK 统计补丁在打开 `stats.db` 之前执行同样的打开前检查——若收紧失败则静默跳过统计写入并保持被包装命令的输出与退出码不变——并在写入尝试之后执行一次尽力而为（best-effort）的 sidecar 检查。
+
+旧版本遗留的 `0644` 文件会在下一次写入时收紧；不要依赖进程 umask，仍应检查部署后的数据库及 sidecar 文件：
 
 ```bash
 ls -l ~/.tokenless/stats.db*
@@ -489,7 +543,7 @@ TTL 表示条目超过一小时后不能再通过 `retrieve` 返回。过期行�
 
 ### SLS 不包含原文
 
-Tokenless 的 SLS JSONL 只写入组件、Operation、Session/Tool Use 标识、宿主传入的 trace 标识（若存在）和字符/Token 度量，不写 `before_text` 或 `after_text`。但标识字段本身仍可能属于组织的运行元数据，应按照平台日志策略管理。
+Tokenless 的 SLS JSONL 只写入组件、Operation、Session/Tool Use 标识、宿主传入的 trace 标识（若存在）、压缩模式（`active` 或 `dry-run`）和字符/Token 度量，不写 `before_text` 或 `after_text`。但标识字段本身仍可能属于组织的运行元数据，应按照平台日志策略管理。
 
 ## 敏感工作负载建议
 

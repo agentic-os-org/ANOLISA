@@ -118,6 +118,16 @@ pub fn sanitized_query_path(mode: &str, query: &str) -> String {
     format!("{mode}:len={}", query.len())
 }
 
+/// Unambiguous `mem_diff` audit path for a pair of operands.
+///
+/// Serialized as a JSON two-element string array so filenames containing
+/// delimiters (e.g. ` <-> `) cannot collide across distinct `(left, right)`
+/// pairs. Both failure and success paths in `tools::diff` log the same
+/// formatted pair so consolidation can verify exact retries.
+pub fn diff_audit_path(left: &str, right: &str) -> String {
+    serde_json::to_string(&[left, right]).expect("serializing [&str; 2] cannot fail")
+}
+
 /// True when `path` is a [`sanitized_query_path`] marker rather than a mount
 /// path or a recorded query: it is exactly `<mode>:len=<digits>` for one of the
 /// [`SANITIZED_QUERY_MODES`] the writer emits.
@@ -194,15 +204,24 @@ impl AuditLogger {
     }
 
     pub fn log(&self, entry: AuditEntry) -> Result<()> {
-        let line = serde_json::to_string(&entry)? + "\n";
-        {
-            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            f.write_all(line.as_bytes())?;
-            f.sync_all()?;
-        }
+        self.log_with_fanout(&entry, journald::fanout)
+    }
+
+    fn log_with_fanout(&self, entry: &AuditEntry, fanout: impl FnOnce(&AuditEntry)) -> Result<()> {
+        // Release the file lock before contacting journald. Even when the
+        // append fails, try the second sink and return the original error.
+        let disk_result = self.append(entry);
         if self.journald_enabled {
-            journald::fanout(&entry);
+            fanout(entry);
         }
+        disk_result
+    }
+
+    fn append(&self, entry: &AuditEntry) -> Result<()> {
+        let line = serde_json::to_string(entry)? + "\n";
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.write_all(line.as_bytes())?;
+        f.sync_all()?;
         Ok(())
     }
 
@@ -215,6 +234,36 @@ impl AuditLogger {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn disk_failures_preserve_the_error_and_still_fan_out_when_enabled() {
+        // /dev/full fails write_all. /dev/null accepts the write but fails sync_all.
+        for (device, errno) in [
+            ("/dev/full", nix::libc::ENOSPC),
+            ("/dev/null", nix::libc::EINVAL),
+        ] {
+            for enabled in [true, false] {
+                let logger = AuditLogger {
+                    path: device.into(),
+                    file: Mutex::new(OpenOptions::new().write(true).open(device).unwrap()),
+                    journald_enabled: enabled,
+                };
+                let entry = AuditEntry::new("mem_read").path("a.md").bytes(7);
+                let mut sent = false;
+                let result = logger.log_with_fanout(&entry, |event| {
+                    assert!(logger.file.try_lock().is_ok());
+                    assert_eq!(event.path, entry.path);
+                    assert_eq!(event.bytes, entry.bytes);
+                    sent = true;
+                });
+                assert!(matches!(
+                    result,
+                    Err(crate::error::MemoryError::Io(e)) if e.raw_os_error() == Some(errno)
+                ));
+                assert_eq!(sent, enabled, "{device}");
+            }
+        }
+    }
 
     #[test]
     fn appends_jsonl_lines() {
@@ -325,5 +374,21 @@ mod tests {
                 "{path} is a sanitized marker and must be recognized as one"
             );
         }
+    }
+
+    #[test]
+    fn diff_audit_path_round_trips_and_avoids_delimiter_collisions() {
+        let first = diff_audit_path("notes/a", "b <-> c");
+        let second = diff_audit_path("notes/a <-> b", "c");
+        assert_ne!(first, second);
+
+        let parsed_first: [String; 2] = serde_json::from_str(&first).unwrap();
+        let parsed_second: [String; 2] = serde_json::from_str(&second).unwrap();
+        assert_eq!(parsed_first, ["notes/a", "b <-> c"]);
+        assert_eq!(parsed_second, ["notes/a <-> b", "c"]);
+
+        let tricky = diff_audit_path("notes/a.md", "notes/original <-> final.md");
+        let parsed_tricky: [String; 2] = serde_json::from_str(&tricky).unwrap();
+        assert_eq!(parsed_tricky, ["notes/a.md", "notes/original <-> final.md"]);
     }
 }

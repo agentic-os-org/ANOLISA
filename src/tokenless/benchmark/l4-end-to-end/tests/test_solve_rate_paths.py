@@ -4,6 +4,7 @@
 import hashlib
 import json
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -71,6 +72,75 @@ def solve_rate_cells(
     assert result.returncode == 0, result.stderr or result.stdout
     report = json.loads((work / output).read_text(encoding="utf-8"))
     return report["per_repeat_arm"]
+
+
+@pytest.mark.parametrize("scored_hosts", [2, 1, 0])
+def test_reject_overlapping_shards(tmp_path: Path, scored_hosts: int) -> None:
+    for index, (host, other) in enumerate((("host1", "b"), ("host2", "c"))):
+        arm = tmp_path / host / "out/repeat-1/arm-a"
+        write_json(arm / "selection.json", {"instance_ids": ["a", other]})
+        if index >= scored_hosts:
+            continue
+        preds = arm / "run/preds.json"
+        write_json(preds, [{"instance_id": "a"}])
+        evaluation = tmp_path / host / "eval/repeat-1-arm-a"
+        write_json(
+            evaluation / "evaluate/model.run.json",
+            {"resolved_ids": ["a"], "submitted_instances": 1, "completed_instances": 1},
+        )
+        digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+        (evaluation / ".eval-complete").write_text(f"{digest} run\n", encoding="utf-8")
+
+    output = tmp_path / "rates.json"
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(SOLVE_RATE), "--evals", str(tmp_path), "--out", str(output)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "overlapping task 'a' in repeat 1 arm a:" in result.stderr
+    for host in ("host1", "host2"):
+        assert str(tmp_path / host) in result.stderr
+    assert not output.exists()
+
+
+def test_legacy_outcomes_without_selection_do_not_imply_overlap(tmp_path: Path) -> None:
+    write_json(
+        tmp_path / "host1/eval/repeat-1-arm-a/evaluate/model.run.json",
+        {"resolved_ids": ["x"], "unresolved_ids": ["x"], "submitted_instances": 1},
+    )
+    output = tmp_path / "rates.json"
+    result = subprocess.run(
+        [
+            sys.executable, "-X", "utf8", str(SOLVE_RATE), "--allow-legacy",
+            "--evals", str(tmp_path), "--out", str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "legacy evaluation has no selected-task denominator" in result.stderr
+    assert "overlapping task" not in result.stderr
+    assert not output.exists()
+
+
+def test_task_can_recur_across_repeats_and_arms(tmp_path: Path) -> None:
+    for host, cell in (("host1", "1/arm-a"), ("host2", "1/arm-b"), ("host2", "2/arm-a")):
+        write_json(
+            tmp_path / host / f"out/repeat-{cell}/selection.json",
+            {"instance_ids": ["a"]},
+        )
+    cells = solve_rate_cells(tmp_path, str(tmp_path))
+    assert set(cells) == {"repeat1-arma", "repeat1-armb", "repeat2-arma"}
+    for cell in cells.values():
+        assert cell["selected"] == 1
+        assert cell["unscored_ids"] == ["a"]
 
 
 def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:
@@ -211,3 +281,81 @@ def test_metadata_only_shard_reports_invalid_predictions(
     assert result.returncode == 1
     assert result.stderr.strip() == f"invalid predictions document: {predictions}"
     assert not output.exists()
+
+
+@pytest.mark.parametrize("suffix", [".old", ".backup"])
+def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) -> None:
+    evals, runs = "evals [a]", "runs [a]"
+    seed_run_tree(tmp_path / evals, tmp_path / runs, "target")
+    repeat = tmp_path / runs / "host1/out/repeat-1"
+    write_json(repeat / "arm-a/selection.json", {"instance_ids": ["target-solved"]})
+    (repeat / "arm-b/selection.json").unlink()
+    current = tmp_path / evals / "host1/eval/repeat-1-arm-a"
+    backup = current.with_name(current.name + suffix)
+    shutil.copytree(current, backup)
+    marker = current / ".eval-complete"
+    marker.write_text("pending\n", encoding="utf-8")
+
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert cell["selected"] == 1
+    assert cell["solve_rate_pct"] is None
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text("utf-8"))
+    assert report["prediction_verification"] == "incomplete"
+
+    assert len(report["cells"]) == 1
+    assert report["cells"][0]["evaluation_status"] == "unscored"
+
+    shutil.rmtree(current)
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert cell["solve_rate_pct"] is None
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text("utf-8"))
+    assert report["prediction_verification"] == "incomplete"
+    assert len(report["cells"]) == 1
+    assert report["cells"][0]["evaluation_status"] == "unscored"
+
+    shutil.copytree(backup, current)
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert (cell["selected"], cell["resolved"], cell["solve_rate_pct"]) == (1, 1, 100)
+
+
+@pytest.mark.parametrize(
+    "ended_at",
+    [
+        True,
+        "   ",
+        "not-a-time",
+        "2026-12-01",
+        "2026-02-30T00:00:00Z",
+        "2026-12-01T01:45:00+00:60",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01T24:00:00.500Z",
+    ],
+)
+def test_invalid_end_time_keeps_metadata_only_shard_pending(
+    tmp_path: Path, ended_at: object
+) -> None:
+    seed_run_tree(tmp_path, tmp_path, "current")
+    write_json(
+        tmp_path / "host2/out/repeat-1/arm-a/run/run_metadata.json",
+        {"instance_ids": ["waiting"], "ended_at": ended_at},
+    )
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_bytes())
+    pooled = report["pooled_by_arm_over_repeats"]["a"]
+
+    assert cell["unscored_ids"] == ["waiting"]
+    assert cell["selected"] == pooled["selected"] == 3
+    assert cell["resolved"] == pooled["resolved"] == 1
+    assert not cell["evaluation_complete"] and not pooled["evaluation_complete"]
+    assert cell["solve_rate_pct"] is pooled["solve_rate_pct"] is None
+
+
+@pytest.mark.parametrize("ended_at", ["2026-12-01T00:00:00Z", "2026-12-01T00:00:00.123456789Z"])
+def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str) -> None:
+    write_json(
+        tmp_path / "host1/out/repeat-1/arm-a/run/run_metadata.json",
+        {"instance_ids": ["case-one"], "ended_at": ended_at},
+    )
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["evaluation_complete"]
+    assert cell["solve_rate_pct"] == 0.0

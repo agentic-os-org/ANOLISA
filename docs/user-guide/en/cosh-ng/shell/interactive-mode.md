@@ -16,7 +16,7 @@ Use this page to start `cosh` and control a running session. Run `/help` to see 
 | `cosh --login` | Start a login shell. |
 | `cosh --resume [id]` | Open the session picker or resume the given session. |
 | `cosh -c '<command>'` | Run one command through the shell and exit. |
-| `cosh -- <program> [args...]` | Run a program directly and exit. |
+| `cosh -- <script> [args...]` | Run a script file with the selected shell, as `bash -- <script> [args...]` does. `--` only ends option parsing; a program is not run directly. |
 
 If no shell is selected, `cosh` uses its configured or detected bash/zsh and falls back to bash.
 Integration is selected at startup. Enhanced is the default. Set

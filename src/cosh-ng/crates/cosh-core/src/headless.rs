@@ -237,6 +237,13 @@ pub async fn run(
                 ),
             );
         }
+        // A one-shot prompt is a complete session, so it runs the same
+        // SessionStart lifecycle as a persistent `initialize`. Only the
+        // Shell-owned transport suppresses it, matching the rule in
+        // `process_input_line`.
+        if !args.cosh_shell_transport {
+            fire_session_start_hooks(&mut engine, &mut writer).await;
+        }
         let start = std::time::Instant::now();
         let turn_result = engine
             .handle_user_message(prompt, &mut lines, &mut writer)
@@ -399,6 +406,36 @@ pub async fn run(
     }
     engine.shutdown_extension_runtime().await;
     Ok(0)
+}
+
+/// Runs the `SessionStart` hooks and surfaces their notifications and context.
+async fn fire_session_start_hooks<W: Write>(engine: &mut CoshCore, writer: &mut W) {
+    let cwd_str = engine.cwd().to_string_lossy().to_string();
+    let ss_result = engine
+        .hook_system
+        .fire_session_start(&engine.session_id, &cwd_str)
+        .await;
+    engine
+        .audit
+        .record_session_hook_decision("session_start", "observed");
+    for n in &ss_result.notifications {
+        engine.emit(
+            writer,
+            &OutputMessage::hook_notification(
+                &n.hook_name,
+                &n.message,
+                None,
+                n.decision.as_deref(),
+            ),
+        );
+    }
+    if let Some(ref ctx) = ss_result.additional_context {
+        engine
+            .messages
+            .push(crate::provider::Message::system(&format!(
+                "[Hook context] {ctx}"
+            )));
+    }
 }
 
 enum InputLineResult {
@@ -668,33 +705,7 @@ where
                 if !protocol.profile.is_brokered()
                     && (fire_session_start || !args.cosh_shell_transport)
                 {
-                    // ─── Hook: SessionStart ───
-                    let cwd_str = engine.cwd().to_string_lossy().to_string();
-                    let ss_result = engine
-                        .hook_system
-                        .fire_session_start(&engine.session_id, &cwd_str)
-                        .await;
-                    engine
-                        .audit
-                        .record_session_hook_decision("session_start", "observed");
-                    for n in &ss_result.notifications {
-                        engine.emit(
-                            writer,
-                            &OutputMessage::hook_notification(
-                                &n.hook_name,
-                                &n.message,
-                                None,
-                                n.decision.as_deref(),
-                            ),
-                        );
-                    }
-                    if let Some(ref ctx) = ss_result.additional_context {
-                        engine
-                            .messages
-                            .push(crate::provider::Message::system(&format!(
-                                "[Hook context] {ctx}"
-                            )));
-                    }
+                    fire_session_start_hooks(engine, writer).await;
                 }
 
                 // A resumed session may already exceed the soft threshold;

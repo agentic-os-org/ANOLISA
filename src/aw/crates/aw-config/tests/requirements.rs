@@ -2,7 +2,7 @@
 
 use aw_config::{
     requirements::{project, requires_service},
-    Validator,
+    Configuration, Deployment, ShortPolicy, Validator,
 };
 use serde_json::{json, Value};
 
@@ -24,6 +24,168 @@ fn document() -> Value {
 fn step(id: &str, tools: Value) -> Value {
     json!({"id":id,"provider":"check","effects":["observe"],
         "on_error":"report","match":{"tools":tools}})
+}
+
+fn check_availability(config: &Configuration, target: &str, required: bool) {
+    let events = project(config, target).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].required, required, "{target}");
+    assert_eq!(events[0].best_effort_only(), !required, "{target}");
+    assert_eq!(
+        requires_service(config, target).unwrap(),
+        required,
+        "{target}"
+    );
+}
+
+#[test]
+fn best_effort_steps_preserve_explicit_event_availability() {
+    let validator = Validator::new().unwrap();
+    let mut audit = step("audit", json!(["*"]));
+    audit["assurance"] = json!("best_effort");
+    let mut enforce = step("check", json!(["native:pi:Shell"]));
+    enforce["assurance"] = json!("enforce");
+    let mut disabled = enforce.clone();
+    disabled["enabled"] = json!(false);
+    for explicit in [false, true] {
+        let mut doc = document();
+        if explicit {
+            doc["spec"]["execution"]["explicit_hooks"] = json!(true);
+        }
+        for (steps, required) in [
+            (json!([audit]), false),
+            (json!([audit]), true),
+            (json!([disabled, audit]), true),
+            (json!([enforce, audit]), true),
+            (json!([enforce, step("legacy", json!(["*"]))]), true),
+        ] {
+            doc["spec"]["events"] = json!({"tool.before":{
+                "enabled":true,"required":required,"steps":steps
+            }});
+            let config = validator.parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            check_availability(&config, "qoder", required);
+            check_availability(&config, "pi", required);
+        }
+    }
+}
+
+#[test]
+fn foreign_steps_in_full_configurations_preserve_required_events() {
+    let validator = Validator::new().unwrap();
+    let mut doc = document();
+    doc["spec"]["execution"]["explicit_hooks"] = json!(true);
+    doc["spec"]["agents"]["openclaw"] = json!({"adapter":"openclaw","argv":["/missing/agent"]});
+    doc["spec"]["providers"]["policy"] = doc["spec"]["providers"]["check"].clone();
+    doc["spec"]["providers"]["policy"]["protocol"] = json!("aw-provider/v1alpha2");
+    doc["spec"]["providers"]["policy"]["config"] = json!({});
+    let mut audit = step("audit", json!(["*"]));
+    audit["assurance"] = json!("best_effort");
+    let foreign = json!({
+        "id":"inspect","provider":"policy","operation":"inspect","effects":["observe"],
+        "on_error":"report","assurance":"enforce","match":{"agents":["pi"]}
+    });
+    let mut shadow = foreign.clone();
+    shadow["mode"] = json!("shadow");
+    let mut switched = foreign.clone();
+    switched["enabled"] = json!(true);
+    let mut disjoint = foreign.clone();
+    disjoint["match"]["tools"] = json!(["native:openclaw:Shell"]);
+
+    for (scoped, step) in [
+        (true, &shadow),
+        (true, &foreign),
+        (false, &shadow),
+        (false, &switched),
+        (false, &disjoint),
+    ] {
+        doc["spec"]["events"] = json!({"tool.before":{
+            "enabled":true,"required":true,"steps":[audit, step]
+        }});
+        if scoped {
+            doc["spec"]["events"]["tool.before"]["match"] = json!({"agents":["openclaw"]});
+        }
+        let config = validator.parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        check_availability(&config, "openclaw", true);
+    }
+}
+
+#[test]
+fn enforce_requires_an_optional_event_even_with_legacy_steps() {
+    let mut doc = document();
+    let mut enforce = step("check", json!(["*"]));
+    enforce["assurance"] = json!("enforce");
+    for steps in [
+        json!([enforce]),
+        json!([step("legacy", json!(["*"])), enforce]),
+    ] {
+        doc["spec"]["events"] = json!({"tool.before":{
+            "enabled":true,"required":false,"steps":steps
+        }});
+        let config = Validator::new()
+            .unwrap()
+            .parse(&serde_json::to_vec(&doc).unwrap())
+            .unwrap();
+        check_availability(&config, "qoder", true);
+    }
+}
+
+#[test]
+fn short_policy_requires_only_targets_with_applicable_enforcement() {
+    let mut doc = document();
+    doc["spec"]["events"] = json!({});
+    let binding = json!({
+        "apiVersion":"aw-deployment/v1alpha1","configuration":doc,"capabilities":{}
+    });
+    let deployment = Deployment::parse(&serde_json::to_vec(&binding).unwrap()).unwrap();
+    for (mode, tools, shared, qoder, pi) in [
+        ("best_effort", "*", false, false, false),
+        ("enforce", "*", true, true, true),
+        ("enforce", "native:qoder:Shell", false, true, false),
+        ("enforce", "native:pi:Bash", false, false, true),
+    ] {
+        let policy = json!({"apiVersion":"aw/v1alpha2","providers":{},"hooks":{"tool.before":[
+            {"id":"check","command":["/bin/check"],"tools":[tools],"mode":mode},
+            {"id":"audit","command":["/bin/audit"],"tools":["*"],"mode":"best_effort"}
+        ]}});
+        let expanded = ShortPolicy::parse(&serde_json::to_vec(&policy).unwrap())
+            .unwrap()
+            .expand(&deployment, &[])
+            .unwrap();
+        let config = expanded.configuration();
+        assert_eq!(
+            config.as_value()["spec"]["events"]["tool.before"]["required"],
+            shared
+        );
+        check_availability(config, "qoder", qoder);
+        check_availability(config, "pi", pi);
+    }
+}
+
+#[test]
+fn short_policy_ignores_targets_outside_the_event_when_setting_required() {
+    let mut doc = document();
+    doc["spec"]["events"] = json!({});
+    let binding = json!({
+        "apiVersion":"aw-deployment/v1alpha1","configuration":doc,"capabilities":{}
+    });
+    let deployment = Deployment::parse(&serde_json::to_vec(&binding).unwrap()).unwrap();
+    let policy = ShortPolicy::parse(
+        br#"apiVersion: aw/v1alpha2
+providers: {}
+hooks:
+  tool.before:
+    - {id: check, command: [/bin/check], tools: ["native:pi:Bash"], mode: enforce}
+"#,
+    )
+    .unwrap();
+    let expanded = policy.expand(&deployment, &[]).unwrap();
+    let config = expanded.configuration();
+    assert_eq!(
+        config.as_value()["spec"]["events"]["tool.before"]["required"],
+        true
+    );
+    check_availability(config, "pi", true);
+    assert!(project(config, "qoder").unwrap().is_empty());
 }
 
 #[test]
@@ -339,5 +501,25 @@ fn budget_limits_match_the_hosts_integral_u32_domain() {
                 .parse(&serde_json::to_vec(&value).unwrap())
                 .is_err());
         }
+    }
+}
+
+#[test]
+fn only_structured_providers_can_receive_process_identity() {
+    let validator = Validator::new().unwrap();
+    let mut doc = document();
+    let check = &mut doc["spec"]["providers"]["check"];
+    check["include_process_identity"] = json!(true);
+    for protocol in ["aw-hook/v1alpha1", "native-hook/v1alpha1"] {
+        let mut candidate = doc.clone();
+        let provider = &mut candidate["spec"]["providers"]["check"];
+        provider["protocol"] = json!(protocol);
+        if protocol == "native-hook/v1alpha1" {
+            provider["config"] = json!({});
+        }
+        assert!(matches!(
+            validator.parse(&serde_json::to_vec(&candidate).unwrap()),
+            Err(aw_config::Error::Invariant { path, .. }) if path.ends_with("/include_process_identity")
+        ));
     }
 }

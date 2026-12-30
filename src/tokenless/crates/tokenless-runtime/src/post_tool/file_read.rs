@@ -4,9 +4,18 @@
 //! and diffs still compresses, but a printed HTML page stays verbatim because
 //! it is source the agent may edit.
 
-/// Programs that only print their operands; `sed` qualifies separately when it
-/// runs in quiet mode with print-only scripts such as
-/// `sed -n '1,80p' page.html`.
+/// Programs that only print their operands.
+///
+/// `prints_local_files` dispatches across three parsing paths:
+/// - `cat` uses `cat_prints_local_files`, handling `--` termination and
+///   rejecting bare `-` as stdin (safe because `cat` takes no option values).
+/// - `sed` (outside this list) qualifies separately via
+///   `sed_prints_local_files` in quiet mode with print-only scripts such as
+///   `sed -n '1,80p' page.html`.
+/// - The remaining six entries (`head`, `tail`, `nl`, `less`, `more`, `bat`)
+///   fall through to the generic non-dash word scan — a weaker heuristic kept
+///   until option-arity parsing lands (tracked in #12690). Any new program
+///   added here inherits that generic rule unless dispatched explicitly.
 const PRINT_PROGRAMS: [&str; 7] = ["cat", "head", "tail", "nl", "less", "more", "bat"];
 
 /// Long `sed` options that never change what is printed, so a quiet
@@ -58,12 +67,35 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
-    let operands: Vec<&str> = rest
-        .iter()
-        .filter(|word| !word.starts_with('-'))
-        .copied()
-        .collect();
-    PRINT_PROGRAMS.contains(program) && !operands.is_empty()
+    if !PRINT_PROGRAMS.contains(program) {
+        return false;
+    }
+    if *program == "cat" {
+        return cat_prints_local_files(rest);
+    }
+    // Other print programs accept options that take separate values (for
+    // example `nl -s - report.html` or `nl -s -- -nrz`), so treating a bare
+    // `-` or `--` as special without option-arity parsing would regress them.
+    rest.iter().any(|word| !word.starts_with('-'))
+}
+
+/// Returns whether the words after `cat` print at least one local file and
+/// never read stdin.
+///
+/// `cat` has no options that take a separate value, so a bare `-` always reads
+/// stdin (with or without `--`) and only the first `--` ends option parsing; a
+/// second `--` names a file.
+fn cat_prints_local_files(rest: &[&str]) -> bool {
+    if rest.contains(&"-") {
+        return false;
+    }
+    let (before, after) = match rest.iter().position(|word| *word == "--") {
+        Some(end) => (&rest[..end], &rest[end + 1..]),
+        None => (rest, &rest[..0]),
+    };
+    // An operand can precede the terminator (`cat page.html --`) or follow
+    // it, even with a leading dash (`cat -- -report.html`).
+    !after.is_empty() || before.iter().any(|word| !word.starts_with('-'))
 }
 
 /// Parses the words after `sed` the way its option parser does and returns
@@ -244,6 +276,11 @@ mod tests {
     fn plain_prints_of_local_files_qualify() {
         for command in [
             "cat page.html",
+            "cat ./-report.html",
+            "cat -- -report.html",
+            "cat -n -- '-my report.html'",
+            "cat -- --",
+            "cat page.html --",
             "cat a.html b.html",
             "head -n 50 page.html",
             "tail -n +5 page.html",
@@ -263,11 +300,70 @@ mod tests {
     }
 
     #[test]
+    fn cat_terminator_and_stdin_rules() {
+        for command in [
+            "cat -- -report.html",
+            "cat -n -- '-my report.html'",
+            "cat -- --",
+            "cat page.html --",
+            "cat -n page.html --",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+        for command in [
+            "cat --",
+            "cat -n --",
+            "cat -- -",
+            "cat page.html -",
+            "cat - -- page.html",
+            "cat -- page.html -",
+            "cat -- -report.html -",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn dash_shaped_option_values_do_not_regress_other_print_programs() {
+        // `-` is consumed as an option value rather than stdin, so the trailing
+        // local file operand still qualifies.
+        for command in [
+            "nl -s - report.html",
+            "nl -d - report.html",
+            "less -p - report.html",
+            "bat --file-name - report.html",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+        for command in [
+            // In GNU `nl`, `--` is consumed as the option value (`-s`/`-d`)
+            // rather than an option terminator, so `-nrz` stays an option flag
+            // and `nl` reads stdin.
+            "nl -s -- -nrz",
+            "nl -d -- -nrz",
+            // `less` rejects this form outright (`Value is required after -p`)
+            // and reads nothing at all; error output stays command output.
+            "less -p -- -N",
+            // `--` does not terminate options here to turn `-n` into a file
+            // operand (whether taken as `--file-name`'s value or rejected as
+            // an argument error, no local file is read).
+            "bat --file-name -- -n",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
     fn anything_beyond_a_plain_print_keeps_command_output() {
         for command in [
             "",
             "cat",
             "cat -",
+            "cat -n",
+            "cat --",
+            "cat -- -",
+            "cat -- -report.html -",
+            "cat -- -report.html | grep div",
             "/bin/cat page.html",
             "LC_ALL=C cat page.html",
             "cat page.html | grep div",

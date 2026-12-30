@@ -35,6 +35,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            distribution/anolisa
+            .github/actions/build-anolisa-prebuilt
+            .github/actions/prebuilt-rust-common
 
       - uses: actions/setup-python@v5
         with:

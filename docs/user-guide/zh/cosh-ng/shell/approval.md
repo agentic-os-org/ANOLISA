@@ -87,6 +87,14 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 
 Trust模式不是无条件绕过。`reboot`、`shutdown`、`halt`等无法恢复的系统控制命令仍需审批卡片，高风险请求也不能创建持久trust key。
 
+### auto 模式下的 Kubernetes 命令
+
+内置只读白名单不会自动批准任何 `kubectl` 命令。集群命令（如 `get`、
+`describe` 和 `top`）可能读取 kubeconfig，并由其中的 `exec` 凭据插件在本机
+启动程序。白名单也会让 `version --client` 保持在审批路径中，避免依赖区分
+仅查询客户端与连接集群的形式。操作者可以为可信的 kubeconfig 添加明确的
+`shell.readonly` 覆盖；该覆盖也代表信任相应的凭据插件。
+
 ## 查看并处理卡片
 
 检查工具名称、输入预览、风险和Hook警告，然后选择**批准**或**拒绝**。预览被截断时使用**详情**：同一张卡片切到分页详情，上下键查看完整命令和输出/授权边界，左右键返回操作视图；在详情上按 Enter 不会批准请求。有多个请求排队时，卡片会显示队列位置。
@@ -113,6 +121,11 @@ approval_mode = "auto"
 trusted_commands = ["ls", "cat", "echo"]
 input_wait_timeout_secs = 120
 ```
+
+将 `input_wait_timeout_secs` 设为非负整数。计时器只计算已批准的命令等待终端输入的时间。
+例如，在配置文件中设为 `30`，再用 `COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS=60`
+启动 Cosh，本次会话的超时时间就是 60 秒。若环境变量的值无效（如 `60s`），
+配置文件中的 30 秒仍然生效。两处都没有有效值时，默认等待 120 秒。
 
 `trusted_commands`只匹配精确trust key，不按任意命令片段匹配，也不能绕过无法恢复命令的安全门禁。环境变量覆盖见[配置](../configuration.md)。
 

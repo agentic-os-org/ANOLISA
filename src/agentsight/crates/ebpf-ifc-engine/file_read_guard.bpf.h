@@ -52,8 +52,6 @@ static __always_inline int te_deny_file_read(struct file *file)
 	if (!enforce_mode || !file)
 		return 0;
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (!te_pid_active(pid))
-		return 0;
 	const struct inode_guard_val *guard = te_inode_guarded(
 		file, NULL, TE_REF_FILE, INODE_GUARD_READ, pid);
 	if (guard) {
@@ -72,8 +70,6 @@ static __always_inline int te_guard_tree_read_link(struct dentry *old_dentry,
 	if (!enforce_mode || !old_dentry || !new_dir)
 		return 0;
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (!te_pid_active(pid))
-		return 0;
 	const struct te_policy_domain_val *domain = te_policy_domain(pid);
 	if (!domain || !domain->read_mask)
 		return 0;

@@ -98,6 +98,16 @@ queries such as `cargo --version` stay read-only). To run them without a card,
 use trust mode or explicit `shell.readonly` overrides; both are deliberate
 operator choices.
 
+### Kubernetes commands in auto mode
+
+No `kubectl` command is auto-approved by the built-in read-only allowlist.
+Cluster-facing commands such as `get`, `describe`, and `top` can load a
+kubeconfig whose `exec` credential plugin launches a local program. The
+allowlist also leaves `version --client` on the approval path so the rule does
+not depend on distinguishing client-only and cluster-connected forms. An
+operator can add a deliberate `shell.readonly` override for a trusted
+kubeconfig; that override also trusts its credential plugin.
+
 Enable trust mode with a second confirmation:
 
 ```text
@@ -132,6 +142,13 @@ approval_mode = "auto"
 trusted_commands = ["ls", "cat", "echo"]
 input_wait_timeout_secs = 120
 ```
+
+Set `input_wait_timeout_secs` to a nonnegative integer. The timer counts
+only the time an approved command spends waiting for terminal input.
+For example, if you set the timeout to `30` in the file and start Cosh with
+`COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS=60`, the session uses 60 seconds.
+An invalid override such as `60s` leaves the file setting in effect. If
+neither source supplies a valid value, the default is 120 seconds.
 
 `trusted_commands` matches exact trust keys, not arbitrary command substrings, and does not override the irrecoverable-command gate. See [Configuration](../configuration.md) for environment overrides.
 

@@ -342,3 +342,4 @@ crontab -l | grep -F -e "checkpoint -w '$ws' " -e "checkpoint -w $ws "   # 核�
 - checkpoint 用 `-s` 指定快照 ID（可省略，自动生成）；rollback 和 delete 也用 `-s` 指定快照 ID
 - daemon 必须运行中(`systemctl status ws-ckpt` 确认),否则所有命令报连接错误
 - 执行破坏性操作前务必先 checkpoint;已开启自动快照且上次快照后没有新改动时不必重复建
+- Hermes/OpenClaw 插件工具失败时返回映射后的可操作错误，而不是原始 CLI stderr；`Error [SnapshotNotFound]` / `Error [WorkspaceNotFound]` 会优先按结构化错误处理，即使快照 ID 或工作区路径包含 `timeout`、`snapshot`、`already exists` 等词也不会误判。遇到 `Snapshot '...' not found.` 时用 `ws-ckpt list` 核对 ID；遇到 `Workspace not found.` 时先确认工作区路径，再按需 `ws-ckpt init`。

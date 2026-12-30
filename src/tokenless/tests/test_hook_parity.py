@@ -200,7 +200,13 @@ class HookParity(unittest.TestCase):
         for agent, agent_env in {**corpus.RESPONSE_AGENTS, "codex": {"TOKENLESS_AGENT_ID": "codex"}}.items():
             for failed in (False, True):
                 with self.subTest(agent=agent, failed=failed):
-                    shell = {"stdout": content, "stderr": "diagnostic field stays exact\n", "exit_code": int(failed), "duration_ms": 123}
+                    shell = {
+                        "stdout": content,
+                        # Qoder drops stderr on dict replacement, so only empty stderr replaces.
+                        "stderr": "" if agent == "qoder-cli" else "diagnostic field stays exact\n",
+                        "exit_code": int(failed),
+                        "duration_ms": 123,
+                    }
                     response = shell
                     if agent == "cosh-ng":
                         response = {"llmContent": json.dumps(shell), "returnDisplay": "display-only"}
@@ -332,7 +338,7 @@ class HookParity(unittest.TestCase):
             with self.subTest(agent=agent):
                 shell = {
                     "stdout": cargo_error,
-                    "stderr": "warning: build finished with errors\n",
+                    "stderr": "" if agent == "qoder-cli" else "warning: build finished with errors\n",
                     "exit_code": 1,
                 }
                 if agent == "cosh-ng":
@@ -445,10 +451,13 @@ class PathListHooks(unittest.TestCase):
             "duration_ms": 123,
             "metadata": {"source": "native-find", "count": 60},
         }
-        output = self.replacement(self.run_response(source, agent="qoder-cli"))
+        # Qoder drops stderr on dict replacement, so non-empty stderr passes through.
+        self.assertEqual(self.run_response(source, agent="qoder-cli"), {})
+        qoder_clean = {**source, "stderr": ""}
+        output = self.replacement(self.run_response(qoder_clean, agent="qoder-cli"))
         self.assertIsInstance(output, dict)
-        self.assertEqual(self.restore(output["stdout"]), source["stdout"])
-        self.assertEqual({**output, "stdout": source["stdout"]}, source)
+        self.assertEqual(self.restore(output["stdout"]), qoder_clean["stdout"])
+        self.assertEqual({**output, "stdout": qoder_clean["stdout"]}, qoder_clean)
 
         qwenwork_with_meta = self.replacement(self.run_response(source, agent="qwenwork"))
         self.assertIsInstance(qwenwork_with_meta, str)
@@ -535,6 +544,25 @@ class PathListHooks(unittest.TestCase):
                     self.assertEqual(len(restored.splitlines()), 60)
                     for path in restored.splitlines():
                         self.assertEqual(Path(path).read_text(), Path(path).stem.split()[-1])
+
+
+    def test_mcp_40_block_record_reduction_wraps_notice_end_to_end(self):
+        blocks = [{"type": "text", "text": f"entry {i}: payload_{i}"} for i in range(40)]
+        for agent, expect_newline in (
+            ("claude-code", False),
+            ("qoder-cli", True),
+            ("qwenwork", True),
+        ):
+            with self.subTest(agent=agent):
+                envelope = self.run_response(blocks, agent=agent, tool="mcp__demo__list")
+                self.assertEqual("suppressOutput" in envelope, agent == "claude-code")
+                updated = self.replacement(envelope)
+                self.assertIsInstance(updated, list)
+                self.assertEqual(len(updated), 33)
+                self.assertTrue(all(isinstance(item, dict) and item.get("type") == "text" for item in updated))
+                notice = updated[-1]["text"]
+                self.assertIn("8 of 40 records omitted.", notice)
+                self.assertEqual(notice.startswith("\n"), expect_newline)
 
 
 if __name__ == "__main__":

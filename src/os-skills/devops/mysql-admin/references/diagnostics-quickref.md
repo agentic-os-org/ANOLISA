@@ -5,7 +5,7 @@ the tables below is read-only and safe for production data; the gated
 exceptions (statements that really execute) live in the final section,
 never in the tables. One caveat: the processlist/I_S rows take a global
 mutex on busy servers (see the source gate in SKILL.md step zero) -
-prefer the P_S forms there. All invocations use
+prefer the P_S forms there. Run the SQL snippets with
 `mysql --batch --raw -e "..."` (or `--defaults-extra-file=<path>` when the
 user supplies one); never open an interactive shell.
 
@@ -14,7 +14,7 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `mysql --batch --raw -e "SELECT @@version, @@version_comment, @@hostname, @@port, @@socket;"` | Version (8.0 vs MariaDB shapes later command choice), host, port, socket |
-| `mysql --batch --raw -e "SELECT @@read_only, @@super_read_only;"` | Whether writes are expected to fail here (replica / hardened primary) |
+| `mysql --batch --raw -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('read_only', 'super_read_only');"` | Global read-only flags. An absent `super_read_only` row means the variable is not exposed, not `OFF`. |
 | `mysql --batch --raw -e "SELECT @@datadir, @@tmpdir, @@log_error;"` | Data, temp, and error-log locations from the server itself |
 | `mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Uptime';"` | Stats observation window (index-usage stats reset on restart) |
 | `mysqladmin ping` / `systemctl is-active mysqld mysql mariadb` | Liveness when SQL auth itself is the problem |
@@ -25,7 +25,7 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `mysql --batch --raw -e "SHOW PROCESSLIST;" \| head -40` | Current sessions; bound the output (global mutex on busy servers - I_S implementation) |
-| `SELECT id,user,host,db,TIME AS seconds,state,LEFT(info,120) FROM performance_schema.processlist WHERE command<>'Sleep' AND TIME>60 ORDER BY TIME DESC LIMIT 20;` | Long runners only, oldest first (P_S form: 8.0.22+ with P_S on, probe in step zero; otherwise the I_S fallback - deprecated, global mutex) |
+| `SELECT id,user,host,db,TIME AS seconds,state,LEFT(info,120) FROM performance_schema.processlist WHERE command<>'Sleep' AND info IS NOT NULL AND TIME>60 ORDER BY TIME DESC LIMIT 20;` | Active statements with visible SQL, highest processlist TIME first. Probe P_S in step zero (8.0.22+ with P_S on). Otherwise use I_S (global mutex, deprecated in MySQL). |
 | `SELECT @@max_connections AS cap;` + `SHOW GLOBAL STATUS LIKE 'Threads_connected';` | Connection picture: cap vs currently connected - count via Threads_connected (no privilege, no P_S dependency, all versions; P_S COUNT(*) can silently undercount, see source gate) |
 | `SHOW GLOBAL STATUS LIKE 'Max_used_connections%';` | High-water mark plus `Max_used_connections_time` - whether (and when) the cap was truly hit |
 | `SHOW GLOBAL STATUS LIKE 'Aborted_connect%';` | Failing/aborted connection history |
@@ -35,7 +35,8 @@ user supplies one); never open an interactive shell.
 
 | Command | Purpose |
 |---------|---------|
-| `performance_schema.data_lock_waits` joined to `innodb_trx` (see SKILL.md) | Who blocks whom, with query text |
+| MySQL 8 with Performance Schema on and readable: `performance_schema.data_lock_waits`. MariaDB: `information_schema.innodb_lock_waits` | Who blocks whom. Use the engine-specific joins to `innodb_trx` in SKILL.md (requires `PROCESS`) |
+| `SELECT trx_mysql_thread_id, trx_query, trx_wait_started FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' ORDER BY trx_wait_started LIMIT 20;` | Waiters only if MySQL Performance Schema is off or inaccessible. Requires `PROCESS` |
 | `SELECT trx_id,trx_state,trx_started,trx_mysql_thread_id,LEFT(trx_query,120) FROM information_schema.innodb_trx ORDER BY trx_started LIMIT 10;` | Oldest open transactions |
 | `SELECT @@innodb_lock_wait_timeout;` | How long victims wait before error 1205 |
 | `mysql --batch --raw -e "SHOW ENGINE INNODB STATUS\G" \| sed -n '/^LATEST DETECTED DEADLOCK$/,/^TRANSACTIONS$/p' \| head -120` | Last deadlock only, ending at the TRANSACTIONS section (full output is tens of KB; `grep -E '^\*\*\* WE ROLL BACK'` when only the conclusion is needed) |
@@ -60,11 +61,19 @@ user supplies one); never open an interactive shell.
 | `SELECT object_schema,object_name,index_name FROM sys.schema_unused_indexes WHERE object_schema NOT IN ('mysql','sys','performance_schema') LIMIT 20;` | Unused since restart (caveat: observation window; same MariaDB sys-schema gap) |
 | `SELECT table_schema,table_name,ROUND((data_length+index_length)/1024/1024) AS mb,table_rows FROM information_schema.tables WHERE table_schema NOT IN ('mysql','sys','performance_schema','information_schema') ORDER BY (data_length+index_length) DESC LIMIT 15;` | Largest tables |
 
-## Replication (MySQL 8.0.22+; MariaDB uses SHOW SLAVE STATUS)
+## Replication
+
+The helper below uses escaped batch fields to keep one row per channel.
+Use `mysql` for MySQL 8.0.22+ (`SHOW REPLICA STATUS`), `mysql-legacy`
+for earlier 8.0 (`SHOW SLAVE STATUS`) or `mariadb` for MariaDB
+(`SHOW ALL SLAVES STATUS`, including named connections). Append a
+user-supplied `--defaults-extra-file=PATH` after the mode. If the client
+fails, report the error. A successful empty result and a channel with
+unknown lag (`NULL`) are distinct.
 
 | Command | Purpose |
 |---------|---------|
-| `SHOW REPLICA STATUS\G` \| `grep -Ei '(Replica\|Slave)_(IO\|SQL)_Running\|Seconds_Behind\|Last_.*Error'` | One-shot replica health - the grep matches both field-name generations (`Replica_*` 8.0.22+, `Slave_*` earlier/MariaDB) |
+| `bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql` | Replica health by channel, including the default channel, IO and SQL state, seconds behind and thread errors |
 | `SELECT * FROM performance_schema.replication_connection_status;` | THIS instance as a replica: IO thread state and received position (empty on a pure source - not an error) |
 | `SELECT * FROM performance_schema.replication_applier_status_by_worker;` | SQL thread state - the lag source when IO is healthy |
 | `SHOW REPLICAS;` (`SHOW SLAVE HOSTS` before 8.0.22 / MariaDB; needs `REPLICATION SLAVE`) | Replicas attached to this source |
@@ -76,9 +85,15 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `SELECT name, ROUND(file_size/1024/1024) AS file_mb, ROUND(allocated_size/1024/1024) AS alloc_mb FROM information_schema.innodb_tablespaces ORDER BY allocated_size DESC LIMIT 15;` | Tablespace sizes (preferred; `information_schema.files` counts only open files and partial extents, so it skews low. MariaDB: `INNODB_SYS_TABLESPACES` lacks the size columns - use `df`/`du`) |
-| `df -h "$(mysql --batch --raw -N -e 'SELECT @@datadir;')"` | Free space on the data filesystem |
+| `dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir"` | Free space on the data filesystem. Run on the database host with access to the server's filesystem. The helper rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed). |
 | `SELECT @@innodb_buffer_pool_size;` + `free -h` | Buffer pool vs host memory (report only - sizing is the user's call) |
 | `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%';` | Hit-rate ratio for the buffer pool |
+
+Replace `<skill-dir>` with the directory containing `SKILL.md`. Pass any
+user-supplied `--defaults-extra-file=<path>` after the script name. If
+`mysql` fails or returns anything other than one absolute path, the check
+stops before `df`. Check the dump destination separately on the host writing
+the dump (see [backup preflight](../SKILL.md#backup-and-restore-governance)).
 
 ## Not read-only (gated - never in the tables above)
 

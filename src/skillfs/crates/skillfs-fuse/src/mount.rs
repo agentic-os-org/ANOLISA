@@ -88,7 +88,8 @@ pub fn mount_configured(
 pub type MountedListingObserver = Box<dyn FnOnce(u64, Vec<String>) + Send + Sync>;
 
 /// Mount with an optional observer of the initial served listing. Observation
-/// is available for explicitly flat, read-only, non-in-place Linux mounts.
+/// requires an explicitly flat, non-in-place Linux mount that is read-only
+/// or contains packages. Later writes do not update this listing.
 /// The ordinary mount entry points do not collect a diagnostic listing.
 pub fn mount_configured_observed(
     mountpoint: &Path,
@@ -183,12 +184,37 @@ fn mount_lifecycle_lock(mountpoint: &Path) -> Arc<Mutex<()>> {
 /// unmount command, which only receives a path.
 #[cfg(target_os = "linux")]
 fn teardown_owned_mount(outcome: &BackgroundMountOutcome, path: &Path) {
-    for (program, args) in MountHandle::unmount_commands(path) {
-        if !outcome.owns_mount_at(path) {
-            return;
-        }
-        let _ = std::process::Command::new(program).args(&args).output();
+    if let Some(id) = outcome.signal.mount_id() {
+        let _ = MountHandle::unmount_by_id(path, id, true);
     }
+}
+
+/// Detach a disconnected, unmanaged FUSE endpoint before path validation.
+/// A dead endpoint returns ENOTCONN even for a directory existence check.
+/// Managed sessions have a distinct source and belong to their supervisor.
+#[cfg(target_os = "linux")]
+pub fn cleanup_stale_mount(path: &Path) -> Result<(), FuseError> {
+    let path = std::path::absolute(path)?;
+    let Some(id) = MountHandle::path_mount_id(&path) else {
+        return Ok(());
+    };
+    if !MountHandle::unmanaged_fuse_at(&path)?
+        || !std::fs::read_dir(&path).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+    {
+        return Err(FuseError::InvalidMountPoint(format!(
+            "mountpoint '{}' is occupied",
+            path.display()
+        )));
+    }
+
+    warn!(mountpoint = %path.display(), "removing disconnected FUSE mount");
+    let lock = mount_lifecycle_lock(&path);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    MountHandle::unmount_by_id(&path, id, true)?;
+    if MountHandle::path_is_mounted(&path) {
+        return Err(FuseError::UnmountFailed(path.display().to_string()));
+    }
+    Ok(())
 }
 
 /// Per-session facts the filesystem publishes at FUSE_INIT and the
@@ -275,23 +301,6 @@ impl BackgroundMountOutcome {
 
     fn is_ready(&self) -> bool {
         self.signal.is_ready()
-    }
-
-    /// Whether the mount currently at `path` is the one this session created.
-    ///
-    /// A lazy unmount detaches the mount while a holder's descriptor keeps
-    /// the session alive, so the same path can carry a *new* session long
-    /// before this one's thread exits. Comparing mount IDs is what keeps
-    /// this session's cleanup from tearing that new mount down.
-    #[cfg(target_os = "linux")]
-    fn owns_mount_at(&self, path: &Path) -> bool {
-        match (self.signal.mount_id(), MountHandle::path_mount_id(path)) {
-            (Some(ours), Some(current)) => ours == current,
-            // Without a recorded identity there is no way to tell our mount
-            // from somebody else's, so teardown stands down rather than risk
-            // unmounting an innocent session.
-            _ => false,
-        }
     }
 
     /// Discharge cleanup responsibility: the mounting thread must no longer
@@ -717,6 +726,11 @@ fn mount_inner_with_outcome(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if managed_fsname.is_none() {
+        cleanup_stale_mount(mountpoint)?;
+    }
+
     if !mountpoint.exists() {
         return Err(FuseError::InvalidMountPoint(
             "mount point does not exist".to_string(),
@@ -726,28 +740,6 @@ fn mount_inner_with_outcome(
         return Err(FuseError::InvalidMountPoint(
             "mount point is not a directory".to_string(),
         ));
-    }
-
-    #[cfg(target_os = "linux")]
-    if managed_fsname.is_none() {
-        let mountinfo = std::fs::read("/proc/mounts").ok();
-        if let Some(bytes) = mountinfo {
-            use std::os::unix::ffi::OsStrExt;
-            if crate::proc_mounts::mounts_contain_target(&bytes, mountpoint.as_os_str().as_bytes())
-            {
-                warn!(mountpoint = %mountpoint.display(), "mount point already mounted, attempting cleanup");
-                // Raw OS-string argument: the byte-exact mount check above
-                // matched this path, so the unmount must address the same
-                // bytes — a lossy UTF-8 view of an invalid-byte mountpoint
-                // names a different path and the cleanup silently fails.
-                let _ = std::process::Command::new("fusermount3")
-                    .arg("-u")
-                    .arg(mountpoint.as_os_str())
-                    .output();
-                // Give the kernel time to process the unmount
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-        }
     }
 
     // One resolved spelling for the whole mount lifecycle: the kernel mount
@@ -798,6 +790,13 @@ fn mount_inner_with_outcome(
         // callbacks run.
     }
 
+    // Package projections are read-only even when the legacy source is writable.
+    let observer = observer.filter(|_| {
+        !in_place
+            && skill_layout == Some(SkillLayout::Flat)
+            && (options.read_only || options.packages.iter().next().is_some())
+    });
+
     // Start from an empty pipeline and enable stages from configuration below.
     // This keeps `EnvironmentProfile::detect()` gated on the directive stage
     // actually being enabled, unlike the public `SkillFs::new` default.
@@ -813,8 +812,7 @@ fn mount_inner_with_outcome(
     // This session's readiness signal: FUSE_INIT sets it, the background
     // entry's wait loop polls it, and the lifecycle lock is released on it.
     fs = fs.with_session_signal(outcome.session_signal());
-    fs.mounted_listing_observer = observer
-        .filter(|_| options.read_only && !in_place && skill_layout == Some(SkillLayout::Flat));
+    fs.mounted_listing_observer = observer;
     if let Some(root) = skill_discover_root {
         fs = fs.with_skill_discover_root(root);
     }
@@ -922,8 +920,7 @@ fn mount_inner_with_outcome(
     let lock = mount_lifecycle_lock(mountpoint);
     let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // Startup I/O above can block past any readiness budget — reading a
-    // `skillfs-views.toml` that is a FIFO waits for a writer indefinitely.
+    // Startup I/O or contention on the lifecycle lock can exhaust the budget.
     // Once the caller gave up, creating a mount would leave it unmanaged.
     if outcome.is_cancelled() {
         return Err(FuseError::MountPending(format!(
@@ -1587,15 +1584,10 @@ mod tests {
         handle.unmount().expect("unmount the new session");
     }
 
-    /// Startup I/O can block past every budget: a `skillfs-views.toml` that
-    /// is a FIFO makes the mounting thread wait for a writer. Once the reaper
-    /// gave up it cancels the outcome, so a thread resuming afterwards must
-    /// stand down instead of creating a mount nobody would manage.
+    /// After the reaper gives up, a delayed thread must stand down
+    /// instead of creating a mount nobody would manage.
     #[test]
     fn a_thread_resuming_after_the_cleanup_deadline_creates_no_mount() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::OpenOptionsExt;
-
         if !fuse_available() {
             return;
         }
@@ -1603,12 +1595,9 @@ mod tests {
         let mountpoint = tempfile::tempdir().expect("mountpoint tempdir");
         let store = shared_store(source.path());
 
-        let fifo = source.path().join("skillfs-views.toml");
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
-        // SAFETY: c_path is a valid NUL-terminated path for mkfifo.
-        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
-
+        // Hold creation just before the cancellation check.
+        let lock = mount_lifecycle_lock(&mountpoint.path().canonicalize().unwrap());
+        let guard = lock.lock().unwrap();
         let (session, outcome) = spawn_background_mount(
             mountpoint.path(),
             source.path(),
@@ -1619,7 +1608,7 @@ mod tests {
         );
 
         // The caller gave up; the reaper's cleanup budget then expires while
-        // the mounting thread is still blocked in startup I/O.
+        // the mounting thread is still waiting to create its session.
         reap_late_background_mount(
             session,
             Arc::clone(&outcome),
@@ -1635,31 +1624,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Startup I/O completes only now, long after the reaper left. Opening
-        // for writing unblocks the reader; closing it delivers EOF. Open
-        // without blocking so a thread that died early cannot hang the test:
-        // ENXIO means no reader has reached the FIFO yet.
-        let open_deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-            {
-                Ok(writer) => {
-                    drop(writer);
-                    break;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                    assert!(
-                        std::time::Instant::now() < open_deadline,
-                        "the mounting thread never reached the views-config read"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => panic!("open the fifo for writing: {e}"),
-            }
-        }
+        drop(guard);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let failure = loop {

@@ -45,7 +45,7 @@ for mode in default off auto required; do
         esac
     else
         if [ "$expected" = enabled ] || [ "$mode" != required ]; then cat "$root/log" >&2; exit 1; fi
-        grep -Fq "Landlock write protection: $reason" "$root/log"
+        grep -Fq "[Landlock] Sandbox startup blocked: $reason" "$root/log"
         test ! -e "$mode"
     fi
     echo "PASS Landlock $expected / $mode"

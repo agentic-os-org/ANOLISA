@@ -663,6 +663,7 @@ PY
     # proxy: the proxy sees what it forwarded, the store sees what the agent was
     # actually billed for, and the two answer different questions.
     local report_candidate
+    local disagreeing=""
     report_candidate=$(mktemp "$out/.token-report.XXXXXX") || return 1
     if ! "$RUNNER" token-report \
             --profiles-dir "$out/run/openclaw-profiles" \
@@ -676,7 +677,6 @@ PY
         #
         # The unique candidate belongs only to this attempt. A surviving report
         # from an earlier --redo cannot be mistaken for current exclusion evidence.
-        local disagreeing=""
         disagreeing=$(python3 - "$report_candidate" <<'PY'
 import json, sys
 try:
@@ -686,9 +686,7 @@ except Exception:
 print(" ".join(values) if isinstance(values, list) and all(isinstance(value, str) for value in values) else "")
 PY
 )
-        if [ -n "$disagreeing" ]; then
-            note "  token-report instance exclusions (per-turn vs aggregate mismatch): $disagreeing"
-        else
+        if [ -z "$disagreeing" ]; then
             note "  token-report refused arm $arm; see $out/report.json"
             ok=0
             rm -f "$report_candidate"
@@ -696,13 +694,16 @@ PY
         fi
     fi
     mv "$report_candidate" "$out/report.json" || return 1
+    if [ -n "$disagreeing" ]; then
+        note "  token-report instance exclusions (per-turn vs aggregate mismatch): $disagreeing"
+    fi
 
     [ "$ok" -eq 1 ] || return 1
     return 0
 }
 
 # ---------------------------------------------------------------------------
-note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-unset}"
+note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-0}"
 note "runtime workers=$L4_WORKERS timeout=$L4_TIMEOUT pull_registry=$L4_PULL_REGISTRY"
 # A tree synced from a linked worktree carries no .git; remote_sync.sh then
 # records the revision beside it instead.

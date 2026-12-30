@@ -133,6 +133,71 @@ fn bare_json_document_inside_prose_is_a_region() {
 }
 
 #[test]
+fn mixed_regions_inside_source_code_stay_verbatim() {
+    let body = mixed_json_region(22);
+    let report = format!("Records follow.\n{body}\nEnd of report.\n");
+    let sources = [
+        format!("#!/usr/bin/env python3\nrecords = (\n{body}\n)\n"),
+        format!(
+            "import os\nimport sys\nimport json\nimport csv\nimport re\n\
+             text = '''\n```json\n{body}\n```\n'''\n"
+        ),
+        format!("from typing import Any\nfrom pathlib import Path\nimport json\n{body}\n"),
+        format!("import json as js\nfrom os import path\nimport sys\nrecords = (\n{body}\n)\n"),
+        format!(
+            "from pathlib import Path as P\nimport re\nimport json  # data\n\
+             records = \"\"\"\n{body}\n\"\"\"\n"
+        ),
+    ];
+    for toon in [false, true] {
+        let mut config = mixed_config();
+        config.allow_toon = toon;
+        config.min_toon_chars = 0;
+        for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+            let run = |text: &str| {
+                let mut req = request(text);
+                req.content_origin = origin;
+                // Match a host that cannot retrieve an earlier result.
+                req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+                PostToolPipeline::run(&req, &config, None)
+            };
+            let expected = if toon {
+                AppliedOperation::Toon
+            } else {
+                AppliedOperation::JsonCleanup
+            };
+            let control = run(&report).response;
+            assert_eq!(control.disposition, Disposition::Applied);
+            assert_eq!(control.applied_operations, [expected]);
+
+            for source in &sources {
+                assert_eq!(detect(source), ContentType::SourceCode);
+                assert!(mixed::has_recognizable_regions(source));
+                let result = run(source);
+                assert_eq!(result.response.disposition, Disposition::Passthrough);
+                assert_eq!(result.response.content_type, Some(ContentType::SourceCode));
+                assert_eq!(&result.response.output, source);
+                assert!(result.response.applied_operations.is_empty());
+                assert!(result.candidate.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_report_preserves_a_fenced_program_and_compresses_separate_data() {
+    let example =
+        "# Notes\n\n```python\nimport os\nimport sys\nimport csv\nimport json\nimport re\n```\n\n";
+    let data = mixed_json_region(22);
+    let report = format!("{example}Inventory:\n```json\n{data}\n```\n");
+    let result = PostToolPipeline::run(&request(&report), &mixed_config(), None).response;
+    assert_eq!(result.content_type, Some(ContentType::PlainText));
+    assert_eq!(result.disposition, Disposition::Applied);
+    assert_eq!(result.applied_operations, [AppliedOperation::JsonCleanup]);
+    assert!(result.output.starts_with(example));
+}
+
+#[test]
 fn json_and_tabular_regions_coexist_in_one_result() {
     let body = mixed_json_region(30);
     let table = mixed_tabular_region(40);
@@ -211,6 +276,151 @@ fn malformed_and_unsupported_regions_stay_byte_for_byte() {
 }
 
 #[test]
+fn html_text_bodies_keep_their_original_bytes_in_a_fragment() {
+    let json = record_array(16);
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    for input in [
+        format!("Excerpt <div data-products='\n{json}\n' hidden>Details</div>"),
+        format!("Excerpt <button @click=\"show\" data-products='\n{json}\n'>Show</button>"),
+        format!("<script type=\"application/ld+json\">\n {json}\n</script>"),
+        format!(
+            "<!-- preview -->\n<html><script\n data-example='> </script>'>\n{json}\n</SCRIPT >"
+        ),
+        format!("[excerpt] <script>\n</scripture>\n{json}\n"),
+        format!("Report\n<style>\n/*\n{json}\n*/\n</style>"),
+        format!("Embed <IFRAME src='about:blank'>\n{json}\n</iframe>"),
+        format!("Fallback <noembed>\n{json}\n</noembed>"),
+        format!("Fallback <noframes>\n{json}\n</noframes>"),
+        format!("Excerpt <x-商品 data-products='\n{json}\n'></x-商品>"),
+        format!("Field <textarea>\r\n~~~json\r\n{json}\r\n~~~\r\n</textarea>"),
+        format!("Document <title>\n{json}\n</title>"),
+        format!("Fallback <NoScript>\n{json}\n</NOSCRIPT>"),
+        format!("Archive <xmp data-note='>'>\n{json}\n</xmp>"),
+        format!("Literal <plaintext>\n</plaintext>\n{json}\n"),
+    ] {
+        assert_eq!(detect(&input), ContentType::PlainText);
+        let run = PostToolPipeline::run(&request(&input), &config, Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Passthrough);
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+    }
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn html_text_bodies_do_not_hide_independent_regions() {
+    let before = mixed_json_region(12);
+    let after = mixed_json_region(14);
+    let fragment = format!(
+        "Excerpt <script></script><ScRiPt type=\"application/json\">\n{}\n</script>",
+        mixed_json_region(10)
+    );
+    let input = format!("Before\n{before}\n{fragment}\nAfter\n{after}\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert!(run.response.output.contains(&fragment));
+    assert!(!run.response.output.contains(&before));
+    assert!(!run.response.output.contains(&after));
+
+    // Tag-like text in an explicit block or JSON string is data.
+    let control = "~~~html\n<script>\n~~~\n<scripture>\n{\"tag\":\"<style>\"}\n[1]";
+    assert_eq!(
+        mixed::regions(control),
+        [
+            (r#"{"tag":"<style>"}"#, mixed::RegionKind::Json),
+            ("[1]", mixed::RegionKind::Json),
+        ]
+    );
+}
+
+#[test]
+fn html_text_bodies_ignore_apparent_tags_inside_comments_and_cdata() {
+    for block in [
+        "<iframe>\n<script>\n[0]\n</IFRAME>",
+        "<noembed>\n[0]\n</noembed><noframes>\n[0]\n</noframes>",
+        "<!-- <script> -->",
+        "<!--\r\n<script>\r\n[0]\r\n-->",
+        "<![CDATA[ <style> ]]>",
+        "<!-- <title> --><![CDATA[\n[0]\n]]><script>\n[1]\n</script>",
+        "<!--\n<script>\n--><textarea>\n[0]\n</textarea>",
+        "<xMp>\n[0]\n</XMP><noscript>\n[1]\n</noscript>",
+    ] {
+        let input = format!("[2]\n{block}\n[3]\n");
+        assert_eq!(
+            mixed::regions(&input),
+            [
+                ("[2]", mixed::RegionKind::Json),
+                ("[3]", mixed::RegionKind::Json)
+            ],
+            "{block:?}"
+        );
+    }
+}
+
+#[test]
+fn html_text_bodies_protect_unclosed_spans_and_plaintext_to_the_end() {
+    for opener in ["<!--", "<![CDATA[", "<xmp>", "<plaintext></plaintext>"] {
+        let input = format!("[1]\n{opener}\n[2]\n");
+        assert_eq!(mixed::regions(&input), [("[1]", mixed::RegionKind::Json)]);
+    }
+    for tag in ["<plaintext-id>", "<xmp2>", "<noscripture>", "<iframe-card>"] {
+        let input = format!("{tag}\n[1]\n");
+        assert_eq!(mixed::regions(&input), [("[1]", mixed::RegionKind::Json)]);
+    }
+}
+
+#[test]
+fn html_text_bodies_protect_quoted_attributes_without_hiding_later_data() {
+    for tag in [
+        "<div id=stock data-stock='\n[0]\n' hidden>",
+        "<x-café title='<script>' data-stock='\n[0]\n'>",
+        "<x-商品 data-stock='\n[0]\n'>",
+        "<product-list\r\n data-x =\r\n '\r\n[0]\r\n'>",
+        "<aside title='a > b' data-rows=\"\n[0]\n\">",
+        "<a title='<script>'>help</a>",
+        "<button [hidden]='busy' title='<script>'>Details</button>",
+        "<section #default data-分类='旅行' data-stock='\n[0]\n'>",
+        "<input (change)=\"show\" data-stock='\r\n[0]\r\n'>",
+        "<div hidden><button @click='show' data-stock='\n[0]\n'>",
+        "<p title=\"<!--\"><script>\n[0]\n</script>",
+        "<span title='<plaintext>' data-kind='<![CDATA['>",
+        "if size<limit then log",
+        "Vec<T> with values",
+    ] {
+        let input = format!("[1]\nExcerpt {tag}\n[2]\n");
+        assert_eq!(
+            mixed::regions(&input),
+            [
+                ("[1]", mixed::RegionKind::Json),
+                ("[2]", mixed::RegionKind::Json)
+            ],
+            "{tag:?}"
+        );
+    }
+    assert!(mixed::regions("<p data-json='\n[0]\n").is_empty());
+}
+
+#[test]
+fn html_text_bodies_count_toward_the_scan_limits() {
+    // The first region starts on the last eligible physical line.
+    let block = format!("<script>\n{}</script>\n", "x\n".repeat(MAX_SCAN_LINES - 3));
+    assert_eq!(
+        mixed::regions(&format!("{block}[1]\n[2]\n")),
+        [("[1]", mixed::RegionKind::Json)]
+    );
+    // The byte window ends inside a multibyte character before the close.
+    let long = format!(
+        "<style>\n[1]\n{}\n</style>\n[2]",
+        "界".repeat(MAX_SCAN_BYTES / 3)
+    );
+    assert!(mixed::regions(&long).is_empty());
+}
+
+#[test]
 fn protected_code_blocks_are_never_extracted_from() {
     // A ```json fence that contains a fenced csv block: the outer block is
     // one region whose body is not valid JSON — nothing inside it may be
@@ -276,6 +486,68 @@ fn mixed_route_respects_the_switch() {
     let run = PostToolPipeline::run(&request(&input), &config, None);
     assert_eq!(run.response.disposition, Disposition::Passthrough);
     assert_eq!(run.response.output, input);
+}
+
+fn assert_mixed_preserves_command_result(
+    input: &str,
+    kind: ContentType,
+    origin: ContentOrigin,
+    config: &PostToolPipelineConfig,
+) {
+    assert_eq!(detect(input), kind);
+    let mut req = request(input);
+    req.content_origin = origin;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, config, Some(&store));
+    assert_eq!(run.response.content_type, Some(kind));
+    assert_eq!(run.response.disposition, Disposition::Passthrough);
+    assert_eq!(run.response.output, input);
+    assert!(run.response.applied_operations.is_empty());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn mixed_regions_preserve_diff_context_when_the_diff_route_is_unavailable() {
+    let json = record_array(16);
+    // A context line starts with one space and can look like bare JSON.
+    let patch =
+        format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-old\n+new\n {json}\n");
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    config.diff_compression_enabled = false;
+    for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+        assert_mixed_preserves_command_result(&patch, ContentType::Diff, origin, &config);
+    }
+    config.diff_compression_enabled = true;
+    assert_mixed_preserves_command_result(
+        &patch,
+        ContentType::Diff,
+        ContentOrigin::ApiResponse,
+        &config,
+    );
+
+    let report = format!("Inventory\n {json}\n");
+    let run = PostToolPipeline::run(&request(&report), &config, None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_ne!(run.response.output, report);
+}
+
+#[test]
+fn mixed_regions_preserve_ineligible_api_logs_and_search_hits() {
+    let mut config = mixed_config();
+    config.search_path_sharing_enabled = false;
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    for (prefix, kind) in [
+        (build_log(), ContentType::BuildLog),
+        (search_input(), ContentType::SearchResults),
+    ] {
+        let input = format!("{prefix}{}\n", record_array(16));
+        assert_mixed_preserves_command_result(&input, kind, ContentOrigin::ApiResponse, &config);
+    }
 }
 
 #[test]

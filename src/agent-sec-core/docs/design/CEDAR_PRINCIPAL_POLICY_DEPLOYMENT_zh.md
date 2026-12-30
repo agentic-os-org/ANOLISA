@@ -4,7 +4,7 @@
 
 ## 统一 revision 后的部署约定
 
-新增部署统一使用自动 Scope。PAP 按后端逐条选择 Cedar 语句。文件保护要求已配置的 Agent 类别，Gateway 凭据授权还须限定非 root UID，Sandbox 按每个请求对主体求值。下文中的手工分配示例描述早期实现，当前操作与升级步骤见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。
+新增部署统一使用自动 Scope。PAP 按后端逐条选择 Cedar 语句。按进程部署的文件规则要求已配置的 Agent 类别，Gateway 凭据授权还须限定非 root UID。文件规则也可使用同一份 `seccore.system` revision 3 schema，通过 `SecCore::Cgroup` [选择本机 cgroup 或 Kubernetes 容器](../../v2/README.md#cgroup-file-policies)。Sandbox 按每个请求对主体求值。下文中的手工分配示例描述早期实现，当前操作与升级步骤见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。
 
 下文保留最初分三个 schema revision 推出的设计。文中的 CLI 默认值、按 revision 分配策略及兼容规则均描述该阶段。
 
@@ -137,7 +137,7 @@ unless { principal has agentType && principal.agentType == "qoder" };
 ## 4. 部署路径：选择后端、发现进程、生成计划
 
 1. **选择要下发的语句。** 三个 PEP 注册相同的 `select` 接口，输入为带来源、schema 和注解的完整语句。部署规划器从缓存读取该后端的选中片段，再按主体范围生成 Scope。ActPlane 选择可能匹配文件访问的语句，缺少精确的 `agentType` 时报告未分配。Gateway 跳过仅匹配进程启动的语句，收集可能影响 HTTP 凭据使用的限制。每条凭据授权都须在本条语句中给出可推导的 `agentType` 和非 root 的 `ownerUid`。条件缺失时仅报告该语句未分配，其他授权仍可独立下发。首版支持常量相等和 `has` 守卫的正向合取。新增下发后端时，实现并注册对应选择器即可。[现有 Cedar 文件和网络投影][projection] · [后端计划入口][plan]
-2. **解析进程匹配条件。** daemon 启动时读取集成提供的 `agentType` 映射，按当前策略重算分配。每个类别使用一个现有 matcher，可选 `processName`、规范化的绝对 `executable` 或完整路径参数 `cmdlineArg`。脚本型 Agent 可配置安装入口，避免仅凭 `node` 或 `python` 进程名选中无关程序。Scope worker 匹配进程。对指定 `ownerUid` 的自动 Scope，worker 将本轮扫描实际读到的 `ProcessFingerprint.uid` 按完整 `ProcessIdentity` 随实例列表传给 `sync_scope_instances`。新建 Binding 时直接与目标 `ownerUid` 比较，缺少该实例的本轮观测或 UID 未知时等下一轮。观测值仅供本轮同步使用，无需核验标记、数据库字段或额外读取 `/proc`。查询区分“类别未配置”和“已配置，等待进程”。[进程匹配条件][matcher] · [UID 筛选][uid] · [扫描中的实例和 UID][observed-uid] · [现有同步接口][scope-sync-input]
+2. **解析进程匹配条件。** daemon 启动时读取集成提供的 `agentType` 映射，按当前策略重算分配。每个类别可对应一个或多个不同的进程匹配条件。PAP 按每个条件分别计算分配。内置的 `cosh` 类别匹配 `cosh` 和 `cosh-shell`。在 `agent-types.json` 中为该类别配置一个匹配条件会替换该类别的全部默认条件。匹配条件可选 `processName`、规范化的绝对 `executable` 或完整路径参数 `cmdlineArg`。脚本型 Agent 可配置安装入口，避免仅凭 `node` 或 `python` 进程名选中无关程序。Scope worker 匹配进程。对指定 `ownerUid` 的自动 Scope，worker 将本轮扫描实际读到的 `ProcessFingerprint.uid` 按完整 `ProcessIdentity` 随实例列表传给 `sync_scope_instances`。新建 Binding 时直接与目标 `ownerUid` 比较，缺少该实例的本轮观测或 UID 未知时等下一轮。观测值仅供本轮同步使用，无需核验标记、数据库字段或额外读取 `/proc`。查询区分“类别未配置”和“已配置，等待进程”。[进程匹配条件][matcher] · [UID 筛选][uid] · [扫描中的实例和 UID][observed-uid] · [现有同步接口][scope-sync-input]
 
    - **Gateway 凭据。** 每轮扫描只接纳本轮已核实 UID 等于 `ownerUid` 的实例。若已绑定实例的 UID 无法确认或已确认不匹配，将其移出凭据匹配集合，由 Binding 同步清理该实例的凭据挂接。
    - **ActPlane 文件保护。** 对带 `ownerUid` 的文件规则，若本轮读不到 UID，此前已核验的文件 Binding 继续跟随同一 Policy 的最新修订，前提是进程实例和策略范围都相同。另一份限定 `ownerUid` 的 Policy 即使命中同一进程，也要等本轮观测值与目标 UID 相符才能新建 Binding。确认 UID 不匹配、实例退出或 PID 被复用时，清理原实例的 Binding。[现有发现器的实例保留逻辑][uid-reconcile]

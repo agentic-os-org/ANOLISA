@@ -35,7 +35,7 @@ Stash。识别范围、输出还原方法与验证限制参见 [CTest 测试输�
 | Build Log 压缩 | 取决于具体负载 | 清理 SGR 颜色，并可恢复地缩减已识别 Cargo、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、Make/C 和通用命令日志的常规进度；pnpm 还可在无需恢复时压紧已识别的通知、依赖清单和装饰条布局，保留全部任务相关事实 |
 | 搜索路径共享 | 取决于工作负载 | 默认开启：API 搜索记录及已识别的原生 Shell 搜索共享连续路径；命令或 API 的纯路径列表共享目录前缀，保留全部已收到路径和字节。文件读取跳过路径列表策略。通过 `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` 或 SDK `search_path_sharing_enabled=False` 关闭 |
 | Git Diff 压缩 | 取决于工作负载 | 默认开启，通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 或 SDK `diff_compression_enabled=False` 关闭；支持 Git Diff（`git diff`、`git show`、`git log -p`、内联 `git format-patch`）与裸 unified `diff -u`/`diff -ru`。Stage 1 无需 Stash 无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff 整份原样透传）；Stage 2 保留全部增删行、按 hunk 裁剪远端上下文并提供原文恢复。尚未证实稳定的 Agent 整轮 token 收益 |
-| 混合内容区域压缩 | 取决于工作负载 | 通过 `TOKENLESS_MIXED_CONTENT_ENABLED=1` 显式开启：对既非完整结构化文档、也无法被其他领域处理的工具输出，识别显式定界的 typed region——标注 `json`/`csv`/`tsv` 的 fenced code block 与括号平衡的裸 JSON 文档——并用与独立文档相同的压缩器和策略逐段压缩。周围文本逐字节保留，压缩器拒绝的区域逐字节保留，选择 TOON 的 JSON 区域同步更新 fence label。默认关闭 |
+| 混合内容区域压缩 | 取决于工作负载 | 跳过识别为源码的输出。通过 `TOKENLESS_MIXED_CONTENT_ENABLED=1` 显式开启：对既非完整结构化文档、也无法被其他领域处理的工具输出，识别显式定界的 typed region——标注 `json`/`csv`/`tsv` 的 fenced code block 与括号平衡的裸 JSON 文档——并用与独立文档相同的压缩器和策略逐段压缩。周围文本逐字节保留，压缩器拒绝的区域逐字节保留，选择 TOON 的 JSON 区域同步更新 fence label。默认关闭 |
 | HTML 页面转写 | 取决于工作负载 | 默认开启：把命令或 API 返回的完整 HTML 文档转写为 Markdown，只移除可枚举的非内容元素（脚本、样式、导航、页眉、页脚、侧栏、表单控件、媒体嵌入）并在视图头部计数，提供原文恢复；同类来源中 JSON 字符串值里的 HTML 就地将受支持的富文本子树转写为混合 Markdown，同时原地保留行内 `<svg>`、JSON 数据 `<script>` 载荷、`data-*`/`aria-*` 属性、表单状态等局部 HTML 语义并保持外层 JSON 结构，对含屏幕隐藏/不可读文字或可执行脚本等全局风险的值保持原样；通过 `TOKENLESS_HTML_EXTRACTION_ENABLED=0` 或 SDK `html_extraction_enabled=False` 关闭；文件读取透传 |
 | 浏览器快照重编码 | 取决于工作负载 | 默认开启：把命令或 API 返回的 Playwright MCP 无障碍快照无损重编码为 TSV 记录表，仅对交互角色去除冗余 `cursor=pointer`，重复 URL 前缀仅在字符与估算 Token 双降时经 legend 共享；包装、尾注与全部 ref 原样保留，无法解析的输入整体透传，完整原文经 Stash 可取回。chrome-devtools-mcp uid 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）；通过 `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 或 SDK `browser_snapshot_enabled=False` 关闭；文件读取透传 |
 | CSV/TSV 表格压缩 | 取决于具体负载 | 压紧引号和记录分隔符时保留全部单元格及行列顺序；无收益时返回原文。不采样删行，不写入 Stash。需要文本替换能力；文件读取透传 |
@@ -150,6 +150,12 @@ PostTool 替换单个文本块并保留结果其他字段；Media 与多个 Cont
 `rtk_enabled`、`post_tool_enabled`、`tool_ready_enabled` 和 `verbose`；
 默认值依次为 `true`、`true`、`true` 和 `false`。旧的 Response、TOON 与工具分类开关已经
 删除，所有压缩策略由 Core 统一决定。
+
+独立可选的 `selective-claw` 上下文引擎会持久保存最近一次成功组装的上下文窗口的召回编号。
+其 `expand_turn` 工具在缓存淘汰或重启后仍能恢复归档角色和内容一致的完整轮次，保存的消息边界
+可排除后来追加的消息。没有可用归档锚点的轮次在缓存丢失后不可用。旧窗口标签可能静默解析为
+最新窗口中不同的轮次，同一会话的并发
+运行也受此限制。配置与召回边界见[上下文引擎说明](../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
 
 ### Agent 开发框架集成
 
@@ -431,11 +437,24 @@ AgentScope 中间件，通过 `api.register_tool` 注册 `tokenless_retrieve` �
 make qwenpaw-install
 ```
 
-安装器执行 `qwenpaw plugin install <bundle> --force`，由 QwenPaw 把 Bundle 复制到
-`<工作目录>/plugins/tokenless/`（`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
-`~/.copaw`，否则 `~/.qwenpaw`），并按 `requirements.txt` 从对应 GitHub Release
-安装 `anolisa_tokenless` wheel。统计记录默认写入 `<workspace>/.tokenless`；可在 QwenPaw 环境中
-设置绝对路径 `TOKENLESS_DATA_DIR` 覆盖此目录。
+自带安装脚本在隔离的临时工作目录中准备插件，再发布到 `<工作目录>/plugins/tokenless/`
+（`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的 `~/.copaw`，否则
+`~/.qwenpaw`）。新安装带有 `.tokenless-owner` 归属标记；升级时，整个旧目录及用户文件会保留
+在安装器打印的备份位置。无标记的旧目录或其他插件目录若文件不同，会被拒绝；检查内容后可设置
+`ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`，保留备份并安装新插件。符号链接和普通文件始终被拒绝，
+旧目录冲突也会使 `make setup` 停止。启动或重启 QwenPaw 后插件才会加载。
+
+**从 0.9.10 或更早版本升级时**，若 `make setup` 提示 `ownership is unverified`，
+请先确认提示中的目录属于之前用 Tokenless 自带脚本安装的插件。然后在 `src/tokenless`
+目录下执行一次 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`，单独重试
+QwenPaw 安装步骤。记下脚本打印的备份路径以便取回个人文件，然后重启 QwenPaw。
+
+独立的 `anolisa adapter enable tokenless qwenpaw` 会核验自己的归属凭据，升级受管插件时会
+备份原目录。命令与脚本使用不同的归属标记，后续升级请沿用原来的安装方式。
+冻结打包的 QwenPaw 桌面版本尚未验证，安装在临时目录中的
+依赖可能随其清理而丢失。详情见[框架集成指南](../../docs/user-guide/zh/tokenless/framework-integration.md#qwenpaw)。
+统计记录默认写入 `<workspace>/.tokenless`；可在 QwenPaw 环境中设置绝对路径
+`TOKENLESS_DATA_DIR` 覆盖此目录。
 
 在把 Bundle 交给 QwenPaw 之前，安装器会先探测这个 wheel URL，资产返回 `404` 时给出说明性报错并停止。
 离线或镜像网络可用 `ANOLISA_SKIP_WHEEL_PREFLIGHT=1` 跳过探测；
@@ -445,7 +464,9 @@ make qwenpaw-install
 ### DeepSeek Harness 插件
 
 DSH 原生 Bundle 默认关闭 PreTool RTK（`rtkEnabled: false`），设置 `rtkEnabled: true` 可按需
-开启阻止后建议式重试；在 `tools/post-execute` 阶段把可替换的单文本工具结果——以及非 `isError`、
+开启阻止后建议式重试。同一 Agent 原样执行建议命令时，DSH 保留重试的调用 ID。
+适配器把原调用 ID 传给 Core，以便匹配 RTK 回执，判断是否继续压缩 RTK 未改动的输出。
+在 `tools/post-execute` 阶段，适配器把可替换的单文本工具结果——以及非 `isError`、
 无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 交给 Tokenless
 PostTool Core。内容检测、JSON 格式压紧、错误日志压缩、TOON 选择与最终接受均由 Core
 负责；环境错误归因已下线，压缩开启且失败结果可替换时只返回优化后的输出。缩减结果包含 Retrieve Marker 时，模型可以通过已有 Shell Tool 执行其中的

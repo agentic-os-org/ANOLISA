@@ -36,18 +36,14 @@ export async function runPiWorker({
     extname(application) !== ".mjs"
   )
     throw new AwError("pi_application_required");
-  if (
-    !Number.isInteger(attachTimeoutMs) ||
-    attachTimeoutMs < 100 ||
-    attachTimeoutMs > 60000
-  )
+  if (!Number.isInteger(attachTimeoutMs) || attachTimeoutMs < 100 || attachTimeoutMs > 60000)
     throw new AwError("invalid_attach_timeout");
   if (typeof automatic !== "boolean")
     throw new AwError("invalid_automatic_option");
 
   application = await realpath(application);
   // Resolve wiring before importing the business factory and Pi packages.
-  const configured = await loadConfiguration({
+  const { endpoint, target: selected, availability, toolPolicy, inputEnabled } = await loadConfiguration({
     configFile,
     descriptorFile,
     target,
@@ -69,15 +65,12 @@ export async function runPiWorker({
   );
   const binding = workerBinding({
     worker,
-    inputEnabled: configured.inputEnabled,
+    inputEnabled,
     interactive: Boolean(onApprovalRequested),
     strictOutput,
   });
   const instance = new Instance({
-    endpoint: configured.endpoint,
-    target: configured.target,
-    availability: configured.availability,
-    toolPolicy: configured.toolPolicy,
+    endpoint, target: selected, availability, toolPolicy,
     capabilities: binding.capabilities,
     onApprovalRequested,
     // Give Task release and event cleanup the same bound as the native bridge.
@@ -88,7 +81,7 @@ export async function runPiWorker({
   try {
     await runWorker(worker, sdk, core, args, {
       startup: binding.startup,
-      createScope: () => new PiAttachment(instance, attachTimeoutMs, configured.inputEnabled),
+      createScope: () => new PiAttachment(instance, attachTimeoutMs, inputEnabled),
       ready: () => instance.listen({ automatic }),
     });
   } finally {

@@ -4,13 +4,25 @@
 
 ## Registration invariant
 
-A workspace has one ID and one user-facing registration anchor. Normalize the
-parent of that anchor, following filesystem symlink and `..` semantics, without
-following the final workspace link. Registration, persisted-state rebuild, lookup,
-and conflict detection share this normalization. Missing ordinary parent
+A workspace has one ID and one user-facing registration anchor. For live
+registration, lookup, and conflict detection, `normalize_registration_path`
+normalizes the parent of that anchor, following filesystem symlink and `..`
+semantics without following the final workspace link. Missing ordinary parent
 components can be retained for detached registrations; dangling parent symlinks
-and unresolved `..` are rejected. The root directory and backend-internal paths
-are never registration anchors.
+and unresolved `..` are rejected.
+
+Persisted-state rebuild instead resolves saved anchors through
+`resolve_persisted_registration_path`, which does not follow redirected parent
+symlinks on restart. A canonical anchor whose parent chain consists of real
+non-symlink directories is accepted directly. Legacy persisted paths (such as
+`..` or parent-alias entries) migrate to a verified canonical anchor only when
+backed by a live subvolume identity proof (`data_root/<ws_id>`) or, while the
+live subvolume exists, a matching canonical anchor in `index.json` whose parent
+chain contains no symlinks (preferring an unredirected `open_nofollow_dir`
+walk). Any unprovable entry is kept as persisted—never rewritten through a
+redirected parent symlink—after verifying it stays outside backend storage. In
+all paths, the root directory and backend-internal paths are never registration
+anchors.
 
 Both registry directions are published under one short lock. Duplicate IDs or
 normalized anchors fail before either map changes. No registry lock spans an

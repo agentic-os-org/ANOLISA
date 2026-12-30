@@ -2,6 +2,7 @@
 """Exercise duplicate JSON keys before the MCP merge can discard settings."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,27 @@ class DuplicateKeyTests(unittest.TestCase):
         original["docs"]["command"] = "new"
         self.assertEqual(json.loads(self.config.read_text())["mcpServers"], original)
         self.assertEqual(self.run_cli("--check").returncode, 0)
+
+    def test_trailing_separator_does_not_bypass_duplicate_key_guard(self) -> None:
+        self.config.write_bytes(REPEATED.encode())
+        backup = self.config.with_suffix(".json.bak")
+        backup.write_bytes(b"previous backup")
+        trailing = f"{self.config}{os.sep}"
+        for args in ((VALID, "--merge", trailing), ("--check", trailing)):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT), *args],
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Config path must be a file path, not a directory", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.config.read_bytes(), REPEATED.encode())
+                self.assertEqual(backup.read_bytes(), b"previous backup")
 
 
 if __name__ == "__main__":

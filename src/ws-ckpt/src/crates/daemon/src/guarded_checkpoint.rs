@@ -177,6 +177,14 @@ pub(crate) async fn checkpoint(
         );
     }
 
+    // An exact retry above only reads a receipt. A new snapshot would fall
+    // outside the set the operator confirmed for deletion.
+    if state.mutation_reserved(ws_id) {
+        return rejected(
+            GuardedCheckpointRejectionCodeV2::WriteLockConflict,
+            "workspace operation pending, restart the daemon to resume it",
+        );
+    }
     let mut next_index = match index_with_evidence_slot(&workspace.index) {
         Some(index) => index,
         None => {
@@ -464,6 +472,12 @@ pub(crate) async fn rollback(
         return rollback_evidence_response(evidence.clone());
     }
 
+    if state.mutation_reserved(ws_id) {
+        return rollback_rejected(
+            GuardedRollbackRejectionCodeV2::WriteLockConflict,
+            "workspace operation pending, restart the daemon to resume it",
+        );
+    }
     if let Err(response) = validate_rollback_workspace(
         state,
         &workspace_arc,
@@ -670,6 +684,9 @@ pub(crate) async fn rollback(
         )
         .await;
     }
+    // The live tree has switched. Persist its new parent even if reading
+    // the resulting generation leaves the rollback receipt Unknown.
+    update_live_head(&mut workspace.index, target_snapshot_id);
     let resulting_generation = match state.backend.live_generation(ws_id).await {
         Ok(generation) => generation,
         Err(error) => {
@@ -683,7 +700,6 @@ pub(crate) async fn rollback(
         }
     };
 
-    update_live_head(&mut workspace.index, target_snapshot_id);
     let succeeded = GuardedRollbackOutcomeV2::Succeeded {
         resulting_generation,
     };

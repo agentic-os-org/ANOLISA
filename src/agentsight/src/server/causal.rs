@@ -1626,7 +1626,15 @@ fn render_steps(steps: &[Step]) -> String {
             step.reasoning_content.as_deref().unwrap_or(""),
             STEP_TEXT_LIMIT,
         );
-        let content = truncate(step.message.as_str(), STEP_TEXT_LIMIT);
+        // Keep the numbered evidence aligned with extract_task when injected
+        // context would consume the user step's entire prompt budget.
+        let authored = (is_user(step) && step.message.chars().nth(STEP_TEXT_LIMIT).is_some())
+            .then(|| crate::reuse::summarize::user_authored_text_of(step))
+            .filter(|text| !text.is_empty());
+        let content = truncate(
+            authored.as_deref().unwrap_or(&step.message),
+            STEP_TEXT_LIMIT,
+        );
         let tools = calls_of(step)
             .iter()
             .map(|c| {

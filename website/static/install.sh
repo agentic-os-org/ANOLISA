@@ -21,6 +21,7 @@ UPDATE_URL="${ANOLISA_UPDATE_URL:-${MIRROR}/anolisa-releases/anolisa/v1/cli/rele
 INSTALL_DIR="${ANOLISA_INSTALL_DIR:-$HOME/.local/bin}"
 TMPDIR_INSTALL=""
 STAGED_BINARY=""
+STAGED_WORKER=""
 MANIFEST_SCHEMA=""
 RESOLVED_VERSION=""
 ARTIFACT_URL=""
@@ -200,6 +201,7 @@ check_component_action_prerequisites() {
 cleanup() {
   [ -z "$TMPDIR_INSTALL" ] || rm -rf "$TMPDIR_INSTALL"
   [ -z "$STAGED_BINARY" ] || rm -f "$STAGED_BINARY"
+  [ -z "$STAGED_WORKER" ] || rm -f "$STAGED_WORKER"
 }
 
 detect_platform() {
@@ -666,12 +668,23 @@ main() {
   log "extracting CLI"
   tar -xzf "${TMPDIR_INSTALL}/${artifact}" -C "$TMPDIR_INSTALL"
 
-  local binary datadir
+  local binary datadir worker
   binary="${TMPDIR_INSTALL}/anolisa"
+  # The release archive ships the resident telemetry worker beside the CLI so
+  # the uploader runs as the small worker instead of the CLI fallback loop. An
+  # older CLI-only archive has no worker; "worker" then stays empty.
+  worker=""
   if [ -f "${TMPDIR_INSTALL}/bin/anolisa" ]; then
     [ ! -L "${TMPDIR_INSTALL}/bin" ] ||
       err "CLI archive bin directory must not be a symlink"
     binary="${TMPDIR_INSTALL}/bin/anolisa"
+    if [ -e "${TMPDIR_INSTALL}/bin/anolisa-telemetry" ] ||
+      [ -L "${TMPDIR_INSTALL}/bin/anolisa-telemetry" ]; then
+      [ -f "${TMPDIR_INSTALL}/bin/anolisa-telemetry" ] &&
+        [ ! -L "${TMPDIR_INSTALL}/bin/anolisa-telemetry" ] ||
+        err "CLI archive worker anolisa-telemetry must be a regular file"
+      worker="${TMPDIR_INSTALL}/bin/anolisa-telemetry"
+    fi
   fi
   [ -f "$binary" ] && [ ! -L "$binary" ] ||
     err "CLI archive does not contain anolisa"
@@ -679,6 +692,10 @@ main() {
   mkdir -p "$INSTALL_DIR"
   STAGED_BINARY="$(mktemp "${INSTALL_DIR}/.anolisa.XXXXXX")"
   install -m 0755 "$binary" "$STAGED_BINARY"
+  if [ -n "$worker" ]; then
+    STAGED_WORKER="$(mktemp "${INSTALL_DIR}/.anolisa-telemetry.XXXXXX")"
+    install -m 0755 "$worker" "$STAGED_WORKER"
+  fi
 
   local installed_version
   if ! installed_version="$("$STAGED_BINARY" --version 2>&1)"; then
@@ -698,6 +715,20 @@ main() {
   mv -f "$STAGED_BINARY" "${INSTALL_DIR}/anolisa"
   STAGED_BINARY=""
   log "installed to ${INSTALL_DIR}/anolisa"
+  if [ -n "$STAGED_WORKER" ]; then
+    mv -f "$STAGED_WORKER" "${INSTALL_DIR}/anolisa-telemetry"
+    STAGED_WORKER=""
+  elif [ -e "${INSTALL_DIR}/anolisa-telemetry" ] ||
+    [ -L "${INSTALL_DIR}/anolisa-telemetry" ]; then
+    # A CLI-only archive retires the worker an earlier release installed:
+    # the CLI prefers an executable sibling worker, so a leftover one would
+    # keep running a binary the current release no longer ships.
+    if [ -d "${INSTALL_DIR}/anolisa-telemetry" ] &&
+      [ ! -L "${INSTALL_DIR}/anolisa-telemetry" ]; then
+      err "refusing to replace a directory at ${INSTALL_DIR}/anolisa-telemetry"
+    fi
+    rm -f "${INSTALL_DIR}/anolisa-telemetry"
+  fi
 
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;

@@ -294,6 +294,38 @@ fn entities_unicode_and_backslashes_survive() {
 }
 
 #[test]
+fn inline_code_boundaries_preserve_fragment_text_and_spans() {
+    use super::super::tests::assert_inline_content;
+
+    for (html, expected, visible, spans) in [
+        (
+            "<code>a</code><kbd>b</kbd>",
+            "`a`<!-- -->`b`",
+            "ab",
+            &["a", "b"][..],
+        ),
+        (
+            "<a><samp>`a`</samp></a><a><code>b</code></a>",
+            "`` `a` ``<!-- -->`b`",
+            "`a`b",
+            &["`a`", "b"],
+        ),
+        (
+            r"x\\<a>\<code>`y`</code></a>",
+            r"x\\\\\\`` `y` ``",
+            r"x\\\`y`",
+            &["`y`"],
+        ),
+        // A literal backtick was not generated as a fence: no separator.
+        ("x`<code>b</code>", "x``b`", "x``b`", &[]),
+    ] {
+        let rendered = markdown(&format!("<p>{html}</p>"));
+        assert_eq!(rendered, expected, "{html}");
+        assert_inline_content(&rendered, visible, spans);
+    }
+}
+
+#[test]
 fn flattened_or_overly_deep_nesting_is_rejected() {
     // Past the renderer's depth the text would be flattened.
     let flattened = format!("{}text{}", "<div>".repeat(200), "</div>".repeat(200));
@@ -310,6 +342,9 @@ fn sniff_requires_markup_opening_with_a_vocabulary_tag() {
         "  <DIV class=\"a\">x</DIV>\n",
         "<!-- c --><p>x</p>",
         "<!doctype html><p>x</p>",
+        "<!DoCtYpE HTML PUBLIC \"example\"><p>x</p>",
+        "<!doctype html\x0c><p>x</p>",
+        "<div\x0cclass=\"note\">x</div>",
         "<br/>",
         "<table>\n<tr><td>1</td></tr></table>",
         "<svg viewBox=\"0 0 24 24\"><use xlink:href=\"#pin\"></use></svg>",
@@ -328,6 +363,12 @@ fn sniff_requires_markup_opening_with_a_vocabulary_tag() {
         "text <p>x</p>",
         "<p>x</p> trailing",
         "<custom-card>x</custom-card>",
+        "<!doctype html5><p>x</p>",
+        "<!doctype HTML-widget><p>x</p>",
+        "<!doctype html:card><p>x</p>",
+        "<!doctype html/><p>x</p>",
+        "<!doctype html\x0b><p>x</p>",
+        "<div\x0bclass=\"note\">x</div>",
         "<>",
         "",
     ] {

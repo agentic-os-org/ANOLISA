@@ -23,10 +23,12 @@ is spelled ``total`` rather than ``totalTokens``.
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from swe_runner.trace_extraction import openclaw_sqlite
 from swe_runner.trace_extraction.openclaw_sqlite import (
     SqliteUsageError,
     build_usage_report,
@@ -101,6 +103,133 @@ def _profile_store(profiles_root: Path, instance_id: str) -> Path:
     return profiles_root / instance_id / "agents" / instance_id / "agent" / "openclaw-agent.sqlite"
 
 
+@pytest.mark.parametrize("aggregate", [False, True])
+@pytest.mark.parametrize(
+    ("fields", "key"),
+    [
+        (r'"usage":{"input":900,"\u0069nput":12,"output":3,"cacheRead":0}', "input"),
+        ('"usage":{},"usage":{"input":12,"output":3,"cacheRead":0}', "usage"),
+    ],
+)
+def test_ambiguous_usage_cannot_corroborate_billing(tmp_path: Path, aggregate: bool, fields: str, key: str) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            event = '{"type":"model.completed","data":{' + fields + "}}"
+            connection.execute("UPDATE trajectory_runtime_events SET event_json = ?", (event,))
+        else:
+            event = '{"message":{"role":"assistant",' + fields + "}}"
+            connection.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 1", (event,))
+
+    with pytest.raises(SqliteUsageError, match="duplicate") as error:
+        read_store_usage(store)
+    assert str(store) in str(error.value)
+    assert repr(key) in str(error.value)
+
+
+@pytest.mark.parametrize("as_blob", [False, True])
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_bom_prefixed_usage_matches_across_sqlite_storage_classes(
+    tmp_path: Path, as_blob: bool, aggregate: bool
+) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 2}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            raw = json.dumps({"type": "model.completed", "data": {"usage": counters}})
+            query = "UPDATE trajectory_runtime_events SET event_json = ?"
+        else:
+            raw = _turn_event(input_tokens=12, output_tokens=3, cache_read=2)
+            query = "UPDATE transcript_events SET event_json = ? WHERE seq = 1"
+        prefixed = "\ufeff" + raw
+        connection.execute(query, (prefixed.encode() if as_blob else prefixed,))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.billing_totals == counters
+    assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize(
+    ("kind", "session_id", "seq"),
+    [("custom", "session-1", 2), ("custom", "other", 2), ("custom", "session-1", 1), (None, "session-1", 2)],
+)
+def test_quoted_assistant_usage_is_not_a_turn(tmp_path: Path, kind: str | None, session_id: str, seq: int) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    reply = json.loads(_turn_event(input_tokens=10, output_tokens=2, cache_read=3))
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events (session_id, seq, event_json) VALUES (?, ?, ?)",
+            (session_id, seq, json.dumps({"type": kind, **reply})),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.billing_totals == counters
+    assert usage.aggregate_agrees is True
+
+
+def test_message_and_untyped_turn_with_same_usage_both_count(tmp_path: Path) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=None)
+    reply = json.loads(_turn_event(input_tokens=10, output_tokens=2, cache_read=3))
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events (session_id, seq, event_json) VALUES (?, ?, ?)",
+            ("session-1", 2, json.dumps({"type": "message", **reply})),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 2
+    assert usage.billing_totals == {"input": 20, "output": 4, "cacheRead": 6}
+
+
+def test_ambiguous_transcript_type_cannot_select_a_turn(tmp_path: Path) -> None:
+    store = _write_store(tmp_path / "agent.sqlite", turns=[], aggregate=None)
+    reply = _turn_event(input_tokens=10, output_tokens=2, cache_read=3)
+    event = '{"type":"custom","type":"message",' + reply[1:]
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("INSERT INTO transcript_events VALUES (?, ?, ?, ?)", ("session-1", 1, event, None))
+
+    with pytest.raises(SqliteUsageError, match="duplicate billing field 'type'"):
+        read_store_usage(store)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        '{"type":"custom","type":"message"}',
+        '{"type":"custom","type":"message","message":{"role":"toolResult"}}',
+        '{"type":"custom","message":{"role":"assistant","usage":{},"usage":{}}}',
+    ],
+)
+def test_irrelevant_transcript_fields_do_not_invalidate_usage(tmp_path: Path, event: str) -> None:
+    counters = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("INSERT INTO transcript_events VALUES (?, ?, ?, ?)", ("session-1", 2, event, None))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.aggregate_agrees is True
+
+
+def test_duplicate_tool_fields_do_not_invalidate_usage(tmp_path: Path) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        event = '{"message":{"role":"tool","usage":{"input":5,"input":8}}}'
+        connection.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 0", (event,))
+        other = '{"type":"progress","data":{},"data":{}}'
+        connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (other,))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.aggregate_agrees is True
+
+
 def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cache_read(tmp_path: Path) -> None:
     store = _write_store(
         tmp_path / "openclaw-agent.sqlite",
@@ -121,6 +250,68 @@ def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cac
     assert usage.prompt_tokens == 4300
     assert usage.session_id == "session-1"
     assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize("missing_table", [False, True])
+def test_read_store_usage_closes_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_table: bool
+) -> None:
+    store = _write_store(
+        tmp_path / "store.sqlite",
+        turns=[{"input": 11, "output": 2, "cacheRead": 3}],
+        aggregate=None,
+    )
+    # Keep a reference so garbage collection cannot hide a leaked handle.
+    with closing(sqlite3.connect(store)) as connection:
+        if missing_table:
+            connection.execute("DROP TABLE trajectory_runtime_events")
+        monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connection)
+        if missing_table:
+            with pytest.raises(SqliteUsageError, match="cannot read OpenClaw agent store"):
+                read_store_usage(store)
+        else:
+            assert read_store_usage(store).prompt_tokens == 14
+
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+
+
+@pytest.mark.parametrize(("before", "after", "agrees"), [(11, 23, True), (23, 11, False)])
+def test_read_store_usage_compares_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, after: int, agrees: bool
+) -> None:
+    """A commit between queries must neither invent nor hide a disagreement."""
+    store = _write_store(
+        tmp_path / "store.sqlite",
+        turns=[{"input": 11, "output": 2, "cacheRead": 3}],
+        aggregate={"input": before, "output": 2, "cacheRead": 3, "total": before + 5},
+    )
+    read_turns = openclaw_sqlite._read_turns
+    with closing(sqlite3.connect(store)) as writer, monkeypatch.context() as patch:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def commit_after_turns(
+            connection: sqlite3.Connection, store_path: Path
+        ) -> tuple[str, list[openclaw_sqlite.TurnUsage]]:
+            result = read_turns(connection, store_path)
+            turn = _turn_event(input_tokens=23, output_tokens=2, cache_read=3)
+            aggregate = {"input": after, "output": 2, "cacheRead": 3, "total": after + 5}
+            event = json.dumps({"type": "model.completed", "data": {"usage": aggregate}})
+            with writer:
+                writer.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 1", (turn,))
+                writer.execute("UPDATE trajectory_runtime_events SET event_json = ?", (event,))
+            return result
+
+        patch.setattr(openclaw_sqlite, "_read_turns", commit_after_turns)
+        usage = read_store_usage(store)
+
+    assert usage.input_tokens == 11
+    assert usage.aggregate_agrees is agrees
+    assert usage.reported is not None and usage.reported["input"] == before
+    latest = read_store_usage(store)
+    assert latest.input_tokens == 23
+    assert latest.aggregate_agrees is agrees
+    assert latest.reported is not None and latest.reported["input"] == after
 
 
 def test_read_store_usage_flags_a_disagreeing_aggregate_loudly(tmp_path: Path, caplog) -> None:
@@ -191,6 +382,45 @@ def test_read_profiles_usage_keys_instances_by_profile_directory_name(tmp_path: 
 
     assert sorted(usages) == ["instance-a", "instance-b"]
     assert usages["instance-b"].prompt_tokens == 220
+
+
+def test_hard_linked_store_under_two_profiles_is_rejected(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    usage = {"input": 35, "output": 4, "cacheRead": 65}
+    store = _write_store(_profile_store(profiles, "first"), turns=[usage], aggregate=usage)
+    alias = _profile_store(profiles, "second")
+    alias.parent.mkdir(parents=True)
+    try:
+        alias.hardlink_to(store)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+
+    with pytest.raises(SqliteUsageError, match="same SQLite store"):
+        build_usage_report(arm="a", profiles_root=profiles)
+    assert alias.samefile(store)
+
+def test_profile_link_cannot_bill_one_store_twice(tmp_path: Path) -> None:
+    usage = {"input": 10, "output": 1, "cacheRead": 100}
+    _write_store(_profile_store(tmp_path, "case"), turns=[usage], aggregate=usage)
+    try:
+        (tmp_path / "current").symlink_to(tmp_path / "case", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    with pytest.raises(SqliteUsageError, match="same SQLite store"):
+        build_usage_report(arm="a", profiles_root=tmp_path)
+
+
+def test_distinct_stores_with_identical_session_and_usage_are_counted(tmp_path: Path) -> None:
+    usage = {"input": 10, "output": 1, "cacheRead": 100}
+    for case in ("first", "second"):
+        _write_store(_profile_store(tmp_path, case), turns=[usage], aggregate=usage)
+
+    report = build_usage_report(arm="a", profiles_root=tmp_path)
+
+    assert report["totals"]["instances"] == 2
+    assert report["totals"]["requests"] == 2
+    assert report["totals"]["prompt_tokens"] == 220
 
 
 def test_read_profiles_usage_fails_when_the_profiles_root_is_absent(tmp_path: Path) -> None:
@@ -306,4 +536,168 @@ def test_required_billing_fields_never_become_fabricated_zeroes(
             usage[field] = value
         connection.execute(f"UPDATE {table} SET event_json = ? WHERE event_json LIKE '%usage%'", (json.dumps(event),))
     with pytest.raises(SqliteUsageError, match="billing field"):
+        read_store_usage(store)
+
+
+@pytest.mark.parametrize(("role", "session"), [("user", "session-1"), ("toolResult", "other")])
+def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, session: str) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    message = {"role": role, "usage": {"input": 90, "output": 8, "cacheRead": 7}}
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            (session, 2, json.dumps({"message": message}), "2026-07-28T00:00:02Z"),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 13
+    assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize("second_input", [10, 20])
+def test_token_report_rejects_duplicate_billed_sequence(tmp_path: Path, second_input: int) -> None:
+    store = _write_store(
+        _profile_store(tmp_path, "case"),
+        turns=[
+            {"input": 10, "output": 2, "cacheRead": 100},
+            {"input": second_input, "output": 2, "cacheRead": 100},
+        ],
+        aggregate=None,
+    )
+    # Same usage can represent separate requests. Gaps are valid as well.
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=7 WHERE seq=2")
+    assert read_store_usage(store).requests == 2
+
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=1 WHERE seq=7")
+    with pytest.raises(SqliteUsageError, match="duplicate billed sequence 1"):
+        build_usage_report(arm="baseline", profiles_root=tmp_path)
+
+
+@pytest.mark.parametrize("seq", [None, -1, "unrecorded"])
+def test_token_report_rejects_unusable_billed_sequence(tmp_path: Path, seq: object) -> None:
+    store = _write_store(
+        tmp_path / "store.sqlite", turns=[{"input": 7, "output": 2, "cacheRead": 1}], aggregate=None
+    )
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET seq=? WHERE seq=1", (seq,))
+    with pytest.raises(SqliteUsageError, match="invalid billed sequence"):
+        read_store_usage(store)
+
+
+@pytest.mark.parametrize(
+    "bad_arm", ["", "   ", "\t", "arm\nnext", "arm\x00id", "arm\x7f", "arm\u0085next", "arm\u009fid"]
+)
+def test_build_usage_report_rejects_invalid_arm_before_scanning_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_arm: str
+) -> None:
+    calls: list[Path] = []
+    monkeypatch.setattr(
+        "swe_runner.trace_extraction.openclaw_sqlite.read_profiles_usage",
+        lambda root: calls.append(root) or {},
+    )
+    missing_profiles = tmp_path / "does-not-exist"
+    with pytest.raises(ValueError, match="non-empty string without control characters"):
+        build_usage_report(arm=bad_arm, profiles_root=missing_profiles)
+    assert calls == []
+
+
+@pytest.mark.parametrize("arm_label", ["实验-A", "café-β", "arm-🚀"])
+def test_build_usage_report_preserves_printable_unicode_arm(tmp_path: Path, arm_label: str) -> None:
+    _write_store(
+        _profile_store(tmp_path, "case"),
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    report = build_usage_report(arm=arm_label, profiles_root=tmp_path)
+    assert report["arm"] == arm_label
+
+
+def test_deep_event_json_is_skipped_without_aborting_usage(tmp_path: Path) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    deep = "[" * 10000 + "]" * 10000
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            ("session-1", 2, deep, "2026-07-28T00:00:02Z"),
+        )
+        connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (deep,))
+
+    usage = read_store_usage(store)
+
+    assert usage.requests == 1
+    assert usage.input_tokens == 10
+    assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_skip_undecodable_event_text(tmp_path: Path, aggregate: bool) -> None:
+    counters = {"input": 17, "output": 3, "cacheRead": 5}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            connection.execute("INSERT INTO trajectory_runtime_events VALUES (CAST(x'ff' AS TEXT))")
+        else:
+            connection.execute("INSERT INTO transcript_events VALUES ('session-1', 2, CAST(x'ff' AS TEXT), '')")
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 22
+    assert usage.aggregate_agrees is True
+
+
+def test_undecodable_billed_session_id_is_still_an_error(tmp_path: Path) -> None:
+    counters = {"input": 17, "output": 3, "cacheRead": 5}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("UPDATE transcript_events SET session_id = CAST(x'ff' AS TEXT) WHERE seq = 1")
+
+    with pytest.raises(SqliteUsageError, match="session_id"):
+        read_store_usage(store)
+
+
+def test_mixed_compressed_transcript_matches_the_aggregate(tmp_path: Path) -> None:
+    zstd = pytest.importorskip("compression.zstd")
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 3, "output": 1, "cacheRead": 2}],
+        aggregate={"input": 100, "output": 2, "cacheRead": 2},
+    )
+    message = {"role": "assistant", "content": "example " * 512, "usage": {"input": 97, "output": 1, "cacheRead": 0}}
+    raw = json.dumps({"message": message}).encode()
+    frame = zstd.compress(raw)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_zstd BLOB")
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_utf8_bytes INTEGER")
+        db.execute("INSERT INTO transcript_events VALUES ('session-1', 2, NULL, NULL, ?, ?)", (frame, len(raw)))
+    usage = read_store_usage(store)
+    assert usage.requests == 2
+    assert usage.prompt_tokens == 102
+    assert usage.aggregate_agrees is True
+
+    for data, size in [(frame[:-1], len(raw)), (frame + frame, len(raw)), (frame, len(raw) - 1), (frame, len(raw) + 1)]:
+        with closing(sqlite3.connect(store)) as db, db:
+            db.execute("UPDATE transcript_events SET event_zstd = ?, event_utf8_bytes = ? WHERE seq = 2", (data, size))
+        with pytest.raises(SqliteUsageError, match="event_zstd"):
+            read_store_usage(store)
+
+
+@pytest.mark.parametrize("size", [None, 0, 4194305])
+def test_packed_turn_requires_bounded_original_size(tmp_path: Path, size: int | None) -> None:
+    store = _write_store(tmp_path / "openclaw-agent.sqlite", turns=[], aggregate=None)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_zstd BLOB")
+        db.execute("ALTER TABLE transcript_events ADD COLUMN event_utf8_bytes INTEGER")
+        db.execute("INSERT INTO transcript_events VALUES ('session-1', 1, NULL, NULL, ?, ?)", (b"frame", size))
+    with pytest.raises(SqliteUsageError, match="event_zstd"):
         read_store_usage(store)

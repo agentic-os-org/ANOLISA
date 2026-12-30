@@ -140,9 +140,15 @@ Cosh-NG 为整个 SkillSec Hook 预留 10 秒：初始化最多 3 秒，`show` �
 
 ## 系统配置与信任
 
-daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config` 可指定其他绝对路径。
+先执行 `systemctl show agent-sec-core.service -p ExecStart`，确认 `--skillsec-config` 指定的文件。
+未指定时，daemon 读取 `/etc/agent-sec/skillsec.json`。RPM 与 `install-core-v2` 默认使用该路径。
+源码安装的 `make install` 和 `make install-core` 默认指定 `/usr/local/etc/agent-sec/skillsec.json`。
+自定义布局可用相同安装参数执行 `make layout`，查看 `CONFIGDIR/skillsec.json` 的位置。
+如果服务配置覆盖了启动参数，以实际启动路径为准。
+
+配置文件必须归 root 所有。
 父目录必须可信，配置文件不得允许组或其他用户写入，也不得是符号链接或有多个硬链接。
-默认文件缺失时使用以下默认值；格式错误或权限不安全会导致启动失败。
+格式错误或权限不安全会导致启动失败。默认文件缺失时，daemon 使用以下默认值。
 
 ```json
 {
@@ -153,7 +159,17 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 }
 ```
 
-默认目录自动启用，旧配置未填写 `enableDefaultSkillDirs` 时也默认开启。daemon 启动时授权：
+新装 V2 RPM 或通过源码首次创建系统服务和配置时，安装程序写入
+`enableDefaultSkillDirs: false`。升级保留已有配置。省略该字段或缺少默认文件
+（包括未配置的 raw 安装）时沿用原有的 `true`。通过 `--skillsec-config` 显式指定的文件缺失时启动失败。
+重装前请先恢复该文件。源码重装时若重新生成缺失的显式配置，默认发现为关闭状态。
+旧版服务使用隐式默认路径且文件缺失时，升级保留原本开启的目录发现。
+
+依赖 Hook 阻断前，请在 `managedSkillDirs` 登记所需路径或将 `enableDefaultSkillDirs`
+设为 `true`，重启 daemon，再用 `agent-sec-cli skillsec show /path/to/skill` 逐一核查。
+如果路径超出授权范围，即使策略为 `block`，Hook 也可能告警后放行。
+
+开启默认发现后，daemon 启动时授权以下位置。
 
 | 位置 | 发现范围 |
 | --- | --- |
@@ -177,7 +193,7 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 | `/srv/skills/*` | 直接、非隐藏 Skill 子目录 |
 | `/srv/skills/**` | 递归 Skill；根目录自身有 `SKILL.md` 时也包含自身 |
 
-用 `sudoedit /etc/agent-sec/skillsec.json` 编辑现有配置，保留其他设置，再执行
+用 `sudoedit` 编辑上面确认的配置文件，保留其他设置，再执行
 `sudo systemctl restart agent-sec-core.service` 生效。`enableDefaultSkillDirs: false` 仅关闭
 默认目录；显式配置和已认证 SkillFS 挂载继续有效。显式列表为空不会关闭已启用的默认目录。
 关闭范围不会删除既有 Skill 元数据或重置信任。不支持其他 glob 语法或 `~`；发现跳过隐藏后代，
@@ -277,7 +293,9 @@ agent-sec-cli skillsec activate /path/to/skill
 
 `allow` 批准选定版本；`always_allow` 保存持续的人工批准。`block` 隐藏暴露内容。
 `rollback` 恢复选定的已认证快照并记录决策；`--clear` 清除人工决策。
-回滚后的文件归 Skill 根目录所有者所有，普通用户仍可继续编辑；特权文件模式位会被清除。
+新快照保留普通文件的权限，但清除特殊模式位以及组和其他用户的写权限。
+回滚使用快照保留的权限，并将文件归属设为 Skill 根目录所有者。已有快照不会被重写，
+也无法恢复创建快照时已丢失的权限。
 
 导出向调用者所有的空目录写入 `snapshot/`、`manifest.json` 和 `findings.json`。
 缺少的导出目录由 CLI 以调用者身份按 0700 创建；已有目录权限保持不变，非空目标目录会被拒绝。

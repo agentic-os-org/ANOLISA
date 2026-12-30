@@ -141,6 +141,8 @@ def test_scans_supported_sources_via_stdin(
         "--format",
         "json",
         "--redact-output",
+        "--max-bytes",
+        str(pii_checker_hook._MAX_SCAN_BYTES),
         "--source",
         expected_source,
     ]
@@ -728,19 +730,526 @@ def test_invalid_or_empty_hook_input_skips_cli(monkeypatch, capsys, payload):
     assert stderr == ""
 
 
-def test_oversized_hook_input_skips_cli_without_disclosure(monkeypatch, capsys):
-    secret = b"alice@example.com"
-    payload = secret + b"x" * pii_checker_hook._MAX_PAYLOAD_SIZE
+@pytest.mark.parametrize("mode", ["observe", "block"])
+def test_oversized_hook_input_is_scanned_and_reports_truncation(
+    monkeypatch, capsys, mode
+):
+    limit = pii_checker_hook._MAX_SCAN_BYTES
+    payload = _base(
+        "PreToolUse",
+        tool_input={"command": "echo alice@example.com", "pad": "x" * limit},
+    )
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["input"] = kwargs["input"]
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": limit,
+                        "scanned_bytes": limit,
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setenv("PII_CHECKER_MODE", mode)
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert captured["input"] == json.dumps(
+        payload["tool_input"], ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    assert captured["args"][captured["args"].index("--max-bytes") + 1] == str(limit)
+    assert f"truncated to the first {limit} bytes" in stderr
+    assert "remaining content was not scanned" in stderr
+    if mode == "observe":
+        assert output == {}
+    else:
+        assert set(output) == {"systemMessage"}
+        assert f"truncated to the first {limit} bytes" in output["systemMessage"]
+        assert "warning only" in output["systemMessage"]
+        assert "command" not in output["systemMessage"]
+
+
+def test_oversized_deny_keeps_block_and_mentions_truncation(monkeypatch, capsys):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
     monkeypatch.setattr(
         pii_checker_hook.subprocess,
         "run",
-        lambda *_args, **_kwargs: pytest.fail("CLI should not be called"),
+        lambda args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "deny",
+                    "findings": [
+                        {
+                            "severity": "deny",
+                            "evidence_redacted": "token=[REDACTED]",
+                        }
+                    ],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": 1024,
+                        "scanned_bytes": 1024,
+                    },
+                }
+            ),
+            stderr="",
+        ),
+    )
+    payload = _base(
+        "PreToolUse",
+        tool_input={"pad": "x" * (pii_checker_hook._MAX_SCAN_BYTES + 1)},
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    hook_output = output["hookSpecificOutput"]
+    assert hook_output["permissionDecision"] == "deny"
+    reason = hook_output["permissionDecisionReason"]
+    assert "1 high-risk sensitive data finding" in reason
+    assert "truncated to the first 1024 bytes" in reason
+    assert "blocked this tool call" in reason
+    assert "truncated to the first 1024 bytes" in stderr
+    assert "x" * 20 not in json.dumps(output)
+    assert "x" * 20 not in stderr
+
+
+def test_truncated_audit_only_event_keeps_noop_output(monkeypatch, capsys):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "warn",
+                    "findings": [
+                        {"severity": "warn", "evidence_redacted": "a***@example.com"}
+                    ],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": 1024,
+                        "scanned_bytes": 1024,
+                    },
+                }
+            ),
+            stderr="",
+        ),
+    )
+    payload = _base(
+        "PostToolUseFailure",
+        error="x" * (pii_checker_hook._MAX_SCAN_BYTES + 1),
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert output == {}
+    assert "truncated to the first 1024 bytes" in stderr
+
+
+def test_oversized_text_reports_generic_truncation_without_scanned_bytes(
+    monkeypatch, capsys
+):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(_scan_result()),
+            stderr="",
+        ),
+    )
+    payload = _base(
+        "UserPromptSubmit",
+        prompt="x" * (pii_checker_hook._MAX_SCAN_BYTES + 1),
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert set(output) == {"systemMessage"}
+    assert "Input was truncated for scanning" in output["systemMessage"]
+    assert "remaining content was not scanned" in stderr
+    assert "truncated to the first" not in output["systemMessage"]
+    assert "truncated to the first" not in stderr
+    assert str(pii_checker_hook._MAX_SCAN_BYTES) not in output["systemMessage"]
+    assert str(pii_checker_hook._MAX_SCAN_BYTES) not in stderr
+
+
+@pytest.mark.parametrize(
+    "scanned_bytes",
+    [None, True, "1024", 0, -1, pii_checker_hook._MAX_SCAN_BYTES + 1],
+)
+def test_truncation_ignores_invalid_scanned_bytes_and_legacy_counter(
+    monkeypatch, capsys, scanned_bytes
+):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    summary = {"truncated": True, "bytes_scanned": 1024}
+    if scanned_bytes is not None:
+        summary["scanned_bytes"] = scanned_bytes
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"verdict": "pass", "findings": [], "summary": summary}),
+            stderr="",
+        ),
+    )
+    payload = _base(
+        "UserPromptSubmit",
+        prompt="x" * (pii_checker_hook._MAX_SCAN_BYTES + 1),
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert set(output) == {"systemMessage"}
+    assert "Input was truncated for scanning" in output["systemMessage"]
+    assert "Input was truncated for scanning" in stderr
+    assert "truncated to the first" not in output["systemMessage"]
+    assert "truncated to the first" not in stderr
+    assert "1024" not in output["systemMessage"]
+    assert "1024" not in stderr
+
+
+def test_truncation_reports_validated_scanned_bytes_over_legacy_counter(
+    monkeypatch, capsys
+):
+    limit = pii_checker_hook._MAX_SCAN_BYTES
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": limit,
+                        "scanned_bytes": limit - 3,
+                    },
+                }
+            ),
+            stderr="",
+        ),
+    )
+    payload = _base(
+        "UserPromptSubmit",
+        prompt="x" * (limit + 1),
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert set(output) == {"systemMessage"}
+    assert f"truncated to the first {limit - 3} bytes" in output["systemMessage"]
+    assert f"truncated to the first {limit - 3} bytes" in stderr
+    assert f"truncated to the first {limit} bytes" not in stderr
+
+
+def test_oversized_bytes_stdin_is_parsed_and_scanned(monkeypatch, capsys):
+    limit = pii_checker_hook._MAX_SCAN_BYTES
+    texts = []
+
+    def fake_run(args, **kwargs):
+        texts.append(kwargs["input"])
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": limit,
+                        "scanned_bytes": limit,
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+    payload = json.dumps(_base("UserPromptSubmit", prompt="x" * (limit + 1))).encode()
+
+    output, stderr = _run_main(monkeypatch, capsys, payload)
+
+    assert texts == ["x" * (limit + 1)]
+    assert output == {}
+    assert f"truncated to the first {limit} bytes" in stderr
+
+
+def test_input_at_scan_limit_is_not_reported_as_truncated(monkeypatch, capsys):
+    limit = pii_checker_hook._MAX_SCAN_BYTES
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["input"] = kwargs["input"]
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "summary": {"truncated": False, "bytes_scanned": limit},
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+
+    output, stderr = _run_main(
+        monkeypatch,
+        capsys,
+        _base("UserPromptSubmit", prompt="x" * limit),
+    )
+
+    assert len(captured["input"].encode("utf-8")) == limit
+    assert output == {}
+    assert stderr == ""
+
+
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_hook_input_intake_budget_boundary_is_enforced_and_content_free(
+    monkeypatch, capsys, over_budget
+):
+    limit = pii_checker_hook._MAX_HOOK_INPUT_BYTES
+    prefix = (
+        b'{"hook_event_name":"UserPromptSubmit",'
+        b'"session_id":"session-123","prompt":"'
+    )
+    suffix = b'"}'
+    payload_size = limit + 1 if over_budget else limit
+    prompt_size = payload_size - len(prefix) - len(suffix)
+    payload = prefix + b"x" * prompt_size + suffix
+    assert len(payload) == payload_size
+    calls = []
+    run_encodings = []
+
+    def fake_run(args, **kwargs):
+        calls.append(kwargs["input"])
+        run_encodings.append(kwargs.get("encoding"))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "summary": {
+                        "truncated": True,
+                        "bytes_scanned": pii_checker_hook._MAX_SCAN_BYTES,
+                        "scanned_bytes": pii_checker_hook._MAX_SCAN_BYTES,
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    class RecordingStream(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.read_sizes = []
+
+        def read(self, size=-1):
+            self.read_sizes.append(size)
+            return super().read(size)
+
+    stream = RecordingStream(payload)
+    monkeypatch.setattr(
+        pii_checker_hook.sys,
+        "stdin",
+        SimpleNamespace(buffer=stream),
+    )
+    parse_calls = []
+    actual_loads = json.loads
+
+    def tracking_loads(value, *args, **kwargs):
+        parse_calls.append(value)
+        return actual_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pii_checker_hook,
+        "json",
+        SimpleNamespace(
+            loads=tracking_loads,
+            dumps=json.dumps,
+            JSONDecodeError=json.JSONDecodeError,
+        ),
+    )
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+
+    pii_checker_hook.main()
+    captured = capsys.readouterr()
+    output = actual_loads(captured.out)
+    stderr = captured.err
+
+    assert stream.read_sizes == [limit + 1]
+    if over_budget:
+        assert parse_calls == []
+        assert calls == []
+        assert output == {}
+        assert f"exceeds the {limit}-byte intake budget" in stderr
+        assert "not parsed or scanned" in stderr
+        assert "truncated to the first" not in stderr
+        assert "x" * 20 not in stderr
+    else:
+        assert parse_calls[0] == payload.decode("utf-8")
+        assert len(calls) == 1
+        assert run_encodings == ["utf-8"]
+        assert len(calls[0]) == prompt_size
+        assert set(calls[0]) == {"x"}
+        assert output == {}
+        assert "intake budget" not in stderr
+        assert (
+            f"truncated to the first {pii_checker_hook._MAX_SCAN_BYTES} bytes" in stderr
+        )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SimpleNamespace(returncode=1, stdout="", stderr="scanner failed"),
+        SimpleNamespace(returncode=0, stdout="not-json", stderr=""),
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"verdict": "error", "findings": []}),
+            stderr="",
+        ),
+        subprocess.TimeoutExpired(["agent-sec-cli"], 1),
+    ],
+)
+def test_oversized_scan_failure_reports_incomplete_without_byte_claim(
+    monkeypatch, capsys, failure
+):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+
+    def fake_run(*args, **kwargs):
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+    payload = _base(
+        "PreToolUse",
+        tool_input={
+            "command": "echo benign",
+            "pad": "x" * pii_checker_hook._MAX_SCAN_BYTES,
+        },
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, json.dumps(payload))
+
+    assert output == {}
+    assert "Scan of oversized input was incomplete" in stderr
+    assert "no validated scanner result was produced" in stderr
+    assert "no bytes are confirmed scanned" in stderr
+    assert "truncated to the first" not in stderr
+    assert str(pii_checker_hook._MAX_SCAN_BYTES) not in stderr
+    assert "x" * 20 not in stderr
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"hook_event_name":"UserPromptSubmit","prompt":"benign-content-marker-\xff"}',
+        '{"hook_event_name":"UserPromptSubmit","prompt":"benign-content-marker-\ud800"}',
+    ],
+)
+def test_invalid_utf8_hook_input_reports_content_free_diagnostic(
+    monkeypatch, capsys, payload
+):
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("scanner should not run"),
     )
 
     output, stderr = _run_main(monkeypatch, capsys, payload)
 
     assert output == {}
-    assert stderr == ""
+    assert "Hook input could not be processed as UTF-8" in stderr
+    assert "not parsed or scanned" in stderr
+    assert "benign-content-marker" not in stderr
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        UnicodeEncodeError("utf-8", "benign-content-marker", 0, 1, "invalid"),
+        UnicodeDecodeError("utf-8", b"benign-scanner-marker", 0, 1, "invalid"),
+        SimpleNamespace(
+            returncode=0,
+            stdout=b"\xff-benign-scanner-marker",
+            stderr="benign-scanner-marker",
+        ),
+    ],
+)
+def test_scan_encoding_failure_reports_content_free_diagnostic(
+    monkeypatch, capsys, failure
+):
+    run_encodings = []
+
+    def fake_run(_args, **kwargs):
+        run_encodings.append(kwargs.get("encoding"))
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(pii_checker_hook.subprocess, "run", fake_run)
+
+    output, stderr = _run_main(
+        monkeypatch,
+        capsys,
+        _base("UserPromptSubmit", prompt="benign-content-marker"),
+    )
+
+    assert run_encodings == ["utf-8"]
+    assert output == {}
+    assert "Scan was incomplete" in stderr
+    assert "encoded or decoded as UTF-8" in stderr
+    assert "no validated scanner result was produced" in stderr
+    assert "no bytes are confirmed scanned" in stderr
+    assert "truncated to the first" not in stderr
+    assert str(pii_checker_hook._MAX_SCAN_BYTES) not in stderr
+    assert "benign-content-marker" not in stderr
+    assert "benign-scanner-marker" not in stderr
+
+
+def test_unencodable_scan_text_reports_content_free_diagnostic(monkeypatch, capsys):
+    monkeypatch.setattr(
+        pii_checker_hook.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("scanner should not run"),
+    )
+    payload = json.dumps(
+        _base("UserPromptSubmit", prompt="benign-content-marker-\ud800")
+    )
+
+    output, stderr = _run_main(monkeypatch, capsys, payload)
+
+    assert output == {}
+    assert "Scan was incomplete" in stderr
+    assert "encoded or decoded as UTF-8" in stderr
+    assert "no validated scanner result was produced" in stderr
+    assert "no bytes are confirmed scanned" in stderr
+    assert "truncated to the first" not in stderr
+    assert str(pii_checker_hook._MAX_SCAN_BYTES) not in stderr
+    assert "benign-content-marker" not in stderr
 
 
 def test_unexpected_error_is_silent_and_fail_open(monkeypatch, capsys):

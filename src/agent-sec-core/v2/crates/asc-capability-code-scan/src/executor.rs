@@ -60,7 +60,16 @@ impl Default for CodeScanExecutor {
 impl CapabilityExecutor for CodeScanExecutor {
     type Request = CodeScanRequest;
 
-    fn execute(&self, _: &ExecutionControl, request: &CodeScanRequest) -> ActionOutcome {
+    fn execute(&self, control: &ExecutionControl, request: &CodeScanRequest) -> ActionOutcome {
+        if control.cancelled {
+            return error_outcome("scan_cancelled", "scan cancelled".to_owned());
+        }
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         let language = match Language::parse(&request.language) {
             Ok(language) => language,
             Err(error) => {
@@ -74,6 +83,16 @@ impl CapabilityExecutor for CodeScanExecutor {
             }
         };
         let mode = request.mode.as_deref().unwrap_or("regex");
+        if !matches!(mode, "regex" | "llm") {
+            let error = crate::CodeScanError::InvalidMode(mode.to_owned());
+            return ActionOutcome {
+                success: false,
+                exit_code: 1,
+                error: Some(format!("scan error: {error}")),
+                error_type: "ErrInvalidMode".to_owned(),
+                data: Map::new(),
+            };
+        }
         let result = if mode == "llm" {
             match (&self.model_client, &self.initialization_error) {
                 (Some(model_client), _) => {
@@ -104,6 +123,16 @@ impl CapabilityExecutor for CodeScanExecutor {
             },
             data,
         }
+    }
+}
+
+fn error_outcome(error_type: &str, message: String) -> ActionOutcome {
+    ActionOutcome {
+        success: false,
+        exit_code: 1,
+        error: Some(message),
+        error_type: error_type.to_owned(),
+        data: Map::new(),
     }
 }
 
@@ -161,6 +190,96 @@ mod tests {
             base_url: base_url.to_owned(),
             reason: "invalid port number".to_owned(),
         })
+    }
+
+    struct UnexpectedClient;
+
+    impl ModelClient for UnexpectedClient {
+        fn check_model(&self, _: &str) -> bool {
+            panic!("unexpected model probe")
+        }
+
+        fn generate(&self, _: &GenerateRequest<'_>) -> Result<Value, ModelServiceError> {
+            panic!("unexpected model call")
+        }
+
+        fn chat(
+            &self,
+            _: &str,
+            _: &[(&str, &str)],
+            _: &ModelOptions,
+            _: bool,
+            _: u32,
+        ) -> Result<Value, ModelServiceError> {
+            panic!("unexpected model call")
+        }
+    }
+
+    #[test]
+    fn stopped_scan_skips_backend() {
+        let executor = CodeScanExecutor::new(Arc::new(UnexpectedClient));
+        let request = CodeScanRequest {
+            code: "echo hi".to_owned(),
+            language: "bash".to_owned(),
+            rules: None,
+            mode: Some("llm".to_owned()),
+        };
+        let now = std::time::Instant::now();
+        for (cancelled, deadline, kind, message) in [
+            (
+                true,
+                now + std::time::Duration::from_secs(30),
+                "scan_cancelled",
+                "scan cancelled",
+            ),
+            (
+                false,
+                now,
+                "scan_deadline_exceeded",
+                "scan deadline exceeded",
+            ),
+        ] {
+            let result = executor.execute(
+                &ExecutionControl {
+                    cancelled,
+                    deadline,
+                },
+                &request,
+            );
+            assert!(!result.success);
+            assert_eq!(result.exit_code, 1);
+            assert_eq!(result.error_type, kind);
+            assert_eq!(result.error.as_deref(), Some(message));
+            assert!(result.data.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_mode_is_rejected_without_scanning() {
+        let executor = CodeScanExecutor::default();
+        let control = ExecutionControl {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: false,
+        };
+        for mode in ["bogus", ""] {
+            let request = CodeScanRequest {
+                code: "rm -rf /tmp/test".to_owned(),
+                language: "bash".to_owned(),
+                rules: None,
+                mode: Some(mode.to_owned()),
+            };
+            let outcome = executor.execute(&control, &request);
+            assert!(!outcome.success);
+            assert_eq!(outcome.exit_code, 1);
+            assert_eq!(outcome.error_type, "ErrInvalidMode");
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some(
+                    format!("scan error: invalid mode '{mode}'. Choose from: regex, llm").as_str()
+                )
+            );
+            assert!(outcome.data.is_empty());
+        }
     }
 
     #[test]

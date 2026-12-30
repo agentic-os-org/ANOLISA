@@ -5,7 +5,7 @@
 include packaging/install.mk
 include packaging/delivery.mk
 
-.PHONY: build install install-legacy uninstall clean test test-skill test-openclaw-scripts test-openclaw-compat test-openclaw-install test-openclaw-uninstall package-raw test-package-raw help
+.PHONY: build install install-legacy uninstall clean test test-skill test-openclaw-scripts test-openclaw-compat test-openclaw-install test-openclaw-uninstall test-script-fallback-path package-raw test-package-raw help
 
 
 build: build-core build-plugin
@@ -27,7 +27,7 @@ test:
 test-skill:
 	python3 -B tests/test_aw_snapshot_control.py
 
-test-openclaw-scripts: test-openclaw-compat test-openclaw-install test-openclaw-uninstall
+test-openclaw-scripts: test-openclaw-compat test-openclaw-install test-openclaw-uninstall test-script-fallback-path
 
 test-openclaw-compat:
 	bash tests/openclaw-compat.sh
@@ -37,6 +37,9 @@ test-openclaw-install:
 
 test-openclaw-uninstall:
 	bash tests/openclaw-uninstall.sh
+
+test-script-fallback-path:
+	python3 -B tests/test_ckpt_script_fallback_path.py
 
 .PHONY: rpm srpm
 rpm:

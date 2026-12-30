@@ -31,6 +31,19 @@ fn succeeded(event: &SecurityEvent) -> bool {
     event.result == EventResult::Succeeded
 }
 
+/// The skill-ledger command: legacy events record it in `details.result`, V2
+/// audit projections only in `details.request`.
+fn skill_ledger_command(event: &SecurityEvent) -> Option<&str> {
+    [
+        result_of(event).get("command"),
+        request_of(event).get("command"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|command| !command.is_empty())
+}
+
 fn render_counts(counts: &Counts) -> String {
     counts
         .iter()
@@ -321,7 +334,7 @@ pub(crate) fn skill_ledger(events: &[&SecurityEvent]) -> String {
     let mut checks: Vec<&SecurityEvent> = Vec::new();
     let mut certifications: Vec<&SecurityEvent> = Vec::new();
     for event in events {
-        match result_of(event).get("command").and_then(Value::as_str) {
+        match skill_ledger_command(event) {
             Some("check") => checks.push(event),
             Some("certify") => certifications.push(event),
             _ => {}
@@ -426,21 +439,41 @@ fn skill_name(skill_dir: &str) -> String {
         .to_owned()
 }
 
-/// Counts the latest status per skill, for posture and suggestions.
+/// Counts the latest status per skill (legacy) and check verdicts (V2), for
+/// posture and suggestions.
 ///
-/// Same derivation as [`skill_ledger`]'s alert lists, but returned as bare counts
-/// because the posture only needs the totals.
+/// Legacy checks with `request.skill_dir` keep the newest-first per-skill
+/// derivation of [`skill_ledger`]'s alert lists. V2 audit projections omit
+/// `skill_dir` and record `result.verdict` even on failed checks, so non-error
+/// verdicts are accumulated across the window.
 pub(crate) fn skill_ledger_latest_statuses(events: &[&SecurityEvent]) -> Counts {
     let checks: Vec<&SecurityEvent> = events
         .iter()
         .copied()
-        .filter(|event| result_of(event).get("command").and_then(Value::as_str) == Some("check"))
+        .filter(|event| skill_ledger_command(event) == Some("check"))
         .collect();
     let mut counts = Counts::new();
     for (_, event) in latest_check_per_skill(&checks) {
         *counts
             .entry(counter_key(result_of(event), "status", "unknown"))
             .or_default() += 1;
+    }
+    for event in &checks {
+        let has_skill_dir = request_of(event)
+            .get("skill_dir")
+            .and_then(Value::as_str)
+            .is_some_and(|dir| !dir.is_empty());
+        if has_skill_dir {
+            continue;
+        }
+        let Some(verdict) = result_of(event)
+            .get("verdict")
+            .and_then(Value::as_str)
+            .filter(|verdict| !verdict.is_empty() && *verdict != "error")
+        else {
+            continue;
+        };
+        *counts.entry(verdict.to_owned()).or_default() += 1;
     }
     counts
 }
@@ -807,6 +840,67 @@ mod tests {
     }
 
     #[test]
+    fn v2_events_resolve_the_command_from_the_request() {
+        let passed = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "pass"},
+            }),
+        );
+        let failed_check = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 0},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        ));
+        let certified = event(
+            "skill_ledger",
+            "2026-01-02T01:00:00+00:00",
+            json!({
+                "request": {"command": "certify", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "scanStatus": "pass", "verdict": "pass"},
+            }),
+        );
+
+        let rendered = skill_ledger(&[&passed, &failed_check, &certified]);
+        assert!(rendered.contains("  Checks performed: 2 (succeeded: 1, failed: 1)"));
+        assert!(rendered.contains("  Certifications:   1 (pass: 1)"));
+        assert!(!rendered.contains("Skills tracked"));
+    }
+
+    #[test]
+    fn a_legacy_result_command_wins_over_the_request_command() {
+        let mixed = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "scan"},
+                "result": {"command": "check", "status": "pass"},
+            }),
+        );
+        let rendered = skill_ledger(&[&mixed]);
+        assert!(rendered.contains("  Checks performed: 1 (succeeded: 1, failed: 0)"));
+    }
+
+    #[test]
+    fn the_latest_statuses_helper_resolves_the_request_command() {
+        let check = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skill_dir": "/s/a"},
+                "result": {"status": "pass"},
+            }),
+        );
+        let counts = skill_ledger_latest_statuses(&[&check]);
+        assert_eq!(counts.get("pass"), Some(&1));
+    }
+
+    #[test]
     fn the_latest_statuses_helper_matches_the_section() {
         let newest = check("2026-01-02T03:00:00+00:00", "/s/a", "pass");
         let older = check("2026-01-02T01:00:00+00:00", "/s/a", "tampered");
@@ -819,5 +913,171 @@ mod tests {
     fn a_failed_check_never_contributes_a_status() {
         let broken = failed(check("2026-01-02T03:00:00+00:00", "/s/a", "tampered"));
         assert!(skill_ledger_latest_statuses(&[&broken]).is_empty());
+    }
+
+    #[test]
+    fn v2_failed_checks_contribute_deny_and_tampered_verdicts() {
+        let denied = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        ));
+        let tampered = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "tampered", "verdict": "tampered"},
+            }),
+        ));
+        let counts = skill_ledger_latest_statuses(&[&denied, &tampered]);
+        assert_eq!(counts.get("deny"), Some(&1));
+        assert_eq!(counts.get("tampered"), Some(&1));
+    }
+
+    #[test]
+    fn v2_succeeded_checks_contribute_drifted_and_none_verdicts() {
+        let drifted = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "drifted", "verdict": "drifted"},
+            }),
+        );
+        let unchecked = event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "none", "verdict": "none"},
+            }),
+        );
+        let counts = skill_ledger_latest_statuses(&[&drifted, &unchecked]);
+        assert_eq!(counts.get("drifted"), Some(&1));
+        assert_eq!(counts.get("none"), Some(&1));
+    }
+
+    #[test]
+    fn v2_multi_skill_checks_count_verdict_without_status() {
+        let multi_deny = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 2},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny", "resultCount": 2},
+            }),
+        ));
+        let multi_tampered = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 2},
+                "result": {"success": false, "exitCode": 1, "verdict": "tampered", "resultCount": 2},
+            }),
+        ));
+        let counts = skill_ledger_latest_statuses(&[&multi_deny, &multi_tampered]);
+        assert_eq!(counts.get("deny"), Some(&1));
+        assert_eq!(counts.get("tampered"), Some(&1));
+    }
+
+    #[test]
+    fn v2_checks_with_error_or_missing_verdict_are_ignored() {
+        let error_verdict = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "error"},
+            }),
+        ));
+        let missing_verdict = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        ));
+        let empty_verdict = failed(event(
+            "skill_ledger",
+            "2026-01-02T01:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": ""},
+            }),
+        ));
+        let status_only = event(
+            "skill_ledger",
+            "2026-01-02T00:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "deny"},
+            }),
+        );
+        assert!(
+            skill_ledger_latest_statuses(&[
+                &error_verdict,
+                &missing_verdict,
+                &empty_verdict,
+                &status_only,
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn v2_non_check_commands_are_ignored() {
+        let scan = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "scan", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        ));
+        let certify = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "certify", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        ));
+        assert!(skill_ledger_latest_statuses(&[&scan, &certify]).is_empty());
+    }
+
+    #[test]
+    fn mixed_legacy_and_v2_checks_combine_correctly() {
+        let legacy_pass = check("2026-01-02T04:00:00+00:00", "/s/a", "pass");
+        let legacy_older_tampered = check("2026-01-02T01:00:00+00:00", "/s/a", "tampered");
+        let legacy_failed = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"skill_dir": "/s/b"},
+                "result": {"command": "check", "status": "tampered", "verdict": "tampered"},
+            }),
+        ));
+        let v2_deny = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        ));
+        let counts = skill_ledger_latest_statuses(&[
+            &legacy_pass,
+            &legacy_failed,
+            &v2_deny,
+            &legacy_older_tampered,
+        ]);
+        assert_eq!(counts.get("pass"), Some(&1));
+        assert_eq!(counts.get("deny"), Some(&1));
+        assert_eq!(counts.get("tampered"), None);
     }
 }

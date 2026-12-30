@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 Alibaba Cloud
 # Licensed under the Apache License, Version 2.0.
-"""Quantify run-to-run reproducibility across repeats of the same greedy sweep.
+"""Quantify run-to-run reproducibility across repeated sweeps.
 
-The repeats were executed at the runner's default temperature, which is
-``temperature=0``. Nothing here is a sampling error bar: at greedy decoding the
-seed is inert, so what varies between repeats is server-side nondeterminism plus
-the agent's own reaction to it (tool ordering, retries, wall-clock). That makes
-this the right tool to answer "how stable is a single L4 number", and the wrong
-tool to answer "what is the variance of the model".
+Only label the comparison greedy if every contributing sweep records a zero
+temperature. Otherwise the observed spread can also reflect sampling or
+configuration changes.
 
 For every arm and every instance measured in two or more repeats it reports the
 spread of prompt tokens and requests as a coefficient of variation, plus how often
@@ -26,25 +23,59 @@ import os
 import re
 import statistics as st
 
+from analyze_runs import ACTIVATION_FAILURE_MARKERS, disputed_instances
+
+EXCLUSION_NOTICE = "token-report instance exclusions (per-turn vs aggregate mismatch):"
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
 def hosts(runs):
     out = {}
+    ignored = []
     for d in sorted(glob.glob(f"{glob.escape(runs)}/host*")):
         if not os.path.isdir(d):
             continue
         name = os.path.basename(d)
         slot = name.split("-", 1)[0]
+        # Match the numbered slots used by the solve-rate report.
+        if not re.fullmatch(r"host[0-9]+", slot):
+            arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
+            if any(os.path.isdir(arm) for arm in arms):
+                raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
+            ignored.append(name)
+            continue
         if slot in out:
             raise SystemExit(
                 f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
             )
         out[slot] = name
     if not out:
-        raise SystemExit(f"no host* run trees under {runs}")
+        found = f" (found: {', '.join(ignored)})" if ignored else ""
+        raise SystemExit(f"no numbered host<N>[-suffix] run trees under {runs}{found}")
     return out
+
+
+def publication_failed(base):
+    # Older runners logged exclusions before mv. A second collect keeps a
+    # destination-only report, so its presence cannot prove publication.
+    selection = f"{base}/selection.json"
+    if os.path.exists(selection):
+        try:
+            with open(selection, encoding="utf-8") as stream:
+                attempt = json.load(stream)
+        except (OSError, ValueError):
+            return True
+        if not isinstance(attempt, dict):
+            return True
+        if "attempt_complete" in attempt or "attempt_exit" in attempt:
+            return (
+                attempt.get("attempt_complete") is not True
+                or attempt.get("attempt_exit") != 0
+            )
+    # Pre-status runs leave the unpublished mktemp candidate beside report.json.
+    return bool(glob.glob(f"{glob.escape(base)}/.token-report.*"))
 
 
 def read_cell(runs, hdir, repeat, arm):
@@ -58,40 +89,80 @@ def read_cell(runs, hdir, repeat, arm):
     if not os.path.exists(summary_path):
         return None
     completed, active = False, False
+    in_arm = failed = flagged = False
+    temperature = None
+    excluded = set()
     with open(summary_path, encoding="utf-8") as summary:
         for line in summary:
             start = re.search(r"sweep repeat=\d+ arms=([^ ]+)", line)
             if start:
                 active = arm in start.group(1).split(",")
                 if active:
-                    completed = False
+                    # Retries can change the temperature for just one arm.
+                    # Legacy "unset" headers do not record a numeric value.
+                    fields = re.findall(r"(?:^|\s)temperature=(\S*)", line)
+                    temperature = fields[0] if len(fields) == 1 else None
+                    completed = in_arm = failed = False
+                    excluded.clear()
+            elif active and line.startswith("[sweep] --- arm "):
+                in_arm = line.split()[3:4] == [arm]
+                if in_arm:
+                    failed = False
+                    excluded.clear()
             elif active and "all arms produced evidence-backed results" in line:
                 completed = True
+                flagged = False
             elif active and (
                 bad := re.search(r"arms whose evidence did not hold:([^\n]*)", line)
             ):
-                completed = arm not in bad.group(1).split()
+                # Older sweeps flagged the whole arm for a per-instance
+                # mismatch. Be stricter than guard_clean: without a notice
+                # we cannot distinguish that case from an unlogged failure.
+                # A report left on disk may belong to an earlier attempt.
+                flagged = arm in bad.group(1).split()
+                completed = not flagged or (bool(excluded) and not failed)
+            elif active and in_arm:
+                if any(marker in line for marker in ACTIVATION_FAILURE_MARKERS):
+                    failed = True
+                if line.removeprefix("[sweep]").lstrip().startswith(EXCLUSION_NOTICE):
+                    excluded.update(line.partition(EXCLUSION_NOTICE)[2].split())
     if not completed:
         return None
     base = f"{runs}/{hdir}/out/repeat-{repeat}/arm-{arm}"
+    if flagged and publication_failed(base):
+        return None
     rep_path = f"{base}/report.json"
     if not os.path.exists(rep_path):
         return None
-    inst = json.load(open(rep_path)).get("instances", {})
+    with open(rep_path, encoding="utf-8") as stream:
+        report = json.load(stream)
+    excluded.update(disputed_instances(report))
+    inst = report.get("instances", {})
     out = {}
     for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
         res = json.load(open(f))
         iid = res["instance_id"]
         tok = inst.get(iid)
-        if not tok or tok.get("aggregate_agrees") is False:
+        if iid in excluded or not tok:
             continue
         out[iid] = {
             "prompt_tokens": tok.get("prompt_tokens"),
             "requests": tok.get("requests"),
             "ok": bool(res.get("success")) and bool(res.get("patch_produced")),
             "duration": res.get("duration_seconds"),
+            "temperature": temperature,
         }
     return out
+
+
+def is_greedy(temperature: str | None) -> bool:
+    # Match the runner's float parsing, including .0, +0 and 0e0.
+    if temperature is None:
+        return False
+    try:
+        return float(temperature) == 0
+    except ValueError:
+        return False
 
 
 def cv(values):
@@ -168,28 +239,32 @@ def main():
             for d in glob.glob(
                 f"{glob.escape(args.runs)}/{glob.escape(hdir)}/out/repeat-{r}/arm-*"
             )
-            if os.path.basename(d).split("-", 1)[1]
+            if os.path.isdir(d) and re.fullmatch("arm-[a-z]", os.path.basename(d))
         }
     )
 
     per_arm, coverage, excluded_cells = {}, {}, []
+    temperatures = set()
     for arm in arms:
         series, present = [], {}
+        owners = {}
         for host, hdir in hosts_map.items():
             cells = {}
             for r in repeats:
                 cell = read_cell(args.runs, hdir, r, arm)
                 if cell is not None:
                     cells[r] = cell
+                    # A completed empty repeat still constrains the intersection.
+                    if cell:
+                        continue
+                    reason = "all instances excluded or no results"
                 elif os.path.isdir(f"{args.runs}/{hdir}/out/repeat-{r}/arm-{arm}"):
-                    excluded_cells.append(
-                        {
-                            "host": host,
-                            "arm": arm,
-                            "repeat": r,
-                            "reason": "incomplete or invalid attempt/report",
-                        }
-                    )
+                    reason = "incomplete or invalid attempt/report"
+                else:
+                    continue
+                excluded_cells.append(
+                    {"host": host, "arm": arm, "repeat": r, "reason": reason}
+                )
             present[host] = sorted(cells)
             common = (
                 set.intersection(*(set(c) for c in cells.values())) if cells else set()
@@ -198,13 +273,23 @@ def main():
                 obs = [cells[r][iid] for r in sorted(cells)]
                 if len(obs) >= 2:
                     series.append(obs)
+                    temperatures.update(v["temperature"] for v in obs)
+                    # Each series contributes one instance, regardless of its length.
+                    if iid in owners:
+                        raise SystemExit(
+                            f"overlapping task {iid!r} in arm {arm} repeat series: "
+                            f"{owners[iid]} and {hdir}"
+                        )
+                    owners[iid] = hdir
         coverage[arm] = present
         per_arm[arm] = summarise(series) if series else {"instances_compared": 0}
 
+    method = "per-instance spread across observed repeats"
+    if temperatures and all(is_greedy(t) for t in temperatures):
+        method += " with recorded greedy decoding (temp=0)"
+
     doc = {
-        "method": "per-instance spread across repeats of the same greedy (temp=0) "
-        "sweep; measures reproducibility and server-side nondeterminism, "
-        "NOT sampling variance -- the seed is inert at temperature 0",
+        "method": method,
         "excluded_cells": excluded_cells,
         "repeats_requested": repeats,
         "repeats_present_by_arm_host": coverage,

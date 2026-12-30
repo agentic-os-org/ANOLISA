@@ -24,6 +24,11 @@ use std::collections::BTreeMap;
 pub const LUA_LSM_PLAN_FORMAT: &str = "lua-lsm.file-protection.v1";
 /// Stable route retained in deployment cleanup records.
 pub const LUA_LSM_ROUTE: &str = "lua-lsm";
+/// Template revision persisted with deployment evidence; bump it when the
+/// generated control-command semantics change.
+pub const LUA_LSM_TEMPLATE_REVISION: u32 = 2;
+/// First template revision implementing the bounded `drain` control command.
+pub const LUA_LSM_DRAIN_TEMPLATE_REVISION: u32 = 2;
 /// Private bootstrap commands and durable deployment confirmations.
 pub const DEFAULT_STATE_DIRECTORY: &str = "/var/lib/agent-sec/lua-lsm";
 

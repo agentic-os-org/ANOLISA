@@ -69,8 +69,11 @@ aw service stop --config aw.yaml
   客户端须保持 `cwd` 与 `config.toml` 不变且不传 `thread/start.config` 覆盖；恢复、分叉与配置写入需受控 RPC 边界。
 - **安全与结果替换**：`tool.before` 为 `required` 时，AW 在启动前拒绝其他原生 `PreToolUse` Hook，防止并行 Hook
   在检查后改写参数（非 `required` 时 AW 仅对原输入背书）。`scan_tool_output`（`pii.output_mode: replace_result`）
-  将普通模型文本中检出的 PII 替换为固定提示；替换失败在 `report` 与 `withhold_result` 下均返回
-  `AW result withheld`（后者同时扣留无受支持文本投影的命中结果）。`PostToolUse` 最多接收 4 MiB 以识别未命中工具并放行；
+  将普通模型文本中检出的 PII 替换为固定提示。若替换失败，配置了 `withhold_result` 或未启用
+  `best_effort` 的 `report` 步骤会返回 `AW result withheld`。
+  若命中的结果缺少受支持的文本投影，`withhold_result` 步骤也会扣留结果。
+  后续步骤无法解除扣留。若最后一步未匹配该工具，Codex 仍会收到最近一次检查通过的替换结果。
+  `PostToolUse` 最多接收 4 MiB 以识别未命中工具并放行；
   命中结果仍限 1 MiB；无法识别或超 4 MiB 时暂扣。启用替换时拒绝 Code Mode 与其他 `PostToolUse` Hook。
   替换不覆盖 Code Mode、未触发 `PostToolUse` 的失败、策略前捕获、遥测、终端流式输出及原生 Hook 命令失败。
   详见[能力矩阵](../../../../user-guide/zh/aw/capabilities.md)与[原生矩阵](../../../../../src/aw/tests/native-matrix.json)。
@@ -126,6 +129,37 @@ return forwardCodexResponses(payload, text => redactor.text(text), (checked, cou
   可选 `id`/`call_id` 须为字符串，`status` 须为 `in_progress`/`completed`/`incomplete`。远程 URL、文件引用、
   未知块／字段、间接会话或脱敏失败均中止转发并返回错误。AW Provider 在网关脱敏前看到原文；shell `aggregatedOutput`、
   MCP `item/completed.result`、转录与通知消费者需单独保护。AW 输入检查为 `required` 时拒绝并行凭证 `PreToolUse`。
+
+### 在发送前检查 Responses
+
+网关能控制每次 Responses POST 时，可使用 `createCodexResponsesSender`。
+默认 CLI 和网关 worker 配置不提供此检查。单独配置
+[SDK 模型策略](../deployment/native-sdk.md#在模型发送前检查每次尝试)，设置 `availability: "required"`。
+将 SDK 会话 ID 绑定到已认证的 Codex 线程 ID。拒绝无法确认线程和任务归属的请求。
+
+在重试循环前创建发送器。仅在已知时传入原生 `turnId`。
+在 `payload` 中提供最终模型和显式输入。使用选定的 Responses 地址和当前取消信号发送请求。
+
+```js
+import { createCodexResponsesSender } from "@anolisa/aw-sdk/codex-gateway";
+
+const send = createCodexResponsesSender(session, { turnId, signal });
+const attempt = (payload, url, threadId) => send(
+  payload, text => redactor.text(text),
+  body => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body, redirect: "error", signal,
+  }),
+  { threadId },
+);
+```
+
+每次重试或切换备用模型时调用 `attempt`。工具续轮需创建新发送器。
+发送器先执行现有凭据过滤，再将结果序列化一次，以 `api: "responses"` 调用
+`beforeModelRequest`。只有已检查且返回 `continue` 时，才会发送同一份 UTF-8 字符串。
+凭据过滤或检查失败会终止该发送器。策略显式拒绝时，发送器会终止并抛出
+`@anolisa/aw-sdk/sources` 导出的 `SourceDenied`。关闭传输层的自动重试和协议转换。
+此检查不覆盖 CLI 直连和其他上游路径。
 
 ## 在 app-server 初始化后挂接
 

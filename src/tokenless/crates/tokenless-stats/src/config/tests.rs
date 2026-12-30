@@ -1018,3 +1018,33 @@ fn load_for_post_tool_skips_file_read_without_rollout_env() {
     assert_eq!(with_file_retention.stats_text_retention_days(), None);
     assert_eq!(with_file_retention.exclude_commands, vec!["custom-cli"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn save_stats_enabled_through_symlink_keeps_link_and_updates_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("real-config.json");
+    std::fs::write(
+        &target,
+        "{\"stats_enabled\":true,\"sls_enabled\":false,\"note\":\"keep me\"}",
+    )
+    .unwrap();
+    let link = dir.path().join("config.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let _guard = ConfigPathEnvGuard::new(link.clone(), "1", "1", "1");
+
+    TokenlessConfig::save_stats_enabled(false).unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "config.json symlink must be retained"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved["stats_enabled"], false);
+    assert_eq!(saved["sls_enabled"], false);
+    assert_eq!(saved["note"], "keep me");
+}

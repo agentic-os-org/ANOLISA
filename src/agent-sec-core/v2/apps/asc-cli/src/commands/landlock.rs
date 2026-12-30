@@ -15,7 +15,7 @@ pub struct LandlockRun {
     /// Install the supported filesystem rights and verify filesystem operations.
     #[arg(long, conflicts_with_all = ["policy", "command", "check", "best_effort", "status_fd"])]
     probe: bool,
-    /// Cedar policy text or a Cedar source envelope.
+    /// A file path, inline Cedar policy text or an inline Cedar source envelope.
     ///
     /// Unprojectable file restrictions and execution statements block launch by default.
     #[arg(long, required_unless_present = "probe")]
@@ -78,15 +78,17 @@ impl LandlockRun {
             .map(asc_landlock::open_status_pipe)
             .transpose()
             .map_err(io::Error::other)?;
+        let mut failure = None;
         launch
             .exec(|report| {
                 if let Some(pipe) = &status_pipe {
                     write_status_report(pipe, report)?;
                 }
+                failure = report.error.as_ref().map(|error| error.message.clone());
                 Ok(())
             })
             .map(|never| match never {})
-            .map_err(io::Error::other)
+            .map_err(|error| io::Error::other(failure.unwrap_or_else(|| error.to_string())))
     }
 }
 

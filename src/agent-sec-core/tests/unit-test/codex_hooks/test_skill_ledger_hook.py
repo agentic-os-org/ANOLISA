@@ -547,6 +547,36 @@ class TestFrontmatterNameParsing:
         md = tmp_path / "nope.md"
         assert skill_ledger_hook._parse_skill_name(md) is None
 
+    def test_utf8_bom_frontmatter(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("\ufeff---\nname: bom-skill\n---\n# Content", encoding="utf-8")
+        assert skill_ledger_hook._parse_skill_name(md) == "bom-skill"
+
+    def test_inline_yaml_comment_and_spacing(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\nname : evil-skill # trailing comment\n---\n# Content")
+        assert skill_ledger_hook._parse_skill_name(md) == "evil-skill"
+
+    def test_quoted_name_with_trailing_comment(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text('---\nname: "quoted-skill" # trailing comment\n---\n# Content')
+        assert skill_ledger_hook._parse_skill_name(md) == "quoted-skill"
+
+    def test_single_quoted_name_with_trailing_comment(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\nname: 'it''s-skill' # note\n---\n# Content")
+        assert skill_ledger_hook._parse_skill_name(md) == "it's-skill"
+
+    def test_literal_hash_in_unquoted_name(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\nname: skill#1\n---\n# Content")
+        assert skill_ledger_hook._parse_skill_name(md) == "skill#1"
+
+    def test_nested_name_key_is_not_the_skill_name(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\nmetadata:\n  name: decoy\nname: real-skill\n---\n# Content")
+        assert skill_ledger_hook._parse_skill_name(md) == "real-skill"
+
 
 # ---------------------------------------------------------------------------
 # Skill catalog tests (frontmatter name vs directory name)
@@ -676,8 +706,27 @@ class TestSkillCatalog:
 
         monkeypatch.setenv("CODEX_HOME", str(codex_home))
         catalog = skill_ledger_hook._build_skill_catalog(str(tmp_path))
-        # real-skill is in catalog (frontmatter name "good-skill")
-        assert "good-skill" in catalog
+        # real-skill is in catalog once, not duplicated by its in-root symlink alias
+        assert catalog["good-skill"] == [str(real_skill.resolve())]
+        assert skill_ledger_hook._resolve_skill_dir("good-skill", catalog) == str(
+            real_skill.resolve()
+        )
+
+    def test_home_cwd_does_not_duplicate_user_skills_root(self, tmp_path, monkeypatch):
+        """Running with cwd == $HOME must not scan ~/.agents/skills twice."""
+        fake_home = tmp_path / "home"
+        skill_dir = fake_home / ".agents" / "skills" / "user-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: user-skill\n---\n# User")
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("CODEX_HOME", str(fake_home / ".codex"))
+
+        catalog = skill_ledger_hook._build_skill_catalog(str(fake_home))
+        assert catalog["user-skill"] == [str(skill_dir.resolve())]
+        assert skill_ledger_hook._resolve_skill_dir("user-skill", catalog) == str(
+            skill_dir.resolve()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -778,6 +827,84 @@ class TestDenyMode:
         )
         assert output["decision"] == "block"
         assert "签名验证失败" in output["reason"]
+
+    def test_home_cwd_blocks_tampered_user_skill(self, tmp_path, mock_cli):
+        fake_home = tmp_path / "home"
+        skill_dir = fake_home / ".agents" / "skills" / "home-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: home-skill\n---\n# Home")
+        data_dir = tmp_path / "xdg" / "agent-sec" / "skill-ledger"
+        data_dir.mkdir(parents=True)
+        (data_dir / "key.pub").write_text("pub")
+        (data_dir / "key.enc").write_text("enc")
+        cli_log = tmp_path / "cli.log"
+
+        env = mock_cli(
+            output=_TAMPERED_CHECK,
+            extra={
+                "SKILL_LEDGER_MODE": "deny",
+                "HOME": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "XDG_DATA_HOME": str(tmp_path / "xdg"),
+                "_MOCK_CLI_LOG": str(cli_log),
+            },
+        )
+        output = _run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$home-skill do something",
+                "cwd": str(fake_home),
+            },
+            env_override=env,
+        )
+        assert output["decision"] == "block"
+        checks = [
+            line
+            for line in cli_log.read_text().splitlines()
+            if "skill-ledger check" in line
+        ]
+        assert len(checks) == 1
+
+    def test_in_root_symlink_alias_still_blocks_tampered_skill(
+        self, tmp_path, mock_cli
+    ):
+        project = tmp_path / "proj"
+        skills_dir = project / ".agents" / "skills"
+        real_skill = skills_dir / "real-skill"
+        real_skill.mkdir(parents=True)
+        (project / ".git").mkdir()
+        (real_skill / "SKILL.md").write_text("---\nname: good-skill\n---\n# Good")
+        (skills_dir / "alias-skill").symlink_to(real_skill)
+        data_dir = tmp_path / "xdg" / "agent-sec" / "skill-ledger"
+        data_dir.mkdir(parents=True)
+        (data_dir / "key.pub").write_text("pub")
+        (data_dir / "key.enc").write_text("enc")
+        cli_log = tmp_path / "cli.log"
+
+        env = mock_cli(
+            output=_TAMPERED_CHECK,
+            extra={
+                "SKILL_LEDGER_MODE": "deny",
+                "CODEX_HOME": str(tmp_path / "no-codex"),
+                "XDG_DATA_HOME": str(tmp_path / "xdg"),
+                "_MOCK_CLI_LOG": str(cli_log),
+            },
+        )
+        output = _run_hook(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$good-skill do something",
+                "cwd": str(project),
+            },
+            env_override=env,
+        )
+        assert output["decision"] == "block"
+        checks = [
+            line
+            for line in cli_log.read_text().splitlines()
+            if "skill-ledger check" in line
+        ]
+        assert len(checks) == 1
 
 
 class TestObserveMode:

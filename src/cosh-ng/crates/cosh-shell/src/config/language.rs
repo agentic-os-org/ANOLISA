@@ -58,6 +58,20 @@ pub fn resolve_language_setting(setting: LanguageSetting) -> Language {
     }
 }
 
+/// Session language after persisting `value` as `ui.language`.
+///
+/// An active `COSH_SHELL_LANG` override keeps precedence over the saved
+/// setting — the same folding `load_config` applies at startup — so a save
+/// must not move a live session off the override that `language_config_status`
+/// reports as `source: env`.
+pub(crate) fn resolve_saved_session_language(value: &str) -> Option<Language> {
+    let setting = std::env::var("COSH_SHELL_LANG")
+        .ok()
+        .and_then(|env| parse_language_setting(&env))
+        .or_else(|| parse_language_setting(value))?;
+    Some(resolve_language_setting(setting))
+}
+
 pub fn detect_language_from_env() -> Language {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
@@ -313,6 +327,50 @@ mod localization_tests {
                 "{all:?}/{messages:?}/{lang:?}"
             );
         }
+    }
+
+    // Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+    library_tests! {
+    #[test]
+    fn localization_saved_session_language_keeps_env_override_precedence() {
+        let _guard = crate::diagnostics::test_env::env_guard();
+        let _env = Environment::set(&[
+            ("LC_ALL", Some("en_US.UTF-8")),
+            ("COSH_SHELL_LANG", Some("en-US")),
+        ]);
+        assert_eq!(
+            resolve_saved_session_language("zh-CN"),
+            Some(Language::EnUs),
+            "env override must survive saving a different value"
+        );
+        assert_eq!(resolve_saved_session_language("auto"), Some(Language::EnUs));
+        let _unset = Environment::set(&[("COSH_SHELL_LANG", None)]);
+        assert_eq!(
+            resolve_saved_session_language("zh-CN"),
+            Some(Language::ZhCn)
+        );
+        assert_eq!(
+            resolve_saved_session_language("auto"),
+            Some(Language::EnUs),
+            "auto follows the locale environment"
+        );
+        let _invalid = Environment::set(&[("COSH_SHELL_LANG", Some("nope"))]);
+        assert_eq!(
+            resolve_saved_session_language("zh-CN"),
+            Some(Language::ZhCn),
+            "an invalid env override must fall back to the saved value"
+        );
+        assert_eq!(
+            resolve_saved_session_language("auto"),
+            Some(Language::EnUs),
+            "an invalid env override lets auto follow the locale environment"
+        );
+        assert_eq!(
+            resolve_saved_session_language("nope"),
+            None,
+            "an invalid env override must not mask an invalid saved value"
+        );
+    }
     }
 
     #[test]

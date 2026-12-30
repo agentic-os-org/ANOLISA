@@ -99,13 +99,28 @@ ws-ckpt rollback --workspace ~/my-workspace -s initial
 
 # 删除快照
 ws-ckpt delete --workspace ~/my-workspace -s feature
+
+# 从快照派生一个独立工作区（父目录需存在，目标路径需不存在）
+ws-ckpt fork --workspace ~/my-workspace -s initial --destination ~/my-workspace-variant
+
+# 查看工作区的 fork 来源树
+ws-ckpt tree --workspace ~/my-workspace-variant
 ```
+
+`init` 只接受目录路径；相对路径以调用者当前工作目录为基准。`ws-*` 裸名称是
+路径，不是注册表 ID。已注册路径会返回 `AlreadyInitialized`，不会再次迁移。
+
+`fork` 创建的工作区拥有独立可写子卷和一个 pinned 的 `fork-initial` 检查点，源工作区
+与 fork 的后续写入互不影响。来源记录保存在新工作区的 `fork-origin.json` 中，可用
+`tree --all` 查看整棵派生树。详见
+[用户指南](../../docs/user-guide/zh/ws-ckpt/cli-reference.md#从快照创建独立工作区)。
 
 ### 快照管理
 
 Hermes 的 `ws-ckpt-list` 工具也支持用 `{"limit":20}` 获取一页，再用
-`{"limit":20,"cursor":"<next_cursor>"}` 继续。仅在 `next_cursor:null` 时结束；
-`{}` 仍返回完整表格。详见[用户指南](../../docs/user-guide/zh/ws-ckpt/framework-integration.md#hermes-快照列表分页)。
+`{"limit":20,"cursor":"<next_cursor>"}` 继续。添加 `"reverse":true` 可从最新快照
+开始，且每次续页都必须重复该参数。仅在 `next_cursor:null` 时结束；`{}` 仍返回完整表格。
+详见[用户指南](../../docs/user-guide/zh/ws-ckpt/framework-integration.md#hermes-快照列表分页)。
 
 ```bash
 # 列出工作区所有快照

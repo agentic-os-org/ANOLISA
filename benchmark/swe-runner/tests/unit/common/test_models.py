@@ -204,3 +204,48 @@ class TestInstanceResult:
         assert result.prediction is None
         assert result.agent_result == agent_result
         assert result.success is False
+
+
+class TestRegistryPortValidation:
+    """Reject leading-zero and overlong ports consistently with docker_refs."""
+
+    @pytest.mark.parametrize("host", ["Registry", "127.0.0.1", "[::1]"])
+    def test_padding_is_preserved_only_in_evaluation(self, host: str) -> None:
+        from swe_runner.common.models import EvaluationConfig, validate_docker_pull_registry
+
+        value = f"{host}:0065535/team"
+        assert EvaluationConfig(namespace=value).namespace == value
+        with pytest.raises(ValueError):
+            validate_docker_pull_registry(value)
+        for port in ("000", "0065536", "0５", "0" * 5000 + "65536"):
+            with pytest.raises(ValidationError):
+                EvaluationConfig(namespace=f"{host}:{port}/team")
+
+    @pytest.mark.parametrize(
+        "registry",
+        [
+            "127.0.0.1:00080",
+            "127.0.0.1:" + "0" * 5000 + "80",
+            "[::1]:00080",
+            "127.0.0.1:0",
+            "127.0.0.1:01",
+        ],
+    )
+    def test_validate_docker_pull_registry_rejects_leading_zero_ports(
+        self, registry: str
+    ) -> None:
+        from swe_runner.common.models import validate_docker_pull_registry
+
+        with pytest.raises(ValueError):
+            validate_docker_pull_registry(registry)
+
+    @pytest.mark.parametrize(
+        "registry",
+        ["127.0.0.1:80", "[::1]:5000", "registry.example.com:65535"],
+    )
+    def test_validate_docker_pull_registry_accepts_canonical_ports(
+        self, registry: str
+    ) -> None:
+        from swe_runner.common.models import validate_docker_pull_registry
+
+        assert validate_docker_pull_registry(registry) == registry

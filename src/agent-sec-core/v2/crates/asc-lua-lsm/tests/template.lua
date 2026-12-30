@@ -292,6 +292,56 @@ assert(module.file_mprotect(vma, 1, 1) == false)
 current = admin
 assert(module.file_permission(file(exact, "/exact"), 4) == true)
 assert(module.file_permission(fault, 4) == true)
+-- Bounded drain: fresh counters for one module instance.
+shared.state = { incr = incr }
+cache(shared.state)
+local function status(name)
+  current = admin
+  return module.file_open(file({}, "/control/" .. name))
+end
+local allowed, code = status("drain")
+assert(allowed == false and code == ACK)
+-- Sealing is idempotent and rejects every member producer.
+allowed, code = status("drain")
+assert(allowed == false and code == ACK)
+for _, name in ipairs({"root_candidate/42", "seed_root/42", "seed/46", "member/46",
+    "begin/" .. string.rep("c", 32), "sent/46"}) do
+  allowed, code = status(name)
+  assert(allowed == false and code == errno.EPERM, name .. ": " .. tostring(code))
+end
+assert(not shared.state.root_pid)
+-- A live member keeps ever ahead of exited and blocks draining.
+shared.state = { incr = incr }
+cache(shared.state)
+tasks[46] = process(nil)
+allowed, code = status("seed/46")
+assert(allowed == false and code == ACK)
+allowed, code = status("drain")
+assert(allowed == false and code == errno.ESRCH and not shared.state.sealed)
+-- A fork between the fence reads must not prove an empty set.
+tasks[47] = process(nil)
+status("seed/47")
+local original_incr, injected = shared.state.incr, false
+shared.state.incr = function(dict, name, delta)
+  if name == "exited" and delta == 0 and not injected then
+    injected = true
+    local ok, inner = module.file_open(file({}, "/control/seed/48"))
+    assert(ok == false and inner == ACK)
+  end
+  return original_incr(dict, name, delta)
+end
+tasks[48] = process(nil)
+allowed, code = status("drain")
+assert(injected and allowed == false and code == errno.EAGAIN and not shared.state.sealed)
+shared.state.incr = original_incr
+-- Only equal fences with ever == exited seal the instance.
+for _, pid in ipairs({46, 47, 48}) do module.task_free(tasks[pid]) end
+allowed, code = status("drain")
+assert(allowed == false and code == ACK)
+allowed, code = status("drain")
+assert(allowed == false and code == ACK)
+allowed, code = status("seed/46")
+assert(allowed == false and code == errno.EPERM)
 if arg[2] then
   local generated = assert(loadfile(arg[2]))()
   current = child

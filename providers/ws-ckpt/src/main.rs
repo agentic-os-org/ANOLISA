@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    const USAGE: &str = "usage: aw-provider-ws-ckpt --cli ABSOLUTE_PATH";
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.split_first() {
         Some((command, rest)) if command == "policy" => {
@@ -30,8 +31,12 @@ async fn main() -> Result<()> {
         _ => {}
     }
     let cli = match args.as_slice() {
+        [flag] if flag == "--help" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
         [flag, path] if flag == "--cli" && Path::new(path).is_absolute() => Path::new(path),
-        _ => return Err("usage: aw-provider-ws-ckpt --cli ABSOLUTE_PATH".into()),
+        _ => return Err(USAGE.into()),
     };
     let mut bytes = Vec::new();
     io::stdin()
@@ -173,18 +178,13 @@ async fn dispatch(
 }
 
 fn checkpoint_id(workspace: &str, event: &Value) -> std::result::Result<String, &'static str> {
-    let target = event["agent"]["binding_id"]
-        .as_str()
-        .ok_or("missing_submission_identity")?;
-    let instance = event["agent"]["instance_id"]
-        .as_str()
-        .ok_or("missing_submission_identity")?;
-    let session = event["session_id"]
-        .as_str()
-        .ok_or("missing_submission_identity")?;
-    let turn = event["turn_id"]
-        .as_str()
-        .ok_or("missing_submission_identity")?;
+    fn required(field: &Value) -> std::result::Result<&str, &'static str> {
+        field.as_str().ok_or("missing_submission_identity")
+    }
+    let target = required(&event["agent"]["binding_id"])?;
+    let instance = required(&event["agent"]["instance_id"])?;
+    let session = required(&event["session_id"])?;
+    let turn = required(&event["turn_id"])?;
     // Each Scope numbers submissions independently, even if it uses the same session name.
     let key = json!(["aw-ws-ckpt/v2", workspace, target, instance, session, turn]);
     let digest = Sha256::digest(key.to_string().as_bytes());
@@ -216,38 +216,41 @@ mod tests {
         assert_ne!(checkpoint_id("/workspace", &event).unwrap(), initial);
     }
 
+    async fn dispatch_without_policy(
+        request: &Value,
+    ) -> std::result::Result<serde_json::Map<String, Value>, &'static str> {
+        dispatch(request, Path::new("/ws-ckpt"), Path::new("/"), || {
+            unreachable!("configuration checks must not read policy state")
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn configured_binding_is_rejected_during_validation() {
         let mut request = json!({
             "method": "validate_config",
             "config": {},
         });
-        let unused_path = || unreachable!("validation must not read policy state");
-        assert!(
-            dispatch(&request, Path::new("/ws-ckpt"), Path::new("/"), unused_path)
-                .await
-                .is_ok()
-        );
+        assert!(dispatch_without_policy(&request).await.is_ok());
         request["config"]["policy_file"] = json!("/legacy.json");
         assert_eq!(
-            dispatch(&request, Path::new("/ws-ckpt"), Path::new("/"), unused_path).await,
+            dispatch_without_policy(&request).await,
             Err("policy_file_is_provider_managed")
         );
         request["config"] = json!({"workspace":"/project"});
         assert_eq!(
-            dispatch(&request, Path::new("/ws-ckpt"), Path::new("/"), unused_path).await,
+            dispatch_without_policy(&request).await,
             Err("workspace_is_provider_managed")
         );
     }
 
     #[tokio::test]
     async fn misspelled_config_fields_are_rejected_before_using_the_binding() {
-        let unused_path = || unreachable!("invalid configuration must not read policy state");
         for method in ["validate_config", "invoke"] {
             for field in ["skill", "skils"] {
                 let request = json!({"method": method, "config": { (field): {} }});
                 assert_eq!(
-                    dispatch(&request, Path::new("/ws-ckpt"), Path::new("/"), unused_path).await,
+                    dispatch_without_policy(&request).await,
                     Err("invalid_skill_configuration")
                 );
             }

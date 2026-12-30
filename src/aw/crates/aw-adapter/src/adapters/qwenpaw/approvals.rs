@@ -14,16 +14,16 @@ pub(crate) fn approval_routes(_: &str) -> aw_core::routes::RouteOptions<'static>
 pub(crate) fn approval_capabilities() -> Capabilities {
     let mut caps = crate::adapter::catalog::QWENPAW.capabilities(PROFILE, "app-tool-approvals");
     caps.events.clear();
-    for event in ["tool.before", "permission.request"] {
-        caps.events.insert(
-            event.into(),
-            vec!["observe".into(), "block".into(), "ask".into()],
-        );
-    }
+    crate::deployment::set_approval_only_effects(&mut caps);
     caps
 }
 
 pub(crate) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("model.before_request")
+        && (caps.version != "2.2.2.post1" || caps.entrypoint != "app")
+    {
+        return Err("QwenPaw model checks require the 2.2.2.post1 resident App".into());
+    }
     let interactive = caps.events.contains_key("permission.request")
         || caps.events.values().flatten().any(|effect| effect == "ask");
     if interactive || caps.entrypoint == "app-tool-approvals" {

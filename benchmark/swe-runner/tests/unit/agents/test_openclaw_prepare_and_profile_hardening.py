@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.openclaw.adapter import OpenClawAdapter
 from swe_runner.agents.openclaw.config import load_openclaw_config, resolve_openclaw_config_path
 from swe_runner.agents.openclaw.profile import OpenClawCaseProfile, OpenClawCaseProfileManager
@@ -449,6 +450,60 @@ def test_remove_stale_agent_containers_swallows_docker_errors(
 # ---------------------------------------------------------------------------
 # adapter.py hardening
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        ("settings", "missing"),
+        ("settings", "directory"),
+        ("adapter", "missing"),
+        ("adapter", "directory"),
+        ("env", "missing"),
+        ("env", "directory"),
+        ("state", "directory"),
+    ],
+)
+def test_prepare_rejects_bad_base_config_before_workspace_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, problem: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    marker = workspace / "repo" / "edit"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"previous run")
+    config = tmp_path / "state" / "openclaw.json"
+    if problem == "directory":
+        config.mkdir(parents=True)
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(config.parent))
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config) if source == "env" else "")
+    settings = _make_settings(tmp_path, base_config=config if source == "settings" else None)
+    adapter = OpenClawAdapter(
+        base_config_path=config if source == "adapter" else None, profile_link_root=tmp_path / "links"
+    )
+
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=workspace),
+        patch("swe_runner.run.workspace.docker.run_command", return_value=CommandResult(("docker",), 0, "", "")) as run,
+        patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
+        patch("swe_runner.agents.openclaw.adapter.get_git_revision", return_value="abc123"),
+        pytest.raises(AgentEnvironmentError, match="not found" if problem == "missing" else "not a file"),
+    ):
+        adapter.prepare(_make_instance(), settings)
+    assert marker.read_bytes() == b"previous run"
+    run.assert_not_called()
+
+
+def test_profile_install_rechecks_explicit_config_after_preflight(tmp_path: Path) -> None:
+    config = tmp_path / "base.json"
+    config.write_text("{}", encoding="utf-8")
+    manager = OpenClawCaseProfileManager(
+        output_dir=tmp_path / "run", base_config_path=config, profile_link_root=tmp_path / "links"
+    )
+    assert manager.resolve_base_config_path() == config
+    config.unlink()
+    with pytest.raises(AgentEnvironmentError, match="base config not found"):
+        manager.prepare("case-1")
+    assert not (tmp_path / "links").exists()
 
 
 def test_prepare_rejects_mutually_exclusive_prompt_flags_before_touching_docker_or_workspace(

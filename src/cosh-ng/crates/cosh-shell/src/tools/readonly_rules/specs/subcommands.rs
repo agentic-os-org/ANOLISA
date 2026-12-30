@@ -72,10 +72,13 @@ pub(super) const DOCKER: ReadonlySpec = ReadonlySpec {
 };
 
 // ── Subcommand dispatch: kubectl ──
+// Cluster-facing commands load kubeconfig and may execute an `exec` credential
+// plugin on the host. Deny every built-in eligible subcommand; operators can
+// opt in through an explicit runtime override when that environment is trusted.
 pub(super) const KUBECTL: ReadonlySpec = ReadonlySpec {
     command: "kubectl",
     validator: Validator::Subcommand(SubcommandSpec {
-        deny_args: &["--dry-run"],
+        deny_args: &["get", "describe", "version", "top"],
         subcommands: &[
             (
                 "get",

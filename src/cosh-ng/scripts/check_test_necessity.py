@@ -60,31 +60,68 @@ class Rule:
         return dict(zip(FIELDS, self.values))
 
     @property
+    def is_wildcard(self) -> bool:
+        return self.data["pattern"].endswith("*")
+
+    @property
     def prefix(self) -> str:
         return self.data["pattern"].removesuffix("*")
 
+    def matches(self, test_id: str) -> bool:
+        if self.is_wildcard:
+            return test_id.startswith(self.prefix)
+        return test_id == self.data["pattern"]
+
+
+def row_error(row: list[str]) -> str | None:
+    """Describe what is wrong with one registry row, without judging duplicates."""
+    if len(row) != len(FIELDS):
+        return f"has {len(row)} fields instead of {len(FIELDS)}"
+    values = dict(zip(FIELDS, row))
+    blank = [field for field in FIELDS if not values[field].strip()]
+    if blank:
+        return f"has blank fields: {', '.join(blank)}"
+    for field in ("rule", "pattern"):
+        if values[field] != values[field].strip():
+            return f"has spaces around its {field}: {values[field]!r}"
+    pattern = values["pattern"]
+    if pattern == "*" or "*" in pattern[:-1]:
+        return f"may only use '*' once, after a prefix: {pattern!r}"
+    return None
+
 
 def load_rules() -> tuple[list[Rule], list[str]]:
-    failures: list[str] = []
     if not REGISTRY.is_file():
         return [], [f"missing test necessity registry: {REGISTRY}"]
-    with REGISTRY.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.reader(stream, delimiter="\t"))
-    if not rows or tuple(rows[0]) != FIELDS:
-        failures.append("registry header does not match the required fields")
+    failures: list[str] = []
     rules: list[Rule] = []
-    seen: set[str] = set()
-    for row in rows[1:]:
-        if len(row) != len(FIELDS) or any(not value for value in row):
-            failures.append(f"registry row has missing or extra fields: {chr(9).join(row)}")
-            continue
-        rule = Rule(tuple(row))
-        name = rule.data["rule"]
-        if name in seen:
-            failures.append(f"duplicate registry rule: {name}")
-        seen.add(name)
-        rules.append(rule)
-    if not rules:
+    names: set[str] = set()
+    patterns: dict[str, str] = {}
+    try:
+        with REGISTRY.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, delimiter="\t")
+            if tuple(next(reader, ())) != FIELDS:
+                return [], ["registry header does not match the required fields"]
+            for row in reader:
+                where = f"registry line {reader.line_num}"
+                if error := row_error(row):
+                    failures.append(f"{where} {error}")
+                    continue
+                rule = Rule(tuple(row))
+                name, pattern = rule.data["rule"], rule.data["pattern"]
+                if name in names:
+                    failures.append(f"{where} repeats rule {name}")
+                elif pattern in patterns:
+                    failures.append(
+                        f"{where} rule {name} has the same pattern as {patterns[pattern]}: {pattern}"
+                    )
+                else:
+                    names.add(name)
+                    patterns[pattern] = name
+                    rules.append(rule)
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        return [], [f"cannot read test necessity registry {REGISTRY}: {error}"]
+    if not rules and not failures:
         failures.append("test necessity registry is empty")
     return rules, failures
 
@@ -111,17 +148,27 @@ def source_test_ids(path: pathlib.Path) -> list[str]:
     return names
 
 
-def matching_rule(test_id: str, rules: list[Rule]) -> tuple[Rule | None, bool]:
-    matches = [
-        rule
-        for rule in rules
-        if test_id == rule.data["pattern"] or test_id.startswith(rule.prefix)
-    ]
-    if not matches:
-        return None, False
-    longest = max(len(rule.prefix) for rule in matches)
-    best = [rule for rule in matches if len(rule.prefix) == longest]
-    return best[0], len(best) > 1
+def matching_rule(test_id: str, rules: list[Rule]) -> Rule | None:
+    """Prefer an exact pattern, then the wildcard with the longest prefix.
+
+    load_rules() rejects repeated patterns, so there is never a tie.
+    """
+    matches = [rule for rule in rules if rule.matches(test_id)]
+    return max(
+        matches,
+        key=lambda rule: (not rule.is_wildcard, len(rule.prefix)),
+        default=None,
+    )
+
+
+def report_failures(failures: list[str]) -> int:
+    for failure in failures:
+        print(f"violation: {failure}", file=sys.stderr)
+    print(
+        f"test necessity registry failed with {len(failures)} violation(s)",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def main(argv=None) -> int:
@@ -129,6 +176,9 @@ def main(argv=None) -> int:
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args(argv)
     rules, failures = load_rules()
+    if failures:
+        # Checking tests against an incomplete registry would only add noise.
+        return report_failures(failures)
     rule_hits = {rule.data["rule"]: 0 for rule in rules}
     seen_ids: set[str] = set()
     test_count = 0
@@ -143,12 +193,10 @@ def main(argv=None) -> int:
             failures.append(str(error))
             continue
         for test_id in test_ids:
-            rule, ambiguous = matching_rule(test_id, rules)
+            rule = matching_rule(test_id, rules)
             if rule is None:
                 failures.append(f"{test_id} has no necessity registry rule")
                 continue
-            if ambiguous:
-                failures.append(f"{test_id} matches equally specific registry rules")
             data = rule.data
             rule_hits[data["rule"]] += 1
             if test_id in seen_ids:
@@ -225,14 +273,8 @@ def main(argv=None) -> int:
             f"({heavy_count - provisioned_count}) must both remain 3"
         )
 
-    for failure in failures:
-        print(f"violation: {failure}", file=sys.stderr)
     if failures:
-        print(
-            f"test necessity registry failed with {len(failures)} violation(s)",
-            file=sys.stderr,
-        )
-        return 1
+        return report_failures(failures)
     print(
         f"test necessity registry passed: {test_count} stable source IDs, "
         f"{len(rule_hits)} contract rules"

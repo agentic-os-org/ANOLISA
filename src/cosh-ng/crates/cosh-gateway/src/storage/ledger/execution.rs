@@ -451,6 +451,11 @@ impl SqliteTaskStore {
             replay::<ExecutionRecord>(&transaction, command, "mark_execution_uncertain")?
         {
             require_execution_runtime_context(&transaction, command, &replayed, lease)?;
+            if replayed.execution_id != *execution_id
+                || replayed.state != ExecutionState::Uncertain
+            {
+                return Err(StoreError::IdempotencyConflict);
+            }
             transaction.commit()?;
             return Ok(LedgerOutcome::Replayed(replayed));
         }

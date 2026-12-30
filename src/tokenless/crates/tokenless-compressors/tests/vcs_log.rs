@@ -286,6 +286,34 @@ fn stage2_preserves_native_merge_header_and_notes_merge_parents_in_banner() {
 }
 
 #[test]
+fn stage2_keeps_repository_qualified_issues_and_urls_without_matching_prose() {
+    let mut input = make_multi_commit_log(12, true, true, false);
+    input.push_str(concat!(
+        "    Fixes example-org/other_repo#123\n",
+        "    CLOSED example-org/docs.en#456,\n",
+        "      resolves #789\n",
+        "    Resolve https://github.com/example-org/app/issues/42\n",
+        "    Fixes config/file#section in the manual\n",
+        "    Close config/file#1.2.3\n",
+        "    Resolve config/file#123/README.md\n",
+    ));
+    let store = InMemoryStore::new();
+    let outcome = VcsLogCompressor.compress(&input, Some(&store));
+
+    assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+    for line in [
+        "Fixes example-org/other_repo#123",
+        "CLOSED example-org/docs.en#456, resolves #789",
+        "Resolve https://github.com/example-org/app/issues/42",
+    ] {
+        assert!(outcome.output.contains(&format!("\n  {line}\n")), "{line}");
+    }
+    assert_eq!(outcome.output.matches("\n  Fixes #3503\n").count(), 12);
+    assert!(!outcome.output.contains("config/file#"));
+    assert!(!outcome.output.contains("Fixes a race condition"));
+}
+
+#[test]
 fn stage2_unfolds_multiline_subjects_and_wrapped_key_trailers() {
     let mut parts = Vec::new();
     for i in 0..12 {

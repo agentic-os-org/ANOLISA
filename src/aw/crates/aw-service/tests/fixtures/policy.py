@@ -17,6 +17,7 @@ if request["method"] == "describe":
                 sys.exit(90)
             time.sleep(0.005)
     reply["operations"] = [
+        {"name": "transform", "events": ["tool.after"], "effects": ["replace_result"]},
         {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]},
         {"name": "permission", "events": ["permission.request"], "effects": ["block"]},
         {"name": "wrap", "events": ["tool.before"], "effects": ["replace_input"]},
@@ -26,7 +27,20 @@ if request["method"] == "describe":
 elif request["method"] == "invoke":
     (directory / "invoked").touch()
     reply.update(input_digest=request["input_digest"], effects=[])
-    if request["operation"] == "confirm":
+    if request["operation"] == "transform":
+        with (directory / "transforms.jsonl").open("a") as requests:
+            requests.write(json.dumps(request) + "\n")
+        mode = request["config"]["mode"]
+        if mode == "fail":
+            sys.exit(1)
+        if mode == "timeout":
+            time.sleep(4)
+        if mode == "mask":
+            reply["effects"] = [{"type": "replace_result", "text": "[REDACTED]"}]
+        if mode == "compact":
+            text = request["event"]["tool"]["result_projection"]["text"]
+            reply["effects"] = [{"type": "replace_result", "text": "short " + text}]
+    elif request["operation"] == "confirm":
         reply["effects"] = [{"type": "ask", "reason_code": "confirm"}]
     elif request["operation"] == "correlate":
         with (directory / "session-requests.jsonl").open("a") as requests:

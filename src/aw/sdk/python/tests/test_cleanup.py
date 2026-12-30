@@ -5,20 +5,18 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import test_client
+from service_fixture import ServiceCase, contract_fixture
 from aw_sdk import AwError, Task
 from aw_sdk._cleanup import shutdown
 from aw_sdk.control import Controller
 from aw_sdk.transport import rpc
 
 
-class CleanupTests(unittest.IsolatedAsyncioTestCase):
+class CleanupTests(ServiceCase):
     async def asyncSetUp(self) -> None:
-        self.fixture = test_client.Lifecycle()
-        await self.fixture.asyncSetUp()
-        self.addAsyncCleanup(self.fixture.asyncTearDown)
-        await self.fixture.start()
-        self.instance = self.fixture.instance(availability="required")
+        await super().asyncSetUp()
+        await self.start()
+        self.instance = self.new_instance(availability="required")
         await self.instance.connect()
         self.task = await self.instance.task()
 
@@ -26,12 +24,12 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         instance = self.instance
         instance.reconnect_ms = 100
         instance.listen(automatic=True)
-        await self.fixture.until(lambda: instance.application_id)
+        await self.until(lambda: instance.application_id)
         for _ in range(2):
             previous = instance.connection
             # Release the root at the Service only, leaving the listener's handle stale.
             await instance._release_registration(previous.copy())
-            await self.fixture.until(
+            await self.until(
                 lambda: instance.state == "ready" and instance.connection is not previous
             )
             self.assertEqual(instance.connection["identity"], previous["identity"])
@@ -40,14 +38,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(task._active_scope())
         self.assertFalse(self.task._active_scope())
         await self.task.close()
-        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        status = await rpc(self.endpoint, None, {"method": "status"}, 500)
         self.assertEqual(status["result"]["bindings"], 1)
 
     async def test_late_poll_timeout_preserves_replacement_task(self) -> None:
         instance = self.instance
         instance.reconnect_ms = 100
         instance.listen(automatic=True)
-        await self.fixture.until(lambda: instance.application_id)
+        await self.until(lambda: instance.application_id)
         call = instance.controller.call
         task = next_poll = None
 
@@ -66,7 +64,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(instance.controller, "call", late_timeout):
             await instance._release_registration(instance.connection.copy())
-            await self.fixture.until(lambda: next_poll is not None)
+            await self.until(lambda: next_poll is not None)
         self.assertEqual(next_poll["handle"], task.connection["handle"])
         self.assertIs(instance.connection, task.connection)
         self.assertTrue(task._active_scope())
@@ -136,14 +134,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
         sibling = await self.instance.task()
         hook = self.task.routes["hooks"][0]
-        payload = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
-        offline = f"{self.fixture.endpoint}.offline"
-        os.rename(self.fixture.endpoint, offline)
+        payload = {**contract_fixture()["native_before"], "cwd": os.getcwd()}
+        offline = f"{self.endpoint}.offline"
+        os.rename(self.endpoint, offline)
         try:
             with self.assertLogs("aw_sdk.client", level="WARNING"):
                 await self.task.abort_event(hook, payload)
         finally:
-            os.rename(offline, self.fixture.endpoint)
+            os.rename(offline, self.endpoint)
         self.assertFalse(self.task._active_scope())
         with self.assertRaises(AwError) as fenced:
             await self.task.call({"method": "status"})
@@ -180,7 +178,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.instance.tasks)
         self.assertFalse(self.instance._releases)
         self.assertEqual(self.instance.state, "closed")
-        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        status = await rpc(self.endpoint, None, {"method": "status"}, 500)
         self.assertEqual(status["result"]["bindings"], 0)
 
     async def test_unconfirmed_root_keeps_its_handle_and_pending_child_for_retry(self) -> None:
@@ -305,25 +303,25 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         import os
 
         sibling = await self.instance.task()
-        os.chmod(self.fixture.endpoint, 0o666)
+        os.chmod(self.endpoint, 0o666)
         try:
             await self.task.close_attachment()
         finally:
-            os.chmod(self.fixture.endpoint, 0o600)
+            os.chmod(self.endpoint, 0o600)
         self.assertFalse(self.task.closed)
         self.assertIn(self.task, self.instance._releases)
-        await self.fixture.until(lambda: not self.instance._releases)
+        await self.until(lambda: not self.instance._releases)
         self.assertTrue(self.task.closed)
-        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        status = await rpc(self.endpoint, None, {"method": "status"}, 500)
         self.assertEqual(status["result"]["bindings"], 2)
 
         # If a pending release wakes against a different Service generation, never send release_instance.
         other = await self.instance.task()
-        os.chmod(self.fixture.endpoint, 0o666)
+        os.chmod(self.endpoint, 0o666)
         try:
             await other.close_attachment()
         finally:
-            os.chmod(self.fixture.endpoint, 0o600)
+            os.chmod(self.endpoint, 0o600)
         await self.instance.stop()
         sent_releases = []
 
@@ -363,7 +361,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
             release_attempts = 0
             self.instance.listen(automatic=False)
             try:
-                await self.fixture.until(lambda: len(polls) >= 4 and release_attempts >= 1)
+                await self.until(lambda: len(polls) >= 4 and release_attempts >= 1)
             finally:
                 await self.instance.stop()
         for prev, curr in zip(polls, polls[1:4]):
@@ -400,7 +398,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                     self.instance.listen(automatic=False)
                 try:
                     await asyncio.wait_for(
-                        self.fixture.until(lambda: not self.instance._releases and task.closed),
+                        self.until(lambda: not self.instance._releases and task.closed),
                         timeout=0.45,
                     )
                     self.assertEqual(attempts, 3)
@@ -452,7 +450,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.instance._releases)
         hook = sibling.routes["hooks"][0]
         code, _, _ = await sibling.invoke_native(
-            hook, {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+            hook, {**contract_fixture()["native_before"], "cwd": os.getcwd()}
         )
         self.assertEqual(code, 0)
         await sibling.close()
@@ -463,14 +461,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         import weakref
 
         hook = self.task.routes["hooks"][0]
-        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
-        offline = f"{self.fixture.endpoint}.offline"
-        os.rename(self.fixture.endpoint, offline)
+        base = {**contract_fixture()["native_before"], "cwd": os.getcwd()}
+        offline = f"{self.endpoint}.offline"
+        os.rename(self.endpoint, offline)
         try:
             with self.assertLogs("aw_sdk.client", level="WARNING"):
                 await self.task.abort_event(hook, base)
         finally:
-            os.rename(offline, self.fixture.endpoint)
+            os.rename(offline, self.endpoint)
         self.assertIsNotNone(self.task.connection_error)
         self.assertIsNone(self.task.connection_error.__traceback__)
 
@@ -495,7 +493,7 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
         sibling = await self.instance.task()
         hook = self.task.routes["hooks"][0]
-        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        base = {**contract_fixture()["native_before"], "cwd": os.getcwd()}
         code, _, _ = await self.task.invoke_native(hook, base)
         self.assertEqual(code, 0)
         attempts = []
@@ -530,13 +528,13 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         from pathlib import Path
 
         hook = self.task.routes["hooks"][0]
-        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        base = {**contract_fixture()["native_before"], "cwd": os.getcwd()}
 
         async def drop(reader, writer) -> None:
             writer.close()
 
         # A peer that accepts and closes without replying, standing in at the Service endpoint.
-        endpoint = self.fixture.endpoint
+        endpoint = self.endpoint
         os.rename(endpoint, f"{endpoint}.real")
         try:
             stub = await asyncio.start_unix_server(drop, endpoint)

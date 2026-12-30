@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use asc_policy_cedar::deployment::split_subject;
+use asc_policy_cedar::deployment::{SubjectSelector, split_subject};
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{BinaryOp, Clause, Effect, Expr, ResourceConstraint, Template};
 use landlock::{ABI, AccessFs, BitFlags};
@@ -36,12 +36,36 @@ fn remove_access() -> BitFlags<AccessFs> {
 
 pub(super) struct Plan {
     pub access: BTreeMap<Scope, BitFlags<AccessFs>>,
+    pub grant_ids: BTreeMap<Scope, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
     pub has_applicable_rules: bool,
     pub handles_execution: bool,
+    pub exec_forbid: Option<String>,
 }
 
 impl Plan {
+    fn record_exec_forbid(&mut self, body: &Template, rule: &Rule, executable: &Path) {
+        // A restriction on a child can remove a whole directory grant. Only
+        // show a forbid message for the executable the rule actually covers.
+        if body.effect == Effect::Forbid
+            && rule.access.contains(AccessFs::Execute)
+            && rule.positive
+                == rule.scopes.iter().any(|scope| {
+                    executable == Path::new(&scope.path)
+                        || (scope.tree && executable.starts_with(&scope.path))
+                })
+        {
+            let message = body
+                .annotations
+                .iter()
+                .find(|(name, _)| name.as_str() == "message")
+                .map(|(_, text)| text.trim());
+            if self.exec_forbid.is_none() || message.is_some() {
+                self.exec_forbid = Some(message.unwrap_or_default().to_owned());
+            }
+        }
+    }
+
     fn record(&mut self, kind: DiagnosticKind, statement_id: &str, reason: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::new(kind, statement_id, reason));
@@ -75,7 +99,50 @@ impl Plan {
                 *self.access.entry(grant.clone()).or_default() |= access;
             }
         }
+        // Several Cedar permits can contribute to one path rule. Preserve
+        // their IDs for diagnostics that can only be produced at pin time.
+        for permit in statements.iter().filter(|stmt| !stmt.restrict) {
+            for scope in &permit.rule.scopes {
+                if self
+                    .access
+                    .get(scope)
+                    .is_some_and(|rights| rights.intersects(permit.rule.access))
+                {
+                    self.grant_ids
+                        .entry(scope.clone())
+                        .or_default()
+                        .insert(permit.label.to_owned());
+                }
+            }
+        }
     }
+}
+
+fn launch_mismatch(
+    subject: SubjectSelector,
+    is_cosh: bool,
+    executable: &Path,
+    uid: u32,
+    label: &str,
+) -> Result<Option<&'static str>, LandlockError> {
+    let SubjectSelector::Process {
+        agent_type,
+        owner_uid,
+    } = subject
+    else {
+        // Only ActPlane can verify a cgroup at the point of a file operation.
+        return Ok(Some("cgroup identity cannot be verified at launch"));
+    };
+    if !is_cosh {
+        return Err(invalid(format!(
+            "Cedar statement {label}: cannot verify agentType for {}",
+            executable.display()
+        )));
+    }
+    Ok(
+        (agent_type != "cosh" || owner_uid.is_some_and(|owner| owner != uid))
+            .then_some("subject does not match the launch"),
+    )
 }
 
 pub(super) fn compile(
@@ -91,9 +158,11 @@ pub(super) fn compile(
         .any(|path| path == executable);
     let mut plan = Plan {
         access: BTreeMap::new(),
+        grant_ids: BTreeMap::new(),
         diagnostics: Vec::new(),
         has_applicable_rules: false,
         handles_execution: false,
+        exec_forbid: None,
     };
     let mut statements = Vec::new();
     let mut total_paths = 0;
@@ -110,27 +179,20 @@ pub(super) fn compile(
             continue;
         }
         let (subject, residual) = split_subject(statement)?;
-        if let Some(subject) = subject {
-            if !is_cosh {
-                return Err(invalid(format!(
-                    "Cedar statement {label}: cannot verify agentType for {}",
-                    executable.display()
-                )));
-            }
-            if subject.agent_type != "cosh" || subject.owner_uid.is_some_and(|owner| owner != uid) {
-                plan.record(
-                    DiagnosticKind::NotApplicable,
-                    label,
-                    "subject does not match the launch",
-                );
-                continue;
-            }
+        if let Some(subject) = subject
+            && let Some(reason) = launch_mismatch(subject, is_cosh, executable, uid, label)?
+        {
+            plan.record(DiagnosticKind::NotApplicable, label, reason);
+            continue;
         }
         // An applicable execution statement must never fall back to ambient
         // execution merely because its predicate cannot be represented.
         let controls_execution = may_control_execution(&body.action, &body.resource);
         plan.handles_execution |= controls_execution;
-        let guarded = body.annotations.keys().any(|name| name.as_str() != "id");
+        let guarded = body
+            .annotations
+            .keys()
+            .any(|name| !matches!(name.as_str(), "id" | "message"));
         let restrict = body.effect == Effect::Forbid || guarded;
         let rule = match lower(residual.body(), restrict, handled) {
             Ok(rule) => rule,
@@ -172,6 +234,7 @@ pub(super) fn compile(
                 "skipped setattr restriction; Landlock cannot enforce metadata changes",
             );
         }
+        plan.record_exec_forbid(body, &rule, executable);
         statements.push(Statement {
             label,
             restrict,
@@ -233,7 +296,24 @@ fn grants<'a>(
         }
         true
     });
-    for restriction in restrictions {
+    let unenforced: Vec<bool> = restrictions
+        .iter()
+        .map(|restriction| {
+            permits
+                .iter()
+                .any(|grant| restriction.rule.overlap(grant) == Overlap::Partial)
+                || !permits.is_empty()
+        })
+        .collect();
+    // Path rules cannot rule out other names for the same inode. An
+    // execution restriction that only yields an alias warning would leave the
+    // forbidden program reachable through the retained grant.
+    let withhold_execution =
+        access == BitFlags::from(AccessFs::Execute) && unenforced.iter().any(|item| *item);
+    if withhold_execution {
+        permits.clear();
+    }
+    for (restriction, unenforced) in restrictions.into_iter().zip(unenforced) {
         let label = restriction.label;
         let paths = restriction
             .rule
@@ -247,7 +327,15 @@ fn grants<'a>(
         } else {
             "outside"
         };
-        if let Some(grant) = permits
+        if withhold_execution && unenforced {
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                format!(
+                    "{name} restriction {qualifier} {paths} not enforced; withholding all execution grants"
+                ),
+            );
+        } else if let Some(grant) = permits
             .iter()
             .find(|grant| restriction.rule.overlap(grant) == Overlap::Partial)
         {
@@ -261,9 +349,13 @@ fn grants<'a>(
             );
         } else if !permits.is_empty() {
             // The strict launcher cannot guarantee disjoint inode grants from path names.
-            plan.record(DiagnosticKind::Unenforced, label, format!(
-                "excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
-            ));
+            plan.record(
+                DiagnosticKind::Unenforced,
+                label,
+                format!(
+                    "excluded {name} grants {qualifier} {paths}; access through filesystem aliases is not ruled out"
+                ),
+            );
         } else {
             plan.record(
                 DiagnosticKind::Mapped,

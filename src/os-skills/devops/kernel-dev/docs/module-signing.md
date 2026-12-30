@@ -27,9 +27,9 @@ sudo mokutil --disable-validation
 ### 2. 重启系统
 
 重启时会进入蓝色 MOK 管理界面：
-1. 选择 "Enroll MOK"
-2. 选择 "Continue"
-3. 输入密码（如果设置了）
+1. 选择 "Change Secure Boot state"
+2. 选择 "Disable Secure Boot"
+3. 按提示确认（输入密码，如果设置了）
 4. 选择 "Reboot"
 
 ### 3. 验证状态
@@ -82,13 +82,7 @@ sudo mokutil --import MOK.der
 cd /path/to/your/module
 make
 
-# 签名模块
-sudo scripts/sign-file sha256 \
-    ~/module-signing/MOK.priv \
-    ~/module-signing/MOK.der \
-    your_module.ko
-
-# 或使用 sign-file 工具（如果已安装）
+# 使用当前内核源码树中的 sign-file 工具
 sudo /usr/src/kernels/$(uname -r)/scripts/sign-file sha256 \
     ~/module-signing/MOK.priv \
     ~/module-signing/MOK.der \
@@ -182,10 +176,10 @@ dmesg | tail -20
 ### Q3: 忘记密码
 
 ```bash
-# 清除 MOK
-sudo mokutil --clear-mok
+# 撤销待处理的导入请求（取消忘记密码的那次 MOK 注册）
+sudo mokutil --revoke-import
 
-# 或重置所有 MOK
+# 或重置所有 MOK（清除已注册的全部 MOK 密钥）
 sudo mokutil --reset
 ```
 

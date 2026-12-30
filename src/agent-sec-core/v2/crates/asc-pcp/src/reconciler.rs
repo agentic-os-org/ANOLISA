@@ -317,20 +317,11 @@ impl BindingReconciler {
     ) -> Result<Option<DeploymentReport>, StoreError> {
         let expected = ExpectedBinding::from_snapshot(record);
         let deleting = expected.status == BindingStatus::Deleting;
-        let automatic_file =
-            record
-                .binding
-                .spec
-                .policy
-                .deployment
-                .as_ref()
-                .is_some_and(|selection| {
-                    selection.backend == asc_policy_types::policy::DeploymentBackend::ActPlane
-                });
+        let withdraw_before_replacement = record.withdraw_before_replacement();
         let retiring: Vec<_> = record
             .deployments
             .iter()
-            .filter(|d| deleting || (automatic_file && d.revision < expected.revision))
+            .filter(|d| deleting || (withdraw_before_replacement && d.revision < expected.revision))
             .map(|d| d.target.clone())
             .collect();
         if deleting || !retiring.is_empty() {

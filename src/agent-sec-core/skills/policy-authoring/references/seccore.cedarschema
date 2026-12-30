@@ -1,6 +1,10 @@
-// Revision 3 identifies the process family and optional target owner in the principal.
+// Revision 3 supports Subject and deployment-only Cgroup principals for file reads and writes.
 namespace SecCore {
     entity Subject { agentType?: String, ownerUid?: Long };
+    entity Cgroup {
+        cgroupId?: String,
+        kubernetes?: { podUid?: String, containerName: String }
+    };
     entity Process { program: String, resolved_program: String };
     entity File { path: String };
     entity Network enum ["all"];
@@ -26,10 +30,10 @@ namespace SecCore {
     };
 
     action "file.read" appliesTo {
-        principal: Subject, resource: File, context: FileReadContext
+        principal: [Subject, Cgroup], resource: File, context: FileReadContext
     };
     action "file.write" appliesTo {
-        principal: Subject, resource: File, context: FileWriteContext
+        principal: [Subject, Cgroup], resource: File, context: FileWriteContext
     };
     action "file.exec" appliesTo {
         principal: Subject, resource: File, context: FileExecContext

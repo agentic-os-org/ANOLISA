@@ -29,9 +29,12 @@ def configure(plugin, carrier, *, resident=False, external=False):
         register_resident,
         unregister_resident,
     )
+    from .sight import SightCarrier
 
     admission = None
-    if not external:
+    if isinstance(carrier, SightCarrier):
+        plugin.instance._qwenpaw_sight = carrier
+    elif not external:
         from ._carrier_admission import SessionAdmissions
 
         admission = SessionAdmissions(plugin.instance, carrier)
@@ -49,6 +52,8 @@ def configure(plugin, carrier, *, resident=False, external=False):
         if admission is not None:
             await admission.close()
         await bindings.close()
+        if getattr(plugin.instance, "_qwenpaw_sight", None) is carrier:
+            del plugin.instance._qwenpaw_sight
         if resident:
             unregister_resident(bindings)
 

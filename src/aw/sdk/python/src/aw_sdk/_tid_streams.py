@@ -234,7 +234,8 @@ class GeneratorSteps(_Steps, Generator):
 
     def close(self):
         if not self.closed:
-            with self.enter(), self.carrier._scope(self.slot):
+            target = self.carrier._close_slot(self.slot)
+            with self.enter(), self.carrier._scope(target):
                 result = self.invoke("close")
             self.discard()
             return result
@@ -248,9 +249,8 @@ class AsyncGeneratorSteps(_Steps, AsyncGenerator):
         super().__init__(stream, carrier, slot, **options)
 
         def advance(name, args):
-            return carrier._await_in(
-                slot, None, nullcontext, lambda: getattr(stream, name)(*args)
-            )
+            target = carrier._close_slot(slot) if name == "aclose" else slot
+            return carrier._await(target, lambda: getattr(stream, name)(*args))
 
         self.driver = StreamTask(
             carrier._streams,

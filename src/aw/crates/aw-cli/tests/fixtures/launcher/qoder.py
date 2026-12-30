@@ -117,7 +117,8 @@ if "--hold" in arguments:
     if not (root / f"release-{run_id}").exists():
         print(f"fixture timed out waiting for release-{run_id}", file=sys.stderr, flush=True)
         sys.exit(91)
-print(json.dumps({"events": results, "tool_executed": not blocked, "query": query}), flush=True)
+print(json.dumps({"events": results, "tool_executed": not blocked,
+                  "arguments": arguments, "query": query}), flush=True)
 if "--agent-signal" in arguments:
     os.kill(os.getpid(), signal.SIGTERM)
 sys.exit(int(option("--agent-exit", "0")))

@@ -2116,3 +2116,6 @@ fn structured_policy_classifier_on_live_kernel() {
 
 #[path = "inode_runtime/namespace_coverage.rs"]
 mod namespace_coverage;
+
+#[path = "inode_runtime/pid_tree_rebind.rs"]
+mod pid_tree_rebind;

@@ -4,10 +4,22 @@
 
 set -e
 
+if (( $# > 0 )); then
+    if (( $# == 1 )) && [[ $1 == -h || $1 == --help ]]; then
+        printf 'Usage: %s [-h|--help]\n' "${0##*/}"
+        exit 0
+    fi
+    printf 'Error: expected no arguments or a single help flag.\n' >&2
+    printf 'Usage: %s [-h|--help]\n' "${0##*/}" >&2
+    exit 2
+fi
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
+
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 echo "========================================"
 echo "  Kernel Development Environment Check"
@@ -16,91 +28,150 @@ echo ""
 
 # Detect architecture
 ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
+
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+KERNEL_VER=$(require_kernel_release)
 
 echo "System Information:"
 echo "  Architecture: $ARCH"
 echo "  Kernel:       $KERNEL_VER"
 echo ""
 
-# Check OS
+if ! PKG_MGR=$(detect_package_query_manager); then
+    echo "Error: cannot check installed packages. Install dpkg-query or rpm." >&2
+    exit 1
+fi
+if [ "$PKG_MGR" = apt-get ]; then
+    if ! DEB_ARCH=$(detect_debian_architecture); then
+        echo "Error: cannot determine native Debian package architecture." >&2
+        exit 1
+    fi
+fi
+set_package_lists
+
 echo "Operating System:"
-if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
-    echo -e "  ${GREEN}✓${NC} $OS_NAME"
+if [ "$PKG_MGR" = apt-get ]; then
+    echo "  Debian package system"
+elif is_alinux_os_release "$OS_RELEASE_FILE"; then
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
+    printf '  %b %s\n' "${GREEN}✓${NC}" "$OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system (may still work)"
 fi
 echo ""
 
-# Check required packages
-echo "Required Packages:"
-PACKAGES=("gcc" "gcc-c++" "make" "binutils" "flex" "bison" "libelf-devel" "openssl-devel" "ncurses-devel" "pahole" "perl" "python3" "kmod")
 MISSING=()
-
-for pkg in "${PACKAGES[@]}"; do
-    if rpm -q "$pkg" &>/dev/null; then
-        VERSION=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null | head -1)
-        echo -e "  ${GREEN}✓${NC} $pkg ($VERSION)"
-    else
-        echo -e "  ${RED}✗${NC} $pkg (missing)"
-        MISSING+=("$pkg")
+check_package() {
+    local pkg="$1" version
+    if [ "$PKG_MGR" = apt-get ]; then
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            printf '  %b %s\n' "${GREEN}✓${NC}" "$pkg"
+            return 0
+        fi
+    elif version=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null) &&
+        [[ "$version" =~ [^[:space:]] ]]; then
+        printf '  %b %s (%s)\n' "${GREEN}✓${NC}" "$pkg" "${version%%$'\n'*}"
+        return 0
     fi
+    echo -e "  ${RED}✗${NC} $pkg (missing)"
+    MISSING+=("$pkg")
+}
+
+echo "Required Packages:"
+for pkg in "${COMMON_PACKAGES[@]}"; do
+    check_package "$pkg"
 done
 echo ""
 
-# Check kernel-devel
 echo "Kernel Development Packages:"
-DEVEL_PKG="kernel-devel-$KERNEL_VER"
-HEADERS_PKG="kernel-headers-$KERNEL_VER"
-
-if rpm -q "$DEVEL_PKG" &>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} $DEVEL_PKG"
-else
-    echo -e "  ${RED}✗${NC} $DEVEL_PKG (missing)"
-    MISSING+=("$DEVEL_PKG")
-fi
-
-if rpm -q "$HEADERS_PKG" &>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} $HEADERS_PKG"
-else
-    echo -e "  ${RED}✗${NC} $HEADERS_PKG (missing)"
-    MISSING+=("$HEADERS_PKG")
-fi
+DEVEL_PKG="${KERNEL_PACKAGES[0]}"
+for pkg in "${KERNEL_PACKAGES[@]}"; do
+    check_package "$pkg"
+done
 echo ""
 
 # Check kernel build directory
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+    case "$BUILD_DIR" in
+        "~") [ -n "${HOME:-}" ] && BUILD_DIR="$HOME" ;;
+        "~/"*) [ -n "${HOME:-}" ] && BUILD_DIR="$HOME/${BUILD_DIR:2}" ;;
+    esac
+fi
 BUILD_DIR_MISSING=false
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
-    REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
-    echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
+BUILD_DIR_INVALID=false
+if contains_control_char "$BUILD_DIR"; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC"
+    BUILD_DIR_MISSING=true
+    BUILD_DIR_INVALID=true
+elif [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
+    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
+    if contains_control_char "$REAL_PATH"; then
+        printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC"
+        BUILD_DIR_MISSING=true
+        BUILD_DIR_INVALID=true
+    else
+        printf '  %b✓%b %s -> %s\n' "$GREEN" "$NC" "$BUILD_DIR" "$REAL_PATH"
+    fi
 else
-    echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
-    # The directory is not a package: it is what installing the kernel-devel
-    # package for this kernel creates. Listing a pseudo-package in MISSING made
-    # the suggested `yum install` fail as a whole ("No match for argument:
-    # kernel-build-dir"), so the real packages never got installed either.
+    if [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
+        printf '  %b✗%b %s (not accessible)\n' "$RED" "$NC" "$BUILD_DIR"
+    elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+        printf '  %b✗%b %s (broken Makefile symlink)\n' "$RED" "$NC" "$BUILD_DIR"
+    elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
+        printf '  %b✗%b %s (Makefile is not readable)\n' "$RED" "$NC" "$BUILD_DIR"
+    elif [ -d "$BUILD_DIR" ]; then
+        printf '  %b✗%b %s (incomplete: missing Makefile)\n' "$RED" "$NC" "$BUILD_DIR"
+    elif [ -L "$BUILD_DIR" ]; then
+        printf '  %b✗%b %s (broken or non-directory link)\n' "$RED" "$NC" "$BUILD_DIR"
+    elif [ -e "$BUILD_DIR" ]; then
+        printf '  %b✗%b %s (not a directory)\n' "$RED" "$NC" "$BUILD_DIR"
+    else
+        printf '  %b✗%b %s (not found)\n' "$RED" "$NC" "$BUILD_DIR"
+    fi
+    # Keep the build directory out of the package manager arguments.
     BUILD_DIR_MISSING=true
 fi
 echo ""
 
 # Check GCC version compatibility
 echo "Compiler Information:"
+GCC_ERROR=""
 if command -v gcc &>/dev/null; then
-    GCC_VERSION=$(gcc --version | head -1)
-    echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
+    if ! GCC_VERSION=$(version_line gcc); then
+        GCC_ERROR="gcc --version failed"
+    elif ! gcc_meets_minimum "$GCC_VERSION"; then
+        GCC_ERROR="GCC >= 10.0 required: $GCC_VERSION"
+    else
+        printf '  %b %s\n' "${GREEN}✓${NC}" "$GCC_VERSION"
+    fi
 else
-    echo -e "  ${RED}✗${NC} gcc not found"
+    GCC_ERROR="gcc not found"
+    echo -e "  ${RED}✗${NC} $GCC_ERROR"
 fi
 echo ""
+
+print_install_hint() {
+    if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "aarch64" ]; then
+        echo "  Please install the missing packages manually."
+        return 0
+    fi
+    if [ ${#MISSING[@]} -gt 0 ]; then
+        echo "  sudo $PKG_MGR install -y ${MISSING[*]}"
+    fi
+    if [ "$BUILD_DIR_MISSING" = true ] && ! contains_package "$DEVEL_PKG" "${MISSING[@]}"; then
+        echo "  sudo $PKG_MGR install -y $DEVEL_PKG"
+    fi
+}
 
 # Summary
 echo "========================================"
 echo "  Summary"
 echo "========================================"
-if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ]; then
+if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ] && [ -z "$GCC_ERROR" ]; then
     echo -e "${GREEN}✓ All dependencies are installed!${NC}"
     echo ""
     echo "You can now compile kernel modules."
@@ -111,20 +182,21 @@ else
         echo "    - $pkg"
     done
     if [ "$BUILD_DIR_MISSING" = true ]; then
-        echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
+        if [ "$BUILD_DIR_INVALID" = true ]; then
+            echo "    - the kernel build directory path (contains control characters)"
+        else
+            echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
+        fi
     fi
-    echo ""
-    echo -e "${YELLOW}To install missing packages, run:${NC}"
-    echo ""
-    if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "aarch64" ]; then
-        if [ ${#MISSING[@]} -gt 0 ]; then
-            echo "  sudo yum install -y ${MISSING[*]}"
-        fi
-        if [ "$BUILD_DIR_MISSING" = true ]; then
-            echo "  sudo yum install -y $DEVEL_PKG"
-        fi
-    else
-        echo "  Please install the missing packages manually."
+    if [ -n "$GCC_ERROR" ]; then
+        echo "    - $GCC_ERROR"
+        echo "      Check which gcc is selected on PATH."
+    fi
+    if [ ${#MISSING[@]} -gt 0 ] || [ "$BUILD_DIR_MISSING" = true ]; then
+        echo ""
+        echo -e "${YELLOW}To install missing packages, run:${NC}"
+        echo ""
+        print_install_hint
     fi
     exit 1
 fi

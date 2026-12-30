@@ -179,6 +179,8 @@ impl JsonlEventWriter {
     /// Installs a callback for failures swallowed by
     /// [`JsonlEventWriter::write`].
     ///
+    /// Rotation and retention failures are reported after the append attempt
+    /// releases both writer locks, so the callback can probe the same writer.
     /// The callback is never allowed to affect the write outcome, matching v1
     /// `_notify_error`, which wraps the callback in its own `try/except`.
     #[must_use]
@@ -244,11 +246,20 @@ impl JsonlEventWriter {
         line.push('\n');
         let line_bytes = line.len() as u64;
 
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.write_under_flock(&mut state, &line, line_bytes)
+        let mut warnings = Vec::new();
+        let result = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.write_under_flock(&mut state, &line, line_bytes, &mut warnings)
+        };
+        // A handler may re-enter this writer. Deliver all diagnostics outside
+        // the mutex and flock, even when reopening or appending also failed.
+        for warning in &warnings {
+            self.notify_error(warning);
+        }
+        result
     }
 
     /// Creates and opens the target without appending a synthetic record.
@@ -282,6 +293,7 @@ impl JsonlEventWriter {
         state: &mut WriterState,
         line: &str,
         line_bytes: u64,
+        warnings: &mut Vec<EventLogError>,
     ) -> Result<(), EventLogError> {
         // Resolving and creating the parent is a hard requirement: a symlinked
         // ancestor must fail the write, not silently fall back to another path.
@@ -299,7 +311,7 @@ impl JsonlEventWriter {
         let mut needs_separator = self.needs_line_separator(&file, &parent, name)?;
         if self.needs_rotation(&file, line_bytes + u64::from(needs_separator))? {
             drop(file);
-            self.rotate(&parent, name);
+            self.rotate(&parent, name, warnings);
             file = open_private_append(&parent, name, &self.path)?;
             needs_separator = self.needs_line_separator(&file, &parent, name)?;
         }
@@ -454,7 +466,7 @@ impl JsonlEventWriter {
     }
 
     /// Renames the log aside with a millisecond-precision UTC suffix.
-    fn rotate(&self, parent: &File, name: &OsStr) {
+    fn rotate(&self, parent: &File, name: &OsStr, warnings: &mut Vec<EventLogError>) {
         let Some(base_name) = name.to_str() else {
             return;
         };
@@ -478,17 +490,17 @@ impl JsonlEventWriter {
             // v1 reports the failed rotation and keeps writing to the current
             // file; dropping the diagnostic would hide a log that stopped
             // rotating and is now growing without bound.
-            self.notify_error(&EventLogError::io("rotate", &self.path, err.into()));
+            warnings.push(EventLogError::io("rotate", &self.path, err.into()));
             return;
         }
 
-        self.cleanup_old_backups(parent);
+        self.cleanup_old_backups(parent, warnings);
     }
 
     /// Removes the oldest backups once the retained count is exceeded.
     ///
     /// Ordering is by mtime, matching v1 `_cleanup_old_backups`.
-    fn cleanup_old_backups(&self, parent: &File) {
+    fn cleanup_old_backups(&self, parent: &File, warnings: &mut Vec<EventLogError>) {
         // Classify by metadata only: a regular backup the writer cannot read is
         // still a retained file it can unlink, and skipping it would silently
         // exceed the configured count. `SYMLINK_NOFOLLOW` keeps the type policy.
@@ -521,7 +533,7 @@ impl JsonlEventWriter {
                 // Same reason as the failed rename: v1 reports it, and a
                 // backup that cannot be removed means retention silently
                 // stopped bounding the directory.
-                self.notify_error(&EventLogError::io(
+                warnings.push(EventLogError::io(
                     "remove backup",
                     &self.path.with_file_name(&oldest),
                     err.into(),
@@ -1300,6 +1312,70 @@ mod tests {
         );
         assert!(!elsewhere.join("stream.jsonl").exists());
         assert!(!elsewhere.join("stream.jsonl.lock").exists());
+    }
+
+    #[test]
+    fn rotation_handler_can_probe_the_same_writer_after_append() {
+        let dir = TempDir::new().expect("temp dir");
+        // The log and lock fit in NAME_MAX, but the timestamped backup does not.
+        let path = dir.path().join("x".repeat(248));
+        let (send, recv) = std::sync::mpsc::channel();
+        let writer = Arc::new_cyclic(|weak: &std::sync::Weak<JsonlEventWriter>| {
+            let weak = weak.clone();
+            JsonlEventWriter::new(&path)
+                .with_max_bytes(4)
+                .with_error_handler(Box::new(move |_| {
+                    let writer = weak.upgrade().expect("writer is still active");
+                    // Avoid hanging the suite if the callback runs under either lock.
+                    let unlocked = writer.state.try_lock().is_ok();
+                    let lock = File::open(writer.lock_path()).expect("open lock");
+                    let available = flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok();
+                    drop(lock);
+                    let probed = unlocked && available && writer.probe().is_ok();
+                    let log = fs::read_to_string(writer.path()).expect("read log");
+                    send.send((probed, log)).expect("report callback");
+                }))
+        });
+
+        writer.write_or_raise(&1).expect("first write");
+        assert!(recv.try_recv().is_err());
+        writer
+            .write_or_raise(&2)
+            .expect("append despite failed rotation");
+        let (probed, log) = recv.try_recv().expect("rotation callback");
+        assert!(probed, "callback must be able to re-enter the writer");
+        assert_eq!(log, "1\n2\n");
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn cleanup_defers_each_unlink_failure() {
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let dir = TempDir::new().expect("temp dir");
+        let (send, recv) = std::sync::mpsc::channel();
+        let writer = writer_in(&dir)
+            .with_backup_count(0)
+            .with_error_handler(Box::new(move |_| send.send(()).expect("report error")));
+        let paths = ["20260101-000000.001", "20260101-000000.002"]
+            .map(|suffix| writer.path().with_extension(format!("jsonl.{suffix}")));
+        for path in &paths {
+            fs::write(path, b"{}\n").expect("create backup");
+        }
+        let parent = File::open(dir.path()).expect("open parent");
+        let mut warnings = Vec::new();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).expect("deny unlink");
+        writer.cleanup_old_backups(&parent, &mut warnings);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("restore");
+
+        assert!(recv.try_recv().is_err(), "cleanup called a handler inline");
+        assert_eq!(warnings.len(), paths.len());
+        for expected in &paths {
+            assert!(warnings.iter().any(|err| matches!(err,
+                EventLogError::Io { operation: "remove backup", path, .. } if path == expected
+            )));
+        }
     }
 
     /// A rotation that cannot rename reports, and the write still lands.

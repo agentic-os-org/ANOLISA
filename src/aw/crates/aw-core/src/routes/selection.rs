@@ -42,6 +42,20 @@ pub fn callback_steps<'a>(
     selected
 }
 
+/// Native delivery covers all writers, including when the final one skips a tool.
+/// Provider selection still uses each original admitted step.
+pub fn result_tools(steps: &[&AdmittedStep]) -> Vec<String> {
+    let mut tools = Vec::new();
+    for step in steps.iter().filter(|step| step.execution.replaces_result()) {
+        for tool in &step.step_tools {
+            if !tools.contains(tool) {
+                tools.push(tool.clone());
+            }
+        }
+    }
+    tools
+}
+
 /// Union of shadow tool selectors attached to an event's first admitted callback.
 pub fn shadow_tools(
     document: &Value,
@@ -96,4 +110,54 @@ pub(super) fn eval_skill_check(
         SkillCheck::Unsupported if checks_skill_op => Err(RouteError::UnsupportedSkillCheck),
         SkillCheck::Unsupported => Ok(false),
     }
+}
+
+/// Compiles step groups and budget metadata for one dynamic native reload event.
+///
+/// # Errors
+/// Rejects invalid/out-of-range budgets, parallel result replacement, and unsupported Skill checks.
+pub fn schedule_event(
+    document: &Value,
+    steps: &[AdmittedStep],
+    event: &str,
+    max_budget_ms: u64,
+    order: super::GroupOrder,
+    skill_check: SkillCheck<'_>,
+) -> Result<super::EventSchedule, RouteError> {
+    use super::{event_budget_ms, GroupOrder, ScheduledStep};
+    let selected = callback_steps(document, steps, event);
+    let replacement = selected.iter().any(|s| s.execution.replaces_result());
+    let budget_ms = event_budget_ms(document, event, max_budget_ms)?;
+    if replacement && order == GroupOrder::Parallel {
+        return Err(RouteError::UnorderedReplacement);
+    }
+    let mut ordered: Vec<ScheduledStep> = selected
+        .iter()
+        .map(|s| ScheduledStep {
+            id: s.step_id.clone(),
+            on_error: s.on_error.clone(),
+        })
+        .collect();
+    if order == GroupOrder::ReverseUnlessReplacement && !replacement {
+        ordered.reverse();
+    }
+    let groups = match order {
+        GroupOrder::Sequential | GroupOrder::ReverseUnlessReplacement => {
+            ordered.into_iter().map(|step| vec![step]).collect()
+        }
+        GroupOrder::Parallel if ordered.is_empty() => Vec::new(),
+        GroupOrder::Parallel => vec![ordered],
+    };
+    let mut resolved_skill = None;
+    for step in &selected {
+        if eval_skill_check(step, skill_check)? && resolved_skill.as_deref() != Some("block") {
+            resolved_skill = Some(step.on_error.clone());
+        }
+    }
+    Ok(super::EventSchedule {
+        budget_ms,
+        groups,
+        replacement,
+        skill_check: resolved_skill,
+    })
 }

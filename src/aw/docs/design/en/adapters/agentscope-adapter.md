@@ -81,6 +81,23 @@ See the [input contract](../../../../../../docs/developer-guide/en/aw/agents/age
 for message shapes, native resumes and stream ownership. Without an input route,
 the existing factory and process-wide scope behavior remain in use.
 
+## Main inference dispatch
+
+On AgentScope 2.0.6 the factory subclass scopes one request ID to
+`_call_model`. The last `on_model_call` middleware receives the effective
+`OpenAIChatModel` after application routing. A per-call copy uses a transport
+wrapper around the existing pool. This depends on OpenAI 3.46.0 and httpx2
+2.17.0 internals. The wrapper checks buffered Chat Completions POST bytes
+before passing the same request to the selected stock transport. Each attempt
+uses the reply Scope and the native reply ID when available. Only model
+metadata reaches AW. A blocked attempt exits both native retry loops.
+
+The guarantee excludes direct calls, including the SDK's
+`compress_context` summary generation. No wrapper is installed on model
+clients shared by other Agents. The native matrix runs
+`crates/aw-cli/tests/fixtures/agentscope/model_requests.py` against a real
+Service and compares Provider digests with loopback requests.
+
 ## Native tool semantics
 
 The bridge has three invariants: accepted policy inputs preserve SDK-decoded

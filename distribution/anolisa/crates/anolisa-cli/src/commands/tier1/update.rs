@@ -116,8 +116,8 @@ pub struct UpdateArgs {
     /// `--target` are only meaningful together with `--check`.
     #[arg(long)]
     pub check: bool,
-    /// With `--check`: emit a short, low-noise MOTD summary (silent when
-    /// nothing can be upgraded).
+    /// With `--check`: show a login summary for RPM updates or state
+    /// reconciliation. Missing defaults alone produce no banner.
     #[arg(long, requires = "check")]
     pub motd: bool,
     /// With `--check`: bypass the cached report and re-query.
@@ -1317,8 +1317,8 @@ pub(crate) mod tests {
     use super::self_update::application::{
         SelfUpdateApplicationOutcome, SelfUpdateApplied, SelfUpdateChange, SelfUpdateExecution,
         SelfUpdateFailure, SelfUpdateFailureContext, SelfUpdateOps, SelfUpdateRequest,
-        append_self_update_log as append_self_update_log_with_intent, run_application_with_deps,
-        run_self_update_with_deps as run_self_update_with_intent,
+        append_self_update_log as append_self_update_log_with_intent, refuse_rpm_owned_contract,
+        run_application_with_deps, run_self_update_with_deps as run_self_update_with_intent,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -2015,6 +2015,7 @@ pub(crate) mod tests {
             _artifact: &self_update::ReleaseArtifact,
             current_exe: &Path,
             _on_progress: Option<&ProgressFn>,
+            _check_contract: &self_update::ContractCheck<'_>,
         ) -> Result<(), self_update::SelfUpdateError> {
             assert_eq!(current_exe, self.current_exe.as_path());
             self.binary_updates.set(self.binary_updates.get() + 1);
@@ -2579,6 +2580,62 @@ pub(crate) mod tests {
         assert_eq!(query.queries.get(), 1);
         assert_eq!(txn.update_calls.get(), 0, "dnf must not run");
         assert_eq!(ops.binary_updates.get(), 1, "binary replacement must run");
+    }
+
+    #[test]
+    fn binary_self_update_refuses_rpm_owned_contracts() {
+        let contract = "/usr/share/anolisa/components/ws-ckpt/component.toml";
+        let owned = FakeSelfQuery::new(contract, vec!["ws-ckpt"]);
+        let reason = refuse_rpm_owned_contract(&owned, Path::new(contract))
+            .expect_err("an RPM-owned contract must not be overwritten");
+        assert!(reason.contains("RPM package ws-ckpt"), "{reason}");
+
+        let unowned = FakeSelfQuery::new(contract, vec![]);
+        assert_eq!(
+            refuse_rpm_owned_contract(&unowned, Path::new(contract)),
+            Ok(())
+        );
+        let no_rpm = FakeSelfQuery::missing_rpm(contract);
+        assert_eq!(
+            refuse_rpm_owned_contract(&no_rpm, Path::new(contract)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn binary_self_update_accepts_missing_contracts_no_package_owns() {
+        use anolisa_platform::command::{CommandOutput, CommandRunner};
+        use anolisa_platform::rpm_query::RpmPackageQuery;
+
+        const CONTRACT: &str = "/opt/anolisa/share/anolisa/components/ws-ckpt/component.toml";
+        struct Rpm(i32, &'static str, &'static str);
+        impl CommandRunner for Rpm {
+            fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
+                assert_eq!((program, args.last()), ("rpm", Some(&CONTRACT)));
+                Ok(CommandOutput {
+                    code: Some(self.0),
+                    stdout: self.1.to_string(),
+                    stderr: self.2.replace("{path}", CONTRACT),
+                })
+            }
+        }
+        let check = |rpm| {
+            refuse_rpm_owned_contract(&RpmPackageQuery::with_runner(rpm), Path::new(CONTRACT))
+        };
+        let missing = "error: file {path}: No such file or directory\n";
+        assert_eq!(check(Rpm(1, "", missing)), Ok(()));
+
+        // rpm still names the owner of a registered file that was deleted.
+        let reason = check(Rpm(0, "ws-ckpt\n", "")).expect_err("owned contract");
+        assert!(reason.contains("RPM package ws-ckpt"), "{reason}");
+        let reason = check(Rpm(
+            1,
+            "",
+            "error: cannot open Packages database in /var/lib/rpm\n\
+             error: file {path}: No such file or directory\n",
+        ))
+        .expect_err("unknown ownership");
+        assert!(reason.contains("cannot determine"), "{reason}");
     }
 
     #[test]

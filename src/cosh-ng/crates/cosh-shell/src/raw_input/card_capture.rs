@@ -256,6 +256,7 @@ impl CardInputState {
             input.extend_from_slice(bytes);
         }
         let mut idx = 0;
+        let mut line_break_refused = false;
         while idx < input.len() {
             if self.guide {
                 let rest = &input[idx..];
@@ -319,6 +320,10 @@ impl CardInputState {
                     _ => {}
                 }
             }
+            if self.is_pasted_decision_byte(capture, input[idx], line_break_refused) {
+                idx += 1;
+                continue;
+            }
             match input[idx] {
                 CTRL_C => {
                     match capture {
@@ -376,6 +381,7 @@ impl CardInputState {
                     // leak text across captures when reset() is bypassed.
                     self.free_text.clear();
                     idx += 1;
+                    line_break_refused = !submitted;
                     if submitted {
                         // State transitions are applied by the main loop; suppress a burst of
                         // duplicate submits against the capture snapshot used for this batch.

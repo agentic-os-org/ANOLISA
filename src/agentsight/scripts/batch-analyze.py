@@ -177,6 +177,9 @@ def usage_to_metrics(usage) -> dict:
         # Anthropic reports uncached, read, and created input separately.
         metrics["prompt_tokens"] += counters.get("cache_read_input_tokens", 0)
         metrics["prompt_tokens"] += counters.get("cache_creation_input_tokens", 0)
+    elif "cache_creation_input_tokens" in counters:
+        # ATIF has no cache-write field; keep the measurement without inventing a prompt total.
+        metrics["extra"] = {"cache_creation_input_tokens": counters["cache_creation_input_tokens"]}
     return metrics
 
 

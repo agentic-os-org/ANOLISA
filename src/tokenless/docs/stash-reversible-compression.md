@@ -247,10 +247,13 @@ local CLI adapters expose the existing `tokenless retrieve` command indirectly
 through the Marker and their ordinary shell tool; this does not change the
 CLI's same-user trust boundary.
 
-Schema description truncation **is** stashed when a store is attached (CLI
-default): `SchemaCompressor::truncate_description` writes the verbatim
-original and appends the declared recovery instruction. It stays lossy only when
-stash is off or the stash write fails.
+`SchemaCompressor::truncate_description` checks the full character limit after
+normalization. Descriptions at or below the limit are kept without truncation
+or Stash writes. For an over-limit description, the compressor attempts to stash
+the verbatim original if Stash and recovery are available and the instruction
+fits with room for some description text. A successful write reserves space for
+the appended recovery instruction within the limit. Otherwise, the compressor
+uses the full limit for lossy truncation.
 
 ## Mapping to Headroom CCR
 

@@ -1058,6 +1058,23 @@ fn reclaim_removes_stale_sidecar_when_archive_is_a_directory() {
 }
 
 #[test]
+fn snapshot_list_requires_the_sidecar_to_name_its_own_archive() {
+    let (_tmp, svc) = setup();
+    let snap = svc.mem_snapshot(Some("original")).unwrap();
+    let dir = svc.mount.meta_dir.join("snapshots");
+    let original = dir.join(format!("{}.json", snap.id));
+    let copy = dir.join("snap_OTHER.json");
+    std::fs::copy(&original, &copy).unwrap();
+
+    let listed = svc.mem_snapshot_list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, snap.id);
+    std::fs::remove_file(original).unwrap();
+    assert!(svc.mem_snapshot_list().unwrap().is_empty());
+    assert!(copy.exists(), "listing must not mutate the sidecars");
+}
+
+#[test]
 fn snapshot_list_excludes_missing_or_non_regular_archives() {
     for kind in ["missing", "directory", "symlink", "fifo"] {
         let (tmp, svc) = setup();

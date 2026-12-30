@@ -34,7 +34,9 @@ def main(root: Path) -> None:
     ws_ckpt = root / "bin/ws-ckpt"
     traced_cli = root / "bin/traced-ws-ckpt"
     call_log = root / "launch/checkpoint-calls"
-    workspace = root / "workspace"
+    # ws-ckpt requires the caller to own the workspace and its parent.
+    workspace = root / "home/workspace"
+    workspace.mkdir(mode=0o700)
     data = workspace / "data.txt"
     config = root / "launch/aw.yaml"
     state = root / "launch/aw-state"
@@ -318,7 +320,8 @@ def main(root: Path) -> None:
         current_status = json.loads(
             run(ws_ckpt, "status", "--workspace", workspace, "--format", "json")
         )
-        assert current_status["workspaces"][0]["ws_id"] == original_status["workspaces"][0]["ws_id"]
+        # Recovery retires the old ID even when the next registration uses the same path.
+        assert current_status["workspaces"][0]["ws_id"] != original_status["workspaces"][0]["ws_id"]
         previous_calls = call_log.read_text()
         assert_needs_confirmation("after-re-registration")
         assert snapshots() == {} and call_log.read_text() == previous_calls

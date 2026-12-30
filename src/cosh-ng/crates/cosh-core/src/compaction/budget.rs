@@ -226,6 +226,10 @@ pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u64 {
         .iter()
         .map(|message| {
             let mut tokens = 4 + estimate_text_tokens(&message.content.as_text());
+            tokens += message
+                .reasoning_content
+                .as_deref()
+                .map_or(0, estimate_text_tokens);
             for call in message.tool_calls.iter().flatten() {
                 tokens += estimate_text_tokens(&call.function.name)
                     + estimate_text_tokens(&call.function.arguments)
@@ -688,6 +692,13 @@ mod tests {
             }],
         )];
         assert!(estimate_messages_tokens(&with_tools) > estimate_messages_tokens(&plain));
+    }
+
+    #[test]
+    fn message_estimation_counts_replayed_reasoning() {
+        let plain = vec![Message::assistant("done")];
+        let reasoned = vec![Message::assistant("done").with_reasoning(&"think ".repeat(100))];
+        assert!(estimate_messages_tokens(&reasoned) > estimate_messages_tokens(&plain) + 100);
     }
 
     #[test]

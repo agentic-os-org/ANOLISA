@@ -19,15 +19,18 @@ Host（`aw-host`）通过 `aw-exec` 执行 Provider，`aw-adapter` 负责在原�
 
 在 Rust 中，`Protocol::new` 离线编译两份 Schema，`Protocol::parse_request` 校验请求，`Protocol::check_response` 返回 `Reply::Description`、`Reply::Configuration` 或 `Reply::Invocation`。
 
-## 三个方法
+<a id="三个方法"></a>
+
+## Provider 方法
 
 每条请求均携带 `api_version`、`method` 与 `request_id`，Provider 必须原样回传 `api_version` 与 `request_id`。
 
 | 方法 | 调用时机 | 关键请求字段 | 关键成功响应字段 |
 | --- | --- | --- | --- |
-| `describe` | 发现 / 准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`） |
+| `describe` | 发现 / 准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`）、可选 `approval_release` |
 | `validate_config` | 配置准入 | `config`（私有 JSON 对象） | `status: "ok"`（或 `status: "error"`、`error_code`） |
 | `invoke` | 运行时 Hook 评估 | `operation`、`config`、`config_revision`、`budget_ms`、`allowed_effects`、`input_digest`、`identity`、`event` | `input_digest`（原样回传）、`effects[]` |
+| [`approval_release`](#可选的审批资源释放通知) | 已订阅的 Provider 发起的 `tool.before` 审批未获批准就结束 | `invoke_request_id`、`approval_id`、`event_id`、`step_id`、`outcome`、`config` | `status: "ok"` |
 
 ### `describe`
 
@@ -91,11 +94,34 @@ Provider 定义 `config` 私有 Schema 并负责拒绝非法配置；AW 将校�
 | 层级 | 字段 |
 | --- | --- |
 | `configuration` | `config_revision`、预留 `deployment_id`（本地 Service 为 `null`） |
-| `instance` | `target`、根 `instance_id`、`startup_generation`、预留 `managed_target`（本地 Service 为 `null`） |
+| `instance` | `target`、根 `instance_id`、`startup_generation`、可选进程引用 `managed_target` |
 | `session` | 根 `instance_id`、`native_session_id`、`binding_generation` |
 | `invocation` | 任务 Scope `task_id`、`call_id`、标准化 `tool_name`、`input_sha256` |
 
-跨会话起止与工具回调关联时使用 `identity.instance.instance_id` 与 `identity.session.binding_generation`（`event.agent.instance_id` 标识当前任务 Scope，预约代次记于 `binding.task_version`）。`Protocol::bind_obligation` 复用既有 `identity` 与 `binding` 构造 `execute_obligation`。
+跨会话起止与工具回调关联时使用 `identity.instance.instance_id` 与 `identity.session.binding_generation`（`event.agent.instance_id` 标识当前任务 Scope，预约代次记于 `binding.task_version`）。AW 分别检查 `invoke` 和 `execute_obligation` 接收方的授权。
+
+#### 根进程身份
+
+在受信任的 `aw-provider/v1alpha2` 定义中，将 `include_process_identity: true` 与 `config` 放在同一层。私有配置和 Hook 数据无法授权。接收方支持 `identity.instance.managed_target` 的对象型引用后再启用。
+
+旧版 `aw-provider/v1alpha2` 协议 允许 `kind: linux_process` 使用字符串形式的 `reference`。现在该类型只接受包含 `pid`、`start_ticks`、`pid_namespace` 和 `boot_id` 的对象。如需保留不透明字符串，请在发送端和接收端使用双方约定的其他 `kind`。使用默认值 `managed_target: null` 的集成无需修改。
+
+Service 在每次向已授权的接收方发出请求前检查根进程。子任务沿用根实例的进程。引用指向受管 Agent（`platform_confirmed`）或已核验的应用实例所有者（`peer_verified`）。同一宿主进程可以承载多个会话。工具也可能在独立进程中执行。
+
+```json
+{
+  "kind": "linux_process",
+  "provenance": "peer_verified",
+  "reference": {
+    "pid": 42,
+    "start_ticks": 456,
+    "pid_namespace": "pid:[123]",
+    "boot_id": "12345678-1234-1234-1234-123456789abc"
+  }
+}
+```
+
+默认值 `null` 表示引用不可用。Service 无法核验引用时也返回 `null`。下发进程策略前，先确认调用方有权执行该操作，再使用与 Service 相同的 Linux procfs PID 视图，逐项核对目标进程的四个字段。读取 `/proc/<pid>/stat` 第 22 个字段获取启动时钟计数 `start_ticks`，读取 `/proc/<pid>/ns/pid` 链接获取 `pid_namespace`，读取 `/proc/sys/kernel/random/boot_id` 获取 `boot_id`。PID 可能复用，视图或身份不匹配时停止绑定。请求摘要覆盖进程引用，授权由接收方独立核验。
 
 ### 模型发送与上下文压缩
 
@@ -110,6 +136,46 @@ Provider 定义 `config` 私有 Schema 并负责拒绝非法配置；AW 将校�
 - **上下文正文授权**：`compact.before` 默认仅传元数据（`event.native: {}`）。仅当部署者在单个结构化 Provider 顶层设置 `include_compaction_context: true`（私有 `config` 无权授权）时，Host 才透传 `event.compaction_context`（`{"scope":"selected"|"history","messages":[...]}`，1–4096 对象，`<= 256 KiB`）。示例见 [compress2file](../../../../../providers/compress2file/README_zh.md)。
 - **API 协议族映射**：`responses`（OpenAI Responses、Codex `wire_api="responses"`、Pi `openai-responses`）、`chat-completions`（Pi `openai-completions`）、`anthropic-messages`（Pi `anthropic-messages`）。
 
+## 可选的审批资源释放通知
+
+如果 Provider 为 `tool.before` 请求预留资源，请在 `describe` 响应的顶层添加 `"approval_release": true`。
+请先升级 Host。旧版 Host 会拒绝未知字段。省略该字段或设为 `false` 即可停用通知。
+
+待审批的 `ask` 未获批准就结束时，AW 向发起审批的 Provider 最多发送一次 `approval_release` 请求。
+用户拒绝时，`outcome` 为 `denied`。审批超时时，该值为 `expired`。取消、断连、关闭或快照变更时，该值为 `cancelled`。
+审批通过和原生 `permission.request` 提示均不触发通知。
+
+```json
+{"api_version":"aw-provider/v1alpha2","method":"approval_release","request_id":"release-1","invoke_request_id":"invoke-1","approval_id":"approval-1","event_id":"event-1","step_id":"confirm","outcome":"denied","config":{}}
+```
+
+```json
+{"api_version":"aw-provider/v1alpha2","request_id":"release-1","status":"ok"}
+```
+
+用完整的 `invoke_request_id` 匹配原 `invoke` 请求的 ID。仅释放该请求预留的资源。
+如果当前目标的强制步骤或路由需要已订阅的 Provider，AW 会在发现时生成随机前缀。
+此前缀可避免进程重启或不同 PID 命名空间中的调用 ID 重复。
+在当前目标上仅执行 `best_effort` 观察的 Provider 无法请求审批，其调用 ID 沿用标准格式。
+通知还标明审批、Service 事件和步骤的 ID，并携带原 Provider 配置。通知省略工具和会话数据。
+原样回传通知自身的 `request_id`。仅返回上例中的确认响应或标准错误。AW 拒绝该通道上的效果和决策。
+
+AW 先向调用方返回拒绝结果，再执行清理。释放实例时，AW 会等该实例的清理结束后再确认释放。
+如果等待超时，请保留实例文件并重试释放。通知超时后，只要 AW 确认进程组清理完成，实例就可以释放。
+
+如果 AW 无法确认清理结果，实例会停止接受新任务。释放该实例或其父注册时，AW 返回 `instance_cleanup_unconfirmed`。
+受影响的绑定在本代 Service 内保持排空状态（`draining`）。AW 不会重发通知。
+请保留实例文件。确认 Provider 及其后代进程已停止后，再删除文件。
+禁止使用错误信息中的 PID 发送信号。如需回收绑定名额，请等待其他工作结束，重启 Service 并重新注册。
+
+通知的独立时限最多为 250 毫秒，同时受 Provider 超时和清理调用方截止时间的限制。
+超时后，AW 向进程组发送 SIGTERM。包装进程最多有 250 毫秒来停止嵌套命令，随后 AW 强制清理进程组。进程组核验另有 1 秒时限。
+AW 单独限制清理并发数，上限取 8 和 `spec.daemon.limits.calls` 中的较小值。清理名额已满时，AW 跳过通知并记录 `release_limit`。请确保释放操作具有幂等性，并保留过期回收机制，以便在通知丢失时释放资源。
+
+通知失败时，AW 继续阻断工具调用，并将失败信息写入私有审批审计。
+如果创建或追加审计记录失败，AW 会增加 `aw service status` 中的 `result.approval_release_audit_gaps` 计数。
+主审计的健康状态保持不变。
+
 ## 离线准入
 
 `admission::preflight(config, target, capabilities)` 离线检查静态要求；`admission::admit` 依据 Provider 的 `describe` / `validate_config` 证据和可信 `AdapterCapabilities` 逐项校验启用步骤。
@@ -119,7 +185,7 @@ Provider 定义 `config` 私有 Schema 并负责拒绝非法配置；AW 将校�
 | `session.start`、`session.end`：`observe` | 双方均支持时通过（拒绝阻断、改写、工具选择器、原生步骤） |
 | `input.submit`、`turn.stop`：`observe`、`block` | 双方均支持时通过（拒绝工具选择器与原生步骤） |
 | `tool.before`：`observe`、`block`、`ask`、`replace_input` | 双方支持全部请求效果时通过 |
-| `tool.after`：`observe` / `replace_result` | `observe` 支持时通过；最多一个位于末位的结构化 `replace_result` |
+| `tool.after`：`observe` / `replace_result` | `observe` 支持时通过；末尾可串联一个或多个结构化 `replace_result` 步骤（其后不得再有非替换步骤） |
 | `security.violation`：`observe`、`block` | 已验证最终结果边界（如 DeepSeek Harness）通过 |
 | Adapter 不支持的启用事件（含 `required: false`） | 拒绝 |
 | `events.tool.before.guard` 或高于 `native_hook` 的保证 | 拒绝 |
@@ -148,9 +214,14 @@ printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config",
 
 ## PostTool 文本替换
 
-- 必须位于 `tool.after` 的**最后**一个启用步骤（前置观察、布尔/原生 Hook 照常保留；第二个替换或替换后仍有步骤均在准入时拒绝）。
-- 仅替换步骤接收 `event.tool.result_projection`（含 `text`、`status`、`content_origin`、可选 `command` 与可选 `text_paths` 双 JSON Pointer）。
-- `replace_result` 必填字符串 `text` 且要求存在输入投影；`block` 可选有界 `text`。替换保留原生 envelope 与失败状态（Qoder SDK 前台 Bash 失败例外，Worker 仅在正文中保留退出码并移除结构化 `exitCode`）。
+- 将所有结构化 `replace_result` 步骤连续放在 `tool.after` 的非影子步骤末尾。若后面还有未声明 `replace_result` 的非影子步骤，AW 会拒绝该配置。前面的观察器和原生 Hook 检查原始结果。
+- AW 按声明顺序执行匹配的替换步骤。每次替换后，AW 更新 `event.tool.result` 和 `event.tool.result_projection`，并将 `event.native` 置为 `{}`，防止后续 Provider 从中读取原文副本。
+- AW 只更新 Adapter 最终替换的文本槽。其他独立字段即使包含相同文本，也保留原值。若 Adapter 通过 `text_paths` 声明了成对路径，AW 会同时更新这两个位置。
+- 只有替换步骤接收投影。投影包含 `text`、`status` 和 `content_origin`。可选字段包括 `command` 和 `text_paths`（指向 `tool.result` 的两个不同 JSON Pointer）。
+- 每条 `invoke` 响应最多包含一个 `replace_result` 效果。该效果要求输入有投影，且响应提供字符串 `text`。`block` 效果可包含长度受限的 `text`。
+- 若步骤未匹配、返回空效果列表，或 `best_effort` Provider 发生可恢复的故障，AW 会保留最近一次检查通过的替换结果。此规则也适用于最后一步。使用通用 SDK 时，若步骤设置了 `on_error: report` 且省略了 `assurance`，发生可恢复的故障时也会保留替换结果。
+- 配置了 `on_error: withhold_result` 的步骤失败时，AW 会扣留输出并跳过后续替换。部分 Adapter 还会在其他故障下扣留输出，详见 [Codex 规则](../agents/codex.md)。
+- 替换会保留原生封装和失败状态。对于 Qoder SDK 前台 Bash 失败，Worker 在消息中保留退出码，并移除结构化字段 `exitCode`。
 - CLI、服务与 Provider 须同版配套部署：Host 在每条 `invoke` 中附加 `event.cwd`，旧版闭环 Schema Provider 会拒绝该字段。
 
 ### Tokenless 组合

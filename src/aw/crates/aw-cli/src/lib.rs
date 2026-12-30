@@ -86,7 +86,7 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     }
     let flags = &args.flags;
     let allowed: &[&str] = match command {
-        "serve" => &["--config", "--state-dir", "--binding"],
+        "serve" => &["--config", "--state-dir", "--binding", "--detach-on-ready"],
         "status" | "stop" => &["--socket", "--config", "--binding"],
         "request" => &["--socket", "--timeout-ms"],
         _ => return Err("unknown command".into()),
@@ -95,18 +95,23 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     let required = |name: &str| args.required(name);
     match command {
         "serve" => {
-            let bytes = configuration::load(
-                std::path::Path::new(required("--config")?),
-                flags.get("--binding").map(std::path::Path::new),
-            )?
-            .bytes;
-            let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
+            let state = PathBuf::from(required("--state-dir")?);
+            let bytes = cli::state_paths::serve(args, &state)?;
+            let server = Server::bind(bytes, state)?;
             install_stop_signals()?;
             eprintln!("AW service listening on {}", server.socket_path().display());
             eprintln!(
                 "AW semantic endpoint {}",
                 server.semantic_socket_path().display()
             );
+            // Disarm on the original thread before a successful status reply
+            // lets the launcher exit. Foreground services keep their own signal.
+            if args.flags.contains_key("--detach-on-ready") {
+                // SAFETY: zero clears the calling thread's parent-death signal.
+                if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0) } == -1 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
             server.run(&STOP)?;
         }
         _ => {
@@ -133,7 +138,7 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
                 }
             };
             let expires = Instant::now() + Duration::from_millis(budget);
-            let client = cli::connect_service(args, expires)?;
+            let client = cli::connect_endpoint(args, expires, flags.contains_key("--binding"))?;
             let result = client.call(operation, expires)?;
             if command == "stop" {
                 if let Some(config) = args.flags.get("--config") {

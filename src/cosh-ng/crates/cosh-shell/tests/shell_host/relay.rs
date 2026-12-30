@@ -1544,6 +1544,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     std::fs::create_dir_all(&work_dir).expect("work dir");
     let history_snapshot = work_dir.join("history-snapshot");
     let secret = "history-secret-value";
+    let append_secret = "history-append-secret-value";
     let edited_secret = "history-edited-secret-value";
     let access_key = "LTAI5tExampleAccessKey";
     let url_password = "history-url-password";
@@ -1556,6 +1557,8 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
         &config,
         vec![
             RawRelayAction::line(format!("TOKEN={secret} true")),
+            RawRelayAction::wait(Duration::from_millis(100)),
+            RawRelayAction::line(format!("MY_SECRET_KEY+={append_secret} /usr/bin/true")),
             RawRelayAction::wait(Duration::from_millis(100)),
             RawRelayAction::write(format!("TOKEN={edited_secret} true").into_bytes()),
             RawRelayAction::write(b"\x1b[D\x1b[C".to_vec()),
@@ -1596,6 +1599,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     let history = std::fs::read_to_string(&history_snapshot).expect("history snapshot");
     let journal = std::fs::read_to_string(&output.journal_path).expect("journal");
     assert!(!history.contains(secret), "{history}");
+    assert!(!history.contains(append_secret), "{history}");
     assert!(!history.contains(edited_secret), "{history}");
     assert!(!history.contains(access_key), "{history}");
     assert!(!history.contains(url_password), "{history}");
@@ -1603,6 +1607,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
     assert!(!history.contains(dynamic_option_secret), "{history}");
     assert!(!history.contains(nested_dynamic_option_secret), "{history}");
     assert!(!journal.contains(secret), "{journal}");
+    assert!(!journal.contains(append_secret), "{journal}");
     assert!(!journal.contains(edited_secret), "{journal}");
     assert!(!journal.contains(access_key), "{journal}");
     assert!(!journal.contains(url_password), "{journal}");
@@ -1613,6 +1618,7 @@ fn raw_relay_bash_excludes_secrets_from_history_and_journal() {
         .blocks
         .iter()
         .all(|block| !block.command.contains(secret)
+            && !block.command.contains(append_secret)
             && !block.command.contains(edited_secret)
             && !block.command.contains(access_key)
             && !block.command.contains(url_password)
@@ -1635,6 +1641,7 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
     std::fs::create_dir_all(&work_dir).expect("work dir");
     let history_snapshot = work_dir.join("history-snapshot");
     let secret = "history-secret-value";
+    let append_secret = "history-append-secret-value";
     let access_key = "LTAI5tExampleAccessKey";
     let url_password = "history-url-password";
     let empty_user_url_password = "history-empty-user-url-password";
@@ -1646,6 +1653,10 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
         &config,
         vec![
             RawRelayAction::line(format!("TOKEN={secret} true")),
+            RawRelayAction::wait(Duration::from_millis(100)),
+            // Zsh history privacy is gated only by the shell-side secret
+            // detector, so the append line must use the plain control's key.
+            RawRelayAction::line(format!("TOKEN+={append_secret} /usr/bin/true")),
             RawRelayAction::wait(Duration::from_millis(100)),
             RawRelayAction::line(format!(": {access_key}")),
             RawRelayAction::wait(Duration::from_millis(100)),
@@ -1682,12 +1693,14 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
     let history = std::fs::read_to_string(&history_snapshot).expect("history snapshot");
     let journal = std::fs::read_to_string(&output.journal_path).expect("journal");
     assert!(!history.contains(secret), "{history}");
+    assert!(!history.contains(append_secret), "{history}");
     assert!(!history.contains(access_key), "{history}");
     assert!(!history.contains(url_password), "{history}");
     assert!(!history.contains(empty_user_url_password), "{history}");
     assert!(!history.contains(dynamic_option_secret), "{history}");
     assert!(!history.contains(nested_dynamic_option_secret), "{history}");
     assert!(!journal.contains(secret), "{journal}");
+    assert!(!journal.contains(append_secret), "{journal}");
     assert!(!journal.contains(access_key), "{journal}");
     assert!(!journal.contains(url_password), "{journal}");
     assert!(!journal.contains(empty_user_url_password), "{journal}");
@@ -1697,6 +1710,7 @@ fn raw_relay_zsh_excludes_secrets_from_history_and_journal() {
         .blocks
         .iter()
         .all(|block| !block.command.contains(secret)
+            && !block.command.contains(append_secret)
             && !block.command.contains(access_key)
             && !block.command.contains(url_password)
             && !block.command.contains(empty_user_url_password)

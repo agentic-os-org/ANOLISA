@@ -189,6 +189,10 @@ await runPiWorker({
 });
 ```
 
+For [sec-core Bash approvals](../providers/sec-core.md#bash-approval-display),
+`confirmToolCall` must also show `request.reason` and
+`request.toolCall.requestedPermissions` in full before offering `allow_once`.
+
 Native permission callbacks can still veto the original command before
 presentation. Other model transports, duplicate JSON keys (including Unicode
 escapes), missing text, numeric precision loss, tool overrides, cancellation,
@@ -259,8 +263,11 @@ Submission rules:
   ordered user-message content and `Agent.onPayload` must leave the serialized
   request unchanged.
 - **Cancellation and teardown**: Await `session.abort()`, `session.dispose()`,
-  or `close()` (terminal for that session; up to 12 s drain timeout before
-  releasing Scope; failed cleanup requires worker restart).
+  or `close()`. AW blocks callbacks and model requests before native teardown.
+  A native abort or disposal error, including a 12-second drain timeout, rejects
+  the call. AW retires the session even on failure. Call `createSession` on the
+  same worker for the next task. After native work drains, AW logs unconfirmed
+  session or Scope cleanup to stderr and preserves the native outcome.
 
 ## Validate Skill submissions
 

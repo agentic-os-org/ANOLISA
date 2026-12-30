@@ -30,39 +30,16 @@ fn typescript_receipts_close_real_service_events_once() {
             {"id":"last","provider":"policy","operation":"last","effects":["block"],"on_error":action}
         ]}});
         let service = Service::start(&fixture, &document);
-        let binding: Binding = serde_json::from_value(
-            service
-                .client
-                .call(
-                    Operation::Bind {
-                        target: "claude".into(),
-                        capabilities: Capabilities {
-                            post_permission: false,
-                            adapter: "claude-sdk".into(),
-                            version: "0.3.325".into(),
-                            entrypoint: "sdk-worker".into(),
-                            failure_actions: Default::default(),
-                            events: BTreeMap::from([("tool.before".into(), vec!["block".into()])]),
-                        },
-                        cwd: fixture.root.to_str().unwrap().into(),
-                        environment: Default::default(),
-                    },
-                    Instant::now() + TIMEOUT,
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        let path = fixture.root.join("binding.json");
-        fs::write(
-            &path,
-            json!({"adapter":"claude-sdk","binding":binding,
-                "socket":fixture.root.join("state/aw.sock"),"cwd":fixture.root,"events":{
+        let hooks = claude_hooks(
+            &fixture,
+            &service,
+            "0.3.325",
+            BTreeMap::from([("tool.before".into(), vec!["block".into()])]),
+            Default::default(),
+            json!({
                 "tool.before":{"budget_ms":1000,"steps":{"first":action,"last":action}}
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }),
+        );
         fs::write(fixture.root.join("mode"), mode).unwrap();
         fs::write(fixture.root.join("step"), step).unwrap();
         let mut command = std::process::Command::new(&fixture.python);
@@ -101,15 +78,7 @@ fn typescript_receipts_close_real_service_events_once() {
             service.status()["events"],
             usize::from(mode == "cleanup-error")
         );
-        service
-            .client
-            .call(
-                Operation::ReleaseInstance {
-                    instance_id: binding.instance_id,
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap();
+        hooks.release(&service);
         service.released(&fixture);
     }
 }

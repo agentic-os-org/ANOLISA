@@ -281,6 +281,7 @@ class TokenlessMiddleware(MiddlewareBase):
             # raw string still reaches the middleware. Raising here kills
             # the whole agent reply; instead fail open: forward the call
             # untransformed and keep lossless-only output handling.
+            logger.debug("Invalid arguments for %s (%s), using lossless output", source.name, source.id)
             async for item in next_handler(**input_kwargs):
                 if isinstance(item, ToolResponse):
                     yield await self._after_response(
@@ -290,6 +291,7 @@ class TokenlessMiddleware(MiddlewareBase):
                         OutputOptimization.NONE,
                         attribution,
                         None,
+                        recovery_allowed=False,
                     )
                 else:
                     yield item
@@ -346,8 +348,17 @@ class TokenlessMiddleware(MiddlewareBase):
         optimization: OutputOptimization,
         attribution: Attribution,
         command: str | None,
+        *,
+        recovery_allowed: bool = True,
     ) -> ToolResponse:
         status = self._status(response.state)
+        recovery = (
+            RecoveryMethod.tool(self.retrieve_tool_name)
+            if recovery_allowed
+            and status == ToolResultStatus.SUCCESS
+            and optimization == OutputOptimization.NONE
+            else RecoveryMethod()
+        )
         replacements: dict[int, TextBlock] = {}
         extra_context: str | None = None
         for index, block in enumerate(response.content):
@@ -364,12 +375,7 @@ class TokenlessMiddleware(MiddlewareBase):
                         output_optimization=optimization,
                         capabilities=PostToolCapabilities(
                             replace_output=True,
-                            recovery=(
-                                RecoveryMethod.tool(self.retrieve_tool_name)
-                                if status == ToolResultStatus.SUCCESS
-                                and optimization == OutputOptimization.NONE
-                                else RecoveryMethod()
-                            ),
+                            recovery=recovery,
                             replace_with_text=True,
                         ),
                         attribution=attribution,

@@ -253,7 +253,9 @@ subsystem = "shell"
 operation = "find"
 arg = [{ key = { one_of = ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"] } }]
 
-# Read-only single-token shell commands.
+# Read-only single-token shell commands. Built-in evaluation also verifies the
+# argument grammar for date/ip/journalctl/rg/uniq; mutation or command-execution
+# forms fall through to this preset's default instead of receiving this Allow.
 [[rules]]
 name = "shell-allow-readonly-singletons"
 outcome = "Allow"
@@ -289,6 +291,26 @@ reason = "Git config/exec/ext-diff option can execute arbitrary programs"
 subsystem = "shell"
 operation = "git"
 arg = [{ key = { one_of = ["--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
+
+[[rules]]
+name = "shell-deny-git-grep-pager-short"
+outcome = "Deny"
+reason = "git grep -O runs an external program"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "grep"
+arg = [{ key = { glob = "-*O*" } }]
+
+[[rules]]
+name = "shell-deny-git-grep-pager-long"
+outcome = "Deny"
+reason = "git grep --open-files-in-pager runs an external program"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "grep"
+arg = [{ key = { glob = "--op*" } }]
 
 # Read-only git subcommands.
 [[rules]]

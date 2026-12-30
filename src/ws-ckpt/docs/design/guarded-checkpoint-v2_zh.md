@@ -29,16 +29,20 @@ fail closed；没有 device/inode fallback。
 该 token 标识 writable-subvolume generation，不标识 subvolume 内每一次普通内容写入。
 
 登记路径可由 workspace owner 替换，因此它只是 daemon 保存的 user-facing representation。
-V2 在 identity 与 create 前执行 point-in-time symlink mapping check。空 workspace 判断与实际
-snapshot 一律使用内部 `data_root/ws_id`，不会通过可替换的登记路径读取另一个对象。
-generation check 与 backend create 在同一组 daemon lock 下作用于内部 live subvolume。
+V2 在 identity 与 create 前执行 point-in-time symlink mapping check。daemon 持有同一组锁，
+在内部 `data_root/ws_id` 指向的当前可写子卷上检查代次并创建快照。
 
 ## Guarded create 与 evidence
 
 Guarded create 在 backend 前完成格式、登记、generation、ID 冲突、peer credential、
 quiescence 与 metadata 检查。成功创建 snapshot 后，daemon 把 snapshot metadata 和 evidence
 克隆到下一版 `SnapshotIndex`，对文件内容、rename 和父目录分别执行严格持久化，再发布到
-内存。空 workspace 的 `Skipped` evidence 采用相同的 save-before-publish 顺序。
+内存。
+
+即使工作区为空，Guarded 创建请求也会生成快照。这样，托管任务写入第一批文件后，
+仍可回滚到最初的空目录。普通 `checkpoint` 会跳过空工作区。旧版 daemon 处理 Guarded
+请求时也可能返回 `Skipped`。需要恢复点的调用方必须确认 `evidence.outcome` 中包含
+`Created`。收到 `Skipped` 凭据表示本次操作没有创建快照。
 
 evidence 中的 `caller_uid` 来自 listener 读取的 `SO_PEERCRED`。它用于 receipt 归属，不是
 daemon UID allowlist；socket 保持既有 `0o666` authority model。
@@ -75,10 +79,15 @@ receipt：它与从未记录无法区分，也不能证明回滚没有执行。�
 二次回滚；这一拒绝同样不能说明原结果。淘汰会从 index 删除 receipt，换回旧版本
 daemon 也不会恢复。
 
-`GuardedCheckpointV2Rejected` 表示 backend 未运行，因此 checkpoint 确定没有副作用。
-backend 开始执行后发生的错误使用 legacy `Response::Error`，调用方必须视为 uncertain 并查询
-evidence。只有精确 evidence 存在，且 Created snapshot metadata 存在并满足
-`missing == false` 时，Created 才是确定结论；其他结果均为 Unknown。
+`GuardedCheckpointV2Rejected` 表示后端未执行，本次检查点操作没有副作用。
+如果后端开始执行后 daemon 返回旧版 `Response::Error`，调用方必须先查询原操作的凭据，
+再判断操作结果。
+
+- 查到与原操作匹配的 `Skipped` 凭据，即可确认本次操作没有创建快照。
+- 查到与原操作匹配的 `Created` 凭据，还需确认对应快照的元数据存在且
+  `missing == false`，才能确定快照已创建。
+- 如果查询无法确认上述任一结果，包括返回 `evidence: null` 的情况，应将结果视为
+  `Unknown`（结果不明）。
 
 C0 没有 prepared journal 或永久 receipt ledger，所以 backend 成功与 evidence 持久化之间
 的进程崩溃可能永久留下 Unknown。严格 parent-directory fsync 也可能在 rename 成功后报错，

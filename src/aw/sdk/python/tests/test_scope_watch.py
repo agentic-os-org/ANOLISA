@@ -2,20 +2,18 @@
 
 import asyncio
 import json
-import unittest
 from unittest.mock import patch
 
-import test_client
+from service_fixture import ServiceCase
 
 
-class ScopeWatchTests(unittest.IsolatedAsyncioTestCase):
+class ScopeWatchTests(ServiceCase):
     async def asyncSetUp(self) -> None:
-        self.fixture = test_client.Lifecycle()
-        await self.fixture.asyncSetUp()
-        config = json.loads(self.fixture.config.read_text())
+        await super().asyncSetUp()
+        config = json.loads(self.config.read_text())
         config["spec"]["agents"]["app"]["adapter"] = "qwenpaw"
-        self.fixture.config.write_text(json.dumps(config))
-        self.client = self.fixture.instance(
+        self.config.write_text(json.dumps(config))
+        self.client = self.new_instance(
             availability="required",
             capabilities={
                 "adapter": "qwenpaw",
@@ -28,15 +26,12 @@ class ScopeWatchTests(unittest.IsolatedAsyncioTestCase):
                 "failure_actions": {"tool.after": ["withhold_result"]},
             },
         )
-        await self.fixture.start()
+        await self.start()
         await self.client.connect()
         self.task = await self.client.task()
         await self.task.call(
             {"method": "enable_invocations", "instance_id": self.task.binding["instance_id"]}
         )
-
-    async def asyncTearDown(self) -> None:
-        await self.fixture.asyncTearDown()
 
     async def test_watch_preserves_revision_and_close_joins_monitor(self) -> None:
         checks = []

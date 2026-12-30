@@ -54,9 +54,15 @@
     "aw-cli/test/deepseek",
     "aw-cli/test/codex",
     "aw-cli/test/sdk_protocol",
-    "aw-cli/test/deployment_descriptor"
+    "aw-cli/test/deployment_descriptor",
+    "aw-cli/test/launch_service",
+    "aw-cli/test/short_policy"
   ],
   "cases": {
+    "profile-launch-short-policy-binding": {
+      "target": "aw-cli/test/launch_service",
+      "test": "profile_launcher::profile_launch_uses_explicit_short_policy_binding"
+    },
     "pi-worker-approvals": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::approval_binds_the_opt_in_profile_and_original_bash_call"
@@ -129,6 +135,14 @@
       "target": "aw-cli/test/launcher",
       "test": "hermes_trust::signals::hermes_probes_and_install_writers_cancel_and_reap_on_signals"
     },
+    "qwenpaw-model-stack": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::plugin_checks_model_dependencies_only_for_model_routes_before_ready"
+    },
+    "qwenpaw-model-attempts": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::model_requests_use_the_resident_decision_dialect"
+    },
     "qwenpaw-lifecycle": {
       "target": "aw-cli/test/qwenpaw",
       "test": "app_exit_before_readiness_releases_instance_and_owned_files"
@@ -140,6 +154,14 @@
     "claude-sdk-lifecycle": {
       "target": "aw-cli/test/claude_sdk",
       "test": "claude_hook_cli_preserves_deny_success_failure_identity_and_audit"
+    },
+    "agentscope-model": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::factory_checks_only_model_metadata_on_supported_versions"
+    },
+    "agentscope-model-admission": {
+      "target": "aw-cli/test/agentscope",
+      "test": "model_policy_admission_uses_the_worker_client_versions"
     },
     "agentscope-lifecycle": {
       "target": "aw-cli/test/agentscope",
@@ -1161,6 +1183,22 @@
       "target": "aw-cli/test/launcher",
       "test": "qoder_bootstrap::shared_profile_owners_reject_missing_stale_and_cross_owner_locators"
     },
+    "qoder-native-start-fallback": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::native_only::optional_startup_preserves_callbacks_and_reclaims_native_only_owners"
+    },
+    "qoder-native-start-required": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::native_only::required_startup_rejects_the_same_service_outage"
+    },
+    "qoder-optional-input-occupancy": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::occupancy::failed_optional_input_keeps_the_request_until_idle"
+    },
+    "qoder-optional-tool-occupancy": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::occupancy::failed_optional_tool_check_keeps_the_after_observer"
+    },
     "qoder-native-start-recovery": {
       "target": "aw-cli/lib/aw_cli",
       "test": "cli::qoder_bootstrap::tests::interrupted_publication_reclaims_only_private_claims_of_exited_owners"
@@ -1445,6 +1483,10 @@
         }
       },
       "events": {
+        "model.before_request": {
+          "observe": ["agentscope-model", "agentscope-model-admission", "submit-agentscope"],
+          "block": ["agentscope-model", "agentscope-model-admission", "submit-agentscope"]
+        },
         "tool.before": {
           "observe": [
             "security-retry"
@@ -2009,6 +2051,10 @@
         "qoder-instance-input-timeout",
         "qoder-native-start",
         "qoder-native-start-isolation",
+        "qoder-native-start-fallback",
+        "qoder-native-start-required",
+        "qoder-optional-input-occupancy",
+        "qoder-optional-tool-occupancy",
         "qoder-native-start-recovery",
         "native-event-admission",
         "native-event-generation",
@@ -2089,6 +2135,10 @@
           "observe": [
             "qwenpaw-compact"
           ]
+        },
+        "model.before_request": {
+          "observe": ["qwenpaw-model-attempts", "qwenpaw-model-stack"],
+          "block": ["qwenpaw-model-attempts", "qwenpaw-model-stack"]
         },
         "turn.stop": {
           "observe": [

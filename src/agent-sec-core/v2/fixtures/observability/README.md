@@ -14,4 +14,7 @@ This is bounded differential evidence, not exhaustive Pydantic input coercion pa
 `v1-timestamps.json` additionally freezes 24 Pydantic timestamp acceptance and
 normalization cases, including seconds/milliseconds, decimal strings, alternate
 ISO formats, invalid ranges, and the distinct negative-float conversion path.
-The domain parser and CLI tests consume this oracle.
+The domain parser and CLI tests keep these V1 results as a historical baseline.
+For V2 ingestion (#14553), the nine accepted numbers and six accepted decimal
+strings must now fail. The four offset-bearing date-times and five rejected
+inputs retain their original results.

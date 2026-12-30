@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,7 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
             "ktuner_io_bench"
         };
         let path = bench_io_path(cwd.to_str().unwrap(), name);
-        if mode.ends_with("fresh") {
+        if mode.ends_with("fresh") || mode.ends_with("limited") {
             let result = if throughput {
                 bench_io_throughput()
             } else {
@@ -78,13 +79,35 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
         "throughput-link",
         "latency-fresh",
         "throughput-fresh",
+        "latency-limited",
+        "throughput-limited",
     ] {
         let dir = root.join(mode);
         fs::create_dir(&dir).unwrap();
-        let result = Command::new(std::env::current_exe().unwrap())
+        let limited = mode.ends_with("limited");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = if limited {
+            // Keep the runner's limits intact. A single block is smaller
+            // than the first write in either benchmark.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "ulimit -c 0 && ulimit -f 1 && exec \"$@\"", "bench"])
+                .arg(exe);
+            cmd
+        } else {
+            Command::new(exe)
+        };
+        let result = child
             .args(["--exact", "bench::collision_tests::scratch_collisions_leave_existing_files_and_links_untouched", "--nocapture"])
             .current_dir(&dir).env(CHILD, mode).output().unwrap();
-        if !result.status.success() {
+        if limited {
+            let remaining = fs::read_dir(&dir).unwrap().count();
+            if result.status.signal() != Some(libc::SIGXFSZ) || remaining != 0 {
+                failures.push(format!(
+                    "{mode}: {}, {remaining} scratch entries left",
+                    result.status
+                ));
+            }
+        } else if !result.status.success() {
             failures.push(format!(
                 "{mode}: {}\n{}",
                 String::from_utf8_lossy(&result.stdout),

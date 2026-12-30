@@ -17,10 +17,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import glob
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import time
@@ -30,11 +30,26 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
-                       atomic_write_config, load_task_yaml, log)
+                       atomic_write_config, load_config_for_update, load_task_yaml, log)
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
-from .skill_generator import cleanup_task_skill
-from .tool_injector import ToolInjector
+from .skill_generator import (
+    _expand_openclaw_path,
+    _has_available_home,
+    _has_control_chars,
+    _validate_config_target,
+    cleanup_task_skill,
+)
+from .tool_injector import (
+    ToolInjector,
+    _contains_retained_path,
+    _ensure_dict,
+    _is_claweval_agent_entry,
+    _is_path_link,
+    _is_safe_claweval_agent_id,
+    _remove_owned_dir_or_link,
+    _resolve_retained_path,
+)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -52,16 +67,25 @@ def _resolve_config_path(
     4. ``OPENCLAW_CONFIG`` environment variable
     5. Default ``~/.openclaw/openclaw.json``
     """
-    if config_path:
-        return os.path.expanduser(os.fspath(config_path))
+    if config_path is not None:
+        return str(_expand_openclaw_path(config_path, label="config_path"))
     ctx_config = getattr(context, "config_path", None) if context is not None else None
-    if ctx_config:
-        return os.path.expanduser(os.fspath(ctx_config))
+    if ctx_config is not None:
+        return str(_expand_openclaw_path(ctx_config, label="context.config_path"))
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return os.path.expanduser(env_config)
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return str(_expand_openclaw_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG"))
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+        if raw_env.strip():
+            return str(_expand_openclaw_path(raw_env, label="OPENCLAW_CONFIG"))
+    if not _has_available_home():
+        raise ValueError(
+            "Cannot resolve default openclaw config path: home directory is unavailable or blank"
+        )
     return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
@@ -99,9 +123,16 @@ def ensure_user_session_persistent() -> None:
             "session cleanup during long batch runs.")
 
 
-def _gateway_env() -> dict[str, str]:
-    """Build env dict ensuring user-bus access for openclaw gateway commands."""
+def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Build env dict ensuring user-bus access and pinned OpenClaw paths."""
+    resolved = _resolve_config_path(config_path)
+    abs_config = os.path.abspath(os.path.expanduser(resolved))
     env = os.environ.copy()
+    env.pop("OPENCLAW_HOME", None)
+    env.pop("OPENCLAW_PROFILE", None)
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
     uid = os.getuid()
     runtime_dir = f"/run/user/{uid}"
     env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
@@ -109,10 +140,14 @@ def _gateway_env() -> dict[str, str]:
     return env
 
 
+class UserBusError(RuntimeError):
+    """The user-bus socket required by openclaw gateway commands is unreachable."""
+
+
 def _check_user_bus(env: dict) -> None:
     """Pre-flight check: verify user-bus socket is reachable.
 
-    Raises RuntimeError with actionable diagnostics if not.
+    Raises UserBusError with actionable diagnostics if not.
     """
     runtime_dir = env.get("XDG_RUNTIME_DIR", "")
     bus_path = os.path.join(runtime_dir, "bus")
@@ -130,15 +165,43 @@ def _check_user_bus(env: dict) -> None:
             "  Fix: ensure 'systemctl --user' works in this shell, "
             "or start batch from a login session (ssh / machinectl shell)."
         )
-        raise RuntimeError(msg)
+        raise UserBusError(msg)
+
+
+def _validate_gateway_port(port: object, field: str) -> None:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"{field} must be an integer between 1 and 65535")
+
+
+def _config_object(value: object, field: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"OpenClaw {field} must be a JSON object")
+
+
+def _gateway_settings(config: object) -> dict[str, Any]:
+    """A restart can supply its own port, but explicit settings must be valid."""
+    root = _config_object(config, "config root")
+    gateway = _config_object(root.get("gateway", {}), "gateway")
+    if "port" in gateway:
+        _validate_gateway_port(gateway["port"], "gateway.port")
+    return gateway
 
 
 def check_gateway(config_path: str) -> int:
-    with open(config_path) as f:
-        config = json.load(f)
-    port = config["gateway"]["port"]
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3)
+        resolved = _expand_openclaw_path(config_path, label="config_path")
+        _validate_config_target(resolved, config_path)
+        with open(resolved, encoding="utf-8-sig") as f:
+            gateway = _gateway_settings(json.load(f))
+        if "port" not in gateway:
+            raise ValueError("missing gateway.port")
+        port = gateway["port"]
+    except (OSError, ValueError, RecursionError) as exc:
+        log(f"[WARN] Cannot check gateway config {config_path}: {exc}")
+        return 0
+    try:
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3, trust_env=False)
         if r.status_code == 200:
             return port
     except Exception as e:
@@ -146,12 +209,27 @@ def check_gateway(config_path: str) -> int:
     return 0
 
 
-def stop_gateway():
+def _decode_subprocess_output(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode(errors="replace").strip()
+    if isinstance(output, str):
+        return output.strip()
+    return ""
+
+
+def stop_gateway(config_path: str | Path | None = None):
     """Stop gateway before cleanup to eliminate file-watcher races."""
-    env = _gateway_env()
-    result = subprocess.run(
-        ["openclaw", "gateway", "stop"],
-        capture_output=True, timeout=30, env=env)
+    env = _gateway_env(config_path)
+    try:
+        result = subprocess.run(
+            ["openclaw", "gateway", "stop"],
+            capture_output=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired as exc:
+        log(f"[WARN] gateway stop timed out after {exc.timeout}s: {exc}")
+        return
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"[WARN] gateway stop failed: {exc}")
+        return
     if result.returncode != 0:
         stderr = result.stderr.decode(errors="replace").strip()
         log(f"[WARN] gateway stop exited with code {result.returncode}: {stderr}")
@@ -160,30 +238,59 @@ def stop_gateway():
 
 def restart_gateway(config_path: str, gateway_port: int):
     """Restart openclaw gateway to pick up new config."""
-    env = _gateway_env()
-    _check_user_bus(env)
-
-    config_path_str = os.path.expanduser(os.fspath(config_path))
+    _validate_gateway_port(gateway_port, "gateway_port")
+    resolved_config = _expand_openclaw_path(config_path, label="config_path")
+    _validate_config_target(resolved_config, config_path)
+    config_path_str = str(resolved_config)
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
-    with open(config_path_str, encoding="utf-8") as f:
-        config = json.load(f)
-    gateway = config.get("gateway")
-    if not isinstance(gateway, dict) or "mode" not in gateway:
-        if not isinstance(gateway, dict):
-            gateway = {}
-            config["gateway"] = gateway
+    try:
+        with open(config_path_str, encoding="utf-8-sig") as f:
+            config = json.load(f)
+    except RecursionError:
+        raise RuntimeError(
+            f"OpenClaw config is nested too deeply to restart: {config_path_str}"
+        ) from None
+    gateway = _gateway_settings(config)
+    env = _gateway_env(config_path_str)
+    _check_user_bus(env)
+    if "mode" not in gateway:
+        # Only a rewrite needs exact numbers; a plain restart does not.
+        config = load_config_for_update(config_path_str)
+        gateway = _gateway_settings(config)
         gateway["mode"] = "local"
-        atomic_write_config(config_path_str, config)
+        config["gateway"] = gateway
+        try:
+            atomic_write_config(config_path_str, config)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"cannot rewrite OpenClaw config to restart: {exc}"
+            ) from None
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
-    result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
-    if result.returncode != 0:
-        stderr = result.stderr.decode(errors="replace").strip()
-        stdout = result.stdout.decode(errors="replace").strip()
-        log(f"[WARN] gateway restart exited with code {result.returncode}: {stderr}")
+    try:
+        result = subprocess.run(
+            ["openclaw", "gateway", "restart"],
+            capture_output=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired as exc:
+        log(f"[ERROR] gateway restart timed out after {exc.timeout}s: {exc}")
+        stderr = _decode_subprocess_output(exc.stderr)
+        stdout = _decode_subprocess_output(exc.stdout)
+        if stderr:
+            log(f"[ERROR] gateway restart stderr: {stderr}")
         if stdout:
-            log(f"[WARN] gateway restart stdout: {stdout}")
+            log(f"[ERROR] gateway restart stdout: {stdout}")
+        return False
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"[ERROR] gateway restart failed: {exc}")
+        return False
+    if result.returncode != 0:
+        stderr = _decode_subprocess_output(result.stderr)
+        stdout = _decode_subprocess_output(result.stdout)
+        log(f"[ERROR] gateway restart exited with code {result.returncode}: {stderr}")
+        if stdout:
+            log(f"[ERROR] gateway restart stdout: {stdout}")
+        return False
 
     time.sleep(2)
 
@@ -191,7 +298,7 @@ def restart_gateway(config_path: str, gateway_port: int):
     last_err = None
     for _ in range(45):
         try:
-            r = httpx.get(health_url, timeout=3)
+            r = httpx.get(health_url, timeout=3, trust_env=False)
             if r.status_code == 200:
                 time.sleep(8)
                 return True
@@ -236,6 +343,22 @@ _NON_MOCK_SERVICE_EXECUTABLES = frozenset({
 })
 _NON_MOCK_SERVICE_PY_MODULES = frozenset({
     "pytest", "unittest", "ruff", "flake8", "mypy",
+})
+_OPENCLAW_BIN_NAMES = frozenset({
+    "openclaw", "openclaw.mjs", "openclaw.js", "openclaw.cjs",
+    "openclaw.cmd", "openclaw.exe", "openclaw.bat",
+})
+_NODE_BIN_NAMES = frozenset({"node", "node.exe", "nodejs", "nodejs.exe"})
+_ENV_VALUE_FLAGS = frozenset({
+    "-u", "--unset", "-C", "--chdir", "-S", "--split-string",
+})
+_NODE_VALUE_FLAGS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "--input-type", "-C", "--conditions", "--env-file", "--env-file-if-exists",
+    "--redirect-warnings", "--title", "--diagnostic-dir",
+})
+_OPENCLAW_VALUE_FLAGS = frozenset({
+    "-c", "--config", "--profile", "--log-level", "--cwd", "--state-dir",
 })
 
 
@@ -291,9 +414,123 @@ def _normalize_task_yaml(path: str) -> str:
     return os.path.normpath(os.path.abspath(path))
 
 
+def _exe_basename(token: str) -> str:
+    """Return the lowercased basename of *token* across POSIX and Windows paths."""
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _unwrap_env_tokens(tokens: list[str]) -> list[str]:
+    """Strip leading ``env [opts] [VAR=VAL ...]`` wrappers from command tokens."""
+    idx = 0
+    while idx < len(tokens) and _exe_basename(tokens[idx]) in ("env", "env.exe"):
+        idx += 1
+        opts_done = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not opts_done and tok == "--":
+                opts_done = True
+                idx += 1
+            elif not opts_done and tok in _ENV_VALUE_FLAGS:
+                idx += 2
+            elif not opts_done and tok.startswith("-"):
+                idx += 1
+            elif "=" in tok and not tok.startswith("="):
+                idx += 1
+            else:
+                break
+    return tokens[idx:]
+
+
+def _is_non_target_tool(tokens: list[str]) -> bool:
+    """Return True when *tokens* invoke an editor, search tool, or test runner."""
+    unwrapped = _unwrap_env_tokens(tokens)
+    if not unwrapped:
+        return True
+    exe = _exe_basename(unwrapped[0]).removesuffix(".exe")
+    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
+        return True
+    for idx, tok in enumerate(unwrapped[:-1]):
+        if tok == "-m":
+            mod_root = unwrapped[idx + 1].split(".")[0].lower()
+            if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
+                return True
+    return False
+
+
+def _find_openclaw_agent_invocation(tokens: list[str]) -> tuple[int, int] | None:
+    """Return ``(openclaw_idx, subcmd_idx)`` for an ``openclaw agent`` command."""
+    if not tokens:
+        return None
+    exe = _exe_basename(tokens[0])
+    openclaw_idx: int | None = None
+    if exe in _OPENCLAW_BIN_NAMES:
+        openclaw_idx = 0
+    elif exe in _NODE_BIN_NAMES:
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                if i + 1 < len(tokens) and _exe_basename(tokens[i + 1]) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = i + 1
+                break
+            if tok in ("-e", "--eval", "-p", "--print") or tok.startswith(("--eval=", "--print=")):
+                start = i + 2 if tok in ("-e", "--eval", "-p", "--print") else i + 1
+                try:
+                    dash_idx = tokens.index("--", start)
+                except ValueError:
+                    return None
+                if dash_idx + 1 < len(tokens) and _exe_basename(tokens[dash_idx + 1]) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = dash_idx + 1
+                break
+            if tok in _NODE_VALUE_FLAGS:
+                i += 2
+            elif tok.startswith("-"):
+                i += 1
+            else:
+                if _exe_basename(tok) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = i
+                break
+    else:
+        return None
+
+    if openclaw_idx is None:
+        return None
+    j = openclaw_idx + 1
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok == "--":
+            return None
+        if tok in _OPENCLAW_VALUE_FLAGS:
+            j += 2
+        elif tok.startswith("-"):
+            j += 1
+        else:
+            return (openclaw_idx, j) if tok == "agent" else None
+    return None
+
+
+def _is_openclaw_agent_args(args: str, markers: list[str]) -> bool:
+    """Return True when *args* invokes ``openclaw agent`` with a non-blank marker."""
+    effective_markers = [m for m in markers if isinstance(m, str) and m.strip()]
+    if not effective_markers:
+        return False
+    tokens = _unwrap_env_tokens(_tokenize_args(args))
+    match = _find_openclaw_agent_invocation(tokens)
+    if match is None:
+        return False
+    openclaw_idx, subcmd_idx = match
+    arg_text = " ".join(
+        tok for idx, tok in enumerate(tokens[openclaw_idx + 1:], start=openclaw_idx + 1)
+        if idx != subcmd_idx
+    )
+    return any(m in arg_text for m in effective_markers)
+
+
 def _is_mcp_bridge_args(args: str) -> bool:
     """Return True when *args* invokes a ce_runner MCP stdio bridge."""
     tokens = _tokenize_args(args)
+    if _is_non_target_tool(tokens):
+        return False
     return any(tok in _MCP_BRIDGE_MODULES for tok in tokens)
 
 
@@ -320,18 +557,8 @@ def _args_match_task_yaml(args: str, target_path: str) -> bool:
 def _is_mock_service_args(args: str) -> bool:
     """Return True when *args* belongs to a spawned HTTP mock service."""
     tokens = _tokenize_args(args)
-    if not tokens:
+    if _is_non_target_tool(tokens):
         return False
-
-    exe = os.path.basename(tokens[0]).lower().removesuffix(".exe")
-    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
-        return False
-
-    for idx, tok in enumerate(tokens[:-1]):
-        if tok == "-m":
-            mod_root = tokens[idx + 1].split(".")[0].lower()
-            if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
-                return False
 
     if any("mcp_mock_services" in tok for tok in tokens):
         return False
@@ -589,9 +816,12 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
                                 orphans_only: bool = False):
     """Reap stray openclaw agent processes tagged with a claw-eval marker.
 
-    Scans ``ps -ww -eo pid,ppid,pgid,args`` and terminates any process whose
-    argv contains both ``"openclaw"`` and one of *markers* (default
-    ``["claweval-"]``).  Also covers openclaw MCP stdio bridge processes
+    Scans ``ps -ww -eo pid,ppid,pgid,args`` and terminates processes whose
+    parsed argv invokes ``openclaw agent`` (directly, via ``env``, or through
+    ``node`` / ``--eval ... --``) with at least one non-blank marker from
+    *markers* (default ``["claweval-"]``), sparing ``openclaw gateway``,
+    blank markers, and unrelated host tools, editors, or test runners.  Also
+    covers openclaw MCP stdio bridge processes
     (``python -m ce_runner.mcp_mock_services`` /
     ``ce_runner.mcp_sandbox_tools``) which have no ``openclaw``/``claweval-``
     tokens in their argv.  Termination uses process-group SIGTERM only when the
@@ -607,6 +837,7 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
     """
     if markers is None:
         markers = ["claweval-"]
+    effective_markers = [m for m in markers if isinstance(m, str) and m.strip()]
 
     entries = _snapshot_processes("reap-orphan")
     if entries is None:
@@ -615,8 +846,8 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
     root_pids: list[int] = []
     for entry in entries:
         is_openclaw_match = (
-            "openclaw" in entry.args
-            and any(m in entry.args for m in markers)
+            bool(effective_markers)
+            and _is_openclaw_agent_args(entry.args, effective_markers)
         )
         is_bridge_match = _is_mcp_bridge_args(entry.args)
         if not (is_openclaw_match or is_bridge_match):
@@ -670,18 +901,21 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
     return len(reaped)
 
 
-def reset_services(task_yaml: str = None):
+def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
     """Reset remaining services via reset endpoints.
 
     If *task_yaml* is given, reset endpoints are read from the task YAML
-    (preferred).  Otherwise falls back to the hardcoded ``RESET_PATHS``.
+    (preferred). After startup, a probed service must clear its audit.
+    Without task YAML, fall back to the hardcoded ``RESET_PATHS``.
     """
     if task_yaml:
-        reset_services_with_offset(task_yaml, port_offset=0)
+        reset_services_with_offset(task_yaml, port_offset=0, after_start=after_start)
         return
     for port, path in RESET_PATHS.items():
         try:
-            httpx.post(f"http://localhost:{port}{path}", json={}, timeout=3)
+            httpx.post(
+                f"http://localhost:{port}{path}", json={}, timeout=3, trust_env=False
+            )
         except Exception:
             pass
 
@@ -711,7 +945,7 @@ def cleanup_session(session_file: str, session_id: str = ""):
         stem = session_path.stem  # UUID, e.g. "04df1b8b-..."
         try:
             session_path.unlink(missing_ok=True)
-            for f in session_dir.glob(f"{stem}.*"):
+            for f in session_dir.glob(f"{glob.escape(stem)}.*"):
                 f.unlink(missing_ok=True)
         except Exception:
             pass
@@ -753,37 +987,49 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
     if context is not None:
         # Targeted cleanup for a single task
         injector = ToolInjector(cleanup_path)
-        injector.cleanup(context, skip_dirs=skip_dirs)
+        injector.cleanup(
+            context,
+            skip_dirs=skip_dirs,
+            preserve_session_file=preserve_session_file,
+        )
         return
 
-    # Fallback: clean all claweval- agents (batch mode)
+    # Fallback: clean all claweval- agents (single-task and batch cleanup)
     try:
-        with open(cleanup_path, encoding="utf-8") as f:
-            config = json.load(f)
+        config = load_config_for_update(cleanup_path)
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Expected JSON object in OpenClaw config {cleanup_path}, "
+                f"got {type(config).__name__}"
+            )
 
-        agents_list = config.get("agents", {}).get("list", [])
+        agents_section = _ensure_dict(config, "agents")
+        raw_agents_list = agents_section.get("list")
+        agents_list = raw_agents_list if isinstance(raw_agents_list, list) else []
         removed_ids = [
-            a["id"] for a in agents_list
-            if isinstance(a, dict) and isinstance(a.get("id"), str)
-            and a["id"].lower().startswith("claweval-")
+            a["id"] for a in agents_list if _is_claweval_agent_entry(a)
         ]
 
         # Batch-remove agents from config
-        removed_lower = {aid.lower() for aid in removed_ids}
-        config.setdefault("agents", {})["list"] = [
-            a for a in agents_list
-            if not (isinstance(a, dict) and isinstance(a.get("id"), str)
-                    and a["id"].lower() in removed_lower)
+        agents_section["list"] = [
+            a for a in agents_list if not _is_claweval_agent_entry(a)
         ]
 
         # Remove all ce-runner MCP server entries (ce-mock-*, ce-sb-*, claw-eval-*)
-        servers = config.get("mcp", {}).get("servers", {})
-        stale_keys = [k for k in servers
-                      if k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))]
-        for k in stale_keys:
-            del servers[k]
+        mcp_section = config.get("mcp")
+        servers = mcp_section.get("servers") if isinstance(mcp_section, dict) else None
+        if isinstance(servers, dict):
+            stale_keys = [
+                k for k in servers
+                if isinstance(k, str)
+                and k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))
+            ]
+            for k in stale_keys:
+                del servers[k]
 
-        config["tools"] = {"profile": "coding"}
+        # Restore tools profile without discarding other user tools settings
+        tools_section = _ensure_dict(config, "tools")
+        tools_section["profile"] = "coding"
         atomic_write_config(cleanup_path, config)
 
         for aid in removed_ids:
@@ -800,16 +1046,55 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
         if not skip_dirs:
             # A failed archive may leave the only raw transcript under an agent.
-            retained = Path(preserve_session_file).resolve() if preserve_session_file else None
-            agents_root = Path(cleanup_path).parent / "agents"
-            workspace_root = Path(cleanup_path).parent
-            for aid in removed_ids:
-                agent_dir = agents_root / aid.lower()
-                workspace_dir = workspace_root / f"workspace-{aid.lower()}"
-                for d in (agent_dir, workspace_dir):
-                    if retained is not None and retained.is_relative_to(d.resolve()):
-                        continue
-                    if d.is_dir():
-                        shutil.rmtree(d, ignore_errors=True)
-    except Exception:
-        pass
+            state_dir = Path(cleanup_path).parent
+            if not _is_path_link(state_dir):
+                try:
+                    retained = _resolve_retained_path(preserve_session_file)
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    log(
+                        "[cleanup] skipping directory cleanup: "
+                        f"failed to resolve preserve_session_file "
+                        f"{preserve_session_file!r}: {exc}"
+                    )
+                else:
+                    agents_root = state_dir / "agents"
+                    for aid in removed_ids:
+                        if not _is_safe_claweval_agent_id(aid):
+                            log(f"[cleanup] skipping unsafe agent directory id: {aid!r}")
+                            continue
+                        agent_slug = aid.lower()
+                        for target, allowed_parent in (
+                            (agents_root / agent_slug, agents_root),
+                            (state_dir / f"workspace-{agent_slug}", state_dir),
+                        ):
+                            try:
+                                if _contains_retained_path(target, retained):
+                                    continue
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                log(
+                                    f"[cleanup] skipping directory cleanup for {target}: "
+                                    f"failed to verify retained path: {exc}"
+                                )
+                                continue
+                            try:
+                                if _is_path_link(allowed_parent, strict_errors=True):
+                                    continue
+                                if _is_path_link(target, strict_errors=True):
+                                    log(
+                                        f"[cleanup] skipping unowned directory link: {target}"
+                                    )
+                                    continue
+                                _remove_owned_dir_or_link(
+                                    target,
+                                    allowed_parent,
+                                    unlink_links=False,
+                                )
+                            except OSError as exc:
+                                log(f"[cleanup] rmtree {target} failed: {exc}")
+    except FileNotFoundError:
+        return
+    except ValueError as exc:
+        # Cleanup stays best effort, but a refused config must not go unnoticed.
+        log(f"[cleanup] config cleanup failed: {exc}")
+    except Exception as exc:
+        log(f"[cleanup] config cleanup failed: {exc}")

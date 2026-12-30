@@ -9,6 +9,11 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "mem_edit";
 
+fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError {
+    svc.audit_log(AuditEntry::new(TOOL).path(path).error(err.to_string()));
+    err
+}
+
 /// Replace exactly one occurrence, counting overlapping matches.
 ///
 /// - `old_str` MUST occur exactly once in the file. Zero occurrences →
@@ -37,6 +42,20 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
         return Err(err);
     }
 
+    // Cap the resulting file size to max_write_bytes just like mem_write.
+    // Since body.len() >= old_str.len() on any match, updated.len() >= new_str.len(),
+    // so an oversized new_str can be rejected before reading the file.
+    let write_cap = svc.config.memory.max_write_bytes;
+    if new_str.len() as u64 > write_cap {
+        let err = MemoryError::InvalidArgument(format!(
+            "mem_edit replacement {} bytes exceeds write limit {} bytes",
+            new_str.len(),
+            write_cap
+        ));
+        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+        return Err(err);
+    }
+
     // Size-check before slurping the file into RAM. mem_write/mem_append
     // are capped, but a file on disk can still exceed max_read_bytes if
     // populated by an external tool or by raising the write cap mid-flight.
@@ -44,8 +63,8 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     // dropped a multi-GB log into the mount) makes mem_edit OOM the
     // process. Use the same cap as mem_read for symmetry.
     let cap = svc.config.memory.max_read_bytes;
-    if let Ok(meta) = safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
-        if meta.len() > cap {
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(meta) if meta.len() > cap => {
             let err = MemoryError::InvalidArgument(format!(
                 "file '{rel}' exceeds edit limit: {} > {} bytes",
                 meta.len(),
@@ -54,6 +73,9 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
         }
+        Ok(_) => {}
+        Err(MemoryError::NotFound(_)) => {}
+        Err(e) => return Err(audit_error(svc, &rel, e)),
     }
 
     let body = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
@@ -82,6 +104,15 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     }
 
     let updated = body.replacen(old_str, new_str, 1);
+    if updated.len() as u64 > write_cap {
+        let err = MemoryError::InvalidArgument(format!(
+            "mem_edit result {} bytes exceeds write limit {} bytes",
+            updated.len(),
+            write_cap
+        ));
+        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+        return Err(err);
+    }
     let bytes = match safe_fs::write_atomic(
         svc.mount.root_fd.as_fd(),
         Path::new(svc.mount.meta_dir_name()),
@@ -98,4 +129,45 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(bytes));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use tempfile::tempdir;
+
+    fn setup(max_write_bytes: u64) -> (tempfile::TempDir, MemoryService) {
+        let tmp = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.max_write_bytes = max_write_bytes;
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        let svc = MemoryService::new(config).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn edit_rejects_oversized_replacement_and_result() {
+        let (_tmp, svc) = setup(16);
+        let file = svc.mount.root.join("note.md");
+        std::fs::write(&file, "hello world!").unwrap();
+
+        // Case 1: replacement alone exceeds max_write_bytes.
+        let err = edit(&svc, "note.md", "world", &"x".repeat(20)).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world!");
+
+        // Case 2: replacement fits individually, but resulting file exceeds max_write_bytes.
+        let err = edit(&svc, "note.md", "!", "123456").unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world!");
+
+        // Case 3: result within max_write_bytes succeeds.
+        edit(&svc, "note.md", "world", "rust").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello rust!");
+    }
 }

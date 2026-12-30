@@ -240,7 +240,7 @@ class MiddlewareTests(unittest.IsolatedAsyncioTestCase):
 
             middleware._invoke = invoke
             with self.assertLogs("aw_qwenpaw", level="ERROR") as logs:
-                self.assertIsNone(await middleware._run({}))
+                self.assertIsNone(await middleware._run({"tool_call": {"name": "tool"}}))
             self.assertIn("on_error=report", logs.output[0])
 
     async def test_callback_failures_respect_report_and_block_without_swallowing_cancellation(self):

@@ -9,6 +9,11 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "mem_append";
 
+fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError {
+    svc.audit_log(AuditEntry::new(TOOL).path(path).error(err.to_string()));
+    err
+}
+
 /// Append `content` to a file. Creates the file (and parents) if missing.
 pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
     // Per-call payload cap (analogous to max_write_bytes). Total file
@@ -45,11 +50,17 @@ pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
     let rel = relative_to_mount(&svc.mount, &resolved);
     let rel_path = Path::new(&rel);
 
-    if let Ok(meta) = safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
-        if meta.is_dir() {
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(meta) if meta.is_dir() => {
             let err = MemoryError::InvalidArgument(format!("'{rel}' is a directory"));
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
+        }
+        Ok(_) => {}
+        Err(MemoryError::NotFound(_)) => {}
+        Err(e) => {
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+            return Err(e);
         }
     }
 
@@ -71,7 +82,9 @@ pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
     }
     if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(audit_error(svc, &rel, MemoryError::Io(e)));
+            }
         }
     }
 

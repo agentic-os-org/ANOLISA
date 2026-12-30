@@ -22,6 +22,7 @@ import os
 import random
 import re
 import statistics as st
+import sys
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,18 +54,27 @@ def glob_under(directory: str, pattern: str) -> list[str]:
 def hosts(runs: str) -> dict[str, str]:
     """Map `hostN` to its on-disk directory name, which carries the IP."""
     out = {}
+    ignored = []
     for d in sorted(glob_under(runs, "host*")):
         if not os.path.isdir(d):
             continue
         name = os.path.basename(d)
         slot = name.split("-", 1)[0]
+        # Match the numbered slots used by the solve-rate report.
+        if not re.fullmatch(r"host[0-9]+", slot):
+            arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
+            if any(os.path.isdir(arm) for arm in arms):
+                raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
+            ignored.append(name)
+            continue
         if slot in out:
             raise SystemExit(
                 f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
             )
         out[slot] = name
     if not out:
-        raise SystemExit(f"no host* run trees under {runs}")
+        found = f" (found: {', '.join(ignored)})" if ignored else ""
+        raise SystemExit(f"no numbered host<N>[-suffix] run trees under {runs}{found}")
     return out
 
 
@@ -84,15 +94,29 @@ def discover_arms(runs: str, hosts_map: dict[str, str]) -> list[str]:
     for hdir in hosts_map.values():
         for d in glob_under(f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*"):
             letter = os.path.basename(d).split("-", 1)[1]
-            if letter:
+            if os.path.isdir(d) and re.fullmatch("[a-z]", letter):
                 found.add(letter)
     return sorted(found)
 
 
-def load_arm(runs, hosts_map, host, arm):
-    """Return the arm's token report and its per-instance result documents."""
+def _allow_missing_report(clean, host, arm) -> bool:
+    return clean is not None and not clean[host][arm]
+
+
+def load_arm(runs, hosts_map, host, arm, *, allow_missing_report=False):
+    """Return the arm's token report (or None if absent and allowed) and its
+    per-instance result documents."""
     d = arm_dir(runs, hosts_map, host, arm)
-    rep = json.load(open(f"{d}/report.json"))
+    report_path = f"{d}/report.json"
+    if allow_missing_report and not os.path.lexists(report_path):
+        rep = None
+    else:
+        with open(report_path, encoding="utf-8") as report_file:
+            rep = json.load(report_file)
+        if not isinstance(rep, dict):
+            raise ValueError(
+                f"Expected JSON object in {report_path}, got {type(rep).__name__}"
+            )
     res = {}
     for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))
@@ -205,6 +229,37 @@ def boot_ci(vals, reps=BOOTSTRAP_REPS):
     return [round(meds[int(0.025 * reps)], 4), round(meds[int(0.975 * reps)], 4)]
 
 
+def disputed_instances(report: dict) -> set[str]:
+    """Collect instances flagged by the summary or their own billing row.
+
+    A mismatch makes that instance's turn totals unreliable. Keep the
+    independent measurements for other instances in the same host cell.
+    """
+    aggregate = report.get("totals", {})
+    if not isinstance(aggregate, dict):
+        raise ValueError("Expected a totals object in the L4 token report")
+    disputed = aggregate.get("instances_with_disagreeing_aggregate", [])
+    if not isinstance(disputed, list) or not all(
+        isinstance(iid, str) and iid for iid in disputed
+    ):
+        raise ValueError("Invalid totals.instances_with_disagreeing_aggregate")
+    rows = report.get("instances", {})
+    if not isinstance(rows, dict):
+        raise ValueError(
+            f"Expected an instances object in the L4 token report, got {type(rows).__name__}"
+        )
+    # A row without aggregate_agrees is uncorroborated. Only explicit False rejects it.
+    return set(disputed) | {
+        iid
+        for iid, row in rows.items()
+        if isinstance(row, dict) and row.get("aggregate_agrees") is False
+    }
+
+
+def _pair_is_clean(clean, host, target):
+    return clean[host]["a"] and clean[host][target]
+
+
 def paired(runs, hosts_map, clean, target, clean_only):
     """Per-instance target/baseline ratios, pooled across hosts.
 
@@ -212,35 +267,41 @@ def paired(runs, hosts_map, clean, target, clean_only):
     cancel. `clean_only` restricts to host x arm cells whose evidence held.
     """
     pt, rq = [], []
+    owners = {}
     for host in hosts_map:
-        if clean_only and not (clean[host]["a"] and clean[host][target]):
+        if clean_only and not _pair_is_clean(clean, host, target):
             continue
-        arep, ares = load_arm(runs, hosts_map, host, "a")
-        brep, bres = load_arm(runs, hosts_map, host, target)
+        arep, ares = load_arm(
+            runs, hosts_map, host, "a", allow_missing_report=_allow_missing_report(clean, host, "a")
+        )
+        brep, bres = load_arm(
+            runs, hosts_map, host, target, allow_missing_report=_allow_missing_report(clean, host, target)
+        )
+        if arep is None or brep is None:
+            continue
         ainst, binst = arep["instances"], brep["instances"]
         # Sorted: set iteration order varies with per-process string hash
         # randomization and the bootstrap draws indices positionally, so an
         # unsorted order makes the published CI bounds jitter between runs.
-        for iid in sorted(set(ares) & set(bres)):
+        rejected = disputed_instances(arep) | disputed_instances(brep)
+        for iid in sorted((set(ares) & set(bres)) - rejected):
             if not (ok_instance(ares[iid]) and ok_instance(bres[iid])):
                 continue
             a, b = ainst.get(iid), binst.get(iid)
-            # A disagreeing aggregate proves OpenClaw dropped or duplicated turn
-            # rows in that instance's store. Exclude only that pair: promoting the
-            # suspect per-turn total is wrong, while rejecting the other eleven
-            # instances in the host×arm cell throws away valid measurements.
-            if (
-                not a
-                or not b
-                or a.get("aggregate_agrees") is False
-                or b.get("aggregate_agrees") is False
-            ):
+            if not a or not b:
                 continue
             if not a.get("prompt_tokens"):
                 continue
             pt.append(b["prompt_tokens"] / a["prompt_tokens"])
             if a.get("requests"):
                 rq.append(b["requests"] / a["requests"])
+            # Only pairs admitted to this pool carry statistical weight.
+            if iid in owners:
+                raise SystemExit(
+                    f"overlapping task {iid!r} in repeat {REPEAT} arms a/{target}: "
+                    f"{owners[iid]} and {hosts_map[host]}"
+                )
+            owners[iid] = hosts_map[host]
     return {
         "n": len(pt),
         "prompt_token_ratio_median": round(st.median(pt), 4) if pt else None,
@@ -250,39 +311,127 @@ def paired(runs, hosts_map, clean, target, clean_only):
     }
 
 
-def totals(runs, hosts_map):
-    """Absolute per-arm aggregates. Bases differ per arm, so only the within-arm
-    cache composition is cross-comparable."""
+def paired_pools(runs, hosts_map, clean, targets):
+    """Reuse the fixed-seed intervals when both pools have the same ordered pairs."""
+    guarded = {}
+    salvage = {}
+    for target in targets:
+        guarded[target] = paired(runs, hosts_map, clean, target, True)
+        if all(_pair_is_clean(clean, host, target) for host in hosts_map):
+            salvage[target] = guarded[target]
+        else:
+            salvage[target] = paired(runs, hosts_map, clean, target, False)
+    return {"guard_clean_pool": guarded, "salvage_all_hosts_pool": salvage}
+
+
+def _count(value):
+    """A usage field is a non-negative int, or unknown (same rule as reportgen count())."""
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else None
+    )
+
+
+def totals(runs, hosts_map, clean=None):
+    """Absolute per-arm aggregates across every host cell that produced a
+    report.json (regardless of guard_clean_map). Bases differ per arm, so only
+    the within-arm cache composition is cross-comparable; guard-refused cells
+    without a report.json are listed in ``host_cells_without_report``, and
+    token totals are ``None`` when no host cell produced a report."""
     out = {}
     metrics = ("requests", "prompt_tokens", "input_tokens", "cache_read_tokens", "output_tokens")
+    cache_metrics = ("prompt_tokens", "input_tokens", "cache_read_tokens")
     for a in ARMS:
-        g = dict.fromkeys(("instances", *metrics), 0)
+        instances = 0
+        g = dict.fromkeys(metrics, 0)
         durations = []
         excluded = 0
+        measured_cells = 0
+        unmeasured_hosts = []
         for host in hosts_map:
-            rep, res = load_arm(runs, hosts_map, host, a)
-            totals = rep.get("totals", {})
-            # token-report keeps disputed turns in its raw totals for diagnosis.
-            # Pool the remaining instances when a cell contains exclusions.
-            rejected = set(totals.get("instances_with_disagreeing_aggregate", []))
-            if rejected:
-                excluded += len(rejected)
-                retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
-                totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
-                totals["instances"] = len(retained)
-            for metric in g:
-                g[metric] += totals.get(metric, 0)
+            rep, res = load_arm(
+                runs, hosts_map, host, a, allow_missing_report=_allow_missing_report(clean, host, a)
+            )
+            if rep is not None:
+                measured_cells += 1
+                cell_totals = rep.get("totals", {})
+                # token-report keeps disputed turns in its raw totals for diagnosis.
+                # Pool the remaining instances when a cell contains exclusions.
+                rejected = disputed_instances(rep)
+                if rejected:
+                    if "instances" not in rep:
+                        raise ValueError("Expected instances to recompute disputed L4 totals")
+                    # Recompute even for a stale list, but count only rows actually omitted.
+                    rejected.intersection_update(rep["instances"])
+                    excluded += len(rejected)
+                    retained = [
+                        usage for iid, usage in rep["instances"].items() if iid not in rejected
+                    ]
+                    cell_totals = {}
+                    for metric in metrics:
+                        if metric in cache_metrics:
+                            values = [_count(row.get(metric)) for row in retained]
+                            cell_totals[metric] = (
+                                sum(values) if all(v is not None for v in values) else None
+                            )
+                        else:
+                            cell_totals[metric] = sum(
+                                (row.get(metric) or 0) for row in retained
+                            )
+                    instances += len(retained)
+                else:
+                    raw_instances = _count(cell_totals.get("instances"))
+                    instances += (
+                        raw_instances
+                        if raw_instances is not None
+                        else len(rep.get("instances", {}))
+                    )
+                # Sticky unknown per cache-composition metric across measured
+                # hosts: if any contributing host lacks a valid non-negative int
+                # for prompt_tokens, input_tokens, or cache_read_tokens, keep
+                # the pooled arm total as None rather than summing a partial
+                # pool into a fake zero. Non-cache metrics (requests,
+                # output_tokens) preserve the existing zero-default aggregation.
+                for metric in metrics:
+                    if metric in cache_metrics:
+                        value = _count(cell_totals.get(metric))
+                        if value is None:
+                            if g[metric] is not None:
+                                sys.stderr.write(
+                                    f"[analyze_runs] note: arm={a} host={host} has incomplete "
+                                    f"usage metric '{metric}'; propagating null total\n"
+                                )
+                            g[metric] = None
+                        elif g[metric] is not None:
+                            g[metric] += value
+                    else:
+                        g[metric] += cell_totals.get(metric) or 0
+            else:
+                unmeasured_hosts.append(host)
             durations += [
                 o["duration_seconds"]
                 for o in res.values()
                 if o.get("duration_seconds") is not None
             ]
+        # prompt_tokens = input_tokens + cache_read_tokens, so fresh_input_share
+        # and cache_read_share are complementary halves of one cache composition.
+        # Withhold both shares whenever either component or prompt_tokens is
+        # unknown (or zero) so fresh_input_share cannot publish a fabricated 1.0
+        # zero-cache reading while cache_read_share is null.
         pt = g["prompt_tokens"]
+        it = g["input_tokens"]
+        cr = g["cache_read_tokens"]
+        cache_composition_known = (
+            bool(measured_cells) and bool(pt) and it is not None and cr is not None
+        )
         out[a] = dict(
-            g,
+            instances=instances if measured_cells else None,
+            **{k: (v if measured_cells else None) for k, v in g.items()},
             excluded_billing_instances=excluded,
-            fresh_input_share=round(g["input_tokens"] / pt, 4) if pt else None,
-            cache_read_share=round(g["cache_read_tokens"] / pt, 4) if pt else None,
+            host_cells_without_report=unmeasured_hosts,
+            fresh_input_share=round(it / pt, 4) if cache_composition_known else None,
+            cache_read_share=round(cr / pt, 4) if cache_composition_known else None,
             median_duration_seconds=round(st.median(durations), 1)
             if durations
             else None,
@@ -410,14 +559,18 @@ def prompt_guidance(runs, hosts_map):
         p = f"{runs}/{hdir}/prompt_disclosure_audit.json"
         if os.path.exists(p):
             try:
-                audits[host] = json.load(open(p))
+                with open(p, encoding="utf-8") as audit_file:
+                    audits[host] = json.load(audit_file)
             except (OSError, json.JSONDecodeError) as error:
                 raise SystemExit(f"{host}: unreadable prompt disclosure audit: {error}")
         pp = f"{runs}/{hdir}/prompts.provenance"
         if os.path.exists(pp):
-            values = dict(
-                line.strip().split("=", 1) for line in open(pp) if "=" in line
-            )
+            with open(pp, encoding="utf-8") as provenance_file:
+                values = dict(
+                    line.strip().split("=", 1)
+                    for line in provenance_file
+                    if "=" in line
+                )
             try:
                 corpus_files[host] = int(values["corpus_files"])
             except (KeyError, ValueError):
@@ -674,14 +827,16 @@ def gates(runs, hosts_map, aliases):
     return out
 
 
-def self_report(runs, hosts_map):
+def self_report(runs, hosts_map, clean=None):
     """Agent self-reported completion. NOT a solve rate: the dataset's own tests
     were never run, so this is harness liveness only."""
     out = {}
     for a in ARMS:
         n = s = p = 0
         for host in hosts_map:
-            _, res = load_arm(runs, hosts_map, host, a)
+            _, res = load_arm(
+                runs, hosts_map, host, a, allow_missing_report=_allow_missing_report(clean, host, a)
+            )
             for o in res.values():
                 n += 1
                 s += bool(o.get("success"))
@@ -1014,7 +1169,7 @@ def report_date(runs, hosts_map):
     latest = None
     for hdir in hosts_map.values():
         for mf in glob_under(
-            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*/run/run_metadata.json"
+            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-[a-z]/run/run_metadata.json"
         ):
             try:
                 ended = json.load(open(mf)).get("ended_at")
@@ -1111,21 +1266,16 @@ def main():
         "prompt_guidance": prompt_guidance(args.runs, hosts_map),
         "validity_gates": gates(args.runs, hosts_map, aliases),
         "run_integrity": run_integrity(args.runs, hosts_map),
-        "totals_by_arm": totals(args.runs, hosts_map),
+        "totals_by_arm": totals(args.runs, hosts_map, clean),
         "reference_proxy_activation": proxy(args.runs, hosts_map),
         "tokenless_activation_by_host": tokenless_activation(args.runs, hosts_map),
-        "agent_self_report_only_not_solve_rate": self_report(args.runs, hosts_map),
+        "agent_self_report_only_not_solve_rate": self_report(args.runs, hosts_map, clean),
         "paired_prompt_tokens": {
             "method": "target/baseline per-instance ratio; "
             f"{BOOTSTRAP_REPS}-sample bootstrap median CI (seed {BOOTSTRAP_SEED}); "
             "instances kept only where both arms succeeded, produced a patch, "
             "and returned rc in {0, None}",
-            "guard_clean_pool": {
-                t: paired(args.runs, hosts_map, clean, t, True) for t in targets
-            },
-            "salvage_all_hosts_pool": {
-                t: paired(args.runs, hosts_map, clean, t, False) for t in targets
-            },
+            **paired_pools(args.runs, hosts_map, clean, targets),
         },
     }
     os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)

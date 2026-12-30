@@ -34,12 +34,14 @@ dependencies:
 
 ### 2. 工具安装
 
+云盘查询需要 Bash 和 Python 3 标准库。使用下文和[示例](examples.md)中的脚本时，先将[云盘查询函数](reference.md#云盘查询函数)复制到脚本的 `set -e` 之后，并保持阿里云 CLI 的默认 JSON 输出。
+
 ```bash
 # 检查并安装必要工具
-yum install -y cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
+yum install -y python3 util-linux cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
 
 # 验证工具已安装
-which growpart xfs_growfs resize2fs
+which python3 findmnt growpart xfs_growfs resize2fs
 ```
 
 ### 3. 权限要求
@@ -58,7 +60,7 @@ which growpart xfs_growfs resize2fs
 lsblk -f /dev/nvme0n1
 
 # 2. 云平台扩容（使用 aliyun-ecs skill）
-# aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --RegionId <region>
+# aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --Type online --RegionId <region>
 
 # 3. NVMe 设备重新扫描（让 OS 识别新容量）
 echo 1 > /sys/block/nvme0n1/device/rescan_controller
@@ -106,55 +108,65 @@ mount | grep "on / "
 
 ### 步骤 1: 云平台扩容（使用 aliyun-ecs skill）
 
+系统盘查询要求 `Disks.Disk` 恰有一条记录。数据盘查询和扩容后复查要求指定的 `DiskId` 只匹配一条记录。`Size` 必须是同一条记录中的正整数。JSON 无效、记录不唯一或必需字段缺失时，停止并核对查询结果。
+
+当前容量达到或超过目标时，脚本跳过该盘的快照和扩容。若只需完成此前未做完的 OS 操作，请先核实云盘 ID 和容量，再继续步骤 2。在线扩容必须显式传入 `--Type online`（`ResizeDisk` 默认为 `offline` 离线扩容，需重启实例才能生效）。
+
 ```bash
+set -e
 # 获取实例 ID 和地域（ECS 实例内）
 INSTANCE_ID=$(curl -s http://100.100.100.200/latest/meta-data/instance-id)
 REGION_ID=$(curl -s http://100.100.100.200/latest/meta-data/region-id)
+NEW_SIZE=90
+DISK_FIELDS=$(read_disk system "$INSTANCE_ID") || exit 1
+IFS=$'\t' read -r DISK_ID CURRENT_SIZE <<< "$DISK_FIELDS"
+if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+    echo "系统盘容量已达标，跳过扩容"
+    exit 0
+fi
 
-# 查询系统盘信息
-aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --InstanceId $INSTANCE_ID \
-  --DiskType system
-
-# 执行扩容（例如：40GB → 90GB）
-aliyun ecs ResizeDisk \
-  --DiskId d-bp1234567890abcdef \
-  --NewSize 90 \
-  --RegionId $REGION_ID
+aliyun ecs ResizeDisk --DiskId "$DISK_ID" --NewSize "$NEW_SIZE" --Type online --RegionId "$REGION_ID"
+sleep 15
+verify_resize "$DISK_ID" "$NEW_SIZE" || exit 1
 ```
 
 ### 步骤 2: 操作系统内扩容
 
 ```bash
-# 2.1 识别设备类型
-lsblk
+# 2.1 按根挂载点确定系统盘和分区号（LVM 等布局不适用）
+ROOT_PART=$(findmnt -nro SOURCE --mountpoint /)
+ROOT_PART=${ROOT_PART%%\[*}  # Btrfs 子卷会附带 [/子卷名]
+DISK=$(lsblk -dnro PKNAME "$ROOT_PART")
+PARTITION=${ROOT_PART##*[!0-9]}
+echo "磁盘：$DISK，分区：$ROOT_PART（分区号 $PARTITION）"
 
-# 2.2 NVMe 设备重新扫描（关键步骤！）
-# 云盘扩容后，NVMe 设备需要重新扫描控制器才能识别新容量
-echo 1 > /sys/block/nvme0n1/device/rescan_controller
+# 2.2 重新扫描设备（关键步骤！）
+if [[ "$DISK" == nvme* ]]; then
+    echo 1 > "/sys/block/$DISK/device/rescan_controller"
+else
+    blockdev --rereadpt "/dev/$DISK"  # 设备正在使用时会报 busy，属正常现象
+fi
 
-# 2.3 验证新容量已识别
-lsblk /dev/nvme0n1
+# 2.3 验证新容量已识别，仍是旧容量时不要继续
+lsblk "/dev/$DISK"
 
-# 2.4 扩容分区
-growpart /dev/nvme0n1 3
+# 2.4 扩容分区。返回 NOCHANGE 时，若 lsblk 显示分区已占满磁盘，继续 2.5
+growpart "/dev/$DISK" "$PARTITION"
 
 # 2.5 扩容文件系统
-# 先确认文件系统类型
-FS_TYPE=$(df -T / | tail -1 | awk '{print $2}')
+FS_TYPE=$(findmnt -nro FSTYPE --mountpoint /)
 
 if [ "$FS_TYPE" = "xfs" ]; then
     xfs_growfs /
 elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/nvme0n1p3
+    resize2fs "$ROOT_PART"
 elif [ "$FS_TYPE" = "btrfs" ]; then
     btrfs filesystem resize max /
 fi
 
 # 2.6 验证结果
 df -h /
-lsblk /dev/nvme0n1
+lsblk "/dev/$DISK"
 ```
 
 ---
@@ -249,61 +261,108 @@ echo 1 > /sys/block/nvme0n1/device/rescan_controller
 
 ### 1. 扩容前备份
 
-```bash
-# 创建快照备份
-aliyun ecs CreateSnapshot \
-  --DiskId d-bp1234567890abcdef \
-  --SnapshotName "pre-resize-backup-$(date +%Y%m%d)"
-```
+先确认目标盘容量低于目标值，再用同一个 `DiskId` 创建快照。参见[创建快照后备份再扩容](examples.md#示例四创建快照后备份再扩容)。
 
 ### 2. 在线扩容流程
 
-```bash
-# 1. 云平台扩容
-aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --RegionId <region>
-
-# 2. 等待云平台生效
-sleep 10
-
-# 3. 验证云平台扩容完成
-aliyun ecs DescribeDisks --RegionId <region> --DiskIds "[\"<disk-id>\"]"
-
-# 4. OS 内重新扫描
-echo 1 > /sys/block/nvme0n1/device/rescan_controller
-
-# 5. 扩容分区和文件系统
-growpart /dev/nvme0n1 3
-resize2fs /dev/nvme0n1p3  # 或 xfs_growfs /
-```
+提交扩容请求并等待云平台生效后，使用 `verify_resize "$DISK_ID" "$NEW_SIZE"` 复查原盘。只有确认容量与目标一致后，才重新扫描设备并扩展分区和文件系统。参见[完整流程](#完整流程)。
 
 ### 3. 自动化脚本
+
+以下脚本仅用于直接在分区上创建的 XFS 或 ext4 文件系统**在线扩容**。
+用法：`./auto-expand-disk.sh <device> <partition>`（`<device>` 支持 `nvme0n1` 或 `/dev/nvme0n1` 两种写法，`<partition>` 为正整数分区号）。
+请先用 `findmnt --source /dev/vdb1`（替换为实际分区）核实唯一的可写挂载点。
+未挂载的 ext4 可能需要先离线检查，请勿用此脚本代替离线扩容流程。
 
 ```bash
 #!/bin/bash
 # auto-expand-disk.sh
 
-set -e
+set -euo pipefail
 
-DEVICE=$1
+if [ "$#" -lt 2 ]; then
+    echo "用法: $0 <device> <partition>（例如: nvme0n1 3 或 /dev/vda 1）" >&2
+    exit 1
+fi
+
+DEVICE=${1#/dev/}
 PARTITION=$2
-NEW_SIZE=$3
 
-# 自动检测文件系统类型
-FS_TYPE=$(lsblk -f /dev/${DEVICE}${PARTITION} --noheadings --output FSTYPE | tr -d ' ')
+if [[ ! "$DEVICE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "❌ 无效的磁盘设备名：$1（用法: $0 <device> <partition>）" >&2
+    exit 1
+fi
+
+if [[ ! "$PARTITION" =~ ^[1-9][0-9]*$ ]]; then
+    echo "❌ 无效的分区号：$PARTITION（用法: $0 <device> <partition>）" >&2
+    exit 1
+fi
+
+case "$DEVICE" in
+    nvme*|mmcblk*) PART_DEV="/dev/${DEVICE}p${PARTITION}" ;;
+    *) PART_DEV="/dev/${DEVICE}${PARTITION}" ;;
+esac
+
+# 自动检测并校验文件系统类型（在修改分区表前先确认支持）
+FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
+case "$FS_TYPE" in
+    xfs|ext4) ;;
+    "")
+        echo "❌ 无法识别 $PART_DEV 的文件系统类型" >&2
+        exit 1
+        ;;
+    *)
+        echo "❌ 不支持的文件系统类型：$FS_TYPE" >&2
+        exit 1
+        ;;
+esac
+
+# 按设备筛选会漏掉覆盖该路径的其他挂载，因此还需单独核对挂载点。
+if ! MOUNTPOINT=$(findmnt --list --noheadings --output TARGET \
+    --source "$PART_DEV" --types "$FS_TYPE" --options rw) ||
+    [[ "$MOUNTPOINT" != /* || "$MOUNTPOINT" == *$'\n'* ]] ||
+    ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint "$MOUNTPOINT") ||
+    [[ "$MOUNT_TYPES" != "$FS_TYPE" ]]; then
+    echo "❌ 无法确定 $PART_DEV 唯一的可写挂载点" >&2
+    exit 1
+fi
 
 # 扩容分区
-growpart /dev/$DEVICE $PARTITION
+# 上次若停在扩展文件系统之前，分区已是最大，growpart 会返回 NOCHANGE。
+# 分区无法扩大时也返回 NOCHANGE，因此要核对分区和文件系统。
+FS_SIZE_BEFORE=""
+if ! GROW_OUTPUT=$(growpart "/dev/$DEVICE" "$PARTITION"); then
+    if [[ "$GROW_OUTPUT" != NOCHANGE:* ]]; then
+        echo "❌ 分区扩容失败：$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    # 大小以 512 字节扇区计。growpart 会在盘尾留出不到 2MiB。
+    DISK_SECTORS=$(blockdev --getsz "/dev/$DEVICE")
+    PART_END=$(partx -gro END --nr "$PARTITION" "/dev/$DEVICE")
+    if (( DISK_SECTORS - PART_END > 4096 )); then
+        echo "❌ $PART_DEV 没有占满磁盘：后面可能还有其他分区" >&2
+        echo "$GROW_OUTPUT" >&2
+        exit 1
+    fi
+    FS_SIZE_BEFORE=$(df --output=size "$MOUNTPOINT" | tail -n 1)
+    echo "分区已占满磁盘，继续扩展文件系统"
+fi
+printf '%s\n' "$GROW_OUTPUT"
 
 # 扩容文件系统
 if [ "$FS_TYPE" = "xfs" ]; then
-    MOUNTPOINT=$(df /dev/${DEVICE}${PARTITION} | tail -1 | awk '{print $6}')
-    xfs_growfs $MOUNTPOINT
-elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/${DEVICE}${PARTITION}
+    xfs_growfs "$MOUNTPOINT"
+else
+    resize2fs "$PART_DEV"
+fi
+
+if [ -n "$FS_SIZE_BEFORE" ] && [ "$(df --output=size "$MOUNTPOINT" | tail -n 1)" -le "$FS_SIZE_BEFORE" ]; then
+    echo "❌ 分区和文件系统都没有变大：可能此前已扩容完成，或系统未识别新的云盘容量，请用 lsblk 核对" >&2
+    exit 1
 fi
 
 echo "✅ 扩容完成！"
-df -h /
+lsblk -f "$PART_DEV"
 ```
 
 ---
@@ -312,7 +371,7 @@ df -h /
 
 - **详细示例**: 参见 [examples.md](examples.md)
 - **技术参考**: 参见 [reference.md](reference.md)
-- **依赖技能**: [aliyun-ecs](../../aliyun/aliyun-ecs/SKILL.md)
+- **依赖技能**: [aliyun-ecs](../aliyun-ecs/SKILL.md)
 
 ---
 

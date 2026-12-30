@@ -391,7 +391,16 @@ impl NativeLineState {
         self.dirty = false;
         self.in_paste = false;
         self.pending_paste_delimiter.clear();
-        self.multiline_paste_observed = false;
+        // `multiline_paste_observed` is NOT reset here: it is take()-style
+        // observation state, not mirror state, and only
+        // `take_multiline_paste_observed` consumes it. A paste tool or fast
+        // terminal can batch the multiline paste and its submitting newline
+        // into one PTY read; the newline reaches this `clear()` in the same
+        // chunk that set the flag, and resetting it here would drop the
+        // MultilinePasteObserved event the #1932 F5 hint depends on. Every
+        // caller that feeds this mirror must therefore pair the chunk with a
+        // take: `observe_native_line` emits the event, and the RawPassthrough
+        // relay in spawn/capture.rs drains the flag without emitting.
     }
 
     fn pop_visible_char(&mut self) {
@@ -657,43 +666,5 @@ fn incomplete_escape_suffix(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{starts_native_intercept_candidate, NativeLineState};
-
-    #[test]
-    fn native_intercept_candidate_only_starts_at_line_start() {
-        let mut state = NativeLineState::default();
-
-        assert!(starts_native_intercept_candidate(b"/", &state, false));
-        assert!(starts_native_intercept_candidate(
-            b"?? hello",
-            &state,
-            false
-        ));
-        assert!(!starts_native_intercept_candidate(
-            "你".as_bytes(),
-            &state,
-            false
-        ));
-        assert!(starts_native_intercept_candidate(
-            "你".as_bytes(),
-            &state,
-            true
-        ));
-        state.observe_shell_bytes(b"vim .");
-        assert!(!starts_native_intercept_candidate(b"/", &state, true));
-        assert!(!starts_native_intercept_candidate(
-            b"?? hello",
-            &state,
-            true
-        ));
-        assert!(!starts_native_intercept_candidate(
-            "你".as_bytes(),
-            &state,
-            true
-        ));
-
-        state.observe_shell_bytes(b"\n");
-        assert!(starts_native_intercept_candidate(b"/mode", &state, false));
-    }
-}
+#[path = "event_parser/tests.rs"]
+mod tests;

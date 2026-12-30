@@ -187,6 +187,22 @@ impl HandleManager {
         None
     }
 
+    /// Linux can omit the handle on fstat. In that case use an upper bound
+    /// across captured versions so no reader is told to stop before its EOF.
+    pub(crate) fn captured_size(&self, ino: u64, fh: Option<u64>) -> Option<u64> {
+        let handles = self.handles.read();
+        let size = |entry: &HandleEntry| {
+            if entry.ino != ino {
+                return None;
+            }
+            entry.transformed.as_ref().map(|text| text.len() as u64)
+        };
+        match fh {
+            Some(fh) => handles.entries.get(&fh).and_then(size),
+            None => handles.entries.values().filter_map(size).max(),
+        }
+    }
+
     pub(crate) fn with_handle<R>(&self, fh: u64, f: impl FnOnce(&HandleEntry) -> R) -> Option<R> {
         let handles = self.handles.read();
         handles.entries.get(&fh).map(f)
@@ -222,6 +238,21 @@ pub(crate) fn backing_file_flags(flags: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_size_respects_the_handle_and_inode() -> Result<(), i32> {
+        let manager = HandleManager::new();
+        let long = manager.allocate_captured(1, libc::O_RDONLY, None, "long".into())?;
+        let short = manager.allocate_captured(1, libc::O_RDONLY, None, "a".into())?;
+        assert_eq!(manager.captured_size(1, Some(short)), Some(1));
+        assert_eq!(manager.captured_size(2, Some(long)), None);
+        assert_eq!(manager.captured_size(1, None), Some(4));
+        manager.remove(long);
+        assert_eq!(manager.captured_size(1, None), Some(1));
+        manager.remove(short);
+        assert_eq!(manager.captured_size(1, None), None);
+        Ok(())
+    }
 
     #[test]
     fn captured_budget_rejects_excess_and_release_restores_capacity() {

@@ -12,7 +12,8 @@ fn main() {
 
 fn execute() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    const USAGE: &str = "usage: aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH [--transport cli|daemon] [--wait-for-backend]
+    const USAGE: &str = "usage: aw-provider-sec-core [--transport cli|daemon]
+       aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH [--transport cli|daemon] [--wait-for-backend]
        aw-provider-sec-core --transport daemon --socket ABSOLUTE_PATH [--wait-for-backend]
        aw-provider-sec-core --health --helper ABSOLUTE_PATH --socket ABSOLUTE_PATH";
     if args.len() == 1 && args[0] == "--help" {
@@ -76,8 +77,9 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let socket = socket.ok_or(USAGE)?;
-    if !socket.is_absolute() {
+    let local_only = socket.is_none() && cli.is_none() && !wait_for_backend;
+    let socket = socket.unwrap_or_default();
+    if !local_only && !socket.is_absolute() {
         return Err("--cli and --socket must be absolute paths".into());
     }
     let cli = match cli {
@@ -87,7 +89,7 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
             }
             path
         }
-        None if transport == Transport::Daemon => PathBuf::new(),
+        None if local_only || transport == Transport::Daemon => PathBuf::new(),
         None => return Err(USAGE.into()),
     };
 

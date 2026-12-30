@@ -20,11 +20,19 @@ from pathlib import Path
 
 from swe_runner.common.artifact_metadata import ArtifactMetadata
 
+_MAX_SEGMENT_BYTES = 255
+_MAX_FILENAME_BYTES = 255
+
+
+def _has_control_char(value: str) -> bool:
+    """Return True when *value* contains an ASCII control character."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
 
 def resolve_optional_path(raw_path: str | None) -> Path | None:
     """Resolve a non-blank metadata path string without mapping empty strings to CWD."""
     normalized = raw_path.strip() if raw_path is not None else ""
-    if not normalized or "\x00" in normalized:
+    if not normalized or _has_control_char(normalized):
         return None
     return Path(normalized)
 
@@ -32,9 +40,26 @@ def resolve_optional_path(raw_path: str | None) -> Path | None:
 def _clean_segment(value: str | None) -> str | None:
     """Return a non-blank single path component free of separators or traversal."""
     normalized = value.strip() if value is not None else ""
-    if not normalized or normalized in {".", ".."} or any(ch in normalized for ch in ("/", "\\", "\x00")):
+    if not normalized or normalized in {".", ".."}:
+        return None
+    if any(ch in normalized for ch in ("/", "\\", ":")):
+        return None
+    if _has_control_char(normalized):
+        return None
+    if len(normalized.encode("utf-8")) > _MAX_SEGMENT_BYTES:
         return None
     return normalized
+
+
+def _clean_session_filename(session_id: str | None, suffix: str) -> str | None:
+    """Return a bounded session filename, or None when the segment is unsafe."""
+    clean_session = _clean_segment(session_id)
+    if clean_session is None:
+        return None
+    filename = f"{clean_session}{suffix}"
+    if len(filename.encode("utf-8")) > _MAX_FILENAME_BYTES:
+        return None
+    return filename
 
 
 class OpenClawArtifacts(ArtifactMetadata):
@@ -86,12 +111,12 @@ class OpenClawArtifacts(ArtifactMetadata):
         return profile_dir / "agents" / clean_agent if profile_dir and clean_agent else None
 
     def session_file(self, agent_id: str | None, session_id: str | None) -> Path | None:
-        agent_root, clean_session = self._agent_dir(agent_id), _clean_segment(session_id)
-        return agent_root / "sessions" / f"{clean_session}.jsonl" if agent_root and clean_session else None
+        agent_root, filename = self._agent_dir(agent_id), _clean_session_filename(session_id, ".jsonl")
+        return agent_root / "sessions" / filename if agent_root and filename else None
 
     def trajectory_file(self, agent_id: str | None, session_id: str | None) -> Path | None:
-        agent_root, clean_session = self._agent_dir(agent_id), _clean_segment(session_id)
-        return agent_root / "sessions" / f"{clean_session}.trajectory.jsonl" if agent_root and clean_session else None
+        agent_root, filename = self._agent_dir(agent_id), _clean_session_filename(session_id, ".trajectory.jsonl")
+        return agent_root / "sessions" / filename if agent_root and filename else None
 
     def agent_sqlite_store(self, agent_id: str | None) -> Path | None:
         agent_root = self._agent_dir(agent_id)
@@ -99,4 +124,12 @@ class OpenClawArtifacts(ArtifactMetadata):
 
     def workspace_path(self, *parts: str) -> Path | None:
         workspace_root = self.workspace_root_path
-        return workspace_root.joinpath(*parts) if workspace_root else None
+        if workspace_root is None:
+            return None
+        cleaned: list[str] = []
+        for part in parts:
+            clean_part = _clean_segment(part)
+            if clean_part is None:
+                return None
+            cleaned.append(clean_part)
+        return workspace_root.joinpath(*cleaned)

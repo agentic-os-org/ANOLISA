@@ -574,10 +574,15 @@ fn flush(
                 // reindex_file can publish a newly written file after the
                 // walk. Recheck absence under the store lock so pruning
                 // does not undo that synchronous visibility guarantee.
-                && matches!(
-                    crate::safe_fs::metadata(mount.root_fd.as_fd(), Path::new(&known)),
-                    Err(MemoryError::NotFound(_))
-                )
+                && match crate::safe_fs::metadata(mount.root_fd.as_fd(), Path::new(&known)) {
+                    // A stale file row may now name a directory (for example
+                    // after a file was replaced by a subtree). The walk only
+                    // collects regular files, so remove the exact stale row
+                    // without touching the indexed children.
+                    Ok(meta) => !meta.is_file(),
+                    Err(MemoryError::NotFound(_)) => true,
+                    Err(_) => false,
+                }
             {
                 to_remove_files.push(known);
             }
@@ -1550,6 +1555,26 @@ mod tests {
         let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
         assert_eq!(vectors.len(), 1);
         assert_eq!(vectors[0].0, "keep.md");
+    }
+
+    #[test]
+    fn directory_walk_prunes_stale_file_row_replaced_by_directory() {
+        let (_tmp, mount, store) = setup();
+        seed_file(&mount, &store, "notes/old.md");
+        let stale = mount.root.join("notes/old.md");
+        fs::remove_file(&stale).unwrap();
+        fs::create_dir(&stale).unwrap();
+        write(&stale, "child.md", "heliotrope new child");
+
+        flush_rels(&mount, &store, None, &["notes"]);
+
+        let store = store.lock().unwrap();
+        assert!(store.index_stat_for("notes/old.md").is_none());
+        assert!(store.mtime_for("notes/old.md").is_none());
+        assert_eq!(
+            store.search("heliotrope", 10, false).unwrap()[0].path,
+            "notes/old.md/child.md"
+        );
     }
 
     /// `classify` files an unlink under `pending_remove` and a rename back

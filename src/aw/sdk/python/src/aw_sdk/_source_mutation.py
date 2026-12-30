@@ -10,12 +10,13 @@ import functools
 import inspect
 import json
 from uuid import uuid4
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping
+from typing import Any, AsyncIterator, Callable, Mapping
 
 from aw_sdk._execution_context import admitted_task_id, tool_execution
 from aw_sdk._source_helpers import (
     ActiveStream,
     aclose_lazy_result,
+    capture_tool_args,
     close_lazy_result,
     default_extract_input,
     is_lazy_result,
@@ -27,11 +28,8 @@ from aw_sdk._source_helpers import (
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES, SourceDenied
+from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES
 from aw_sdk.transport import AwError
-
-if TYPE_CHECKING:
-    from aw_sdk.sources import SourceSession
 
 
 def _serialize_input_projection(value: dict[str, Any]) -> str:
@@ -88,19 +86,36 @@ def isolate_strict_value(
         raise AwError("source_stream_withhold_requires_buffering")
     if is_plain_json(value):
         return deepcopy(value)
-    if snapshot_result is not None:
-        copied = snapshot_result(value)
-        if is_lazy_result(copied):
-            close_lazy_result(copied)
-            raise AwError("source_stream_withhold_requires_buffering")
-        if copied is value:
-            raise AwError("source_result_isolation_required")
-        if is_plain_json(copied):
-            return deepcopy(copied)
-        if require_plain_json or not custom_extract:
-            raise AwError("source_result_isolation_required")
-        return copied
-    raise AwError("source_result_isolation_required")
+    if snapshot_result is None:
+        raise AwError("source_result_isolation_required")
+    copied = snapshot_result(value)
+    if is_lazy_result(copied):
+        close_lazy_result(copied)
+        raise AwError("source_stream_withhold_requires_buffering")
+    if copied is value:
+        raise AwError("source_result_isolation_required")
+    if is_plain_json(copied):
+        return deepcopy(copied)
+    if require_plain_json or not custom_extract:
+        raise AwError("source_result_isolation_required")
+    return copied
+
+
+def _append_snapshot(
+    items: list[Any], item: Any, size: int, max_items: int, max_bytes: int,
+    snapshot_result: Callable[[Any], Any] | None, custom_extract: bool,
+) -> int:
+    """Count the JSON array separators as well as each isolated item."""
+    if len(items) >= max_items:
+        raise AwError("source_stream_result_too_large")
+    isolated = isolate_strict_value(
+        item, snapshot_result=snapshot_result, require_plain_json=True, custom_extract=custom_extract
+    )
+    size += json_encoded_bytes(isolated) + int(bool(items))
+    if size > max_bytes:
+        raise AwError("source_stream_result_too_large")
+    items.append(isolated)
+    return size
 
 
 def buffer_sync_iterator(
@@ -116,18 +131,10 @@ def buffer_sync_iterator(
     buffered_bytes = 2
     try:
         for item in iterator:
-            if len(checked) >= max_stream_items:
-                raise AwError("source_stream_result_too_large")
-            isolated = isolate_strict_value(
-                item,
-                snapshot_result=snapshot_result,
-                require_plain_json=True,
-                custom_extract=custom_extract,
+            buffered_bytes = _append_snapshot(
+                checked, item, buffered_bytes, max_stream_items, max_stream_bytes,
+                snapshot_result, custom_extract,
             )
-            buffered_bytes += json_encoded_bytes(isolated) + (1 if checked else 0)
-            if buffered_bytes > max_stream_bytes:
-                raise AwError("source_stream_result_too_large")
-            checked.append(isolated)
         if buffered_bytes > max_stream_bytes:
             raise AwError("source_stream_result_too_large")
     finally:
@@ -219,6 +226,16 @@ def apply_stream_result(
     raise AwError("source_result_replace_unsupported")
 
 
+def _stream_delivery(
+    items: list[Any], decision: dict | None, apply_result: Callable | None, custom_extract: bool,
+) -> list[Any]:
+    if decision is None or "replaced_result" not in decision:
+        return [deepcopy(item) for item in items]
+    return apply_stream_result(
+        items, decision["replaced_result"], apply_result=apply_result, custom_extract=custom_extract,
+    )
+
+
 def _replay_buffered_sync(
     deliver: list[Any], session: Any
 ) -> IteratorABC[Any]:
@@ -262,15 +279,7 @@ async def _deliver_buffered_sync(
         isolate_for_extract=True,
         is_stream=True,
     )
-    if "replaced_result" in decision:
-        deliver = apply_stream_result(
-            checked_items,
-            decision["replaced_result"],
-            apply_result=apply_result,
-            custom_extract=custom_extract,
-        )
-    else:
-        deliver = [deepcopy(item) for item in checked_items]
+    deliver = _stream_delivery(checked_items, decision, apply_result, custom_extract)
     if session is not None:
         session._require_open()
     return _replay_buffered_sync(deliver, session)
@@ -337,6 +346,7 @@ async def deliver_strict_result(
 
 async def run_tool_stream(
     session: Any,
+    tool_name: str,
     fn: Callable[..., Any],
     call_args: tuple[Any, ...],
     call_kwargs: dict[str, Any],
@@ -353,98 +363,63 @@ async def run_tool_stream(
     buffer_stream: bool,
 ) -> AsyncIterator[Any]:
     """Execute a streaming tool with bounded buffering before audited delivery."""
-    strict_after = session._strict_after()
+    strict_after = session._strict_after(tool_name)
     if strict_after and not buffer_stream:
         raise AwError("source_stream_withhold_requires_buffering")
-    observe_after = session._observe_after()
+    observe_after = session._observe_after(tool_name)
     buffered_after = strict_after or (buffer_stream and observe_after)
     custom_extract = extract_result is not None
-    items: list[Any] | None = [] if observe_after else None
     stream = ActiveStream(fn(*call_args, **call_kwargs), native_step)
     session._active_streams.add(stream)
 
-    async def finish(buffered: list[Any], *, strict: bool) -> dict[str, Any] | None:
+    items: list[Any] = []
+
+    async def finish() -> dict[str, Any] | None:
         await stream.close()
-        if session._observe_after():
+        if session._observe_after(tool_name):
             return await observe_result(
-                buffered,
-                snapshot,
-                call_id,
-                max_bytes=max_stream_bytes if strict else None,
-                isolate_for_extract=strict,
+                items, snapshot, call_id,
+                max_bytes=max_stream_bytes if buffered_after else None,
+                isolate_for_extract=buffered_after,
                 is_stream=True,
             )
         return None
 
     with tool_executed():
         try:
-            if buffered_after:
-                checked_items: list[Any] = []
-                buffered_bytes = 2
-                decision: dict[str, Any] | None = None
-                while True:
-                    session._require_open()
-                    try:
-                        item = await stream.read()
-                    except StopAsyncIteration:
-                        session._require_open()
-                        if buffered_bytes > max_stream_bytes:
-                            raise AwError("source_stream_result_too_large")
-                        decision = await session._run_admitted_call(
-                            lambda: finish(checked_items, strict=True)
-                        )
-                        break
-                    session._require_open()
-                    if len(checked_items) >= max_stream_items:
-                        raise AwError("source_stream_result_too_large")
-                    isolated = isolate_strict_value(
-                        item,
-                        snapshot_result=snapshot_result,
-                        require_plain_json=True,
-                        custom_extract=custom_extract,
-                    )
-                    buffered_bytes += json_encoded_bytes(isolated) + (1 if checked_items else 0)
-                    if buffered_bytes > max_stream_bytes:
-                        raise AwError("source_stream_result_too_large")
-                    checked_items.append(isolated)
-                if decision is not None and "replaced_result" in decision:
-                    deliver = apply_stream_result(
-                        checked_items,
-                        decision["replaced_result"],
-                        apply_result=apply_result,
-                        custom_extract=custom_extract,
-                    )
-                else:
-                    deliver = [deepcopy(out) for out in checked_items]
-                for out in deliver:
-                    session._require_open()
-                    yield out
-                return
+            buffered_bytes = 2
             while True:
                 session._require_open()
                 try:
                     item = await stream.read()
                 except StopAsyncIteration:
                     session._require_open()
-                    if items is not None:
-                        await session._run_admitted_call(lambda: finish(items, strict=False))
                     break
                 session._require_open()
-                if items is not None and session._observe_after():
+                if buffered_after:
+                    buffered_bytes = _append_snapshot(
+                        items, item, buffered_bytes, max_stream_items, max_stream_bytes,
+                        snapshot_result, custom_extract,
+                    )
+                    continue
+                if observe_after and session._observe_after(tool_name):
                     if len(items) >= max_stream_items:
                         raise AwError("source_stream_result_too_large")
                     items.append(
-                        normalize_json(item)
-                        if extract_result is None
-                        else snapshot_stream_chunk(item)
+                        snapshot_stream_chunk(item) if custom_extract else normalize_json(item)
                     )
                 yield item
+            if not (buffered_after or observe_after):
+                return
+            if buffered_after and buffered_bytes > max_stream_bytes:
+                raise AwError("source_stream_result_too_large")
+            decision = await session._run_admitted_call(finish)
+            if buffered_after:
+                for out in _stream_delivery(items, decision, apply_result, custom_extract):
+                    session._require_open()
+                    yield out
         finally:
-            try:
-                await stream.close()
-            finally:
-                if stream.closing is not None and stream.closing.done():
-                    session._active_streams.discard(stream)
+            await stream.release(session._active_streams)
 
 
 def build_tool_wrapper(
@@ -465,6 +440,8 @@ def build_tool_wrapper(
     instrumented_attr: str,
 ) -> Callable[..., Any]:
     """Construct a wrapped tool callable or async generator bound to one SourceSession."""
+    if session._source.instance.tool_sources is not None:
+        raise AwError("sdk_tool_sources_unsupported")
     if not callable(fn):
         raise AwError("source_callable_required")
     if (
@@ -481,13 +458,35 @@ def build_tool_wrapper(
     is_sync_gen = inspect.isgeneratorfunction(fn)
     session_id = session.session_id
 
+    def unselected() -> bool:
+        tools = session._tools
+        return tools is not None and not tools.before(tool_name) and not tools.after(tool_name)
+
     async def admit_call(args: tuple[Any, ...], kwargs: dict[str, Any]):
-        call_args, call_kwargs = isolate_call_args(args, kwargs, snapshot_arg)
-        raw_input = input_extractor(*call_args, **call_kwargs)
-        original_snapshot = snapshot_tool_input(raw_input)
-        call_id = (
-            extract_call_id(*call_args, **call_kwargs) if extract_call_id is not None else None
-        )
+        call_args, call_kwargs, snapshot_error = capture_tool_args(args, kwargs, snapshot_arg)
+        skip_at_entry = unselected()
+        if not skip_at_entry and snapshot_error is None:
+            try:
+                raw_input = input_extractor(*call_args, **call_kwargs)
+                original_snapshot = snapshot_tool_input(raw_input)
+            except Exception as error:
+                snapshot_error = error
+        if snapshot_error is not None and session._tools is not None and not skip_at_entry:
+            raise snapshot_error
+        call_id_error = None
+        try:
+            call_id = extract_call_id(*call_args, **call_kwargs) if extract_call_id is not None else None
+        except Exception as error:
+            call_id_error = error
+        await session.prepare()
+        skip = unselected()
+        if not skip and snapshot_error is not None:
+            raise snapshot_error
+        if call_id_error is not None:
+            raise call_id_error
+        if skip:
+            resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
+            return resolved_call, None, call_args, call_kwargs, native_step(resolved_call)
         resolved_call, snapshot, decision = await session.before_tool(
             tool_name, raw_input, call_id=call_id, session_id=session_id
         )
@@ -506,10 +505,12 @@ def build_tool_wrapper(
             rebuilt_input = snapshot_tool_input(input_extractor(*call_args, **call_kwargs))
             if _serialize_input_projection(rebuilt_input) != _serialize_input_projection(snapshot):
                 raise AwError("source_input_replace_mismatch")
-        native_step = functools.partial(
+        return resolved_call, snapshot, call_args, call_kwargs, native_step(resolved_call)
+
+    def native_step(resolved_call: str) -> Callable[[], AbstractContextManager]:
+        return functools.partial(
             tool_execution, admitted_task_id(session.task), session_id, resolved_call, tool_name
         )
-        return resolved_call, snapshot, call_args, call_kwargs, native_step
 
     async def observe_result(
         result: Any,
@@ -532,6 +533,15 @@ def build_tool_wrapper(
                 tool_name, snapshot, projected, call_id=call_id, normalized=True, session_id=session_id
             )
 
+    stream_options = dict(
+        observe_result=observe_result,
+        extract_result=extract_result,
+        apply_result=apply_result,
+        snapshot_result=snapshot_result,
+        max_stream_items=max_stream_items,
+        max_stream_bytes=max_stream_bytes,
+    )
+
     if inspect.isasyncgenfunction(fn):
 
         @functools.wraps(fn)
@@ -540,19 +550,15 @@ def build_tool_wrapper(
             session._require_open()
             inner = run_tool_stream(
                 session,
+                tool_name,
                 fn,
                 call_args,
                 call_kwargs,
                 snapshot=snapshot,
                 call_id=resolved_call,
                 native_step=native_step,
-                observe_result=observe_result,
-                extract_result=extract_result,
-                apply_result=apply_result,
-                snapshot_result=snapshot_result,
-                max_stream_items=max_stream_items,
-                max_stream_bytes=max_stream_bytes,
                 buffer_stream=buffer_stream,
+                **stream_options,
             )
             try:
                 async for item in inner:
@@ -566,7 +572,7 @@ def build_tool_wrapper(
     @functools.wraps(fn)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
         resolved_call, snapshot, call_args, call_kwargs, native_step = await admit_call(args, kwargs)
-        if is_sync_gen and session._strict_after() and not buffer_stream:
+        if is_sync_gen and session._strict_after(tool_name) and not buffer_stream:
             raise AwError("source_stream_withhold_requires_buffering")
 
         async def invoke() -> Any:
@@ -574,22 +580,17 @@ def build_tool_wrapper(
                 result = fn(*call_args, **call_kwargs)
                 if inspect.isawaitable(result):
                     result = await result
-            if session._strict_after():
+            if session._strict_after(tool_name):
                 return await deliver_strict_result(
                     result,
                     session=session,
                     snapshot=snapshot,
                     call_id=resolved_call,
                     native_step=native_step,
-                    observe_result=observe_result,
-                    extract_result=extract_result,
-                    apply_result=apply_result,
-                    snapshot_result=snapshot_result,
                     buffer_stream=buffer_stream,
-                    max_stream_items=max_stream_items,
-                    max_stream_bytes=max_stream_bytes,
+                    **stream_options,
                 )
-            if session._observe_after():
+            if session._observe_after(tool_name):
                 if (
                     buffer_stream
                     and is_lazy_result(result)
@@ -605,12 +606,7 @@ def build_tool_wrapper(
                             snapshot=snapshot,
                             call_id=resolved_call,
                             native_step=native_step,
-                            observe_result=observe_result,
-                            extract_result=extract_result,
-                            apply_result=apply_result,
-                            snapshot_result=snapshot_result,
-                            max_stream_items=max_stream_items,
-                            max_stream_bytes=max_stream_bytes,
+                            **stream_options,
                         )
                 decision = await observe_result(result, snapshot, resolved_call)
                 if "replaced_result" in decision:
@@ -627,58 +623,3 @@ def build_tool_wrapper(
 
     setattr(wrapped, instrumented_attr, True)
     return wrapped
-
-
-async def emit_tool_gate(
-    session: SourceSession,
-    event: str,
-    name: str,
-    tool_input: Mapping[str, Any],
-    *,
-    call_id: str | None = None,
-    session_id: str | None = None,
-    raw_input_json: str | None = None,
-    verify_native: Callable | None = None,
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    """Adopt a pre-execution decision for a native prompt or tool check."""
-    session._require_open()
-    resolved_session = session._session_identity(session_id)
-    tool_name = validate_identity(name)
-    resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
-    snapshot = snapshot_tool_input(tool_input)
-    await session.prepare()
-    if event in session.events:
-
-        async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
-            assert session.task is not None
-            decision = await session.task.emit(
-                event,
-                {
-                    "session_id": resolved_session,
-                    "call_id": resolved_call,
-                    "name": tool_name,
-                    "input": snapshot,
-                    **({"raw_input_json": raw_input_json} if raw_input_json is not None else {}),
-                },
-                **({"verify_native": verify_native} if verify_native else {}),
-                **({"string_binding": True} if raw_input_json is not None else {}),
-            )
-            if decision["decision"] == "block":
-                raise SourceDenied(
-                    event,
-                    session_id=resolved_session,
-                    call_id=resolved_call,
-                    tool_name=tool_name,
-                )
-            session._require_open()
-            effective = snapshot
-            if "updated_input" in decision:
-                effective = snapshot_tool_input(decision["updated_input"])
-                decision = {**decision, "updated_input": effective}
-            return resolved_call, effective, decision
-
-        return await session._run_admitted_call(emit)
-    session._require_open()
-    if event == "permission.request":
-        raise AwError("approval_unavailable")
-    return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}

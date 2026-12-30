@@ -38,27 +38,47 @@ nmcli device show eth0
 
 ### 配置 IP 地址
 
+下面用连接名 `System eth0`、设备名 `eth0` 举例。先核对实际连接和原有设置。
+重新激活连接可能中断 SSH，远程操作前请确认有控制台或其他恢复途径。
+
 ```bash
-# 修改为静态 IP
+nmcli -f NAME,UUID,DEVICE connection show --active
+nmcli -f ipv4.method,ipv4.addresses,ipv4.gateway connection show "System eth0"
+```
+
+**设置静态 IPv4 地址**。下例会替换该连接的 IPv4 地址列表和网关。
+
+```bash
 sudo nmcli connection modify "System eth0" \
     ipv4.addresses 192.168.1.100/24 \
     ipv4.gateway 192.168.1.1 \
     ipv4.method manual
+```
 
-# 设置为 DHCP
-sudo nmcli connection modify "System eth0" ipv4.method auto
+**从上例切回 DHCP**。单独设置 `ipv4.method auto` 会保留手动地址和网关。
+确认网关仍是上例的 `192.168.1.1` 且不再需要后，移除指定地址并清空网关。
+其他附加地址、手动 DNS 和静态路由保持不变。
 
-# 设置 DNS
+```bash
+sudo nmcli connection modify "System eth0" \
+    ipv4.method auto \
+    -ipv4.addresses 192.168.1.100/24 \
+    ipv4.gateway ""
+```
+
+如需手动指定 DNS 和搜索域，可单独设置。
+
+```bash
 sudo nmcli connection modify "System eth0" ipv4.dns "8.8.8.8 8.8.4.4"
-
-# 添加搜索域
 sudo nmcli connection modify "System eth0" ipv4.dns-search "example.com"
+```
 
-# 启用连接
-sudo nmcli connection up "System eth0"
+**应用并核对**。完成所需修改后，重新激活连接并检查设备的实际地址和网关。
+`nmcli connection reload` 只从磁盘重读连接文件，不能代替激活操作。
 
-# 重新加载所有连接
-sudo nmcli connection reload
+```bash
+sudo nmcli connection up "System eth0" ifname eth0
+nmcli -f GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,DHCP4.OPTION device show eth0
 ```
 
 ### 创建新连接
@@ -184,8 +204,10 @@ ip route show
 ### 3. 测试网关可达性
 
 ```bash
-ping -c 4 $(ip route | awk '/default/ {print $3}')
+bash scripts/network_gateway.sh
 ```
+
+> 脚本只选取第一条使用 `via` 形式的 IPv4 默认网关再执行 `ping`，避免多默认路由时把多个网关地址展开成额外参数；可通过正整数环境变量 `PING_COUNT` 调整发包次数（默认 `4`，非法值在查询路由前以状态 2 退出）；找不到有效 IPv4 默认网关时以状态 1 退出。详见 `references/network-gateway-check.md`。
 
 ### 4. 测试 DNS 解析
 

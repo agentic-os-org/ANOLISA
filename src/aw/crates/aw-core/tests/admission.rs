@@ -2,8 +2,8 @@
 
 use aw_config::Validator;
 use aw_core::admission::{
-    admit, preflight, AdapterCapabilities, AdmissionEngine, AdmissionError, AdmittedPolicy,
-    ProviderEvidence, StepExecution,
+    admit, preflight, validate_target, AdapterCapabilities, AdmissionEngine, AdmissionError,
+    AdmittedPolicy, ProviderEvidence, StepExecution,
 };
 use aw_provider::{Protocol, Reply, VERSION};
 use serde_json::{json, Value};
@@ -395,9 +395,63 @@ fn unsupported_events_effects_and_failure_actions_are_rejected() {
 }
 
 #[test]
+fn offline_target_validation_does_not_open_profile_files() {
+    let mut doc = document();
+    doc["spec"]["agents"]["app"] = json!({
+        "adapter":"sdk","argv":["/unexecuted/agent"],
+        "sdk":{"profile_files":[{"path":"/does-not-exist/tools.json","sha256":"a".repeat(64)}]}
+    });
+    let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+    validate_target(&config, "app").unwrap();
+}
+
+#[test]
+fn boolean_replacements_fail_before_best_effort_capability_filtering() {
+    for (event, effect, on_error, best_effort) in [
+        ("tool.before", "replace_input", "block", false),
+        ("tool.after", "replace_result", "report", false),
+        ("tool.after", "replace_result", "report", true),
+    ] {
+        let mut doc = document();
+        doc["spec"]["providers"]["boolean"] = json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/hook"]},
+            "timeout_ms":250,"max_output_bytes":4096
+        });
+        let mut step =
+            json!({"id":"check","provider":"boolean","effects":[effect],"on_error":on_error});
+        if best_effort {
+            step["assurance"] = json!("best_effort");
+        }
+        doc["spec"]["events"][event] = json!({"enabled":true,"steps":[step]});
+        let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+        let expected = "boolean Hooks cannot replace input or results";
+        assert_eq!(
+            validate_target(&config, "qoder").map_err(reason),
+            Err(expected)
+        );
+        let mut caps = capabilities("qoder");
+        assert_eq!(
+            reason(preflight(&config, "qoder", &caps).unwrap_err()),
+            expected
+        );
+        if best_effort {
+            caps.events.remove(event);
+            assert_eq!(
+                reason(preflight(&config, "qoder", &caps).unwrap_err()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn result_replacement_must_be_the_last_applicable_step() {
     let mut doc = document();
+    let validate = |doc: &Value| {
+        validate_target(&CONFIGURATION.parse(&bytes(doc)).unwrap(), "qoder").map_err(reason)
+    };
     doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!(["replace_result"]);
+    assert_eq!(validate(&doc), Ok(()));
     let mut adapter = capabilities("qoder");
     let mut operations = operations();
     operations[1]["effects"] = json!(["observe", "replace_result"]);
@@ -424,16 +478,31 @@ fn result_replacement_must_be_the_last_applicable_step() {
         .as_array_mut()
         .unwrap()
         .push(later);
+    let expected = "result replacement must be the last applicable enabled event step";
     assert_eq!(
         admit_policy(&doc, "qoder", &adapter, &providers).unwrap_err(),
-        "result replacement must be the last applicable enabled event step"
+        expected
     );
+    assert_eq!(validate(&doc), Err(expected));
+    let mut duplicate = doc.clone();
+    duplicate["spec"]["events"]["tool.after"]["steps"][1]["effects"] = json!(["replace_result"]);
+    assert_eq!(validate(&duplicate), Ok(()));
+    assert!(admit_policy(&duplicate, "qoder", &adapter, &providers).is_ok());
+    duplicate["spec"]["events"]["tool.after"]["steps"][1]["mode"] = json!("shadow");
+    assert_eq!(validate(&duplicate), Ok(()));
     // Disabled or projected-out later steps are not applicable.
     doc["spec"]["events"]["tool.after"]["steps"][1]["enabled"] = json!(false);
+    assert_eq!(validate(&doc), Ok(()));
     assert!(admit_policy(&doc, "qoder", &adapter, &providers).is_ok());
     doc["spec"]["events"]["tool.after"]["steps"][1]["enabled"] = json!(true);
     doc["spec"]["events"]["tool.after"]["steps"][1]["match"] =
         json!({"tools": ["native:openclaw:custom_tool"]});
+    assert_eq!(validate(&doc), Ok(()));
+    let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+    assert_eq!(
+        validate_target(&config, "openclaw").map_err(reason),
+        Err(expected)
+    );
     assert!(admit_policy(&doc, "qoder", &adapter, &providers).is_ok());
 }
 
@@ -546,6 +615,7 @@ fn input_replacement_requires_one_initial_or_terminal_fail_closed_step() {
     ] {
         doc["spec"]["events"]["tool.before"]["steps"] = steps;
         let config = CONFIGURATION.parse(&bytes(&doc)).unwrap();
+        assert_eq!(validate_target(&config, "qoder").is_ok(), allowed);
         for supported in [false, true] {
             caps.post_permission = supported;
             let result = preflight(&config, "qoder", &caps);

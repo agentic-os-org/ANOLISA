@@ -39,7 +39,11 @@ impl Native {
         command["action"] = json!("register_native");
         command["capabilities"]["adapter"] = json!(adapter);
         command["capabilities"]["version"] = json!("2026.9.6");
-        command["capabilities"]["entrypoint"] = json!("gateway");
+        command["capabilities"]["entrypoint"] = json!(if adapter == "qoder" {
+            "print"
+        } else {
+            "gateway"
+        });
         if enforce {
             command["capabilities"]["events"]["tool.before"] = json!(["observe", "block"]);
         }
@@ -154,6 +158,9 @@ impl Native {
     fn update(&self) -> Result<Value> {
         let mut candidate: Value = serde_json::from_slice(&self.fixture.runtime.bytes).unwrap();
         candidate["spec"]["execution"]["default_event_budget_ms"] = json!(4321);
+        self.update_to(candidate)
+    }
+    fn update_to(&self, candidate: Value) -> Result<Value> {
         self.fixture.runtime.update_policy(
             &Request {
                 api_version: crate::VERSION.into(),
@@ -637,4 +644,31 @@ fn protection_remains_pending_after_service_process_exit() {
         recovered.claim(event_key, json!({"kind":"event"})).is_err(),
         "an interrupted event must not be replayed"
     );
+}
+
+#[test]
+fn qoder_optional_registration_pins_availability_across_updates() {
+    let f = Native::gateway_policy(
+        "qoder",
+        |doc| {
+            let events = &mut doc["spec"]["events"];
+            events["tool.after"]["enabled"] = json!(false);
+            events["tool.after"]["required"] = json!(false);
+            events["tool.before"]["required"] = json!(false);
+            events["tool.before"]["steps"][0]["assurance"] = json!("best_effort");
+        },
+        false,
+    );
+    assert_eq!(f.snapshot["native_fallback"], true);
+    f.associate();
+    f.lifecycle(LifecyclePhase::Ready);
+    let mut candidate: Value = serde_json::from_slice(&f.fixture.runtime.bytes).unwrap();
+    candidate["spec"]["events"]["tool.before"]["required"] = json!(true);
+    assert!(
+        matches!(f.update_to(candidate), Err(Error::Attempt { code, .. })
+        if code == "native_fallback_policy_conflict")
+    );
+    f.update().unwrap();
+    let required = Native::gateway("qoder");
+    assert_eq!(required.snapshot["native_fallback"], false);
 }

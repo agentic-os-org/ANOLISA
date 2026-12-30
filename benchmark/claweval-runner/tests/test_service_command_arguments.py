@@ -14,6 +14,7 @@
 
 """Both mock service launch paths preserve shell-style argv quoting."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -39,7 +40,10 @@ from ce_runner.mcp_mock_services import MockServiceManager
         ("python service.py --empty ''", ["python", "service.py", "--empty", ""]),
         (
             r"python service.py --name hello\ world",
-            ["python", "service.py", "--name", "hello world"],
+            # A backslash escapes a space only in POSIX command strings.
+            ["python", "service.py", "--name", "hello world"]
+            if os.name != "nt"
+            else ["python", "service.py", "--name", "hello\\", "world"],
         ),
         (
             "python -m mock_services.contacts --port 9103",
@@ -85,7 +89,7 @@ def test_both_launchers_preserve_argv(
         assert manager.processes == [popen.return_value]
 
     argv = popen.call_args.args[0]
-    if launcher == "parallel":
+    if launcher == "parallel" and os.name != "nt":
         assert argv[:2] == [parallel._PYTHON, str(Path(parallel.__file__).with_name("_service_exec.py"))]
         argv = argv[2:]
     assert argv == expected

@@ -31,6 +31,9 @@ pub(crate) fn handle(
         if encoded.len() >= INTENT_REQUEST_BYTES {
             return Err(IntentServiceError::ResourceExhausted);
         }
+        if request.method == method::INTENT_EXTRACT {
+            return handle_extract(request.params, peer, control, service);
+        }
         if request.method == method::INTENT_TRAJECTORY {
             return handle_trajectory(request_id.as_str(), request.params, peer, control, service);
         }
@@ -154,6 +157,27 @@ fn decode(params: IntentProposeParams) -> Result<IntentInput, IntentServiceError
         ttl: params.ttl,
         agent_type: params.agent_type,
     })
+}
+
+fn handle_extract(
+    params: serde_json::Value,
+    peer: PeerCredentials,
+    control: &DispatchControl,
+    service: Option<&IntentService>,
+) -> Result<serde_json::Value, IntentServiceError> {
+    use asc_daemon_protocol::intent::{EXTRACT_VERSION, ExtractParams};
+    let params: ExtractParams =
+        serde_json::from_value(params).map_err(|_| IntentServiceError::InvalidArgument)?;
+    if params.format_version != EXTRACT_VERSION {
+        return Err(IntentServiceError::InvalidArgument);
+    }
+    let suggestions = service.ok_or(IntentServiceError::Unavailable)?.extract(
+        peer,
+        &params.task,
+        control.deadline(),
+        || control.is_cancelled(),
+    )?;
+    serde_json::to_value(suggestions).map_err(|_| IntentServiceError::Internal)
 }
 
 #[cfg(test)]

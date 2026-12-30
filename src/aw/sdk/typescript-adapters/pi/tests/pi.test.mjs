@@ -1,8 +1,8 @@
 import test from "node:test";
+import { diagnostics } from "../../../typescript/src/transport.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { writeDescriptor } from "../../../typescript/tests/service-fixture.mjs";
 import { AwError, Instance } from "../../../typescript/src/client.mjs";
 import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
@@ -13,7 +13,6 @@ import {
   workerBinding,
 } from "../../../../crates/aw-adapter/native/pi/sdk.mjs";
 
-const execute = promisify(execFile);
 const binary = process.env.AW_TEST_BINARY;
 const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
@@ -296,17 +295,7 @@ test(
     document.spec.agents.app.adapter = "pi";
     document.spec.daemon.state_dir = `${root}/state`;
     await writeFile(configFile, JSON.stringify(document), { mode: 0o600 });
-    const compile = async (profile) =>
-      writeFile(
-        descriptorFile,
-        (
-          await execute(binary, [
-            "config", "descriptor", "--config", configFile,
-            "--agent", "app", "--profile", profile,
-          ], { timeout: 10000 })
-        ).stdout,
-        { mode: 0o600 },
-      );
+    const compile = (profile) => writeDescriptor({ configFile, descriptorFile }, profile);
     const options = { application, configFile, descriptorFile, executable: "/missing/aw" };
 
     await compile("pi-worker-hooks");
@@ -411,7 +400,7 @@ test(
     // A permanent deployment error is diagnosed once; both prompts still reply
     // and the unverifiable tool is refused locally.
     const invalid = new AwError("sdk_protocol_version");
-    const reports = t.mock.method(process.stderr, "write", () => true);
+    const reports = t.mock.method(diagnostics, "write", () => true);
     const listen = t.mock.method(Instance.prototype, "listen", function () {
       this.lastError = invalid;
     });

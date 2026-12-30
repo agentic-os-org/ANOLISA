@@ -76,6 +76,10 @@ async fn cli_runs_full_core_workflow_and_emits_safe_public_audit() {
                         directory.0.join("user-owned-skill"),
                     )
                     .unwrap(),
+                    asc_capability_skill_sec::ManagedSkillDir::new(
+                        directory.0.join("analyze-scope/**"),
+                    )
+                    .unwrap(),
                 ],
             },
             ScannerRegistry::default(),
@@ -135,6 +139,10 @@ fn assert_public_audit(events: &Events) {
         "check",
         "audit",
         "analyze",
+        "analyze",
+        "analyze",
+        "analyze",
+        "analyze",
         "init",
         "scan",
         "check",
@@ -191,6 +199,33 @@ async fn assert_core_scan_contract(socket: &Path, path: &str, state: &Path, skil
             .0,
         2
     );
+    let scope = skill.parent().unwrap().join("analyze-scope");
+    fs::create_dir(&scope).unwrap();
+    let file = scope.join("afile");
+    fs::write(&file, "").unwrap();
+    let empty = scope.join("empty-dir");
+    fs::create_dir(&empty).unwrap();
+    let link = scope.join("link");
+    std::os::unix::fs::symlink(skill, &link).unwrap();
+    for (candidate, code) in [
+        (scope.join("missing"), "root-not-found"),
+        (file, "root-not-directory"),
+        (link, "root-symlink"),
+        (empty, "skill-manifest-missing"),
+    ] {
+        let result = invoke(socket, &["analyze", candidate.to_str().unwrap()]).await;
+        assert_eq!(result.0, 2, "{}: {}", candidate.display(), result.2);
+        assert_eq!(result.1["schema_version"], "1");
+        assert_eq!(result.1["status"], "error");
+        assert_eq!(result.1["coverage_complete"], false);
+        assert_eq!(result.1["scanners"], json!([]));
+        assert_eq!(
+            result.1["errors"][0]["code"],
+            code,
+            "{}",
+            candidate.display()
+        );
+    }
     assert_eq!(invoke(socket, &["init", "--no-baseline"]).await.0, 0);
     assert!(!skill.join(".skill-meta").exists());
     let scanned = invoke(socket, &["scan", path]).await;

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Exercise the component-owned raw packer without compiling native binaries.
 set -euo pipefail
+umask 022
+
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d /tmp/cosh-ng-raw-package-test.XXXXXX)"
@@ -18,6 +23,12 @@ install -d -m 0755 \
 install -p -m 0644 "$ROOT/packaging/anolisa/raw/component.toml" "$LINUX_CONTRACT"
 install -p -m 0644 "$ROOT/packaging/anolisa/raw/component.macos.toml" "$MACOS_CONTRACT"
 install -p -m 0644 "$ROOT/Cargo.toml" "$SOURCE/Cargo.toml"
+install -p -m 0644 "$ROOT/Cargo.lock" "$SOURCE/Cargo.lock"
+for member in "$ROOT"/crates/*/Cargo.toml; do
+    member_name="$(basename "$(dirname "$member")")"
+    install -d -m 0755 "$SOURCE/crates/$member_name"
+    install -p -m 0644 "$member" "$SOURCE/crates/$member_name/Cargo.toml"
+done
 install -p -m 0644 "$ROOT/LICENSE" "$SOURCE/LICENSE"
 install -p -m 0644 "$ROOT/README.md" "$SOURCE/README.md"
 install -p -m 0644 "$ROOT/packaging/systemd/cosh-gateway@.service.in" \
@@ -151,6 +162,8 @@ cmp "$OUT_ONE/$X64_ARTIFACT" "$OUT_TWO/$X64_ARTIFACT"
 
 run_pack linux arm64 "$LINUX_ARM64" "$TMP/out-linux-arm64"
 test -f "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz"
+test -z "$(find "$TMP/out-linux-arm64" -maxdepth 1 -name '.*.tmp.*' -print -quit)"
+test "$(file_mode "$TMP/out-linux-arm64/cosh-ng-$VERSION-linux-aarch64.tar.gz")" = "644"
 run_pack darwin arm64 "$MACOS_ARM64" "$TMP/out-macos-arm64"
 MACOS_ARTIFACT="cosh-ng-$VERSION-macos-aarch64.tar.gz"
 test -f "$TMP/out-macos-arm64/$MACOS_ARTIFACT"
@@ -265,6 +278,13 @@ test_native_without_metadata() {
         "$native_bins"
     sed "0,/version = \"$VERSION\"/s//version = \"$native_version\"/" \
         "$ROOT/Cargo.toml" > "$native_source/Cargo.toml"
+    sed "s/^version = \"$VERSION\"$/version = \"$native_version\"/" \
+        "$ROOT/Cargo.lock" > "$native_source/Cargo.lock"
+    for member in "$ROOT"/crates/*/Cargo.toml; do
+        member_name="$(basename "$(dirname "$member")")"
+        install -d -m 0755 "$native_source/crates/$member_name"
+        install -p -m 0644 "$member" "$native_source/crates/$member_name/Cargo.toml"
+    done
     sed "0,/version = \"$VERSION\"/s//version = \"$native_version\"/" \
         "$ROOT/packaging/anolisa/raw/component.toml" > "$native_source/packaging/anolisa/raw/component.toml"
     install -p -m 0644 "$ROOT/LICENSE" "$native_source/LICENSE"
@@ -400,9 +420,6 @@ fi
 cmp "$ROOT/LICENSE" "$EXTRACTED/share/doc/cosh-ng/LICENSE"
 cmp "$ROOT/README.md" "$EXTRACTED/share/doc/cosh-ng/README.md"
 test -z "$(find "$EXTRACTED" -type l -print -quit)"
-file_mode() {
-    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
-}
 test "$(file_mode "$EXTRACTED/bin/cosh")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-gateway")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-shell")" = 755
@@ -446,6 +463,55 @@ python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 >/dev/null
 python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$MACOS_CONTRACT" --os macos --arch aarch64 >/dev/null
+LOCK_FIXTURES="$TMP/lockfile-fixtures"
+install -d -m 0755 "$LOCK_FIXTURES"
+python3 - "$ROOT/Cargo.lock" "$LOCK_FIXTURES" <<'PY'
+import pathlib
+import re
+import sys
+
+source = pathlib.Path(sys.argv[1])
+destination = pathlib.Path(sys.argv[2])
+separator = "\n[[package]]\n"
+header, *packages = source.read_text(encoding="utf-8").split(separator)
+target = next(
+    block
+    for block in packages
+    if re.search(r'^name = "cosh-cli"$', block, re.MULTILINE)
+)
+version = re.search(r'^version = "([^"]+)"$', target, re.MULTILINE).group(1)
+mismatched = target.replace(f'version = "{version}"', 'version = "9.8.7"', 1)
+assert mismatched != target
+fixtures = {
+    "mismatch": [mismatched if block == target else block for block in packages],
+    "missing": [block for block in packages if block != target],
+    "duplicate": packages + [target],
+}
+for name, blocks in fixtures.items():
+    (destination / name).write_text(
+        separator.join([header, *blocks]), encoding="utf-8"
+    )
+PY
+reject_lockfile() {
+    local name="$1"
+    local expected="$2"
+    install -p -m 0644 "$LOCK_FIXTURES/$name" "$SOURCE/Cargo.lock"
+    if python3 "$ROOT/packaging/raw/verify-release.py" \
+        "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 \
+        >"$TMP/lock-reject-$name.out" 2>&1; then
+        echo "ERROR: verify-release accepted $name Cargo.lock" >&2
+        exit 1
+    fi
+    grep -Fq "$expected" "$TMP/lock-reject-$name.out" || {
+        echo "ERROR: verify-release rejected $name Cargo.lock without expected diagnostic" >&2
+        exit 1
+    }
+}
+reject_lockfile mismatch \
+    "cosh-cli version '9.8.7' does not match Cargo.toml workspace version"
+reject_lockfile missing "is missing workspace package cosh-cli"
+reject_lockfile duplicate "has duplicate workspace package cosh-cli"
+install -p -m 0644 "$ROOT/Cargo.lock" "$SOURCE/Cargo.lock"
 python3 - "$LINUX_CONTRACT" "$MACOS_CONTRACT" <<'PY'
 import pathlib
 import sys

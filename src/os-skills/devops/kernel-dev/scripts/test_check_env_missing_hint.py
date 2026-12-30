@@ -16,6 +16,7 @@ Usage: python3 src/os-skills/devops/kernel-dev/scripts/test_check_env_missing_hi
 """
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -55,10 +56,13 @@ class CheckEnvMissingHintTests(unittest.TestCase):
             path.write_text(body, encoding="utf-8")
             path.chmod(0o755)
 
+        for tool in ("bash", "dirname", "grep", "cut", "head"):
+            (self.stubs / tool).symlink_to(shutil.which(tool))
+
     def run_check(self, missing=""):
         env = dict(os.environ)
         env["RPM_MISSING"] = missing
-        env["PATH"] = f"{self.stubs}:{env['PATH']}"
+        env["PATH"] = str(self.stubs)
         result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
         return result, result.stdout + result.stderr
 
@@ -101,6 +105,16 @@ class CheckEnvMissingHintTests(unittest.TestCase):
         # should have created is absent, so the directory needs its own line.
         self.assertIn(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}", lines)
         self.assertNotIn("kernel-build-dir", output)
+
+    def test_missing_kernel_devel_and_directory_are_not_repeated(self):
+        result, output = self.run_check(missing=f"kernel-devel-{FAKE_KERNEL}")
+        self.assertEqual(result.returncode, 1)
+
+        lines = self.install_lines(output)
+        self.assertEqual(
+            lines.count(f"sudo yum install -y kernel-devel-{FAKE_KERNEL}"), 1
+        )
+        self.assertIn("the build directory", output)
 
 
 if __name__ == "__main__":

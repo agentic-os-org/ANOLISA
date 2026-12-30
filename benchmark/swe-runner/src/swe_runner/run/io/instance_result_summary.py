@@ -30,8 +30,9 @@ def build_instance_result_summary(result: InstanceResult) -> dict[str, Any]:
         "error": result.agent_result.error,
         "duration_seconds": result.agent_result.duration_seconds,
         "patch_produced": result.agent_result.patch is not None,
-        "agent_name": result.prediction.model_name_or_path if result.prediction else None,
+        "agent_name": result.agent_name or (result.prediction.model_name_or_path if result.prediction else None),
         "metadata": result.agent_result.metadata,
     }
-    summary.update(collect_result_metadata(result.agent_result.metadata).instance_result_fields)
+    for key, value in collect_result_metadata(result.agent_result.metadata).instance_result_fields.items():
+        summary.setdefault(key, value)
     return summary

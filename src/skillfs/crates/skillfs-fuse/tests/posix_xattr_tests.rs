@@ -627,6 +627,98 @@ fn test_lifecycle_reserved_root_xattr_does_not_expose_hidden_paths() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn test_xattr_rejects_intermediate_symlink_swap() {
+    skip_if_no_fuse!();
+
+    let Some(root) = xattr_capable_temp_root() else {
+        eprintln!(
+            "SKIP: intermediate symlink xattr test skipped — no candidate root \
+             supports user.* xattrs."
+        );
+        return;
+    };
+    let outside = tempfile::tempdir_in(&root).expect("create outside tempdir");
+    let outside_file = outside.path().join("secret.txt");
+    std::fs::write(&outside_file, b"outside").expect("write outside file");
+    lsetxattr(&outside_file, "user.skillfs.test", b"outside-secret", 0)
+        .expect("seed outside xattr");
+
+    let fx = MountFixture::normal_in(&root, |src| {
+        create_skill_dir(src, "alpha");
+        let sub = src.join("alpha").join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+        std::fs::write(sub.join("secret.txt"), b"inside").expect("seed inside file");
+    });
+
+    let mounted_file = fx.skills_root().join("alpha/sub/secret.txt");
+    let opened = std::fs::File::open(&mounted_file).expect("open mounted file");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&opened);
+
+    let sub = fx.source().join("alpha").join("sub");
+    let moved = fx.source().join("alpha").join("sub.orig");
+    std::fs::rename(&sub, &moved).expect("move real sub dir aside");
+    std::os::unix::fs::symlink(outside.path(), &sub).expect("swap sub dir to symlink");
+
+    // Operate on the open fd so FUSE receives the xattr callbacks for the
+    // cached inode directly instead of re-running lookup after the 1s TTL.
+    let c_name = cname("user.skillfs.test");
+    let mut buf = [0u8; 64];
+    let get_rc = unsafe {
+        libc::fgetxattr(
+            fd,
+            c_name.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    assert_eq!(get_rc, -1, "fgetxattr must reject swap");
+    let get_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        matches!(get_err, libc::ENOTDIR | libc::ELOOP),
+        "fgetxattr errno={get_err}"
+    );
+
+    let list_rc = unsafe { libc::flistxattr(fd, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    assert_eq!(list_rc, -1, "flistxattr must reject swap");
+    let list_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        matches!(list_err, libc::ENOTDIR | libc::ELOOP),
+        "flistxattr errno={list_err}"
+    );
+
+    let payload = b"pwned";
+    let set_rc = unsafe {
+        libc::fsetxattr(
+            fd,
+            c_name.as_ptr(),
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+            0,
+        )
+    };
+    assert_eq!(set_rc, -1, "fsetxattr must reject swap");
+    let set_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        matches!(set_err, libc::ENOTDIR | libc::ELOOP),
+        "fsetxattr errno={set_err}"
+    );
+
+    let rm_rc = unsafe { libc::fremovexattr(fd, c_name.as_ptr()) };
+    assert_eq!(rm_rc, -1, "fremovexattr must reject swap");
+    let rm_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert!(
+        matches!(rm_err, libc::ENOTDIR | libc::ELOOP),
+        "fremovexattr errno={rm_err}"
+    );
+
+    drop(opened);
+    assert_eq!(
+        lgetxattr(&outside_file, "user.skillfs.test").expect("outside xattr intact"),
+        b"outside-secret"
+    );
+}
+
+#[test]
 fn test_xattr_test_helper_namespace_constants_compile() {
     // Touches the namespace strings the rest of the file relies on. If a
     // future refactor swaps the constants this test breaks loudly.

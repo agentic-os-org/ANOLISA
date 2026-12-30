@@ -1,13 +1,11 @@
 """Probe the two pinned native reverse RPCs and the cooperative Responses gate."""
-import argparse
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from test_codex_app_server import Rpc, initialize, start_child, stop_child, trust_hooks
+import test_codex_app_server as app_server
 from test_codex_native import direct_catalog, document
 
 
@@ -18,8 +16,7 @@ def exercise(aw, codex, output, kind, cases):
         cwd, home = root / "work", root / "codex"
         cwd.mkdir(mode=0o700)
         home.mkdir(mode=0o700)
-        env = dict(PATH=os.environ["PATH"], HOME=tmp, CODEX_HOME=str(home), TERM="dumb",
-                   LOCAL_CODEX_GATEWAY_KEY="fixture-key")
+        env = app_server.gateway_environment(root, home)
         cfg = document(aw, codex, root / "state", "approval", output)
         spec = cfg["spec"]
         spec["agents"]["codex"]["argv"] = [str(codex), "app-server", "-c", 'model_provider="gateway"']
@@ -33,29 +30,23 @@ def exercise(aw, codex, output, kind, cases):
         if kind == "permission-only":
             del spec["events"]["tool.before"]
         config, descriptor = root / "aw.json", root / "descriptor.json"
-        config.write_text(json.dumps(cfg))
-        config.chmod(0o600)
-        def cli(*args):
-            return subprocess.check_output([aw, *args], env=env, cwd=cwd, text=True, timeout=15)
-
-        descriptor.write_text(cli("config", "descriptor", "--config", config, "--agent", "codex",
-                                  "--profile", "codex-gateway-approvals"))
-        descriptor.chmod(0o600)
+        cli = app_server.gateway_cli(aw, cwd, env)
+        app_server.write_descriptor(cli, config, cfg, descriptor, "codex-gateway-approvals")
         sandbox = "danger-full-access" if kind == "policy" else "read-only"
         policy = "never" if kind == "deny" else "on-request"
         (home / "config.toml").write_text(direct_catalog(home) + f'model="fixture-direct"\n'
             f'approval_policy="{policy}"\nsandbox_mode="{sandbox}"\n'
             '[shell_environment_policy]\ninherit="none"\n[features]\ncode_mode=false\n')
         cli("connect", "--config", config, "--agent", "codex")
-        trust_hooks(codex, cwd, env, home, output)
+        app_server.trust_hooks(codex, cwd, env, home, output)
         log = output / "approvals.jsonl"
         log.write_text("")
         argv = ["node", Path(__file__).with_name("codex_approval_worker.mjs"),
                 aw, codex, config, descriptor, log]
-        worker = start_child(argv, cwd, env, output / "worker.log")
-        cleanup.callback(stop_child, worker)
-        rpc = Rpc(worker)
-        initialize(rpc)
+        worker = app_server.start_child(argv, cwd, env, output / "worker.log")
+        cleanup.callback(app_server.stop_child, worker)
+        rpc = app_server.Rpc(worker)
+        app_server.initialize(rpc)
         cleanup.callback(lambda: cli("service", "stop", "--config", config)
                          if (root / "state/aw.sock").exists() else None)
         attached = json.loads(cli("connect", "--config", config, "--sdk-pid", str(worker.pid)))
@@ -104,10 +95,7 @@ def exercise(aw, codex, output, kind, cases):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("aw", "codex", "output"):
-        parser.add_argument("--" + arg, type=Path, required=True)
-    args = parser.parse_args()
+    args = app_server.worker_args(__doc__)
     assert subprocess.check_output([args.codex, "--version"], text=True).strip() == "codex-cli 0.166.0"
     for kind, groups in {
         "policy": [("policy-pair-allow", "policy-pair-reject"), ("policy-cancel",),

@@ -173,6 +173,56 @@ mod latency_tests {
     }
 
     #[test]
+    fn unfiltered_latency_metrics_match_sqlite_nocase_for_unicode_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("latency_unicode_case.db");
+        let store =
+            GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+                .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (call_id, agent, start, ttft_ms) in [
+                ("upper", "Ägent", 100_i64, 100_i64),
+                ("lower", "ägent", 200_i64, 900_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO genai_events
+                     (event_type, status, call_id, start_timestamp_ns, end_timestamp_ns,
+                      first_output_timestamp_ns, output_tokens, is_sse, agent_name, event_json)
+                     VALUES ('llm_call', 'complete', ?1, ?2, ?3, ?4, 10, 1, ?5, '{}')",
+                    params![
+                        call_id,
+                        start,
+                        start + 2_000_000_000,
+                        start + ttft_ms * 1_000_000,
+                        agent
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        for (agent, expected_ttft_ms) in [("Ägent", 100.0), ("ägent", 900.0)] {
+            let filtered = store.get_latency_metrics(50, 300, Some(agent)).unwrap();
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].call_count, 1);
+            assert_eq!(
+                filtered[0].ttft_ms.as_ref().map(|value| value.p50),
+                Some(expected_ttft_ms)
+            );
+        }
+
+        let all = store.get_latency_metrics(50, 300, None).unwrap();
+        assert_eq!(all.len(), 2, "Unicode case variants must remain separate");
+        assert_eq!(all[0].agent_name.as_deref(), Some("Ägent"));
+        assert_eq!(all[0].call_count, 1);
+        assert_eq!(all[0].ttft_ms.as_ref().map(|value| value.p50), Some(100.0));
+        assert_eq!(all[1].agent_name.as_deref(), Some("ägent"));
+        assert_eq!(all[1].call_count, 1);
+        assert_eq!(all[1].ttft_ms.as_ref().map(|value| value.p50), Some(900.0));
+    }
+
+    #[test]
     fn streaming_call_count_uses_is_sse_when_ttft_is_missing() {
         let path = std::env::temp_dir().join(format!(
             "agentsight_streaming_count_{}.db",
@@ -578,14 +628,16 @@ impl GenAISqliteStore {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
-        // Group case-insensitively, like the filtered query (COLLATE NOCASE)
-        // and every other agent-attributed view: "Qoder" and "qoder" are one
-        // agent, not two. The first name seen labels the group.
+        // Match SQLite's ASCII-only NOCASE behavior so filtered and unfiltered
+        // views group the same names. The first name seen labels the group.
         type AgentGroup = (Option<String>, usize, Vec<CallLatency>);
         let mut grouped: std::collections::BTreeMap<Option<String>, AgentGroup> =
             std::collections::BTreeMap::new();
         for call in calls {
-            let key = call.agent_name.as_deref().map(|name| name.to_lowercase());
+            let key = call
+                .agent_name
+                .as_deref()
+                .map(|name| name.to_ascii_lowercase());
             let group = grouped
                 .entry(key)
                 .or_insert_with(|| (call.agent_name.clone(), 0, Vec::new()));

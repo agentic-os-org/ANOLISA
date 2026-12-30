@@ -19,16 +19,14 @@ impl Fixture {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = DatabasePaths::user(Some(&root), None).unwrap();
         let bundle = root.join("bundle");
-        fs::create_dir_all(bundle.join("payload/bin")).unwrap();
-        let file = bundle.join("payload/bin/provider");
-        fs::write(&file, b"Provider fixture").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        let description = json!({
-            "schema_version":1,"package_id":"external.provider","version":"3.2.1",
-            "os":"linux","arch":std::env::consts::ARCH,
-            "files":{"bin/provider":{"sha256":digest(&file).unwrap(),"mode":493}},
-            "dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}
-        });
+        let mut description = crate::store::tests::stage_tool(
+            &bundle,
+            "external.provider",
+            "3.2.1",
+            "bin/provider",
+            b"Provider fixture",
+        );
+        description["provider"] = json!({"protocol":"aw-provider/v1alpha2"});
         fs::write(
             bundle.join("package.json"),
             serde_json::to_vec(&description).unwrap(),
@@ -40,6 +38,25 @@ impl Fixture {
             prefix: root.join("installed"),
             bundle,
         }
+    }
+
+    fn legacy_manifest(&self, id: &str) -> Value {
+        let path = self.bundle.join("package.json");
+        let file = self.bundle.join("payload/bin/aw");
+        fs::copy(self.bundle.join("payload/bin/provider"), &file).unwrap();
+        let manifest = json!({"format":1,"components":[{
+            "format":1,"component":id,"version":"0.1.0",
+            "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
+            "provider_protocol":"aw-provider/v1alpha2","requires":{},
+            "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
+        }]});
+        fs::remove_file(path).unwrap();
+        fs::write(
+            self.bundle.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        manifest
     }
 
     fn change(&self, update: impl FnOnce(&mut Value)) {
@@ -145,21 +162,7 @@ fn aw_cannot_claim_or_recover_an_ordinary_software_database() {
 fn previous_manifest_bundles_are_rejected_before_any_writes() {
     for id in ["aw-core", "ordinary.tool"] {
         let fixture = Fixture::new();
-        let path = fixture.bundle.join("package.json");
-        let file = fixture.bundle.join("payload/bin/aw");
-        fs::copy(fixture.bundle.join("payload/bin/provider"), &file).unwrap();
-        let manifest = json!({"format":1,"components":[{
-            "format":1,"component":id,"version":"0.1.0",
-            "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-            "provider_protocol":"aw-provider/v1alpha2","requires":{},
-            "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
-        }]});
-        fs::remove_file(path).unwrap();
-        fs::write(
-            fixture.bundle.join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+        fixture.legacy_manifest(id);
         let result = plan::install(&fixture.paths, &fixture.bundle, &fixture.prefix);
         assert!(result.is_err());
         fixture.absent();
@@ -169,20 +172,7 @@ fn previous_manifest_bundles_are_rejected_before_any_writes() {
 #[test]
 fn historical_receipts_cannot_be_queried_configured_migrated_or_removed_by_aw() {
     let fixture = Fixture::new();
-    let file = fixture.bundle.join("payload/bin/aw");
-    fs::copy(fixture.bundle.join("payload/bin/provider"), &file).unwrap();
-    fs::remove_file(fixture.bundle.join("package.json")).unwrap();
-    let manifest = json!({"format":1,"components":[{
-        "format":1,"component":"aw-core","version":"0.1.0",
-        "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-        "provider_protocol":"aw-provider/v1alpha2","requires":{},
-        "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
-    }]});
-    fs::write(
-        fixture.bundle.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    let manifest = fixture.legacy_manifest("aw-core");
     let records = fixture.prefix.join(".aw-packages");
     fs::create_dir_all(&records).unwrap();
     let receipt = records.join("aw-core.json");

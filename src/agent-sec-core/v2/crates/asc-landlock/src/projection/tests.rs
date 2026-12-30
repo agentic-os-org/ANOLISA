@@ -7,6 +7,61 @@ use crate::DiagnosticKind;
 use crate::launch::file_access_for_abi;
 
 #[test]
+fn cgroup_file_rules_neither_grant_nor_restrict_launch_access() {
+    for effect in ["permit", "forbid"] {
+        let source = CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text: format!(
+                r#"{effect}(principal is SecCore::Cgroup,
+                    action == SecCore::Action::"file.read", resource is SecCore::File)
+                    when {{ principal has cgroupId && principal.cgroupId == "123"
+                            && resource.path == "/secret" }};"#
+            ),
+        };
+        let plan = compile(
+            &source,
+            Path::new("/usr/bin/true"),
+            1000,
+            file_access_for_abi(3),
+        )
+        .unwrap();
+        assert!(plan.access.is_empty());
+        assert!(!plan.has_applicable_rules);
+        assert_eq!(plan.diagnostics.len(), 1);
+        assert_eq!(plan.diagnostics[0].kind, DiagnosticKind::NotApplicable);
+        assert!(plan.diagnostics[0].to_string().contains("cgroup"));
+    }
+}
+
+#[test]
+fn default_policy_projects_execution_only_on_system_trees() {
+    let source = asc_policy_cedar::default_policy::default_policy_source();
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/true"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(plan.handles_execution);
+    let executable: Vec<_> = plan
+        .access
+        .iter()
+        .filter(|(_, rights)| rights.contains(AccessFs::Execute))
+        .map(|(scope, _)| (scope.path.as_str(), scope.tree))
+        .collect();
+    assert_eq!(
+        executable,
+        [
+            ("/bin", true),
+            ("/lib", true),
+            ("/lib64", true),
+            ("/usr", true)
+        ]
+    );
+}
+
+#[test]
 fn projects_only_the_requested_filesystem_permissions_available_in_each_abi() {
     let source = CedarPolicySource {
         schema: asc_policy_cedar::schema::embedded_reference(),
@@ -162,6 +217,7 @@ forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::
 when { resource.path == "/releases/previous.zip" &&
        context.input.operation == SecCore::WriteOperation::"delete" };
 @id("9")
+@message("Project credentials are protected")
 forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
 when { resource.path == "/project/credentials" || resource.path like "/project/credentials/*" };
 @id("12")
@@ -225,4 +281,106 @@ when { resource.path == "/" || resource.path like "//*" };
             plan.diagnostics
         );
     }
+}
+
+#[test]
+fn execution_alias_restriction_withholds_every_execution_grant() {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"
+@id("read")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/" || resource.path like "/*" };
+@id("grant")
+permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::File)
+when { resource.path == "/work/tool" || resource.path like "/work/tool/*" };
+@id("alias")
+@message("alias blocked")
+forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File)
+when { resource.path == "/work/alias" };
+"#
+        .into(),
+    };
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(plan.handles_execution);
+    assert!(
+        plan.access
+            .values()
+            .all(|rights| !rights.contains(AccessFs::Execute))
+    );
+    assert!(
+        plan.access
+            .get(&Scope::new("/", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::Unenforced
+                && diagnostic.statement_id == "alias"
+                && diagnostic
+                    .reason
+                    .contains("withholding all execution grants")
+        }),
+        "{:?}",
+        plan.diagnostics
+    );
+}
+
+#[test]
+fn read_alias_restriction_still_retains_grants() {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"
+@id("public")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/work/public" || resource.path like "/work/public/*" };
+@id("system")
+permit(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/usr" || resource.path like "/usr/*" };
+@id("private")
+forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+when { resource.path == "/work/private" ||
+       resource.path like "/work/private/*" };
+"#
+        .into(),
+    };
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(
+        plan.access
+            .get(&Scope::new("/usr", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.access
+            .get(&Scope::new("/work/public", true).unwrap())
+            .is_some_and(|rights| rights.contains(AccessFs::ReadFile))
+    );
+    assert!(
+        plan.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::Unenforced
+                && diagnostic.statement_id == "private"
+                && diagnostic
+                    .reason
+                    .contains("access through filesystem aliases is not ruled out")
+        }),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(plan.diagnostics.iter().all(|diagnostic| {
+        !diagnostic
+            .reason
+            .contains("withholding all execution grants")
+    }));
 }

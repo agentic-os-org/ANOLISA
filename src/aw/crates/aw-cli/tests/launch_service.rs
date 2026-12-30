@@ -1,10 +1,33 @@
-//! On-demand startup and external reuse with real detached service processes.
+//! CLI discovery, application launch and service lifecycle.
 #![cfg(target_os = "linux")]
+
+#[path = "launch_service/agentsight.rs"]
+mod agentsight;
+#[path = "launch_service/audit_export.rs"]
+mod audit_export;
+#[path = "launch_service/bash_sandbox_examples.rs"]
+mod bash_sandbox_examples;
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "launch_service/discovery.rs"]
+mod discovery;
+#[path = "launch_service/dispatch.rs"]
+mod dispatch;
+#[path = "launch_service/instance_exec_cli.rs"]
+mod instance_exec_cli;
+#[path = "launch_service/profile_launcher.rs"]
+mod profile_launcher;
+#[path = "launch_service/run_state_reserved.rs"]
+mod run_state_reserved;
+#[allow(dead_code)]
+#[path = "launcher/support.rs"]
+mod support;
 
 use aw_service::{
     launch_service::{ensure_service, EnsuredService},
     Client, Operation,
 };
+use cli::{aw, private_dir, AW};
 use serde_json::json;
 use std::{
     fs,
@@ -18,6 +41,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+fn write_config(path: &Path, document: &serde_json::Value) {
+    cli::write_private(path, serde_json::to_vec(document).unwrap());
+}
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 struct Fixture(PathBuf);
@@ -40,9 +67,9 @@ impl Fixture {
     }
     fn register(&self, service: &EnsuredService) {
         fs::write(self.0.join("process.json"), json!({"pid":service.pid,"socket":service.paths.socket,
-            "command":[env!("CARGO_BIN_EXE_aw"),"service","serve","--config",service.paths.state_dir.join(format!("config-{}.yaml", service.paths.config_revision)),"--state-dir",service.paths.state_dir],
+            "command":[AW,"service","serve","--config",service.paths.state_dir.join(format!("config-{}.yaml", service.paths.config_revision)),"--state-dir",service.paths.state_dir],
             "cwd":service.paths.state_dir,"log":service.paths.state_dir.join("service.log"),"ports":[],
-            "expected_lifetime":"until this bounded test teardown", "stop":[env!("CARGO_BIN_EXE_aw"),"service","stop","--socket",service.paths.socket]}).to_string()).unwrap();
+            "expected_lifetime":"until this bounded test teardown", "stop":[AW,"service","stop","--socket",service.paths.socket]}).to_string()).unwrap();
     }
 }
 impl Drop for Fixture {
@@ -56,14 +83,7 @@ impl Drop for Fixture {
 struct Managed(EnsuredService);
 impl Managed {
     fn start(fixture: &Fixture, bytes: &[u8]) -> Self {
-        let service = Self(
-            ensure_service(
-                bytes,
-                Path::new(env!("CARGO_BIN_EXE_aw")),
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap(),
-        );
+        let service = Self(ensure_service(bytes, Path::new(AW), Instant::now() + TIMEOUT).unwrap());
         assert!(service.0.started);
         fixture.register(&service.0);
         service
@@ -137,15 +157,13 @@ fn starts_once_reuses_exact_revision_and_detaches_standard_streams() {
     }
     let mut changed = bytes.clone();
     changed.push(b'\n');
-    assert!(ensure_service(
-        &changed,
-        Path::new(env!("CARGO_BIN_EXE_aw")),
-        Instant::now() + TIMEOUT
-    )
-    .err()
-    .unwrap()
-    .to_string()
-    .contains("revision_mismatch"));
+    assert!(
+        ensure_service(&changed, Path::new(AW), Instant::now() + TIMEOUT)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("revision_mismatch")
+    );
     let snapshot = service.0.paths.state_dir.join(format!(
         "config-{}.yaml",
         service.0.client.identity().config_revision
@@ -160,13 +178,7 @@ fn concurrent_launchers_share_one_started_process() {
     let services = thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
-                scope.spawn(|| {
-                    ensure_service(
-                        &bytes,
-                        Path::new(env!("CARGO_BIN_EXE_aw")),
-                        Instant::now() + TIMEOUT,
-                    )
-                })
+                scope.spawn(|| ensure_service(&bytes, Path::new(AW), Instant::now() + TIMEOUT))
             })
             .collect();
         workers
@@ -228,7 +240,7 @@ fn stale_socket_is_preserved_and_never_triggers_a_replacement_daemon() {
     drop(listener);
     assert!(ensure_service(
         &fixture.config("on_demand"),
-        Path::new(env!("CARGO_BIN_EXE_aw")),
+        Path::new(AW),
         Instant::now() + TIMEOUT
     )
     .is_err());
@@ -240,7 +252,7 @@ fn stale_socket_is_preserved_and_never_triggers_a_replacement_daemon() {
 fn on_demand_restarts_after_abnormal_exit() {
     let fixture = Fixture::new();
     let config = fixture.config("on_demand");
-    let executable = Path::new(env!("CARGO_BIN_EXE_aw"));
+    let executable = Path::new(AW);
     let mut old = ensure_service(&config, executable, Instant::now() + TIMEOUT).unwrap();
     assert!(old.started);
     // The unreaped child is owned by this test, so the PID cannot be reused.
@@ -270,7 +282,7 @@ fn on_demand_restarts_after_abnormal_exit() {
 // SDK discovery starts a detached daemon even when the application is absent.
 impl Fixture {
     fn connect_command(&self, timeout_ms: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        let mut command = aw();
         command
             .env("XDG_RUNTIME_DIR", &self.0)
             .args(["connect", "--config"])
@@ -301,12 +313,7 @@ impl Fixture {
     fn crash(&self) -> EnsuredService {
         let config = self.config("on_demand");
         fs::write(self.0.join("aw.json"), &config).unwrap();
-        let mut old = ensure_service(
-            &config,
-            Path::new(env!("CARGO_BIN_EXE_aw")),
-            Instant::now() + TIMEOUT,
-        )
-        .unwrap();
+        let mut old = ensure_service(&config, Path::new(AW), Instant::now() + TIMEOUT).unwrap();
         let result = self.connect("600");
         assert_eq!(unsafe { libc::kill(old.pid as i32, libc::SIGKILL) }, 0);
         old.reap_started(Instant::now() + TIMEOUT).unwrap();

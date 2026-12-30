@@ -19,6 +19,63 @@ Inspect the cause with `sudo journalctl -u ws-ckpt -n 100 --no-pager`. After fix
 
 For invalid configuration or storage selection, see [Configuration](configuration.md).
 
+### Startup warning: workspace entry exists in an abnormal state
+
+On startup, the daemon recreates a workspace symlink only when the registered
+path is missing (`ENOENT`) under a real, non-symlink parent directory. If an
+entry already exists in an unexpected state (a broken or mismatched symlink, a
+regular file, or a directory), the daemon preserves the on-disk entry untouched
+and logs one of the following warnings:
+
+```text
+workspace entry "<workspace>" (<ws_id>) exists in an abnormal state (<reason>); preserving on-disk entry untouched.
+workspace entry "<workspace>" (<ws_id>) already exists in an abnormal state; preserving on-disk entry untouched.
+```
+
+While the entry remains abnormal, the workspace stays detached (targeted
+`status`, `checkpoint`, and `rollback` requests are refused; its write watcher
+may also fail to arm, though a replacement directory can still attach a watcher
+and leave `workspaces_without_watcher` empty). Follow the steps below using the
+workspace path, `<ws_id>`, and expected live subvolume path printed in the
+warning log:
+
+1. Inspect the startup warning, the current on-disk entry, and the expected
+   live subvolume target:
+
+   ```bash
+   sudo journalctl -u ws-ckpt -n 100 --no-pager
+   ls -ld /path/to/workspace /path/to/expected-subvolume
+   ```
+
+2. Verify that every parent directory of `/path/to/workspace` is a real
+   directory (not a symlink), and choose one of the two actions below:
+
+   - **Repair the symlink and keep ws-ckpt management** — create a fresh
+     sibling backup directory and move the abnormal entry into it (so any files
+     in a replacement directory or regular file are preserved for inspection
+     without overwriting an earlier backup; stop if either command fails),
+     recreate the symlink pointing to the verified live subvolume, restart the
+     daemon, and verify that targeted `ws-ckpt status -w <ws_id> --format json`
+     succeeds and `<ws_id>` is absent from `workspaces_without_watcher`:
+
+     ```bash
+     backup=$(mktemp -d -- /path/to/workspace.abnormal.XXXXXXXX) && mv -- /path/to/workspace "$backup/entry" && \
+       ln -s -- /path/to/expected-subvolume /path/to/workspace && \
+       sudo systemctl restart ws-ckpt && \
+       ws-ckpt status -w <ws_id> --format json
+     ```
+
+   - **Exit ws-ckpt management instead (deletes all snapshots)** — only if you
+     want to materialize a standalone plain directory and delete all snapshots
+     for this workspace: stop tasks using the workspace, create a fresh sibling
+     backup directory and move the abnormal entry into it (stop if either
+     command fails), and run `recover` by `<ws_id>`:
+
+     ```bash
+     backup=$(mktemp -d -- /path/to/workspace.abnormal.XXXXXXXX) && mv -- /path/to/workspace "$backup/entry" && \
+       ws-ckpt recover -w <ws_id>
+     ```
+
 ## Interrupted operations
 
 ### Snapshot recovery after an interrupted cleanup

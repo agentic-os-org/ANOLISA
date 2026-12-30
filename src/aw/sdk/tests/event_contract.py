@@ -1,13 +1,9 @@
 """Exercise interrupted events and control reserves with installed language SDKs."""
 
-import json
-import os
 from pathlib import Path
 import subprocess
-import sys
-import time
 
-from direct_contract import exchange
+from contract_harness import exchange, policy_config, policy_event, serve
 
 
 def run(binary: str, command: list[str], root: Path, environment: dict[str, str]) -> None:
@@ -32,90 +28,32 @@ elif r['method'] == 'invoke':
     out['effects'] = []
 print(json.dumps(out))
 """)
-    document = {
-        "apiVersion": "aw/v1alpha1",
-        "kind": "AWConfiguration",
-        "metadata": {"name": "event-cleanup"},
-        "spec": {
-            "daemon": {
-                "startup": "external",
-                "endpoint": "auto",
-                "state_dir": str(state),
-                "limits": {"connections": 1, "events": 1},
-            },
-            "execution": {"guarantee": "native_hook", "default_event_budget_ms": 20000},
-            "audit": {"enabled": True, "payload": "metadata_only"},
-            "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-            "providers": {
-                "policy": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(provider)],
-                    },
-                    "timeout_ms": 18000,
-                    "max_output_bytes": 4096,
-                    "config": {"calls": str(root / "event-calls"), "pid": str(root / "event-pid")},
-                }
-            },
-            "events": {
-                "tool.before": {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [
-                        {
-                            "id": name,
-                            "provider": "policy",
-                            "operation": "check",
-                            "effects": ["observe", "block"],
-                            "on_error": "block",
-                        }
-                        for name in ("first", "second")
-                    ],
-                }
-            },
-        },
-    }
-    config = root / "events.json"
-    config.write_text(json.dumps(document))
+    config = policy_config(
+        "event-cleanup", state, provider,
+        {"calls": str(root / "event-calls"), "pid": str(root / "event-pid")},
+        {"tool.before": policy_event("first", "second")},
+        budget_ms=20000, timeout_ms=18000,
+    )
+    config["spec"]["daemon"]["limits"] = {"connections": 1, "events": 1}
     endpoint = state / "aw.sock"
-    with (root / "events.log").open("wb") as log:
-        service = subprocess.Popen(
-            [binary, "service", "serve", "--config", str(config), "--state-dir", str(state)],
-            stdout=log,
-            stderr=log,
+    with serve(binary, root / "events.json", config, endpoint, root / "events.log"):
+        rounds = 12
+        result = subprocess.run(
+            [*command, str(endpoint), str(root), str(rounds)],
+            cwd=root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
-        try:
-            expires = time.monotonic() + 10
-            while not endpoint.exists():
-                if service.poll() is not None or time.monotonic() > expires:
-                    raise RuntimeError((root / "events.log").read_text())
-                time.sleep(0.01)
-            rounds = 12
-            result = subprocess.run(
-                [*command, str(endpoint), str(root), str(rounds)],
-                cwd=root,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            assert result.returncode == 0, result.stdout + result.stderr
-            status = exchange(endpoint, None, {"method": "status"})["result"]
-            assert status["bindings"] == 0
-            assert status["resources"]["rejection_reasons"].get("connection_limit", 0) == 0
-            expected = ["partial", "complete", "complete"]
-            for attempt in range(rounds):
-                for outcome in ("cancelled", "aborted"):
-                    call = f"{outcome}-{attempt}"
-                    expected.extend([call, f"fresh-{call}", f"fresh-{call}"])
-            expected.extend(["scope-close", "mismatch", "next-task", "next-task"])
-            assert (root / "event-calls").read_text().splitlines() == expected
-        finally:
-            service.terminate()
-            try:
-                service.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                service.kill()
-                service.wait(timeout=5)
+        assert result.returncode == 0, result.stdout + result.stderr
+        status = exchange(endpoint, None, {"method": "status"})["result"]
+        assert status["bindings"] == 0
+        assert status["resources"]["rejection_reasons"].get("connection_limit", 0) == 0
+        expected = ["partial", "complete", "complete"]
+        for attempt in range(rounds):
+            for outcome in ("cancelled", "aborted"):
+                call = f"{outcome}-{attempt}"
+                expected.extend([call, f"fresh-{call}", f"fresh-{call}"])
+        expected.extend(["scope-close", "mismatch", "next-task", "next-task"])
+        assert (root / "event-calls").read_text().splitlines() == expected

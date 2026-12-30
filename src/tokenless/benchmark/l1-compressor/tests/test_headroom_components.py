@@ -155,6 +155,32 @@ class Dispositions(unittest.TestCase):
                 measured = worker.measure(entry, 10, encoder)
                 self.assertEqual(measured["disposition"], "no-entry", domain)
 
+    def test_component_dependency_import_errors_are_unavailable(self):
+        encoder = SimpleNamespace(encode_ordinary=list)
+        entry = {"case": {"id": "fixture", "domain": "json", "mode": "direct-default", "input": "example"}}
+        for failure in (
+            ModuleNotFoundError("missing sibling", name="headroom.transforms.smart"),
+            ImportError("cannot import name 'helper'"),
+        ):
+            with self.subTest(failure=failure), patch.object(importlib, "import_module", side_effect=failure):
+                measured = worker.measure(entry, 10, encoder)
+                self.assertEqual(measured["error_kind"], "unavailable")
+                self.assertEqual(measured["disposition"], "unavailable")
+                self.assertIn(str(failure), measured["error"])
+                self.assertIsNone(measured["tokens_after"])
+                self.assertFalse(measured["pairable"])
+
+    def test_schema_fallback_does_not_hide_a_broken_import(self):
+        missing = ModuleNotFoundError("missing component", name="headroom.proxy.tool_schema_compaction")
+        handler = SimpleNamespace(_compact_openai_tool_schema_value=lambda value: value)
+        with patch.object(importlib, "import_module", side_effect=[missing, handler]):
+            component = worker.build_component("schema", "direct-default")
+            self.assertEqual(component.name, "openai._compact_openai_tool_schema_value")
+        broken = ModuleNotFoundError("missing dependency", name="helper")
+        with patch.object(importlib, "import_module", side_effect=[broken, handler]):
+            with self.assertRaisesRegex(ModuleNotFoundError, "missing dependency"):
+                worker.build_component("schema", "direct-default")
+
     def test_environment_failure_is_not_a_rejected_candidate(self):
         encoder = SimpleNamespace(encode_ordinary=lambda text: list(text))
         entry = {"case": {"id": "fixture", "domain": "json", "mode": "direct-default", "input": "required_fact", "facts": ["required_fact"]}}

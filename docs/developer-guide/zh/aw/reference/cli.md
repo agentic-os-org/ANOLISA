@@ -17,6 +17,7 @@
 | `run` | 保留原生 Agent 输出、退出码与信号；原样透传 `--` 后参数 |
 
 `--quiet` 与 `--verbose` 互斥，三项人类输出选项均与 `--json` 互斥；`--quiet` 保留错误与清理警告。
+`aw uninstall --keep-changed --quiet` 完成卸载后，会为每个保留的路径向标准输出写入一行 `KEPT PATH`。
 
 ## 管理报告
 

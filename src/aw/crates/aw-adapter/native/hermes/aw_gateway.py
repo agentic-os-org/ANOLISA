@@ -125,7 +125,7 @@ class Binding:
         self.request_id = ""
         self.cwd = str(workspace) if workspace is not None else launch["cwd"]
         self.admission_id = ""
-        self.before, self.after, self.replacement = [], [], None
+        self.before, self.after, self.replacements = [], [], []
         self.observers = {}
         seen = set()
         for hook in (*launch["hooks"], *lifecycle_hooks):
@@ -153,9 +153,9 @@ class Binding:
                 event="pre_tool_call" if event == "tool.before" else "post_tool_call",
                 command=shlex.join(args), timeout=timeout, fail_closed=action == "block")
             if hook.get("replace_result"):
-                if event != "tool.after" or self.replacement is not None:
-                    raise ValueError("Hermes allows one tool result replacement step")
-                self.replacement = (hook, spec)
+                if event != "tool.after":
+                    raise ValueError("Hermes replacements require a completed tool")
+                self.replacements.append((hook, spec))
             elif event == "tool.before":
                 if before_plan and before_plan.get("skill_check"):
                     hook = {**hook, "skill_check": True, "on_error": before_plan["skill_check"]}
@@ -323,25 +323,28 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             binding = _bound(values)
             if binding is None:
                 return None
-            if binding.replacement is None:
+            if not binding.replacements:
                 return None
-            hook, spec = binding.replacement
             binding.check()
             payload = {"hook_event_name": "transform_tool_result", "cwd": binding.cwd,
                        "session_id": values.get("session_id"), "tool_name": values.get("tool_name"),
                        "tool_input": values.get("args"),
                        "extra": values}
             from agent.shell_hooks import _spawn
-            response = _spawn(spec, json.dumps(aw_result.project_input(payload, [hook]), ensure_ascii=False))
-            if response["returncode"] != 0 or response["error"] or response["timed_out"]:
-                raise ValueError("AW result replacement command failed")
-            return aw_result.replacement(json.loads(response["stdout"]), best_effort=hook.get("assurance") == "best_effort")
+            for hook, spec in binding.replacements:
+                response = _spawn(spec, json.dumps(aw_result.project_input(payload, [hook]), ensure_ascii=False))
+                if response["returncode"] != 0 or response["error"] or response["timed_out"]:
+                    raise ValueError("AW result replacement command failed")
+                result = aw_result.replacement(json.loads(response["stdout"]), best_effort=hook.get("assurance") == "best_effort")
+                if result is not None:
+                    return result
+            return None
         except (Exception, SystemExit):
             print("AW Hermes Gateway result replacement failed", file=sys.stderr)
             if binding is None:
                 return aw_result.WITHHELD
-            hook, _ = binding.replacement
-            return aw_result.WITHHELD if aw_result.protects_result([hook], values.get("tool_name")) else None
+            hooks = [hook for hook, _ in binding.replacements]
+            return aw_result.WITHHELD if aw_result.protects_result(hooks, values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None

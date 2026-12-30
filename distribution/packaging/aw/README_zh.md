@@ -27,7 +27,7 @@ aw/
 1. 显式指定 `VERSION`、`COMPONENTS`（空格分隔的 `core`、`sec-core`、`tokenless`、`ws-ckpt`）和 `OUTPUT` 执行组包。
 
    ```bash
-   make -C distribution aw-packages VERSION=0.3.0 \
+   make -C distribution aw-packages VERSION=0.3.2 \
      COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
    ```
 
@@ -85,17 +85,19 @@ make -C distribution aw-integration-backends BACKENDS='sec-core tokenless ws-ckp
 
    核验会比对文件名与包内文件内容（忽略归档时间戳）。历史 `v1`（2 包）、`v2`（6 包）和 `v3`（7 包）收据需使用原候选提交对应的脚本核验。
 
-3. （可选）为 `verify` 追加三个 `--rpm /absolute/path/package.rpm` 参数，同时检查 AW 与两个 Provider RPM（需已安装 `rpm`、`rpm2cpio`、`cpio` 和 Bash）。
+3. （可选）为 `verify` 追加四个 `--rpm /absolute/path/package.rpm` 参数，同时检查 AW 与三个 Provider RPM（需已安装 `rpm`、`rpm2cpio`、`cpio` 和 Bash）。
    - 包内 `source.json` 的 `source_commit`（归档格式）或 `commit`（原生 RPM 格式）须匹配 `<full-commit-sha>`；两者共存时须一致。
-   - 三个 RPM 的版本、release 与架构须完全一致。
+   - 四个 RPM 的版本、release 与架构须完全一致。
    - 请另行留存离线 RPM 构建日志及源码/vendor 摘要；收据核验不能替代二进制复现、安装测试或运行时验收门禁。
 
 ## 构建离线 RPM
 
-从干净的 Git 提交离线构建携带同源 `/usr/share/aw/sdk/` 离线 SDK、`sdk-candidate.json` 和 `source.json` 的核心及 Provider RPM（`aw`、`aw-provider-sec-core`、`aw-provider-tokenless`）：
+从干净的 Git 提交离线构建携带同源 `/usr/share/aw/sdk/` 离线 SDK、`sdk-candidate.json` 和 `source.json` 的核心及 Provider RPM（`aw`、`aw-provider-sec-core`、`aw-provider-tokenless`、`aw-provider-ws-ckpt`）：
 
 ```bash
 ./scripts/rpm-build.sh aw
 ```
+
+`aw-provider-ws-ckpt` 依赖配套的 AW RPM 和提供受保护快照的 `ws-ckpt-core >= 0.8.0`。如需在对话中控制自动快照，请另装 `ws-ckpt-skills`。
 
 `rpm_source.py` 直接从候选提交读取已准入的 AW 与配套 Provider 工作区，将匹配的 SDK 制品打入 `Source0`（`aw-<version>.tar.gz`），并将 Cargo 依赖离线打包到 `Source1`（`aw-<version>-vendor.tar.gz`），供 `rpmbuild` 按 `src/aw/packaging/rpm/aw.spec.in` 全程断网构建。

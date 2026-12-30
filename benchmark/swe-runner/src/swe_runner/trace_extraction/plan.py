@@ -16,14 +16,20 @@
 
 from __future__ import annotations
 
-import json
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
 
-from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
+from swe_runner.trace_extraction.analysis import _iter_trace_files
+from swe_runner.trace_extraction.helpers import (
+    ExtractionError,
+    _read_unique_json,
+    parse_time_value,
+    resolve_trace_io_path,
+)
 from swe_runner.trace_extraction.sources import TraceSourcePlan, TraceSourceResolveContext, resolve_trace_source_plan
 
 logger = logging.getLogger(__name__)
@@ -54,20 +60,36 @@ class TraceCollectionPlan(BaseModel):
         *,
         start: str | None = None,
         end: str = "now",
-        run_metadata_path: Path | None = None,
-        openclaw_profiles_dir: Path | None = None,
+        run_metadata_path: str | Path | None = None,
+        openclaw_profiles_dir: str | Path | None = None,
     ) -> TraceCollectionPlan:
         """Resolve raw CLI inputs into a validated trace collection plan.
 
         Raises ExtractionError on invalid input combinations.
         """
-        metadata = _load_metadata(run_metadata_path)
+        resolved_metadata_path = (
+            resolve_trace_io_path(run_metadata_path, label="run_metadata_path", expect_file=True)
+            if run_metadata_path is not None
+            else None
+        )
+        resolved_profiles_dir = (
+            resolve_trace_io_path(openclaw_profiles_dir, label="openclaw_profiles_dir", expect_dir=True)
+            if openclaw_profiles_dir is not None and (start is not None or resolved_metadata_path is not None)
+            else None
+        )
+
+        metadata = _load_metadata(resolved_metadata_path)
 
         resolved_start_ns = _resolve_start_ns(start, metadata)
+        # Match parse_time_value before deciding whether the recorded end applies.
+        if end.strip().lower() == "now":
+            end = "now"
 
-        should_collect = resolved_start_ns is not None or run_metadata_path is not None
+        should_collect = resolved_start_ns is not None or resolved_metadata_path is not None
         if not should_collect and end != "now":
             raise ExtractionError("--end requires --start or --run-metadata")
+        if not should_collect and openclaw_profiles_dir is not None:
+            raise ExtractionError("--openclaw-profiles-dir requires --start or --run-metadata")
 
         if not should_collect:
             return cls(should_collect=False)
@@ -76,6 +98,9 @@ class TraceCollectionPlan(BaseModel):
 
         if resolved_start_ns is None:
             raise ExtractionError("Unable to determine trace window start time")
+        raw_end_ns = _metadata_timestamp_ns(metadata, "ended_at_ns") if end == "now" else None
+        if raw_end_ns is not None and raw_end_ns < resolved_start_ns:
+            raise ExtractionError("Trace window end must be greater than or equal to start")
         if resolved_end_ns < resolved_start_ns:
             raise ExtractionError("Trace window end must be greater than or equal to start")
 
@@ -84,8 +109,8 @@ class TraceCollectionPlan(BaseModel):
                 start_ns=resolved_start_ns,
                 end_ns=resolved_end_ns,
                 metadata=metadata,
-                run_metadata_path=run_metadata_path,
-                source_options={"openclaw_profiles_dir": openclaw_profiles_dir},
+                run_metadata_path=resolved_metadata_path,
+                source_options={"openclaw_profiles_dir": resolved_profiles_dir},
             )
         )
         if source_plan is None:
@@ -103,22 +128,36 @@ class TraceCollectionPlan(BaseModel):
             source_plan=source_plan,
         )
 
-    def collect(self, trace_root: Path) -> list[Path] | None:
+    def input_files(self, trace_root: Path) -> Iterator[Path]:
+        """Yield inputs without collecting sessions or writing numbered traces."""
+        if not self.should_collect:
+            for _, path in _iter_trace_files(trace_root):
+                yield path
+            return
+
+        # A registered source can expose its own discovery rules. Collection
+        # ignores old numbered traces and exports only the newly recorded set.
+        discover = getattr(self.source_plan, "input_files", None)
+        if discover is not None:
+            yield from discover()
+
+    def collect(self, trace_root: str | Path) -> list[Path] | None:
         """Execute trace collection. Returns None if should_collect is False."""
+        resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
         if not self.should_collect:
             return None
 
         if self.source_plan is None:
             raise ExtractionError("Trace collection plan is missing a trace source")
-        return cast(TraceSourcePlan, self.source_plan).collect(trace_root)
+        return cast(TraceSourcePlan, self.source_plan).collect(resolved_trace_root)
 
 
 def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
     if run_metadata_path is None:
         return None
     try:
-        payload = json.loads(run_metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        payload = _read_unique_json(run_metadata_path, kind="run metadata", encoding="utf-8-sig")
+    except (OSError, ValueError, RecursionError) as exc:
         raise ExtractionError(f"Failed to load run metadata: {run_metadata_path}") from exc
     if not isinstance(payload, dict):
         raise ExtractionError(f"Run metadata must be a JSON object: {run_metadata_path}")
@@ -129,9 +168,11 @@ def _metadata_timestamp_ns(metadata: dict[str, object] | None, field: str) -> in
     if metadata is None:
         return None
     value = metadata.get(field)
-    if isinstance(value, bool):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ExtractionError(f"Run metadata field {field} must be an integer nanosecond timestamp")
-    return value if isinstance(value, int) else None
+    return value
 
 
 def _resolve_start_ns(start: str | None, metadata: dict[str, object] | None) -> int | None:

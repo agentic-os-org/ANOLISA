@@ -93,6 +93,7 @@ impl Runtime {
                 Ok(
                     json!({"session_hook_protocol": crate::SESSION_HOOK_VERSION, "sdk_control_protocol": crate::SDK_CONTROL_VERSION, "sdk_protocol": crate::SDK_VERSION, "registration_protocol": crate::REGISTRATION_VERSION, "semantic_endpoint": "io.sock", "pid": std::process::id(), "bindings": self.instances.lock().map_err(|_| rejected("state_poisoned"))?.len(),
                 "events": self.events.lock().map_err(|_| rejected("state_poisoned"))?.len(), "audit_healthy": self.audit.healthy(),
+                "approval_release_audit_gaps": self.approvals.release_audit_gaps.load(Ordering::Relaxed),
                 "resources": resources, "observations": observations, "configured_sources": self.contexts.configured_sources(), "instances": policies, "guarantee": "native_hook", "adoption": "unverified"}),
                 )
             }

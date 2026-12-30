@@ -24,6 +24,12 @@ pub trait ProviderProfile: Send + Sync {
 
     fn adjust_request(&self, _body: &mut Value) {}
 
+    /// Whether earlier assistant turns must carry their `reasoning_content`
+    /// back. DeepSeek answers 400 without it once tools are declared.
+    fn replays_reasoning(&self) -> bool {
+        false
+    }
+
     /// Whether this backend supports DashScope-style prompt caching.
     ///
     /// When `true` and `explicit_cache` is enabled, the provider injects
@@ -97,6 +103,10 @@ impl ProviderProfile for DeepSeekProfile {
 
     fn thinking_field(&self) -> Option<&str> {
         Some("reasoning_content")
+    }
+
+    fn replays_reasoning(&self) -> bool {
+        true
     }
 
     fn supports_stream_usage(&self) -> bool {

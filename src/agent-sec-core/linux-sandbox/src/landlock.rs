@@ -5,8 +5,8 @@ use std::os::unix::fs::MetadataExt;
 
 use asc_sandbox_types::{LandlockMode, LandlockStatus};
 use landlock::{
-    ABI, AccessFs, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus,
+    ABI, AccessFs, CompatLevel, Compatible, PathBeneath, RestrictSelfError, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetError, RulesetStatus,
 };
 use rustix::fs::{self, Mode, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
@@ -71,23 +71,31 @@ fn select_with(
     if mode.is_off() {
         return Ok(None);
     }
-    let reason = match probe() {
+    let (reason, hint) = match probe() {
         Ok(abi @ 3..) => {
             return Ok(Some(WriteLayer::Install {
                 abi,
                 grants: Vec::new(),
             }));
         }
-        Ok(abi @ 1..=2) => format!("ABI {abi} is older than required ABI 3"),
+        Ok(abi @ 1..=2) => (
+            format!("ABI {abi} is older than required ABI 3"),
+            format!("ABI {abi} is too old"),
+        ),
         Ok(0) => return Err(failure("invalid ABI 0")),
-        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
-            format!("system call unavailable ({e})")
+        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => (
+            format!("system call unavailable ({e})"),
+            "system call unavailable".into(),
+        ),
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            (format!("LSM disabled ({e})"), "LSM disabled".into())
         }
-        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => format!("LSM disabled ({e})"),
         Err(e) => return Err(failure(format!("ABI probe failed: {e}"))),
     };
     if mode == LandlockMode::Required {
-        return Err(failure(reason));
+        return Err(SandboxError::LandlockStartup(format!(
+            "{hint}. Use a kernel with Landlock ABI 3 or later enabled."
+        )));
     }
     Ok(Some(WriteLayer::Skipped(reason)))
 }
@@ -129,7 +137,14 @@ impl WriteLayer {
         rules = rules
             .add_rule(PathBeneath::new(open_path("/dev")?, writes))
             .map_err(failure)?;
-        let status = rules.restrict_self().map_err(failure)?;
+        let status = rules.restrict_self().map_err(|error| match error {
+            RulesetError::RestrictSelf(RestrictSelfError::RestrictSelfCall {
+                ref source, ..
+            }) if source.raw_os_error() == Some(libc::E2BIG) => SandboxError::LandlockStartup(
+                "ruleset layer limit reached. Reduce nested Landlock sessions.".into(),
+            ),
+            _ => failure(error),
+        })?;
         if status.ruleset != RulesetStatus::FullyEnforced {
             return Err(failure(format!("incomplete ruleset: {:?}", status.ruleset)));
         }
@@ -234,14 +249,33 @@ mod tests {
                 select_with(LandlockMode::Auto, probe).unwrap(),
                 Some(WriteLayer::Skipped(_))
             ));
-            assert!(select_with(LandlockMode::Required, probe).is_err());
+            let error = select_with(LandlockMode::Required, probe)
+                .err()
+                .unwrap()
+                .to_string();
+            let reason = if errno == libc::ENOSYS {
+                "system call unavailable"
+            } else {
+                "LSM disabled"
+            };
+            assert_eq!(
+                error,
+                format!(
+                    "[Landlock] Sandbox startup blocked: {reason}. Use a kernel with Landlock ABI 3 or later enabled."
+                )
+            );
         }
         for abi in [1, 2] {
             assert!(matches!(
                 select_with(LandlockMode::Auto, || Ok(abi)).unwrap(),
                 Some(WriteLayer::Skipped(_))
             ));
-            assert!(select_with(LandlockMode::Required, || Ok(abi)).is_err());
+            let error = select_with(LandlockMode::Required, || Ok(abi))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(&format!("[Landlock] Sandbox startup blocked: ABI {abi}")));
+            assert!(error.contains("Landlock ABI 3 or later"));
         }
         for mode in [LandlockMode::Auto, LandlockMode::Required] {
             assert!(select_with(mode, || Ok(0)).is_err());
@@ -253,6 +287,25 @@ mod tests {
                 Some(WriteLayer::Install { abi: 3, .. })
             ));
         }
+    }
+
+    #[test]
+    fn inherited_ruleset_limit_blocks_startup() {
+        if std::env::var_os("ASC_LANDLOCK_INTEGRATION").is_none() {
+            return;
+        }
+        // Keep irreversible restrictions off the test runner thread.
+        let error = std::thread::spawn(|| {
+            (0..=16)
+                .find_map(|_| check(LandlockMode::Required).err())
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "[Landlock] Sandbox startup blocked: ruleset layer limit reached. Reduce nested Landlock sessions."
+        );
     }
 
     #[test]

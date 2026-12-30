@@ -351,4 +351,26 @@ library_tests! {
             );
         }
     }
+
+    #[test]
+    fn readonly_pipeline_rejects_double_quoted_escapes_and_substitutions() {
+        for command in [
+            r#"df -h | grep "a\""; reboot; echo \" "b""#,
+            r#"df -h | grep "$(reboot)""#,
+            r#"df -h | grep "`id`""#,
+            r#"df -h | grep "foo\$bar""#,
+            r#"df -h | grep $'a\''; reboot; echo \' 'b'"#,
+        ] {
+            let err = validate_readonly_pipeline(command).expect_err(command);
+            assert_eq!(err.reason, "unsupported-shell-syntax", "{command}");
+        }
+        // Single-quoted literal `$`, `\`, and backticks remain valid for grep patterns.
+        for command in [
+            r#"df -h | grep '^/dev/sda$'"#,
+            r#"df -h | grep 'sda\|sdb'"#,
+            r#"df -h | grep '`literal`'"#,
+        ] {
+            assert!(validate_readonly_pipeline(command).is_ok(), "{command}");
+        }
+    }
 }

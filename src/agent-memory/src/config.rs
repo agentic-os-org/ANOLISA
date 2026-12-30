@@ -399,6 +399,29 @@ impl Default for PathsConfig {
     }
 }
 
+/// Launchers may export blank values to inherit the file or default.
+/// A typo can expose tools, discard session data, or select the wrong mount
+/// isolation (the auto probe can trigger SIGSYS under systemd). Reject it
+/// even though embedding, boolean, decay and reclaim overrides warn and keep.
+/// Errors echo the input. Never use this for secrets such as MEMORY_OPENAI_API_KEY.
+fn env_enum<T>(
+    name: &str,
+    slot: &mut T,
+    choices: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<()> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(());
+    };
+    let invalid = || format!("invalid {name}={raw:?}, expected {choices}");
+    let trimmed = raw.to_str().with_context(invalid)?.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    *slot = parse(trimmed).with_context(invalid)?;
+    Ok(())
+}
+
 /// Parse an env var as a boolean using the systemd-style truthy /
 /// falsy token list. Unknown values fall back to `current` with a
 /// `warn!` log — pre-fix any typo silently flipped the flag to `false`.
@@ -490,7 +513,7 @@ impl AppConfig {
             Self::default()
         };
 
-        config.apply_env_overrides();
+        config.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
     }
@@ -543,31 +566,37 @@ impl AppConfig {
         base.join(".anolisa").join("memory.toml")
     }
 
-    fn apply_env_overrides(&mut self) {
+    fn apply_env_overrides(&mut self) -> Result<()> {
         if let Some(user_id) = read_validated_user_id_env("USER_ID") {
             self.global.user_id = user_id;
         }
         if let Ok(base) = std::env::var("MEMORY_BASE_DIR") {
             self.memory.paths.base_dir = base;
         }
-        if let Ok(p) = std::env::var("MEMORY_PROFILE") {
-            self.memory.profile = match p.to_lowercase().as_str() {
-                "basic" => Profile::Basic,
-                "advanced" => Profile::Advanced,
-                "expert" => Profile::Expert,
-                _ => self.memory.profile,
-            };
-        }
+        env_enum(
+            "MEMORY_PROFILE",
+            &mut self.memory.profile,
+            "basic | advanced | expert",
+            |s| match s.to_lowercase().as_str() {
+                "basic" => Some(Profile::Basic),
+                "advanced" => Some(Profile::Advanced),
+                "expert" => Some(Profile::Expert),
+                _ => None,
+            },
+        )?;
         if let Ok(s) = std::env::var("MEMORY_SESSION_DIR") {
             self.memory.session.base_dir = s;
         }
-        if let Ok(e) = std::env::var("MEMORY_SESSION_END") {
-            self.memory.session.end_action = match e.to_lowercase().as_str() {
-                "discard" => crate::session::EndAction::Discard,
-                "keep" => crate::session::EndAction::Keep,
-                _ => self.memory.session.end_action,
-            };
-        }
+        env_enum(
+            "MEMORY_SESSION_END",
+            &mut self.memory.session.end_action,
+            "discard | keep",
+            |s| match s.to_lowercase().as_str() {
+                "discard" => Some(crate::session::EndAction::Discard),
+                "keep" => Some(crate::session::EndAction::Keep),
+                _ => None,
+            },
+        )?;
         self.memory.index.enabled = env_bool("MEMORY_INDEX_ENABLED", self.memory.index.enabled);
         if let Ok(v) = std::env::var("MEMORY_INDEX_TIME_DECAY_LAMBDA") {
             match v.parse::<f64>() {
@@ -601,11 +630,12 @@ impl AppConfig {
             "MEMORY_INDEX_EXCLUDE_COLD",
             self.memory.index.exclude_cold_on_search,
         );
-        if let Ok(s) = std::env::var("MEMORY_MOUNT_STRATEGY") {
-            if let Some(k) = crate::mount::MountStrategyKind::from_str_loose(&s) {
-                self.memory.mount.strategy = k;
-            }
-        }
+        env_enum(
+            "MEMORY_MOUNT_STRATEGY",
+            &mut self.memory.mount.strategy,
+            "auto | userland | userns (aliases: default, home, user-ns, namespace)",
+            crate::mount::MountStrategyKind::from_str_loose,
+        )?;
         self.memory.audit.journald = env_bool("MEMORY_AUDIT_JOURNALD", self.memory.audit.journald);
         // Embedding backend env overrides
         if let Ok(backend) = std::env::var("MEMORY_EMBEDDING_BACKEND") {
@@ -771,6 +801,7 @@ impl AppConfig {
                 Err(e) => tracing::warn!("MEMORY_MAX_HINT_BYTES={v:?} not a u64: {e}; ignoring"),
             }
         }
+        Ok(())
     }
 
     /// Resolve `~` and return the absolute base dir.
@@ -852,7 +883,7 @@ mod tests {
     fn embedding_config_env_override_defaults_to_none() {
         // When MEMORY_EMBEDDING_BACKEND is not set, config stays at default (None).
         let mut cfg = AppConfig::default();
-        cfg.apply_env_overrides();
+        cfg.apply_env_overrides().unwrap();
         assert!(matches!(cfg.memory.embedding, EmbeddingConfig::None));
     }
 
@@ -872,6 +903,137 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("a temp dir must be writable");
         std::fs::write(file.path(), toml_src).expect("the temp config must be writable");
         AppConfig::load(Some(file.path()))
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const ENUM_CHILD: &str = "ANOLISA_ENUM_TEST_CHILD";
+    const ENUM_OK: &str = "ENUM_ENV_CHILD_SENTINEL_OK";
+    const ENUM_TOML: &str = "[memory]\nprofile='basic'\n[memory.session]\nend_action='keep'\n\
+                             [memory.mount]\nstrategy='userland'\n";
+
+    // Scope the overrides to one child. Even a panicking case leaves the
+    // parent environment untouched and releases its lock on unwind.
+    fn check_enum_case(test: &str, case: &str, vars: &[(&str, &std::ffi::OsStr)]) {
+        // Keep load(None) independent of the developer's ~/.anolisa/memory.toml.
+        let home = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env(ENUM_CHILD, case)
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(ENUM_OK),
+            "{case} {vars:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn load_trims_enum_overrides() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(expected) = std::env::var(ENUM_CHILD) {
+            for cfg in [load_toml_file(ENUM_TOML), AppConfig::load(None)] {
+                let m = cfg.unwrap().memory;
+                assert_eq!(m.profile, Profile::Expert);
+                assert_eq!(m.session.end_action, crate::session::EndAction::Discard);
+                assert_eq!(m.mount.strategy.as_str(), expected);
+            }
+            println!("{ENUM_OK}");
+            return;
+        }
+        for (value, expected) in [
+            (" UsErNs\t", "userns"),
+            ("\tDeFaUlT ", "auto"),
+            (" HoMe\n", "userland"),
+            (" UsEr-Ns ", "userns"),
+            ("\nNaMeSpAcE\t", "userns"),
+        ] {
+            check_enum_case(
+                "config::tests::load_trims_enum_overrides",
+                expected,
+                &[
+                    ("MEMORY_PROFILE", "  ExPeRt\t".as_ref()),
+                    ("MEMORY_SESSION_END", "\tDisCaRd \n".as_ref()),
+                    ("MEMORY_MOUNT_STRATEGY", value.as_ref()),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn load_checks_enum_overrides() {
+        use crate::mount::MountStrategyKind;
+        use crate::session::EndAction;
+
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const TEST: &str = "config::tests::load_checks_enum_overrides";
+        let cases = [
+            ("MEMORY_PROFILE", "expet", "basic advanced expert"),
+            ("MEMORY_SESSION_END", "keepp", "discard keep"),
+            ("MEMORY_MOUNT_STRATEGY", "bogus", "auto userland userns"),
+        ];
+        if let Ok(name) = std::env::var(ENUM_CHILD) {
+            if name == "inherit" {
+                let file = load_toml_file(ENUM_TOML).unwrap().memory;
+                assert_eq!(file.profile, Profile::Basic);
+                assert_eq!(file.session.end_action, EndAction::Keep);
+                assert_eq!(file.mount.strategy, MountStrategyKind::Userland);
+                let defaults = AppConfig::load(None).unwrap().memory;
+                assert_eq!(defaults.profile, Profile::Advanced);
+                assert_eq!(defaults.session.end_action, EndAction::Discard);
+                assert_eq!(defaults.mount.strategy, MountStrategyKind::Auto);
+                println!("{ENUM_OK}");
+                return;
+            }
+            let (_, _, choices) = cases.iter().find(|c| c.0 == name).unwrap();
+            let value = std::env::var_os(&name).unwrap();
+            for result in [load_toml_file(ENUM_TOML), AppConfig::load(None)] {
+                let Err(err) = result else {
+                    panic!("accepted {name}={value:?}");
+                };
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&name) && msg.contains(&format!("{value:?}")),
+                    "{msg}"
+                );
+                assert!(choices.split_whitespace().all(|v| msg.contains(v)), "{msg}");
+            }
+            println!("{ENUM_OK}");
+            return;
+        }
+
+        check_enum_case(TEST, "inherit", &[]);
+        for blank in ["", " ", "   ", "\t\n"] {
+            check_enum_case(
+                TEST,
+                "inherit",
+                &cases.map(|(name, _, _)| (name, blank.as_ref())),
+            );
+        }
+        check_enum_case(
+            TEST,
+            "MEMORY_MOUNT_STRATEGY",
+            &[("MEMORY_MOUNT_STRATEGY", "us erns".as_ref())],
+        );
+        for (name, typo, _) in cases {
+            check_enum_case(TEST, name, &[(name, typo.as_ref())]);
+            let padded = format!(" {typo} ");
+            check_enum_case(TEST, name, &[(name, padded.as_ref())]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                let bad = std::ffi::OsString::from_vec(vec![0xff]);
+                check_enum_case(TEST, name, &[(name, &bad)]);
+            }
+        }
     }
 
     #[test]
@@ -1027,8 +1189,9 @@ mod tests {
         // MIN_ARTIFACT_AGE_FLOOR constant. The override is exercised for
         // real (apply_env_overrides runs the actual gate), so a guard that
         // drifts to its own literal fails here.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for candidate in [
             0,
             MIN_ARTIFACT_AGE_FLOOR - 1,
@@ -1040,7 +1203,7 @@ mod tests {
             // by ENV_LOCK; no other thread reads it during the test.
             unsafe { std::env::set_var("MEMORY_SNAPSHOT_RECLAIM_MIN_AGE", candidate.to_string()) };
             let mut env_cfg = AppConfig::default();
-            env_cfg.apply_env_overrides();
+            env_cfg.apply_env_overrides().unwrap();
             unsafe { std::env::remove_var("MEMORY_SNAPSHOT_RECLAIM_MIN_AGE") };
             let accepted = env_cfg.memory.snapshot_reclaim.min_artifact_age_secs == candidate;
 

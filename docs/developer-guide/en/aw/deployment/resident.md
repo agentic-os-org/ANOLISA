@@ -75,11 +75,17 @@ Claude client rules:
   fail-stop. Unconfirmed pre-tool checks deny the call; managed SDK MCP converts
   invalid handler results to tool errors before `tool.after`. Post checks cannot
   undo executed side effects.
-- **Shutdown and restart**: A failed Claude interrupt terminates AW's foreground
-  process group, so configure supervisor restart. Drain active requests before
-  sending a termination signal, and set `shutdown_grace_ms` on the target so the
-  application can finish cleanup (the outer launcher defaults to a 2-second
-  grace after first signal forwarding; see [shutdown grace](lifecycle.md)).
+- **Client shutdown**: During `disconnect()`, AW still tries to stop the SDK
+  subprocess and drain callbacks if the interrupt fails. If native work cannot
+  drain, AW terminates the foreground group managed by `aw run`. Configure the
+  supervisor to restart that group.
+  With [native startup or cooperative attach](../agents/claude-sdk.md),
+  AW reports the error and retires only the affected client. The host group stays alive.
+  After native work drains, AW logs unconfirmed session or Scope cleanup
+  to stderr and preserves the disconnect result.
+- **Planned shutdown**: Drain active requests before sending a termination signal.
+  Set `shutdown_grace_ms` on the target to allow time for cleanup. The default
+  [shutdown grace](lifecycle.md) is 2 seconds after the first forwarded signal.
 
 ### Wire a resident Pi host
 

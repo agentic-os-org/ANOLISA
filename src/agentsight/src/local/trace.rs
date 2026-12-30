@@ -1,4 +1,4 @@
-//! macOS trace implementation — trajectory collector only (no eBPF).
+//! macOS trajectory collection and optional native process resource monitoring.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,12 +37,20 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
 
     let manager = match DatabaseManager::new(
         DatabaseRole::LocalTrace,
-        [DatabaseSpec::new(
-            DatabaseId::Trajectories,
-            &db_path,
-            DatabaseAccess::ReadWrite,
-            DatabaseCoverage::Partial,
-        )],
+        [
+            DatabaseSpec::new(
+                DatabaseId::GenAi,
+                config.storage.genai_path(),
+                DatabaseAccess::ReadWrite,
+                DatabaseCoverage::Partial,
+            ),
+            DatabaseSpec::new(
+                DatabaseId::Trajectories,
+                &db_path,
+                DatabaseAccess::ReadWrite,
+                DatabaseCoverage::Partial,
+            ),
+        ],
     ) {
         Ok(manager) => manager,
         Err(error) => {
@@ -74,7 +82,7 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
         },
     };
 
-    let jobs = match trajectory_maintenance_jobs(
+    let mut jobs = match trajectory_maintenance_jobs(
         &manager,
         &config.storage,
         config.config_path.clone(),
@@ -86,6 +94,48 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "macos")]
+    let resources =
+        if config.features.resource_sampling_enabled && config.features.sqlite_storage_enabled {
+            let store = match manager.open_read_write(DatabaseId::GenAi, |path| {
+                super::resources::GenAISqliteStore::open(path, true)
+            }) {
+                Ok(store) => Arc::new(store),
+                Err(error) => {
+                    eprintln!("Failed to open resource store: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let policy = config.storage.genai;
+            if policy.check_interval_secs != 0 {
+                let db = Arc::clone(&store);
+                let budget = crate::storage_budget::StorageBudget::new(
+                    config.config_path.clone(),
+                    &config.storage,
+                );
+                let job = manager.maintenance_job(
+                    DatabaseId::GenAi,
+                    Duration::from_secs(policy.check_interval_secs),
+                    move || {
+                        db.maintain(
+                            policy.retention_days,
+                            budget.effective_limit_mb(DatabaseId::GenAi, policy.max_db_size_mb),
+                        )
+                        .map_err(|e| LifecycleError::MaintenanceJobFailed(e.to_string()))
+                    },
+                );
+                match job {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => {
+                        eprintln!("Failed to schedule resource maintenance: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Some(store)
+        } else {
+            None
+        };
     if let Err(error) = manager.start_maintenance(jobs) {
         eprintln!("Failed to start trajectory maintenance: {error}");
         std::process::exit(1);
@@ -102,7 +152,26 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
     }
 
     println!("Trajectory collector running. Press Ctrl+C to stop.");
+    #[cfg(target_os = "macos")]
+    let worker = resources.map(|db| {
+        let running = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            super::resources::collect(
+                db,
+                config.cmdline_rules,
+                config.features.auto_file_diagnosis,
+                running,
+            )
+        })
+    });
     run_collector_loop(store, &collector_config, &stop);
+    #[cfg(target_os = "macos")]
+    if let Some(thread) = worker {
+        stop.store(false, Ordering::Release);
+        if thread.join().is_err() {
+            log::error!("Resource sampler failed during collection");
+        }
+    }
 
     if let Err(error) = manager.stop_maintenance() {
         log::warn!("Trajectory maintenance worker shutdown failed: {error}");

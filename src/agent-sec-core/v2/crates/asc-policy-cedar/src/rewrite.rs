@@ -248,8 +248,13 @@ mod tests {
         assert_eq!(grants.len(), 8);
         for grant in grants {
             let subject = grant.subject.unwrap().unwrap();
-            assert_eq!(subject.agent_type, agent);
-            assert_eq!(subject.owner_uid, Some(1000));
+            assert_eq!(
+                subject,
+                crate::deployment::SubjectSelector::Process {
+                    agent_type: agent.into(),
+                    owner_uid: Some(1000)
+                }
+            );
         }
         assert!(render_credential_grants(&targeted, REAL_PATH, FAKE_PATH, "other", 1001).is_err());
         for (invalid, uid) in [(" ", 1000), ("agent\n", 1000), ("agent", 0)] {

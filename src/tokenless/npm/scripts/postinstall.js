@@ -20,8 +20,8 @@
  * Each platform package ships one native binary, bin/tokenless, which also
  * runs RTK commands as `tokenless rtk`.
  *
- * Exit codes: on a supported platform, a missing platform package or a
- * missing or non-regular-file binary is a hard failure (non-zero exit) so `npm install` fails
+ * Exit codes: on a supported platform, a missing or mismatched platform package
+ * or a missing or non-regular-file binary is a hard failure so `npm install` fails
  * loudly instead of leaving broken bin stubs behind. Unsupported platforms
  * are already rejected by the root package's os/cpu constraints.
  */
@@ -233,6 +233,21 @@ function main() {
     process.exit(1);
   }
 
+  // If npm omitted the optional dependency, resolution can still find an
+  // unrelated release in an ancestor's node_modules. The packager pins each
+  // platform package to an exact version, including for hoisted installs.
+  const expectedVersion = require('../package.json').optionalDependencies?.[pkgName];
+  if (expectedVersion) {
+    const actualVersion = readPackageVersion(pkgDir);
+    if (actualVersion !== expectedVersion) {
+      console.error(
+        `anolisa-tokenless: Found ${pkgName}@${actualVersion}, expected ${expectedVersion}.`,
+      );
+      console.error('Try: npm install --include=optional');
+      process.exit(1);
+    }
+  }
+
   // Ensure bin/ directory exists
   if (!existsSync(binDir)) {
     mkdirSync(binDir, { recursive: true });
@@ -431,9 +446,9 @@ function installAdapters() {
   }
 }
 
-function readPackageVersion() {
+function readPackageVersion(dir = packageRoot) {
   try {
-    return JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).version || 'unknown';
+    return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version || 'unknown';
   } catch {
     return 'unknown';
   }

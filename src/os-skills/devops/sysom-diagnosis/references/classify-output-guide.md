@@ -17,10 +17,14 @@ internal fields outside the default Agent envelope.
 
 ## Choosing The First Follow-Up
 
+Check `ok` first. A failed remote precheck can suggest configuration even
+though no classification ran. Follow the Skill's error handling in that case.
+The steps below apply to a successful classification.
+
 1. If a root-cause finding already contains the required entities, answer from
    classify.
 2. If the dominant finding lacks a required entity, run the first relevant
-   `kind=command` next step.
+   `kind=command` diagnostic step. Leave configuration outside the session.
 3. If the visible envelope names an ownership, currentness, attribution, or
    cleanup gap, follow the focused SysOM action that closes that entity gap.
 4. If a later deep action returns concrete holder or owner entities, combine

@@ -188,7 +188,7 @@ test(
   "source.close closes all active sessions concurrently without escape",
   { timeout: 3000 },
   async () => {
-    const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+    const { source, tasks } = fakeSource();
     const s1 = source.session({ sessionId: "s1" });
     const s2 = source.session({ sessionId: "s2" });
     const e1 = Promise.withResolvers();
@@ -329,7 +329,7 @@ test(
   { timeout: 3000 },
   async () => {
     for (const failShort of [false, true]) {
-      const { source, tasks } = fakeSource(async () => ({ decision: "continue" }));
+      const { source, tasks } = fakeSource();
       const shortSession = source.session({ sessionId: "short", timeoutMs: 100 });
       const longSession = source.session({ sessionId: "long", timeoutMs: 5000 });
       const shortRelease = Promise.withResolvers();
@@ -371,3 +371,61 @@ test(
     }
   },
 );
+
+test("automatic close preserves native outcomes and records cleanup failure", async () => {
+  for (const original of [undefined, Error("native"), new DOMException("native", "AbortError")]) {
+    const { source } = fakeSource();
+    const cleanup = Error("private cleanup details");
+    const calls = [];
+    let session;
+    const outcome = source.withSession({}, async (active) => {
+      session = active;
+      active.admission.close = async () => {
+        calls.push("close");
+        throw cleanup;
+      };
+      calls.push("native");
+      if (original) throw original;
+      return 42;
+    });
+    if (original) await assert.rejects(outcome, (error) => error === original);
+    else assert.equal(await outcome, 42);
+    assert.equal(source.lastCleanupCode, "source_cleanup_unconfirmed");
+    await assert.rejects(session.close(), (error) => error === cleanup);
+    assert.deepEqual(calls, ["native", "close"]);
+    await source.withSession({}, (sibling) => sibling.submit("still available"));
+    await source.close();
+  }
+});
+
+test("failed preparation keeps the original error through automatic close", async () => {
+  const { source } = fakeSource(undefined, { reloadable: true });
+  const session = source.session();
+  const denied = Error("denied");
+  source.session = () => session;
+  session.prepare = async () => { throw denied; };
+  session.admission.close = async () => { throw Error("release failed"); };
+  await assert.rejects(source.withSession({}, assert.fail), (error) => error === denied);
+  assert.equal(session.closed, true);
+  assert.equal(source.lastCleanupCode, "source_cleanup_unconfirmed");
+  await source.close();
+});
+
+test("automatic close retains the pending session until drain", { timeout: 3000 }, async () => {
+  const { source } = fakeSource();
+  const release = Promise.withResolvers();
+  try {
+    const session = await source.withSession({ timeoutMs: 100 }, async (active) => {
+      active.admission.close = () => release.promise;
+      return active;
+    });
+    assert.equal(source.lastCleanupCode, "source_close_pending");
+    assert.equal(source._sessions.has(session), true);
+    assert.equal(source.instance.closed, false);
+  } finally {
+    release.resolve();
+    await source.close({ timeoutMs: 1000 });
+  }
+  assert.equal(source._sessions.size, 0);
+  assert.equal(source.instance.closed, true);
+});

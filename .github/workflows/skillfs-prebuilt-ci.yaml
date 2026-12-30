@@ -37,6 +37,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/skillfs/
+            /.github/actions/build-skillfs-prebuilt/
+            /.github/actions/prebuilt-rust-common/
+            /distribution/anolisa/manifests/components/skillfs/
+            /LICENSE
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:

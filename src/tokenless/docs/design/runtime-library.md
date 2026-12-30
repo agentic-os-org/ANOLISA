@@ -78,9 +78,23 @@ that parser for `command_output` searches and routes them, like the native `Grep
 `SearchResultsCompressor`. Its unified entry recognizes numbered path matches and path lists;
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
-Qoder's native Bash adapter replaces only a string `stdout`, even when it is short or empty or
-`stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
-every other field.
+Qoder's native Bash adapter selects string `stdout` (including short or empty values)
+and keeps object replacement only when `kind` is absent or `"completed"`, `stderr` is
+empty, and no auxiliary or failure field (`returnCodeInterpretation`,
+`staleReadFileStateHint`, `persistedOutput`, `persistedOutputPath`,
+`persistedOutputSize`, `backgroundTaskId`, `errorMessage`, `signal`, `error`,
+`interrupted`, `timedOut`, `isError`, `isImage`, or multimodal blocks) is set, because
+`qodercli` extracts only `stdout` from an object `updatedToolOutput` while CodeMode expects
+`toolUseResult` to remain a completed object. A missing or non-string `stdout`, non-empty
+`stderr`, or any of those fields disables replacement. Clean replacements rewrap the
+object preserving every other field. Qoder's `PowerShell` renders eligible replacements as
+plain text (`stdout:`, `stderr:`, and any `returnCodeInterpretation`) when net benefit
+holds while failing open on nonzero exit codes (using the same envelope, nested `process`,
+and payload sources as `result_utils.extract_exit_code`) and the same auxiliary/failure
+blockers, lazy `mcp_call` keeps bare names under the `mcp__` namespace on `api_response`,
+and text-only MCP content-block arrays return raw JSON arrays with bare omission notices
+wrapped as text blocks. Both Qoder and QwenWork omit `suppressOutput` from `PostToolUse`
+responses.
 
 This protection covers the complete output of any compound command containing a recognized
 search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log

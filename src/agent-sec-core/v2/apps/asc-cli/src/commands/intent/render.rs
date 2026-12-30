@@ -278,7 +278,7 @@ fn understanding(out: &mut impl io::Write, draft: &Value, task: &str) -> Result<
     Ok(())
 }
 
-fn terminal_json(value: &Value) -> Result<String, IntentFailure> {
+pub(super) fn terminal_json(value: &Value) -> Result<String, IntentFailure> {
     Ok(serde_json::to_string(value)
         .map_err(|_| IntentFailure::Response)?
         .chars()

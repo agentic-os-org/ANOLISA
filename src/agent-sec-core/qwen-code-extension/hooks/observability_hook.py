@@ -21,6 +21,13 @@ _DEFAULT_CLI_TIMEOUT_SECONDS = 5
 _MAX_CLI_TIMEOUT_SECONDS = 5
 
 
+def _cli_env() -> dict[str, str]:
+    """Run Python CLI children with UTF-8 stdio regardless of host locale."""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def _read_cli_timeout_seconds() -> int:
     try:
         timeout = int(
@@ -68,6 +75,7 @@ _SENSITIVE_METRIC_KEYS = {
     "parameters",
     "result",
     "error",
+    "stop_reason",
     "tool_calls",
 }
 _DROP = object()
@@ -174,6 +182,8 @@ def _redact_text(text: str, trace_input: dict[str, Any]) -> str | None:
             input=text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=_cli_env(),
             timeout=_CLI_TIMEOUT_SECONDS,
             check=False,
         )
@@ -268,16 +278,16 @@ def _redact_observability_record(record: dict[str, Any]) -> dict[str, Any]:
 def _build_user_prompt_submit(input_data: dict[str, Any]) -> dict[str, Any] | None:
     prompt = input_data.get("prompt")
     # Qwen serializes a function-response-only tool re-entry as an empty prompt.
-    if not isinstance(prompt, str) or not prompt.strip():
+    if not isinstance(prompt, str) or not (scan_input := prompt.strip()):
         return None
 
     metrics: dict[str, Any] = {
         "prompt": prompt,
         "user_input": prompt,
+        # scan-prompt trims stdin. scan-pii consumes the original text.
+        "prompt_scan_input_sha256": text_sha256(scan_input),
+        "pii_scan_input_sha256": text_sha256(prompt),
     }
-    pii_hash = _pii_scan_input_sha256(prompt)
-    if pii_hash is not None:
-        metrics["pii_scan_input_sha256"] = pii_hash
     return _base_record(input_data, hook="before_agent_run", metrics=metrics)
 
 
@@ -416,6 +426,8 @@ def _record_observability(record: dict[str, Any]) -> None:
             input=json.dumps(record, ensure_ascii=False),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=_cli_env(),
             timeout=_CLI_TIMEOUT_SECONDS,
             check=False,
         )

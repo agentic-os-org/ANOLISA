@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -281,12 +282,56 @@ class RtkIntegrationTest(unittest.TestCase):
                     self.assertEqual(result["disposition"], "passthrough")
                     self.assertEqual(result["output"], content)
 
+    @unittest.skipUnless(os.name == "posix", "Unix file modes")
+    def test_private_receipts_survive_registration_reporting_and_consumption(self) -> None:
+        data_dir = self.root / "tokenless"
+        data_dir.mkdir()
+        data_dir.chmod(0o755)
+        database = data_dir / "rtk-outcomes.db"
+        content = "unchanged tool output"
+        (self.root / "clean.txt").write_text(content)
+
+        for mode in (None, 0o644, 0o600):
+            with self.subTest(existing_mode=mode):
+                if mode is not None:
+                    database.chmod(mode)
+                command = self.rewrite_command("cat clean.txt")
+                self.assertEqual(database.stat().st_mode & 0o777, 0o600)
+                with closing(sqlite3.connect(database)) as db:
+                    # Hold the WAL open across the embedded RTK writer and PostTool.
+                    db.execute("PRAGMA journal_mode=WAL")
+                    self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone(), (1,))
+                    files = [database, data_dir / "rtk-outcomes.db-wal",
+                             data_dir / "rtk-outcomes.db-shm"]
+                    if mode == 0o644:
+                        for path in files:
+                            path.chmod(mode)
+                    self.assertEqual(self.execute(command), content)
+                    for path in files:
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+                    self.assertEqual(db.execute("SELECT changed FROM outcomes").fetchall(), [(0,)])
+                    self.post_rtk(content, command)
+                    self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone(), (0,))
+                self.assertEqual(data_dir.stat().st_mode & 0o777, 0o755)
+
+    @unittest.skipUnless(os.name == "posix", "Unix sidecar policy")
+    def test_unsafe_receipt_sidecar_skips_tracking_but_runs_command(self) -> None:
+        data_dir = self.root / "tokenless"
+        data_dir.mkdir()
+        (data_dir / "rtk-outcomes.db-journal").mkdir()
+        (self.root / "clean.txt").write_text("original output")
+        command = self.rewrite_command("cat clean.txt", tracked=False)
+        self.assertEqual(self.execute(command), "original output")
+        self.assertFalse((data_dir / "rtk-outcomes.db").exists())
+
     def test_rtk_receipt_failure_does_not_pollute_tool_output(self) -> None:
         content = "unchanged tool output"
         (self.root / "clean.txt").write_text(content)
         command = self.rewrite_command("cat clean.txt")
         database = self.root / "tokenless/rtk-outcomes.db"
         database.unlink()
+        self.assertEqual(self.execute(command), content)
+        self.assertFalse(database.exists())
         database.mkdir()
         result = subprocess.run(["/bin/sh", "-c", command], cwd=self.root, env=self.env,
                                 text=True, capture_output=True, timeout=30)
@@ -580,6 +625,74 @@ class RtkIntegrationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("100 passed", result.stdout)
                 self.assertEqual(database.is_file(), records_stats)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file mode checks")
+    def test_rtk_stats_db_is_owner_only_and_hardens_preexisting(self) -> None:
+        import stat
+
+        data_dir = self.root / "shared-data"
+        data_dir.mkdir(mode=0o755)
+        data_dir.chmod(0o755)
+        database = data_dir / "stats.db"
+        self.env["TOKENLESS_DATA_DIR"] = str(data_dir)
+        self.env.pop("TOKENLESS_STATS_DB", None)
+        self.fake_pytest(
+            "=== test session starts ===\ncollected 100 items\n"
+            + "tests/test_sample.py . secret-token-123 [ 50%]\n" * 100
+            + "=== 100 passed in 0.10s ===\n"
+        )
+
+        old_umask = os.umask(0o022)
+        try:
+            first = self.run_rtk("pytest")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertTrue(database.is_file())
+            self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+
+            # Simulate legacy world-readable DB and active WAL/SHM sidecars,
+            # then confirm the next RTK stats write tightens all of them to 0600.
+            wal_holder = sqlite3.connect(database)
+            try:
+                wal_holder.execute("PRAGMA journal_mode=WAL")
+                wal_holder.execute("SELECT COUNT(*) FROM stats").fetchone()
+                wal_path = Path(f"{database}-wal")
+                shm_path = Path(f"{database}-shm")
+                database.chmod(0o644)
+                for sidecar in (wal_path, shm_path):
+                    if sidecar.exists():
+                        sidecar.chmod(0o644)
+
+                second = self.run_rtk("pytest")
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+                for sidecar in (wal_path, shm_path):
+                    self.assertTrue(sidecar.is_file(), f"expected {sidecar} to exist")
+                    self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+                row_count = wal_holder.execute("SELECT COUNT(*) FROM stats").fetchone()[0]
+                self.assertEqual(row_count, 2)
+            finally:
+                wal_holder.close()
+
+            # When an existing sidecar cannot be secured (for example a
+            # symlinked -wal), RTK skips the stats write while preserving the
+            # wrapped command's stdout and exit code.
+            blocked_dir = self.root / "blocked-sidecar"
+            blocked_dir.mkdir(mode=0o755)
+            blocked_dir.chmod(0o755)
+            external_wal = self.root / "external-wal"
+            external_wal.write_bytes(b"external")
+            external_wal.chmod(0o644)
+            blocked_db = blocked_dir / "stats.db"
+            Path(f"{blocked_db}-wal").symlink_to(external_wal)
+            self.env["TOKENLESS_DATA_DIR"] = str(blocked_dir)
+
+            third = self.run_rtk("pytest")
+            self.assertEqual(third.returncode, 0, third.stderr)
+            self.assertIn("100 passed", third.stdout)
+            self.assertFalse(blocked_db.exists())
+            self.assertEqual(stat.S_IMODE(external_wal.stat().st_mode), 0o644)
+        finally:
+            os.umask(old_umask)
 
 
 if __name__ == "__main__":

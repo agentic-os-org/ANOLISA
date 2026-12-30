@@ -1280,6 +1280,49 @@ name = "copilot-shell"
     }
 
     #[test]
+    fn forget_prefers_a_quarantined_legacy_name_over_a_component_package() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let c = ctx(tmp.path().to_path_buf(), InstallMode::System, false);
+        let name = "sandbox-gvisor";
+        let owner = InstalledObject {
+            raw_package: Some(name.to_string()),
+            ownership: Some(Ownership::RawManaged),
+            install_backend: Some("raw".to_string()),
+            managed: true,
+            ..unclassifiable_object("sandbox")
+        };
+        seed(
+            &c,
+            vec![
+                unclassifiable_legacy_object(ObjectKind::Osbase, name),
+                owner,
+            ],
+            Vec::new(),
+        );
+        let snapshot = seed_manifest_snapshot(&c, "sandbox");
+
+        for intent in [ExecutionIntent::Plan, ExecutionIntent::Apply] {
+            let outcome = application::run(
+                ForgetRequest {
+                    component: name,
+                    intent,
+                },
+                &c,
+            )
+            .expect("forget exact legacy name");
+            let subject = match outcome {
+                ForgetApplicationOutcome::Preview { subject }
+                | ForgetApplicationOutcome::Applied { subject, .. } => subject,
+            };
+            assert_eq!(subject.component, name);
+            assert_eq!(subject.provenance, "quarantined");
+            assert_eq!(records_named(&c, "sandbox"), 1);
+            assert!(snapshot.exists());
+        }
+        assert_eq!(records_named(&c, name), 0);
+    }
+
+    #[test]
     fn quarantined_exact_name_wins_over_repo_alias() {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let c = ctx(tmp.path().to_path_buf(), InstallMode::System, false);

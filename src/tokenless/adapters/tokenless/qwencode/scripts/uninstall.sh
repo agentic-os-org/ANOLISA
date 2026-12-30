@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # uninstall.sh — Remove tokenless plugin from Qwen Code via `qwen extensions uninstall`.
-# Falls back to manual cleanup of the extension directory when qwen is unavailable.
+# Without qwen, only remove a verified legacy registration.
 set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-qwencode}"
@@ -19,13 +19,13 @@ if [ -z "$QWEN_BIN" ]; then
 fi
 
 # Preview before any removal: the CLI path uninstalls the active
-# extension and the manual fallback deletes the extension directory —
+# extension and the manual fallback can remove registration files —
 # a dry run must leave both in place.
 if [ "$DRY_RUN" = "1" ]; then
     if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
         echo "DRY-RUN: $QWEN_BIN extensions uninstall $EXTENSION_NAME"
     fi
-    echo "DRY-RUN: rm -rf ${HOME}/.qwen/extensions/${EXTENSION_NAME} (manual fallback)"
+    echo "DRY-RUN: remove verified legacy registration files in ${HOME}/.qwen/extensions/${EXTENSION_NAME} (manual fallback)"
     echo "DRY-RUN: clean ${HOME}/.qwen/extension-enablement.json (manual fallback)"
     exit 0
 fi
@@ -46,38 +46,62 @@ fi
 
 echo "[${COMPONENT}] qwen CLI not found — falling back to manual cleanup."
 
-# Qwen Code stores installed extensions under ~/.qwen/extensions/ and
-# metadata in ~/.qwen/.qwen-extension-install.json.
 QWEN_HOME="${HOME}/.qwen"
-EXTENSIONS_DIR="${QWEN_HOME}/extensions"
+EXTENSION_DIR="$QWEN_HOME/extensions/$EXTENSION_NAME"
 
-# Find and remove the tokenless extension directory.
-for subdir in "$EXTENSIONS_DIR"/*; do
-    [ -d "$subdir" ] || continue
-    # Match by name field in qwen-extension.json.
-    manifest="$subdir/qwen-extension.json"
-    if [ -f "$manifest" ] && grep -q '"name": *"tokenless"' "$manifest" 2>/dev/null; then
-        rm -rf "$subdir"
-        echo "[${COMPONENT}] removed $subdir"
+# A nested author or hook can have the same name as the extension. Check
+# every record before unlinking anything and leave payloads to the Qwen CLI.
+remove_legacy_registration() {
+    if ! command -v python3 >/dev/null; then
+        echo "[${COMPONENT}] Python 3 is required to verify legacy registrations without the Qwen CLI." >&2
+        return 1
     fi
-done
+    python3 -I - "$EXTENSION_DIR" "$EXTENSION_NAME" <<'PY'
+import json
+import sys
+from pathlib import Path
 
-# Also clean up the install-metadata file that may reference the link source.
-for subdir in "$EXTENSIONS_DIR"/*; do
-    [ -d "$subdir" ] || continue
-    metadata="$subdir/.qwen-extension-install.json"
-    if [ -f "$metadata" ] && grep -q '"name": *"tokenless"' "$metadata" 2>/dev/null; then
-        rm -rf "$subdir"
-        echo "[${COMPONENT}] removed $subdir (via install-metadata)"
+
+def unique_keys(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate key in extension registration")
+    return record
+
+
+directory = Path(sys.argv[1])
+try:
+    if directory.is_symlink() or not directory.is_dir():
+        sys.exit("Expected a regular extension directory")
+    files = list(directory.iterdir())
+    for path in files:
+        if path.name not in {"qwen-extension.json", ".qwen-extension-install.json"}:
+            sys.exit(f"Preserving additional extension data at {path}")
+        if path.is_symlink() or not path.is_file():
+            sys.exit(f"Unexpected registration file at {path}")
+        record = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys
+        )
+        if isinstance(record, dict) and record.get("type") == "link":
+            sys.exit(f"Qwen CLI required for linked extension at {path}")
+        if not isinstance(record, dict) or record.get("name") != sys.argv[2]:
+            sys.exit(f"Cannot verify extension identity in {path}")
+
+    for path in files:
+        path.unlink()
+    directory.rmdir()
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+PY
+}
+
+if [ -e "$EXTENSION_DIR" ] || [ -L "$EXTENSION_DIR" ]; then
+    if ! remove_legacy_registration; then
+        echo "[${COMPONENT}] ERROR: could not clean up $EXTENSION_DIR safely." >&2
+        echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; restore the qwen CLI and re-run this script." >&2
+        exit 1
     fi
-done
-
-# Native links store source/type metadata without a local manifest or name.
-# Keep their source resources until the CLI can remove the registration.
-if [ -e "$EXTENSIONS_DIR/$EXTENSION_NAME" ] || [ -L "$EXTENSIONS_DIR/$EXTENSION_NAME" ]; then
-    echo "[${COMPONENT}] ERROR: $EXTENSIONS_DIR/$EXTENSION_NAME is still there after manual cleanup." >&2
-    echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; restore the qwen CLI and re-run this script." >&2
-    exit 1
+    echo "[${COMPONENT}] removed $EXTENSION_DIR"
 fi
 
 # Remove from extension-enablement.json if present.

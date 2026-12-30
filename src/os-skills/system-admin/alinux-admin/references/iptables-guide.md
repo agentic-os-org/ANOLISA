@@ -84,8 +84,14 @@ sudo iptables -L INPUT -n -v
 
 ### 设置默认策略
 
+远程操作时，先放行已建立的连接和 SSH，再把默认策略改为 `DROP`，否则当前会话会断开。SSH 不在 22 端口时，请替换端口号。
+
 ```bash
-# 设置 INPUT 链默认策略为 DROP（谨慎使用）
+# 先放行已建立的连接和 SSH
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+
+# 再设置默认策略
 sudo iptables -P INPUT DROP
 sudo iptables -P FORWARD DROP
 sudo iptables -P OUTPUT ACCEPT
@@ -93,7 +99,14 @@ sudo iptables -P OUTPUT ACCEPT
 
 ### 清空规则
 
+`iptables -F` 不会重置默认策略。策略为 `DROP` 时清空规则会断开 SSH，因此先改为 `ACCEPT`。清空后主机不再过滤流量，请尽快重新配置。
+
 ```bash
+# 先恢复默认策略
+sudo iptables -P INPUT ACCEPT
+sudo iptables -P FORWARD ACCEPT
+sudo iptables -P OUTPUT ACCEPT
+
 # 清空所有规则
 sudo iptables -F
 
@@ -143,15 +156,13 @@ sudo iptables -R INPUT 1 -p tcp --dport 22 -j ACCEPT
 
 ### 基础服务器配置
 
+以下顺序可以在 SSH 会话中逐条执行：最后才拒绝其他流量。SSH 不在 22 端口时，请先替换端口号。
+
 ```bash
-# 清空规则
+# 先放开默认策略再清空规则，避免断开 SSH
+iptables -P INPUT ACCEPT
 iptables -F
 iptables -X
-
-# 设置默认策略
-iptables -P INPUT DROP
-iptables -P FORWARD DROP
-iptables -P OUTPUT ACCEPT
 
 # 允许回环接口
 iptables -A INPUT -i lo -j ACCEPT
@@ -172,17 +183,27 @@ iptables -A INPUT -p icmp --icmp-type echo-request -j ACCEPT
 # 记录并丢弃其他流量
 iptables -A INPUT -j LOG --log-prefix "iptables DROP: "
 iptables -A INPUT -j DROP
+
+# 最后设置默认策略
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -P OUTPUT ACCEPT
 ```
 
 ### SSH 速率限制（防暴力破解）
 
+规则按顺序匹配，限速规则必须排在放行 22 端口的规则之前，因此插入到链开头。只执行一次，重复添加会重复计数。
+
 ```bash
-# 限制每分钟新建 SSH 连接数
-iptables -A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW \
+# 每个源 IP 每 60 秒最多新建 3 个 SSH 连接
+iptables -I INPUT 1 -p tcp --dport 22 -m conntrack --ctstate NEW \
     -m recent --set --name SSH --rsource
-iptables -A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW \
+iptables -I INPUT 2 -p tcp --dport 22 -m conntrack --ctstate NEW \
     -m recent --update --seconds 60 --hitcount 4 --name SSH --rsource -j DROP
-iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+
+# 尚未放行 SSH 时，紧接着放行
+iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null ||
+    iptables -I INPUT 3 -p tcp --dport 22 -j ACCEPT
 ```
 
 ### 限制特定 IP

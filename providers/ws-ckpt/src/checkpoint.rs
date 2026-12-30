@@ -17,6 +17,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
+const INVALID_STATUS: &str = "checkpoint_workspace_status_invalid";
 const MESSAGE: &str = "AW input.submit";
 pub(super) const CONFIRMATION_REQUIRED: &str = "checkpoint_workspace_confirmation_required";
 
@@ -41,16 +42,15 @@ impl ConfirmedWorkspace {
         deadline: Instant,
     ) -> Result<Self, &'static str> {
         let args = ["status", "--workspace", workspace, "--format", "json"];
-        let output = match invoke(cli, &args, None, deadline).await {
-            Ok(output) if output.status.success() => output,
-            Err(CliError::Execution) => return Err("checkpoint_cli_unavailable"),
-            Err(CliError::Timeout) => return Err("checkpoint_workspace_check_timeout"),
-            Ok(_) => return Err(CONFIRMATION_REQUIRED),
-        };
-        let report: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "checkpoint_workspace_status_invalid")?;
+        let output = invoke(cli, &args, None, deadline)
+            .await
+            .map_err(CliError::check_code)?;
+        if !output.status.success() {
+            return Err(CONFIRMATION_REQUIRED);
+        }
+        let report: Value = serde_json::from_slice(&output.stdout).map_err(|_| INVALID_STATUS)?;
         let Some([entry]) = report["workspaces"].as_array().map(Vec::as_slice) else {
-            return Err("checkpoint_workspace_status_invalid");
+            return Err(INVALID_STATUS);
         };
         let ws_id = entry["ws_id"]
             .as_str()
@@ -60,11 +60,11 @@ impl ConfirmedWorkspace {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             })
-            .ok_or("checkpoint_workspace_status_invalid")?;
+            .ok_or(INVALID_STATUS)?;
         let path = entry["path"]
             .as_str()
             .filter(|path| Path::new(path).is_absolute())
-            .ok_or("checkpoint_workspace_status_invalid")?;
+            .ok_or(INVALID_STATUS)?;
         Self::from_link(ws_id, path)
     }
 
@@ -132,10 +132,7 @@ pub(super) async fn run(
     ];
     let output = invoke(cli, &check, None, deadline)
         .await
-        .map_err(|err| match err {
-            CliError::Execution => "checkpoint_cli_unavailable",
-            CliError::Timeout => "checkpoint_workspace_check_timeout",
-        })?;
+        .map_err(CliError::check_code)?;
     let identity: Value = serde_json::from_slice(&output.stdout)
         .ok()
         .filter(|v: &Value| v["schema"] == SCHEMA)
@@ -151,8 +148,8 @@ pub(super) async fn run(
     {
         return Err(CONFIRMATION_REQUIRED);
     }
-    let generation: [u8; 32] = serde_json::from_value(identity["generation"].clone())
-        .map_err(|_| "checkpoint_workspace_status_invalid")?;
+    let generation: [u8; 32] =
+        serde_json::from_value(identity["generation"].clone()).map_err(|_| INVALID_STATUS)?;
     let mut operation = json!({
         "ws_id":saved.ws_id, "generation":generation, "checkpoint_id":checkpoint_id,
         "message":MESSAGE, "metadata":{"auto":true,"source":"aw","event":"input.submit"}
@@ -229,6 +226,15 @@ fn outcome(
 enum CliError {
     Timeout,
     Execution,
+}
+
+impl CliError {
+    fn check_code(self) -> &'static str {
+        match self {
+            Self::Execution => "checkpoint_cli_unavailable",
+            Self::Timeout => "checkpoint_workspace_check_timeout",
+        }
+    }
 }
 
 async fn invoke(

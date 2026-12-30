@@ -15,10 +15,10 @@ Without --socket, uses nonempty $AGENT_SEC_DAEMON_SOCKET or /run/agent-sec-core/
 Root is always authorized. --policy-admin-uid adds an administrator at startup.\n\
 Repeat this option for multiple UIDs; omitted means root only.\n\
 --skillsec-config selects a root-owned JSON configuration file.\n\
-PAP state is persisted in policy-state.db under $AGENT_SEC_DATA_DIR (default /var/log/agent-sec).\n\
-Owned data-directory permissions are repaired to 0700 after ancestor validation.\n\
-Without AGENT_SEC_DATA_DIR, unsafe default ancestors select /var/lib/agent-sec/policy.\n\
-Conflicting databases or a directory selection that bypasses existing Policy state refuse startup.\n\
+New PAP state defaults to /var/lib/agent-sec/policy/policy-state.db.\n\
+An existing /var/log/agent-sec/policy-state.db stays in use if safe.\n\
+Unsafe or conflicting databases prevent startup. Owned leaf permissions are repaired to 0700.\n\
+A nonempty $AGENT_SEC_DATA_DIR selects only $AGENT_SEC_DATA_DIR/policy-state.db.\n\
 Scopes start discovery jobs which create and reconcile their Bindings automatically.\n\
 Authorization is always enabled; PAP supplies the current Cedar policies.\n\
 An empty policy set denies requests. Decision acceptance expires after 60 seconds.\n\

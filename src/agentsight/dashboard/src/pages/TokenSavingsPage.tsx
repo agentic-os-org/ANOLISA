@@ -54,11 +54,12 @@ function shortId(id: string, len = 16): string {
 const MAX_EPOCH_MS = 9_223_372_036_854; // <= JS Date max (8.64e15) and floor(i64::MAX / 1e6)
 
 function parseEpochMs(raw: string | null): number | null {
-  if (!raw) return null;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n > MAX_EPOCH_MS) return null;
-  const truncated = Math.trunc(n);
-  return truncated > 0 ? truncated : null;
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > MAX_EPOCH_MS) return null;
+  return n;
 }
 
 // ─── Category config ──────────────────────────────────────────────────────────

@@ -100,36 +100,27 @@ impl Fixture {
         );
     }
 
+    #[track_caller]
+    fn assert_read_error(&self, expected: &str) {
+        let error = self.read().unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
     fn read(&self) -> crate::store::Result<Inventory> {
         Inventory::read(&self.paths, None)
     }
 }
 
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, i64, i64, Vec<u8>)> {
-    let mut result = BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        let metadata = fs::symlink_metadata(&path).unwrap();
-        let bytes = if metadata.is_file() {
-            fs::read(&path).unwrap()
-        } else {
-            Vec::new()
-        };
-        result.insert(
-            path.clone(),
-            (
-                metadata.mode(),
-                metadata.ino(),
-                metadata.mtime(),
-                metadata.ctime(),
-                bytes,
-            ),
-        );
-        if metadata.is_dir() {
-            result.extend(snapshot(&path));
-        }
-    }
-    result
+    super::snapshot_with(root, |metadata, bytes| {
+        (
+            metadata.mode(),
+            metadata.ino(),
+            metadata.mtime(),
+            metadata.ctime(),
+            bytes,
+        )
+    })
 }
 
 #[test]
@@ -302,18 +293,10 @@ fn pending_transactions_and_half_initialized_databases_are_visible_failures() {
     );
     fs::remove_dir_all(fixture.paths.root.join("transactions")).unwrap();
     fs::remove_file(fixture.paths.installed()).unwrap();
-    assert!(fixture
-        .read()
-        .unwrap_err()
-        .to_string()
-        .contains("incomplete"));
+    fixture.assert_read_error("incomplete");
     fixture.database(Vec::new());
     fs::remove_file(fixture.paths.root.join("lock")).unwrap();
-    assert!(fixture
-        .read()
-        .unwrap_err()
-        .to_string()
-        .contains("incomplete"));
+    fixture.assert_read_error("incomplete");
     assert!(!fixture.paths.root.join("lock").exists());
 }
 
@@ -363,11 +346,7 @@ fn malformed_records_reject_unknown_schema_fields_duplicates_and_escaping_paths(
             "\"schema_version\":1,\"schema_version\":1",
         );
     fs::write(fixture.paths.installed(), text).unwrap();
-    assert!(fixture
-        .read()
-        .unwrap_err()
-        .to_string()
-        .contains("duplicate JSON key"));
+    fixture.assert_read_error("duplicate JSON key");
 }
 
 #[test]
@@ -394,7 +373,7 @@ fn bounded_reads_reject_oversized_metadata_and_shared_queries_respect_existing_w
         .unwrap()
         .set_len(MAX_DATABASE_BYTES + 1)
         .unwrap();
-    assert!(fixture.read().unwrap_err().to_string().contains("exceeds"));
+    fixture.assert_read_error("exceeds");
 }
 
 #[test]
@@ -506,11 +485,7 @@ fn registered_prefix_locator_selects_its_database_and_rejects_conflicting_author
     let mut wrong = pointer.clone();
     wrong.installation_id = "different-installation".into();
     fs::write(&marker, serde_json::to_vec(&wrong).unwrap()).unwrap();
-    assert!(fixture
-        .read()
-        .unwrap_err()
-        .to_string()
-        .contains("does not match"));
+    fixture.assert_read_error("does not match");
     fs::write(&marker, serde_json::to_vec(&pointer).unwrap()).unwrap();
     fs::write(records.join("extra.json"), b"{}").unwrap();
     assert!(RegistrationPointer::read(&fixture.prefix)

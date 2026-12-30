@@ -6,25 +6,35 @@ import asyncio
 import functools
 import inspect
 from collections.abc import (
-    AsyncIterable,
     AsyncIterator,
     Callable,
     Iterator,
 )
-from contextlib import ExitStack
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from aw_sdk._profile_eval import CallFields
+from aw_sdk._execution_context import (
+    admitted_task_id,
+    current_execution_context,
+    tool_execution,
+)
+from aw_sdk._profile_carrier import (
+    _reject_deferred,
+    _reject_foreign_future,
+    dispose_after_failure,
+    is_deferred,
+)
+from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
 from aw_sdk._source_helpers import matches_tool, tool_executed, validate_identity
 from aw_sdk._source_mutation import (
     _serialize_input_projection,
-    apply_tool_result,
     isolate_strict_value,
     json_encoded_bytes,
 )
@@ -43,86 +53,14 @@ if TYPE_CHECKING:
 SessionIdentity = ContextVar[str | None] | Callable[[], str | None]
 
 
-def _reject_foreign_future(
-    value: Any, source: ProfileSource, request: _Request, admission: ExitStack
-) -> None:
-    if not asyncio.isfuture(value) or value.get_loop() is source._loop:
-        return
-    try:
-        caller_loop = asyncio.get_running_loop()
-    except RuntimeError:  # A synchronous target may run outside an event loop.
-        caller_loop = None
-    owner_loop = value.get_loop()
-
-    with tool_executed():
-        if value.done():
-            if not value.cancelled():
-                value.result()
-        elif caller_loop is not owner_loop or value is not asyncio.current_task():
-            # A stopped loop may resume later. Transfer admission to the Task
-            # before queueing cancellation, without making the caller wait.
-            pending = admission.pop_all()
-
-            def settled(future: asyncio.Future) -> None:
-                with pending, source._lock:
-                    request.cleanup_tasks.discard(future)
-                    if not future.cancelled():
-                        error = future.exception()
-                        if request.cleanup_error is None:
-                            request.cleanup_error = error
-
-            def cancel() -> None:
-                if value.done():
-                    settled(value)
-                else:
-                    with source._lock:
-                        request.cleanup_tasks.add(value)
-                    value.add_done_callback(settled)
-                    value.cancel()
-
-            if caller_loop is owner_loop:
-                cancel()
-            else:
-                try:
-                    owner_loop.call_soon_threadsafe(cancel)
-                except RuntimeError as error:
-                    pending.close()
-                    raise AwError("source_cleanup_unconfirmed") from error
-        raise AwError("source_target_call_shape_mismatch")
+def _fallback_step(target: dict[str, Any]) -> Callable[[], AbstractContextManager[None]]:
+    if "tool_name" in target["fields"]:
+        return functools.partial(tool_execution, None, "", "", "")
+    return nullcontext
 
 
-async def _dispose_deferred(value: Any) -> None:
-    if asyncio.isfuture(value):
-        value.cancel()
-        try:
-            await value
-        except asyncio.CancelledError:
-            if not value.cancelled():
-                raise
-        return
-    aclose = getattr(value, "aclose", None)
-    if callable(aclose):
-        await aclose()
-    elif callable(close := getattr(value, "close", None)):
-        close()
-
-
-async def _reject_deferred(value: Any) -> None:
-    # Preserve caller cancellation while the request still owns native cleanup.
-    if value is not asyncio.current_task():
-        cleanup = asyncio.create_task(_dispose_deferred(value))
-        cancelled = None
-        while not cleanup.done():
-            try:
-                await asyncio.wait((cleanup,))
-            except asyncio.CancelledError as error:
-                cancelled = error
-        try:
-            cleanup.result()
-        finally:
-            if cancelled is not None:
-                raise cancelled
-    raise AwError("source_target_call_shape_mismatch")
+class _BridgeTimeout(AwError):
+    """The caller stopped waiting for its local loop to reply."""
 
 
 class Invocation:
@@ -140,11 +78,24 @@ class Invocation:
         self.hooks = target["hooks"]
         self.identity_context = identity_context
         self.settled: asyncio.Future[None] | None = None
+        self.pending: Future | None = None
         self.session_id = session.session_id
+        self.native_step: Callable[[], AbstractContextManager[None]] = nullcontext
         self.call_id = None
         self.tool_name = None
         self.tool_input: dict[str, Any] = {}
         self.audit_after = self.strict_after = self.withhold_on_error = False
+        self.after_hooks: list[dict] | None = None
+
+    def settle(self, _done: Future | None = None) -> None:
+        # A timed-out Hook can still be draining a cancelled RPC. The activation
+        # loop owns both the Hook completion and the original session slot.
+        if self.pending is not None and not self.pending.done():
+            self.pending.add_done_callback(self.settle)
+            return
+        if self.settled is not None:
+            self.session._active_calls.discard(self.settled)
+            self.settled.set_result(None)
 
     def _field(self, name: str, *, optional: bool = False) -> Any:
         return (
@@ -163,8 +114,14 @@ class Invocation:
         self.settled = self.session._begin_call()
         await self.session.prepare()
         if self.session.fallback:
+            self.native_step = _fallback_step(self.target)
             return
-        dynamic = self._field("session_id", optional=True)
+        identity = self.fields.mapped_identity(self.bindings)
+        entry = self.fields.entry_identity
+        if entry is not None and identity != entry:
+            raise AwError("source_input_mutated")
+        mapped_session, mapped_id, tool_name, turn_id = identity
+        dynamic = mapped_session
         if dynamic is None:
             context = self.identity_context
             if isinstance(context, ContextVar):
@@ -177,10 +134,17 @@ class Invocation:
         if dynamic is not None:
             self.session_id = validate_identity(dynamic)
 
+        self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
+        gated = bool(INPUT_ISOLATION_EVENTS.intersection(self.hooks))
+        if gated or self.audit_after:
+            self.tool_name = validate_identity(tool_name)
+            self.call_id = (
+                str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
+            )
+
         if "session.start" in self.hooks:
             await self.session.session_start(session_id=self.session_id)
         if "input.submit" in self.hooks or "turn.stop" in self.hooks:
-            turn_id = self._field("turn_id", optional=True)
             turn_id = str(uuid4()) if turn_id is None else validate_identity(turn_id)
             if "input.submit" in self.hooks:
                 await self.session.submit(
@@ -195,14 +159,14 @@ class Invocation:
                         "turn.stop", session_id=self.session_id, turn_id=turn_id
                     )
 
-        self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
-        if (
-            not {"tool.before", "permission.request"}.intersection(self.hooks)
-            and not self.audit_after
-        ):
+        if self.tool_name is None:
             return
 
-        self.tool_name = validate_identity(self._field("tool_name"))
+        def verify_identity() -> None:
+            if self.fields.mapped_identity(self.bindings) != identity:
+                raise AwError("source_input_mutated")
+
+        verify_identity()
         if self.audit_after:
             after = [
                 hook
@@ -211,17 +175,16 @@ class Invocation:
                 and matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
                 and matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
             ]
+            self.after_hooks = after
             self.withhold_on_error = any(
                 hook.get("on_error") == "withhold_result" for hook in after
             )
             self.strict_after = self.withhold_on_error or any(
-                hook.get("replace_result") and hook.get("assurance") != "best_effort" for hook in after
+                hook.get("protects_result") is True
+                or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+                for hook in after
             )
-        mapped_id = self._field("call_id", optional=True)
-        self.call_id = (
-            str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
-        )
-        if {"tool.before", "permission.request"}.intersection(self.hooks):
+        if gated:
             self.fields.isolate_input(self.bindings["input"])
         if "input" in self.bindings:
             self.tool_input = self._input()
@@ -236,8 +199,7 @@ class Invocation:
                 self.tool_input
             ):
                 raise AwError("source_input_mutated")
-            if self._field("tool_name") != self.tool_name:
-                raise AwError("source_input_mutated")
+            verify_identity()
 
         def options(event: str) -> dict:
             if self.session.task.routes.get("events", {}).get(event, {}).get("approval_timeout_ms"):
@@ -263,8 +225,14 @@ class Invocation:
                 ) != _serialize_input_projection(effective):
                     raise AwError("source_input_replace_mismatch")
                 self.tool_input = effective
-            if self._field("tool_name") != self.tool_name:
-                raise AwError("source_input_mutated")
+        verify_identity()
+        self.native_step = functools.partial(
+            tool_execution,
+            admitted_task_id(self.session.task),
+            self.session_id,
+            self.call_id,
+            self.tool_name,
+        )
 
     async def before_stream(self) -> tuple[dict[str, Any] | None, bool, bool]:
         await self.before()
@@ -281,14 +249,34 @@ class Invocation:
             }
         return config, config is not None and config["buffer"], self.audit_after
 
+    def sync_after(self, source: ProfileSource, result: Any) -> Any:
+        try:
+            return source._sync(self.after(result), self, after=True)
+        except _BridgeTimeout as error:
+            # Only a confirmed observer may lose a local reply. This coroutine
+            # also owns deferred-value rejection and any session.end dispatch.
+            if source.availability != "native_fallback" or is_deferred(result):
+                raise
+            routes = self.after_hooks or []
+            if "session.end" in self.hooks:
+                routes = routes + [
+                    hook for hook in self.session.task.routes["hooks"]
+                    if hook["event"] == "session.end"
+                ]
+            if not routes or not all(
+                (hook.get("step") == "$aw.observe" or hook.get("assurance") == "best_effort")
+                and hook.get("on_error") == "report"
+                and not hook.get("protects_result") and not hook.get("replace_result")
+                and not hook.get("block") and not hook.get("ask")
+                for hook in routes
+            ):
+                raise
+            source.last_bridge_code = error.code
+            return result
+
     async def after(self, result: Any) -> Any:
-        if (
-            inspect.isawaitable(result)
-            or isinstance(result, AsyncIterable)
-            or hasattr(type(result), "__next__")
-            or hasattr(type(result), "__anext__")
-        ):
-            with tool_executed():
+        if is_deferred(result):
+            with tool_executed(), self.native_step():
                 await _reject_deferred(result)
         if self.audit_after:
             with tool_executed():
@@ -347,14 +335,7 @@ class Invocation:
         if self.strict_after and decision.get("coverage") != "checked":
             raise AwError("source_unavailable")
         if "replaced_result" in decision:
-            return apply_tool_result(
-                result,
-                decision["replaced_result"],
-                apply_result=lambda value, replacement: self.fields.write_result(
-                    binding, value, replacement
-                ),
-                custom_extract=True,
-            )
+            return self.fields.write_result(binding, result, deepcopy(decision["replaced_result"]))
         return result
 
 
@@ -389,28 +370,46 @@ def _replay(result: Any, config: dict[str, Any]) -> list[Any]:
     return deliver.items
 
 
+def _admission(
+    source: ProfileSource,
+    request: _Request | None,
+    seam: Seam,
+    fields: CallFields,
+) -> AbstractContextManager[Invocation | None]:
+    # A cached wrapper can still run during drain and after teardown.
+    if request is None:
+        return nullcontext()
+    return source._admit(request, seam, fields)
+
+
+def _stream_owner(request: _Request | None) -> AbstractContextManager[None]:
+    if request is None:
+        return nullcontext()
+    return request.session._admitted_native_step(request)
+
+
 def _sync_stream(
     source: ProfileSource,
     seam: Seam,
-    request: _Request,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    request: _Request | None,
+    fields: CallFields,
 ) -> Iterator[Any]:
-    with source._admit(request, seam, args, kwargs) as call:
+    with _admission(source, request, seam, fields) as call:
         config = None
         buffer = retain = False
         if call is not None:
-            config, buffer, retain = source._sync(call.before_stream())
-            args, kwargs = call.fields.args, call.fields.kwargs
+            config, buffer, retain = source._sync(call.before_stream(), call)
         with tool_executed():
             captured = _StreamItems(config) if config is not None else None
-        stream = iter(seam.fn(*args, **kwargs))
+        native_step = call.native_step if call is not None else _fallback_step(seam.target)
+        with native_step():
+            stream = iter(seam.fn(*fields.args, **fields.kwargs))
         try:
             step: Callable[..., Any] = stream.__next__
             arguments: tuple[Any, ...] = ()
             while True:
                 try:
-                    with request.session._admitted_native_step(request):
+                    with _stream_owner(request), native_step():
                         item = step(*arguments)
                 except StopIteration as stop:
                     # The checked buffered result consists only of the yielded items.
@@ -436,13 +435,13 @@ def _sync_stream(
         finally:
             close = getattr(stream, "close", None)
             if close is not None:
-                with request.session._admitted_native_step(request):
+                with _stream_owner(request), native_step():
                     close()
         if call is None:
             return terminal
         with tool_executed():
             items = captured.items if captured is not None else None
-            result = source._sync(call.after(items))
+            result = call.sync_after(source, items)
             deliver = (
                 _replay(result, config) if buffer and result is not items else result
             )
@@ -476,25 +475,24 @@ class _AsyncStream:
 async def _async_stream(
     source: ProfileSource,
     seam: Seam,
-    request: _Request,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    request: _Request | None,
+    fields: CallFields,
 ) -> AsyncIterator[Any]:
-    with source._admit(request, seam, args, kwargs) as call:
+    with _admission(source, request, seam, fields) as call:
         config = None
         buffer = retain = False
         if call is not None:
             config, buffer, retain = await source._async(call.before_stream())
-            args, kwargs = call.fields.args, call.fields.kwargs
         with tool_executed():
             captured = _StreamItems(config) if config is not None else None
-        iterator = seam.fn(*args, **kwargs)
-        stream = _AsyncStream(aiter(iterator))
+        native_step = call.native_step if call is not None else _fallback_step(seam.target)
+        with native_step():
+            stream = _AsyncStream(aiter(seam.fn(*fields.args, **fields.kwargs)))
         try:
             sent = error = None
             while True:
                 try:
-                    with request.session._admitted_native_step(request):
+                    with _stream_owner(request), native_step():
                         item = await stream.step(sent, error)
                 except StopAsyncIteration:
                     break
@@ -510,7 +508,7 @@ async def _async_stream(
                     except BaseException as thrown:  # noqa: BLE001
                         error = thrown  # Forward athrow to the native iterator.
         finally:
-            with request.session._admitted_native_step(request):
+            with _stream_owner(request), native_step():
                 await stream.close()
         if call is None:
             return
@@ -537,51 +535,80 @@ class _LazyWrapper:
     def __get__(self, instance: Any, owner: type) -> Any:
         return self if instance is None else MethodType(self, instance)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         return self._dispatch(*args, **kwargs)
 
 
 def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
     fn = seam.fn
     shape = seam.target["call"]
+    bindings = seam.target["fields"]
 
-    async def run_async(
-        request: _Request, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> Any:
+    async def run_async(request: _Request | None, fields: CallFields) -> Any:
         with ExitStack() as admission:
-            call = admission.enter_context(source._admit(request, seam, args, kwargs))
+            call = admission.enter_context(_admission(source, request, seam, fields))
             if call is None:
-                return await fn(*args, **kwargs)
+                with _fallback_step(seam.target)():
+                    return await fn(*fields.args, **fields.kwargs)
             await source._async(call.before())
-            result = await fn(*call.fields.args, **call.fields.kwargs)
+            with call.native_step():
+                result = await fn(*fields.args, **fields.kwargs)
             _reject_foreign_future(result, source, request, admission)
             return await source._async(call.after(result))
 
-    def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    def dispatch(fields: CallFields) -> Any:
         request = source._call_request()
-        if request is None:
-            return fn(*args, **kwargs)
+        if request is None and (
+            "tool_name" not in bindings or current_execution_context() is None
+        ):
+            return fn(*fields.args, **fields.kwargs)
         if shape == "async":
-            return run_async(request, args, kwargs)
+            return run_async(request, fields)
         if shape == "sync_iter":
-            return _RequestStream(
-                _sync_stream(source, seam, request, args, kwargs), source, request
-            )
+            stream = _sync_stream(source, seam, request, fields)
+            return stream if request is None else _RequestStream(stream, source, request)
         if shape == "async_iter":
-            return _RequestAsyncStream(
-                _async_stream(source, seam, request, args, kwargs), source, request
-            )
+            chunks = _async_stream(source, seam, request, fields)
+            if request is None:
+                return chunks
+            return _RequestAsyncStream(chunks, source, request)
         with ExitStack() as admission:
-            call = admission.enter_context(source._admit(request, seam, args, kwargs))
+            call = admission.enter_context(_admission(source, request, seam, fields))
             if call is None:
-                return fn(*args, **kwargs)
-            source._sync(call.before())
-            result = fn(*call.fields.args, **call.fields.kwargs)
-            _reject_foreign_future(result, source, request, admission)
-            return source._sync(call.after(result))
+                with _fallback_step(seam.target)():
+                    return fn(*fields.args, **fields.kwargs)
+            source._sync(call.before(), call)
+            failure = None
+            with call.native_step():
+                if source._run_tool and call.tool_name is not None and not call.session.fallback:
+                    returned: list[Any] = []
+                    try:
+                        result = source._run_tool(
+                            call.session.task,
+                            call.session_id,
+                            fn,
+                            returned,
+                            *fields.args,
+                            **fields.kwargs,
+                        )
+                    except BaseException as error:  # noqa: BLE001 - Re-raised after cleanup.
+                        # Generator context managers assign __traceback__ on exit.
+                        # Leave both scopes before propagating a read-only exception.
+                        failure = error
+                        if returned:
+                            dispose_after_failure(returned[0], error, source, request, admission, call)
+                else:
+                    result = fn(*fields.args, **fields.kwargs)
+            if failure is None:
+                _reject_foreign_future(result, source, request, admission)
+                # Plain results without a post-call Hook need no second loop handoff.
+                if not call.audit_after and "session.end" not in call.hooks and not is_deferred(result):
+                    return result
+                with tool_executed():
+                    return call.sync_after(source, result)
+        raise failure
 
-    @functools.wraps(fn)
-    def wrapped(*args: Any, **kwargs: Any) -> Any:
+    def invoke(fields: CallFields) -> Any:
         request = source._request_context.get(None)
         if request is not None and request.cleanup_tasks:
             try:
@@ -590,12 +617,23 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                 task = None
             if task in request.cleanup_tasks:
                 with request.session._admitted_native_step(request):
-                    return dispatch(args, kwargs)
-        return dispatch(args, kwargs)
+                    return dispatch(fields)
+        return dispatch(fields)
 
     wrap_process = getattr(source, "_wrap_process", None)
     if wrap_process is not None:
-        wrapped = functools.wraps(wrapped)(wrap_process(wrapped, shape))
+        invoke = wrap_process(invoke, shape)
+
+    @functools.wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        fields = CallFields(seam.signature, seam.receiver, args, kwargs)
+        # An implicit Scope can suspend before dispatch sees the request.
+        request = source._current_request()
+        implicit = request is None and getattr(source, "cooperative", False)
+        if implicit or (request is not None and not request.session.fallback):
+            fields.capture_identity(bindings)
+        return invoke(fields)
+
     if any(
         test(fn)
         for test in (

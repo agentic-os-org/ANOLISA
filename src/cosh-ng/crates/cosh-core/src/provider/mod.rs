@@ -25,6 +25,10 @@ pub struct Message {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallInfo>>,
+    /// Reasoning of an assistant turn. DeepSeek rejects a history that drops
+    /// it once tools are declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +91,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -97,6 +102,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -111,7 +117,13 @@ impl Message {
             } else {
                 Some(tool_calls)
             },
+            reasoning_content: None,
         }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: &str) -> Self {
+        self.reasoning_content = (!reasoning.is_empty()).then(|| reasoning.to_string());
+        self
     }
 
     pub fn system(content: &str) -> Self {
@@ -121,6 +133,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 
@@ -131,6 +144,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.to_string()),
             name: None,
             tool_calls: None,
+            reasoning_content: None,
         }
     }
 }
@@ -206,6 +220,17 @@ impl Default for GenerateConfig {
 /// Both are clamped: a backend that ignores one may still honor the other, so
 /// leaving either unbounded would let the real request outspend the reserve.
 const OUTPUT_CAP_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
+
+/// Drop assistant reasoning from an outgoing history. Only DeepSeek takes it
+/// back; a history recorded there can be resumed on another endpoint, which may
+/// reject the unknown field.
+pub(crate) fn strip_reasoning(body: &mut Value) {
+    if let Some(history) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in history.iter_mut().filter_map(Value::as_object_mut) {
+            message.remove("reasoning_content");
+        }
+    }
+}
 
 /// Rejects `extra_params` keys that would replace fields the builder owns.
 ///
@@ -369,6 +394,11 @@ pub trait ContentGenerator: Send + Sync {
     ) -> Result<GenerateStream, String>;
 
     fn cancel(&self);
+
+    /// Whether the history sent back must include assistant reasoning.
+    fn replays_reasoning(&self) -> bool {
+        false
+    }
 
     /// Context window guaranteed by this provider for the selected model.
     fn model_context_window(&self, _model: &str) -> Option<u64> {

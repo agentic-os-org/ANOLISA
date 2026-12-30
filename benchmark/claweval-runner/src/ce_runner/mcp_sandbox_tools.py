@@ -28,11 +28,24 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
+import os
+import stat
 import sys
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from mcp.types import ImageContent, TextContent
+
+if __package__:
+    from .worker_paths import has_control_chars, validate_file_path
+else:  # Also support running mcp_sandbox_tools.py directly.
+    from worker_paths import (  # type: ignore[no-redef]
+        has_control_chars,
+        validate_file_path,
+    )
 
 try:
     import httpx
@@ -83,12 +96,23 @@ _HTTP_TIMEOUT_GRACE_S = 30.0
 _MAX_ERROR_BODY_CHARS = 300
 
 
+def _finite_number(value: object) -> float | None:
+    """Return value as a finite float, rejecting booleans and NaN/inf."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(number):
+            return number
+    return None
+
+
 def _positive_finite_number(value: object) -> float | None:
     """Return value as a positive finite float, rejecting booleans and NaN/inf."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        number = float(value)
-        if math.isfinite(number) and number > 0:
-            return number
+    number = _finite_number(value)
+    if number is not None and number > 0:
+        return number
     return None
 
 
@@ -109,23 +133,35 @@ def _request_timeout_seconds(tool_name: str, payload: dict) -> float:
     return _DEFAULT_HTTP_TIMEOUT_S
 
 
+_LOST_REPLY_ERRORS = (httpx.RemoteProtocolError, ConnectionResetError)
 _TRANSIENT_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
-    httpx.RemoteProtocolError,
     ConnectionRefusedError,
-    ConnectionResetError,
+    *_LOST_REPLY_ERRORS,
 )
+# Screenshot navigates a page and can execute its scripts. Download only reads
+# a file from the sandbox. New tools must opt in to replay after delivery.
+_REPLAYABLE_TOOLS = frozenset({"Read", "ReadMedia", "Glob", "Grep", "Download"})
 
 _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
 
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
-    Retries up to _MAX_RETRIES times on transient connection errors
-    (e.g. container being replaced on same port) with exponential backoff.
+    Retry connection setup with exponential backoff. After a lost reply
+    only repeat requests that cannot change the sandbox.
     """
     import time as _time
 
@@ -136,11 +172,12 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
     http_timeout = _request_timeout_seconds(tool_name, payload)
+    trust_env = not _is_loopback_url(endpoint)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=http_timeout) as client:
+            with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
                     body = resp.json()
@@ -154,8 +191,29 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                             )
                         }
                     )
+                if resp.status_code >= 400:
+                    if isinstance(body, dict) and body.get("error"):
+                        return json.dumps(body, ensure_ascii=False, indent=2)
+                    return json.dumps(
+                        {
+                            "error": f"Container returned HTTP {resp.status_code}",
+                            "status_code": resp.status_code,
+                            "detail": body,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
+            if isinstance(e, _LOST_REPLY_ERRORS) and tool_name not in _REPLAYABLE_TOOLS:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"Lost the container response to {tool_name}. The operation "
+                            "may have completed. Check the result before retrying."
+                        )
+                    }
+                )
             last_error = e
             if attempt < _MAX_RETRIES:
                 wait = _BACKOFF_SECONDS[attempt]
@@ -170,6 +228,19 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
             return json.dumps({"error": f"Container call failed: {e}"})
 
     return json.dumps({"error": f"Container call failed after retries: {last_error}"})
+
+
+def _frame_image(frame: dict) -> ImageContent | None:
+    """Keep a malformed frame from failing the entire MCP result."""
+    data = frame.get("image_b64")
+    if not isinstance(data, str) or not data:
+        return None
+    mime = frame.get("mime_type")
+    if mime is None or mime == "":
+        mime = "image/png"
+    if not isinstance(mime, str):
+        return None
+    return ImageContent(type="image", data=data, mimeType=mime)
 
 
 def _build_media_result(raw: str) -> list | None:
@@ -204,10 +275,9 @@ def _build_media_result(raw: str) -> list | None:
     for frame in frames:
         if not isinstance(frame, dict):
             continue
-        b64 = frame.get("image_b64")
-        if b64:
-            mime = frame.get("mime_type") or "image/png"
-            image_blocks.append(ImageContent(type="image", data=b64, mimeType=mime))
+        image = _frame_image(frame)
+        if image is not None:
+            image_blocks.append(image)
         summary_frames.append({k: v for k, v in frame.items() if k != "image_b64"})
 
     if not image_blocks:
@@ -236,12 +306,20 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     frames than ``max_frames`` to be covered at ``fps``. Auto-expansion is
     capped at ``_MAX_SAFE_FRAMES`` without shrinking an explicit caller limit.
     """
-    if end_time is None or fps <= 0:
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int):
         return max_frames
-    span = end_time - start_time
-    if span <= 0:
+    fps_val = _positive_finite_number(fps)
+    start_val = _finite_number(start_time)
+    end_val = _finite_number(end_time) if end_time is not None else None
+    if fps_val is None or start_val is None or end_val is None:
         return max_frames
-    needed = math.ceil(span * fps)
+    span = end_val - start_val
+    if not math.isfinite(span) or span <= 0:
+        return max_frames
+    raw_needed = span * fps_val
+    if not math.isfinite(raw_needed):
+        return max(max_frames, _MAX_SAFE_FRAMES)
+    needed = math.ceil(raw_needed)
     if needed <= max_frames:
         return max_frames
     return min(needed, max(max_frames, _MAX_SAFE_FRAMES))
@@ -256,7 +334,10 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
     hitting ``max_frames``. Returns ``None`` when no truncation is detected or the
     response can't be inspected.
     """
-    if requested_end_time is None:
+    end_val = _finite_number(requested_end_time) if requested_end_time is not None else None
+    if end_val is None:
+        return None
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int):
         return None
     try:
         data = json.loads(raw)
@@ -285,14 +366,15 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
 
     first_ts = min(timestamps)
     last_ts = max(timestamps)
-    tol = (1.0 / fps) if fps > 0 else 1.5
-    if last_ts >= requested_end_time - tol:
+    fps_val = _positive_finite_number(fps)
+    tol = (1.0 / fps_val) if fps_val is not None else 1.5
+    if last_ts >= end_val - tol:
         return None
 
     return (
         f"WARNING: max_frames ({max_frames}) limit reached. "
         f"Actual coverage {first_ts}-{last_ts}s, but you requested up to "
-        f"{requested_end_time}s. Increase max_frames or narrow the time window "
+        f"{end_val}s. Increase max_frames or narrow the time window "
         f"to cover the full range."
     )
 
@@ -325,36 +407,80 @@ def _format_browser_screenshot_result(raw: str) -> list:
         for frame in frames:
             if not isinstance(frame, dict):
                 continue
-            b64 = frame.get("image_b64")
-            if b64:
-                mime = frame.get("mime_type") or "image/png"
-                result.append(ImageContent(
-                    type="image", data=b64, mimeType=mime,
-                ))
+            image = _frame_image(frame)
+            if image is not None:
+                result.append(image)
 
     return result if result else [TextContent(type="text", text=raw)]
 
 
+def _validate_sandbox_task_yaml(value: object, *, label: str = "--task-yaml") -> Path:
+    """Validate and expand an optional sandbox task YAML path."""
+    if isinstance(value, (str, os.PathLike)) and has_control_chars(
+        os.fsdecode(os.fspath(value))
+    ):
+        raise ValueError(f"{label} must not contain control characters")
+    return validate_file_path(value, label=label, must_exist=False)
+
+
+def _resolve_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
+    """Resolve the sandbox MCP server task_id suffix from an optional task YAML."""
+    if task_yaml is None:
+        return "sandbox"
+    validated = _validate_sandbox_task_yaml(task_yaml, label="--task-yaml")
+    if not os.path.lexists(validated):
+        return "sandbox"
+    try:
+        target_st = os.stat(validated)
+    except FileNotFoundError as exc:
+        raise ValueError(f"--task-yaml is a broken symlink: {validated}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid --task-yaml {validated}: {exc}") from exc
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"--task-yaml must be a regular file: {validated}")
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        if __package__:
+            from .yaml_validation import load_yaml_unique
+        else:
+            from yaml_validation import load_yaml_unique
+
+        with open(validated, encoding="utf-8-sig") as f:
+            task_data = load_yaml_unique(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise ValueError(f"Failed to read --task-yaml {validated}: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(
+            f"Failed to read --task-yaml {validated}: YAML nesting is too deep"
+        ) from exc
+    if not isinstance(task_data, dict):
+        raise ValueError(f"--task-yaml must contain a YAML mapping: {validated}")
+    raw_id = task_data.get("task_id")
+    return raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "sandbox"
+
+
 def main():
+    def _task_yaml_arg(value: str) -> str:
+        try:
+            return str(_validate_sandbox_task_yaml(value, label="--task-yaml"))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--sandbox-url", required=True,
                         help="Sandbox container HTTP URL (e.g. http://localhost:32778)")
-    parser.add_argument("--task-yaml", default=None,
+    parser.add_argument("--task-yaml", type=_task_yaml_arg, default=None,
                         help="Path to task.yaml (for context in MCP server name)")
     args = parser.parse_args()
 
     sandbox_url = args.sandbox_url
 
     # Derive task ID for MCP server naming
-    task_id = "sandbox"
-    if args.task_yaml:
-        try:
-            import yaml
-            with open(args.task_yaml) as f:
-                task_data = yaml.safe_load(f)
-            task_id = task_data.get("task_id", "sandbox")
-        except Exception:
-            pass
+    try:
+        task_id = _resolve_sandbox_task_id(args.task_yaml)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     print(f"[mcp-sandbox] Starting MCP sandbox bridge", file=sys.stderr)
     print(f"[mcp-sandbox] Container URL: {sandbox_url}", file=sys.stderr)

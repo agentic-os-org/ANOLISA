@@ -10,6 +10,46 @@ pub(super) fn human(outcome: &Outcome, options: &Options) -> std::io::Result<()>
     let stdout_color = terminal::use_color(options.color, stdout.is_terminal());
     let stderr_color = terminal::use_color(options.color, stderr.is_terminal());
     match outcome {
+        Outcome::InstalledCapabilityDeclarations { providers } => {
+            if !options.quiet {
+                let heading = if providers.is_empty() {
+                    "No matching installed Provider capability declarations"
+                } else {
+                    "Installed Provider capability declarations (offline)"
+                };
+                writeln!(stdout, "{}", terminal::styled(heading, stdout_color, false))?;
+                for provider in providers {
+                    writeln!(
+                        stdout,
+                        "{}  manifest {}",
+                        provider.provider,
+                        terminal::escape(&provider.manifest_version)
+                    )?;
+                    for capability in &provider.capabilities {
+                        writeln!(
+                            stdout,
+                            "  {}  modes={}  tool_class={}",
+                            capability.name,
+                            capability.modes.join(","),
+                            capability.tool_class
+                        )?;
+                        for binding in &capability.bindings {
+                            writeln!(
+                                stdout,
+                                "    {}  {}  operation={}  effects={}",
+                                binding.id,
+                                binding.event,
+                                binding.operation,
+                                binding.effects.join(",")
+                            )?;
+                        }
+                    }
+                }
+            }
+            if options.verbose {
+                writeln!(stderr, "Only installed manifests were checked. Target bindings, coverage and service status are unknown.")?;
+            }
+        }
         Outcome::PackagesListed { inventory } => {
             if !options.quiet {
                 if inventory.installations.is_empty() {

@@ -19,7 +19,7 @@ from agentscope.tool import ToolResponse, _toolkit
 
 from .aw_private import clear_execution, current_execution, public_execution, validate_execution
 from .aw_scope import Scope
-from .aw_submission import SubmissionDenied, check_submission, observe_compaction, observe_turn_stop
+from .aw_submission import SubmissionDenied, check_submission, model_boundary, observe_compaction, observe_turn_stop
 from .aw_skill import skill_context
 from .plugin import enforces_tool, final_chunk, holds_output, unavailable_tool, withheld_response
 
@@ -77,6 +77,18 @@ def fence_cleanup(stage: str, error_type: type[BaseException]):
     )
 
 
+async def _wait_until(task: asyncio.Future, deadline: float) -> bool:
+    """Remember waiter cancellation while the owned task drains."""
+    loop = asyncio.get_running_loop()
+    cancelled = False
+    while not task.done() and loop.time() < deadline:
+        try:
+            await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
 async def settle(
     operation: Any, timeout: float | None = None, *, stage: str = "settle", fence_on_failure: bool = False
 ) -> Any:
@@ -90,24 +102,15 @@ async def settle(
     token = cleanup_deadline.set(deadline)
     task = asyncio.ensure_future(operation)
     cleanup_deadline.reset(token)
-    cancelled = False
     cancel_budget = min(CANCEL_TIMEOUT, max(0, deadline - loop.time()) / 10)
-    while not task.done() and loop.time() < deadline - cancel_budget:
-        try:
-            await asyncio.wait({task}, timeout=max(0, deadline - cancel_budget - loop.time()))
-        except asyncio.CancelledError:
-            cancelled = True
+    cancelled = await _wait_until(task, deadline - cancel_budget)
     if not task.done():
         fence_cleanup(stage, TimeoutError)
         retain_cleanup(task)
         task.cancel()
         # Retain cancellation-resistant original work until its actual exit.
         # All nested cleanup and this join share the caller's absolute deadline.
-        while not task.done() and loop.time() < deadline:
-            try:
-                await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
-            except asyncio.CancelledError:
-                cancelled = True
+        await _wait_until(task, deadline)
         raise ResidentFailure("AW native cleanup deadline exceeded; worker restart required")
     # A cancelled child leaves cleanup unconfirmed. A cancelled waiter can
     # propagate cancellation once the child has confirmed successful cleanup.
@@ -131,6 +134,7 @@ class Invocation:
     identity: str = field(default_factory=lambda: str(uuid4()))
     hooks: set[asyncio.Task] = field(default_factory=set)
     buffer_output: bool = False
+    reviewed_response: tuple[ToolResponse, ToolResponse] | None = None
     native_done: bool = False
     skip_registration: bool = False
     local_only: bool = False
@@ -202,8 +206,7 @@ class Invocation:
                 if effective is not None and self.owner.accepts_native_input(self):
                     return effective
                 self.reject_dispatch()
-        self.failure = True
-        self.owner.failed = True
+        self.failure = self.owner.failed = True
         raise ResidentFailure("AW native invocation identity or arguments changed")
 
     def payload(self, event: str, response: Any = None) -> dict[str, Any]:
@@ -327,11 +330,12 @@ class ResidentMiddleware(MiddlewareBase):
             await settle(self.acquire_lease(), stage="lease_acquire")
             if self.root_config.get("resident_policy_reload"):
                 await self.scope.open(cwd, self.lease.hook_environment, acknowledge=False)
-                from .plugin import validate_hooks
+                from .plugin import validate_hooks, validate_model_stack
                 policy = await self.scope.policy()
                 if not isinstance(policy, dict) or not isinstance(policy.get("policy_revision"), str) or not re.fullmatch(r"[a-f0-9]{64}", policy["policy_revision"]):
                     raise ResidentFailure("AW resident policy handoff is malformed")
                 validate_hooks(policy)
+                validate_model_stack(policy, SubmissionDenied)
                 # Keep launch identity and executable fields outside the snapshot.
                 self.config = {**self.root_config, "policy_revision": policy["policy_revision"],
                                "hooks": json.loads(json.dumps(policy["hooks"]))}
@@ -345,16 +349,17 @@ class ResidentMiddleware(MiddlewareBase):
             )
             await check_submission(self, input_kwargs)
             self.check()
-            stream = next_handler(**input_kwargs)
-            while True:
-                self.reply_task = asyncio.current_task()
-                try:
-                    value = await anext(stream)
-                except StopAsyncIteration:
-                    break
-                self.check()
-                await observe_turn_stop(self, value)
-                yield value
+            with model_boundary(self):
+                stream = next_handler(**input_kwargs)
+                while True:
+                    self.reply_task = asyncio.current_task()
+                    try:
+                        value = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    self.check()
+                    await observe_turn_stop(self, value)
+                    yield value
         except SubmissionDenied:
             raise
         except BaseException:
@@ -390,8 +395,6 @@ class ResidentMiddleware(MiddlewareBase):
             self.lease = await self.lease_context.__aenter__()
             self.lease_entered = True
             validate_execution(self.lease)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             raise ResidentFailure("AW private execution acquisition failed") from None
         finally:
@@ -460,13 +463,11 @@ class ResidentMiddleware(MiddlewareBase):
                 try:
                     if self.lease is not None or self.lease_entered:
                         await self.lease_context.__aexit__(None, None, None)
-                except asyncio.CancelledError as error:
+                except (asyncio.CancelledError, Exception) as error:
                     self.failed = True
                     fence_cleanup("lease_release", type(error))
-                    raise
-                except Exception as error:
-                    self.failed = True
-                    fence_cleanup("lease_release", type(error))
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
                     raise ResidentFailure("AW private cleanup failed; worker restart required") from None
                 finally:
                     clear_execution(self.lease)
@@ -537,7 +538,7 @@ class ResidentMiddleware(MiddlewareBase):
     def withhold(self, call, *, streaming=False):
         return self.private or any(
             holds_output(hook, streaming=streaming) for hook in self.config["hooks"]
-            if hook["event"] == "tool.after" and enforces_tool(hook, call.name)
+            if hook["event"] == "tool.after" and enforces_tool(hook, call.name, streaming=streaming)
         )
 
     async def hooks(self, invocation, event, response=None):
@@ -660,20 +661,32 @@ class ResidentMiddleware(MiddlewareBase):
             raise
         finally:
             try:
-                if stream is not None:
-                    await settle(self.owned(invocation, stream.aclose()), stage="tool_stream_close")
-            finally:
-                invocation.foreground_done = True
-                if (self.active.get(invocation.identity) is invocation and invocation.native_done
-                        and (not invocation.offloaded or invocation.background_done)):
-                    try:
-                        await settle(self.owned(invocation, invocation.close_coordinator()), stage="coordinator_close")
-                    finally:
-                        if invocation.drained():
-                            await settle(self.retire(invocation), stage="invocation_retire")
-        if terminal is not None:
-            if invocation.failure or self.failed:
-                raise ResidentFailure("AW rejected unverified native delivery")
-            if not invocation.offloaded and (invocation.rejection or invocation.buffer_output):
-                yield final_chunk(terminal)
-            yield terminal
+                try:
+                    if stream is not None:
+                        await settle(self.owned(invocation, stream.aclose()), stage="tool_stream_close")
+                finally:
+                    invocation.foreground_done = True
+                    if (self.active.get(invocation.identity) is invocation and invocation.native_done
+                            and (not invocation.offloaded or invocation.background_done)):
+                        try:
+                            await settle(self.owned(invocation, invocation.close_coordinator()), stage="coordinator_close")
+                        finally:
+                            if invocation.drained():
+                                await settle(self.retire(invocation), stage="invocation_retire")
+                    if terminal is None or invocation.failure or self.failed:
+                        invocation.reviewed_response = None
+            except BaseException:
+                invocation.reviewed_response = None
+                raise
+        try:
+            if terminal is not None:
+                if invocation.failure or self.failed:
+                    raise ResidentFailure("AW rejected unverified native delivery")
+                reviewed = invocation.reviewed_response
+                invocation.reviewed_response = None
+                if not invocation.offloaded and (invocation.rejection or invocation.buffer_output):
+                    yield final_chunk(reviewed[1] if reviewed is not None and reviewed[0] is terminal else terminal)
+                del reviewed
+                yield terminal
+        finally:
+            invocation.reviewed_response = None

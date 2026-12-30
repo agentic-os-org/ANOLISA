@@ -5,16 +5,16 @@
  * They access shared state via the pluginState singleton.
  */
 
-import { CommandExecutor, extractTiming } from "./commands.js";
-import { mapErrorToLLMMessage } from "./btrfs-manager.js";
+import { CommandExecutor, extractTiming, NO_WORKSPACE_SPECIFIED_MSG } from "./commands.js";
+import { checkpointResult, mapErrorToLLMMessage } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
 import {
   pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
   cwdInsideWorkspaceReason, workspaceRegistrationPath, rememberRollback, beginWorkspaceSetup,
 } from "./state.js";
-import { parseWorkspaceCleanupJson } from "./config.js";
+import { parseWorkspaceCleanupJson, STALE_CRON_WARNING } from "./config.js";
 import { persistConfig } from "./persist.js";
-import { CrontabManager, parseSchedulesUpdate } from "./cron.js";
+import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -30,9 +30,12 @@ export function textToolResult(
   };
 }
 
-async function workspaceCwdError(selector: string): Promise<string | undefined> {
+async function workspaceCwdError(
+  selector: string,
+  options?: { requireAbsolutePathOrId: boolean },
+): Promise<string | undefined> {
   try {
-    const workspace = await new CommandExecutor().resolveWorkspacePath(selector);
+    const workspace = await new CommandExecutor().resolveWorkspacePath(selector, options);
     const check = cwdInsideWorkspace(workspace);
     return check.inside ? cwdInsideWorkspaceReason(check.cwd, workspace) : undefined;
   } catch (error) {
@@ -71,14 +74,8 @@ export async function handleCheckpoint(
     try {
       const executor = new CommandExecutor();
       const output = await executor.checkpoint(explicitWs, id, { message });
-      if (output.exitCode !== 0) {
-        return { text: mapErrorToLLMMessage(output.stderr, { id }), isError: true };
-      }
-      const timing = extractTiming(output.stdout);
-      if (`${output.stdout}\n${output.stderr}`.includes("Empty workspace, no snapshot created.")) {
-        return { text: 'Empty workspace, no snapshot created.', isError: false };
-      }
-      return { text: `Checkpoint created: ${id}${timing}`, isError: false };
+      const result = checkpointResult(output, id);
+      return { text: result.message, isError: !result.success };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return { text: `Checkpoint error: ${msg}`, isError: true };
@@ -102,7 +99,7 @@ export async function handleCheckpoint(
     message,
   });
   if (result.skipped) {
-    return { text: result.reason ?? "Empty workspace, no snapshot created.", isError: false };
+    return { text: result.reason ?? result.message, isError: false };
   }
   return { text: result.message, isError: !result.success };
 }
@@ -219,26 +216,42 @@ export async function handleListCheckpoints(): Promise<{
     return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager!.listCheckpoints();
+    const manager = pluginState.manager!;
+    const store = manager.getStore();
+    const deletions = store.deletionCount;
+    const checkpoints = await manager.listCheckpoints();
+    if (deletions !== store.deletionCount) {
+      return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
+    }
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
         isError: false,
       };
     }
-    const header = ["ID", "Created At", "Message", "Metadata", "Detail"];
+    const flag = (value?: boolean) => value === undefined ? "?" : value ? "yes" : "no";
+    const header = ["ID", "Created At", "Missing", "Pinned", "Message", "Metadata", "Detail"];
     const rows = checkpoints.map((cp) => [
       cp.snapshot,
       cp.createdAt,
+      flag(cp.missing),
+      flag(cp.pinned),
       cp.message ?? "",
       cp.metadata ? JSON.stringify(cp.metadata) : "",
       cp.detail === "summary"
         ? `summary (omitted: ${(cp.omittedFields ?? []).join(", ") || "details"})`
         : "full",
     ]);
-    const widths = header.map((h, i) =>
-      Math.max(h.length, ...rows.map((r) => r[i].length)),
-    );
+    // The CLI aggregates pages. Spreading every row into Math.max can
+    // exceed the runtime's argument limit. Bound only alignment padding:
+    // padEnd preserves longer values without expanding every other row.
+    const maxAlignmentWidth = 96;
+    const widths = header.map((h) => h.length);
+    for (const row of rows) {
+      for (let i = 0; i < row.length; i++) {
+        widths[i] = Math.max(widths[i], Math.min(row[i].length, maxAlignmentWidth));
+      }
+    }
     const fmt = (cols: string[]) =>
       cols.map((c, i) => c.padEnd(widths[i])).join("  ");
     const lines: string[] = [
@@ -246,8 +259,8 @@ export async function handleListCheckpoints(): Promise<{
       "",
       fmt(header),
       widths.map((w) => "-".repeat(w)).join("  "),
-      ...rows.map(fmt),
     ];
+    for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -357,6 +370,36 @@ export async function handleStatus(): Promise<{ text: string; isError: boolean }
   return { text: statusText, isError: !result.success };
 }
 
+async function updateWorkspaceRetention(
+  key: "maxSnapshotsNum" | "maxSnapshotsDuration",
+  keep: string,
+): Promise<{ text: string; isError: boolean }> {
+  const result = await new CommandExecutor().config(undefined, {
+    enableAutoCleanup: true,
+    autoCleanupKeep: keep,
+  });
+  if (result.exitCode !== 0) {
+    return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
+  }
+
+  // A successful --enable-auto-cleanup can still leave the policy disabled.
+  // The CLI always answers with ws-ckpt-policy/v1 JSON, so unparseable or
+  // unknown-schema output leaves the effective policy unknown, not enabled.
+  const policy = parseWorkspaceCleanupJson(result.stdout);
+  let status = "status unknown";
+  if (policy.kind === "disabled") {
+    status = "disabled";
+  } else if (key === "maxSnapshotsNum" && policy.kind === "count" && policy.num > 0) {
+    status = "enabled";
+  } else if (key === "maxSnapshotsDuration" && policy.kind === "age" && /[1-9]/.test(policy.duration)) {
+    status = "enabled";
+  }
+  return {
+    text: `Updated workspace policy for ${result.usedWorkspace}: ${key} = ${keep} (auto-cleanup ${status}, keep ${keep})`,
+    isError: false,
+  };
+}
+
 export async function handleConfig(
   action?: string,
   key?: string,
@@ -373,6 +416,20 @@ export async function handleConfig(
     const lines: string[] = ["Current ws-ckpt configuration:\n"];
     lines.push(`  autoCheckpoint: ${cfg.autoCheckpoint}`);
 
+    // A missing workspace is a usage error, not a connectivity failure:
+    // cmd.config() would synthesize the refusal without ever querying the
+    // daemon. Short-circuit here (mirrors hermes's _require_workspace
+    // pre-check) and quote the same guidance the CLI path surfaces, so
+    // operators fix the workspace config instead of troubleshooting daemon
+    // reachability.
+    if (!cfg.workspace) {
+      lines.push(`  maxSnapshotsNum: (unknown — no workspace configured)`);
+      lines.push(`  maxSnapshotsDuration: (unknown — no workspace configured)`);
+      lines.push(`  workspace: (not set)`);
+      lines.push(`\n(${NO_WORKSPACE_SPECIFIED_MSG})`);
+      return { text: lines.join("\n"), isError: false };
+    }
+
     // Always query daemon via `--format json` (stable versioned wire shape;
     // text format isn't a contract). No module-level cache — render
     // directly from this call's parsed result. Aligns with hermes plugin
@@ -387,7 +444,10 @@ export async function handleConfig(
       lines.push(`  maxSnapshotsNum: (daemon unreachable)`);
       lines.push(`  maxSnapshotsDuration: (daemon unreachable)`);
       lines.push(`  workspace: ${cfg.workspace}`);
-      lines.push(`\n(could not query daemon: ${cfgResult.stderr.trim() || "no output"})`);
+      const daemonError = cfgResult.stderr.trim()
+        ? mapErrorToLLMMessage(cfgResult.stderr)
+        : "no output";
+      lines.push(`\n(could not query daemon: ${daemonError})`);
       return { text: lines.join("\n"), isError: false };
     }
     const parsed = parseWorkspaceCleanupJson(cfgResult.stdout);
@@ -437,16 +497,16 @@ export async function handleConfig(
     // neither is set, and reports the chosen ws via `usedWorkspace`.
 
     if (key === "maxSnapshotsNum") {
-      if (value === undefined) {
+      if (value === undefined || value.trim() === "") {
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (value.trim() === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsNum unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
@@ -458,37 +518,35 @@ export async function handleConfig(
       if (!/^[1-9]\d*$/.test(trimmed)) {
         return { text: "maxSnapshotsNum must be a positive integer", isError: true };
       }
-      const num = Number(trimmed);
-      const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
-      if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
-      }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsNum = ${num} (auto-cleanup enabled, keep ${num})`, isError: false };
+      return updateWorkspaceRetention(key, trimmed);
     }
 
     if (key === "maxSnapshotsDuration") {
-      if (value === undefined) {
+      if (value === undefined || String(value).trim() === "") {
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
+      const duration = String(value).trim();
+
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (duration === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
 
-      // --- set path ---
-      const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
-      if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
+      // The CLI interprets a unitless integer as a snapshot count.
+      if (/^\+?[0-9]+$/.test(duration)) {
+        return {
+          text: "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), e.g. 7d. Use maxSnapshotsNum for a snapshot count.",
+          isError: true,
+        };
       }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${value} (auto-cleanup enabled, keep ${value})`, isError: false };
+
+      return updateWorkspaceRetention(key, duration);
     }
 
     if (key === "autoCheckpoint") {
@@ -550,7 +608,7 @@ export async function handleConfig(
       let finishSetup: (() => void) | undefined;
       try {
         // Validate the target before taking ownership of the manager binding.
-        const cwdError = await workspaceCwdError(value);
+        const cwdError = await workspaceCwdError(value, { requireAbsolutePathOrId: true });
         if (cwdError) return { text: cwdError, isError: true };
         if (pluginState.workspaceSetup) return { text: WORKSPACE_UPDATE_BUSY, isError: true };
 
@@ -611,9 +669,17 @@ export async function handleConfig(
       if (persistErr) {
         warnings += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
       }
-      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules))) {
-        warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-          "Config saved but cron snapshots will not run until next session start or manual retry.";
+      const diagnostics: CronSyncDiagnostics = {};
+      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
+        const reason = diagnostics.lockError
+          ? `due to cron lock failure: ${diagnostics.lockError.message}`
+          : "after 3 attempts.";
+        warnings += `\n\nWARNING: Failed to sync crontab ${reason} ${STALE_CRON_WARNING}`;
+        if (parsed.schedules.length === 0) {
+          warnings += " Session start does not retry removal when no schedules are configured.";
+        } else if (!diagnostics.lockError) {
+          warnings += " Apply the new schedules with a manual retry.";
+        }
       }
       return {
         text: `cronSchedules updated: ${parsed.schedules.length > 0 ? JSON.stringify(parsed.schedules) : "(disabled)"}` + warnings,

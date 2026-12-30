@@ -80,6 +80,51 @@ fn empty_source() -> tempfile::TempDir {
 }
 
 #[test]
+fn positional_mount_rejects_a_source_hidden_by_the_mountpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("outer");
+    let source = mount.join("inner");
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&source, dir.path().join("alias")).unwrap();
+    let runtime = dir.path().join("runtime");
+    for (path, mode) in [("outer/inner", "--foreground"), ("alias", "--managed")] {
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["mount", path, "outer", mode])
+            // Keep a regression from mounting over the fixture.
+            .args(["--audit-log", "outer/inner/audit.jsonl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("must not overlap"), "{stderr}");
+        assert!(!runtime.exists());
+        assert!(!is_mounted(&mount));
+    }
+}
+
+#[test]
+fn oversized_audit_queue_fails_before_startup() {
+    let source = empty_source();
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin_path())
+        .current_dir(dir.path())
+        .arg("mount")
+        .arg(source.path())
+        .args(["mnt", "--foreground", "--audit-log", "audit.jsonl"])
+        .args(["--log-file", "process.log", "--audit-queue-capacity"])
+        .arg(usize::MAX.to_string())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--audit-queue-capacity"), "{stderr}");
+    assert!(stderr.contains("65536"), "{stderr}");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn relative_skill_discover_root_fails_before_mount() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");
@@ -240,6 +285,32 @@ fn security_without_decision_command_fails_startup() {
             || combined.contains("--security requires"),
         "expected startup error message, got: {combined}"
     );
+}
+
+#[test]
+fn decision_command_requires_security_after_config_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("security.toml");
+    std::fs::write(&config, "[decision]\ncommand = \"/bin/true\"\n").unwrap();
+    for args in [
+        ["--decision-command", "/bin/true"],
+        ["--config", config.to_str().unwrap()],
+    ] {
+        // A missing source bounds the test if option validation regresses.
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args(["mount", "missing", "mount"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("--decision-command requires --security"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("refresh controller enabled"), "{stderr}");
+    }
 }
 
 #[test]
@@ -2086,6 +2157,240 @@ fn control_socket_ancestor_symlink_missing_parent_to_tmp_fails() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dangling_symlink_to_tmp_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_tmp = format!("/tmp/skillfs-dangling-privtmp-{}", std::process::id());
+    assert!(!Path::new(&missing_tmp).exists());
+
+    // Dangling leaf symlink on --ledger-backing-root.
+    let backing_link = parent.path().join("backing-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &backing_link).expect("create dangling backing link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--notify-socket",
+            "/run/skillfs-privtmp-test.sock",
+            "--ledger-backing-root",
+            backing_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--ledger-backing-root")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling backing root symlink, got: {combined}"
+    );
+
+    // Dangling ancestor symlink with missing trailing components on --control-socket.
+    let cp_link = parent.path().join("cp-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &cp_link).expect("create dangling control link");
+    let socket = cp_link.join("missing-parent").join("control.sock");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            socket.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling control socket symlink, got: {combined}"
+    );
+
+    // Relative dangling symlink into /tmp on --activation-events-log.
+    let depth = parent.path().components().count().saturating_sub(1);
+    let mut rel_target = std::path::PathBuf::new();
+    for _ in 0..depth {
+        rel_target.push("..");
+    }
+    rel_target.push(missing_tmp.trim_start_matches('/'));
+    let events_link = parent.path().join("events-dangling");
+    std::os::unix::fs::symlink(&rel_target, &events_link).expect("create relative dangling link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--activation-events-log",
+            events_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--activation-events-log")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for relative dangling events log symlink, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_facing_symlink_loop_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let link_a = parent.path().join("loop-a");
+    let link_b = parent.path().join("loop-b");
+    std::os::unix::fs::symlink(&link_b, &link_a).expect("create loop-a");
+    std::os::unix::fs::symlink(&link_a, &link_b).expect("create loop-b");
+
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link_a.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("cannot be reliably resolved")
+            && combined.contains("PrivateTmp")
+            && !combined.contains("/tmp or /var/tmp")
+            && !combined.contains("/run/user/$UID"),
+        "expected unresolvable PrivateTmp rejection without /tmp attribution for symlink loop, got: {combined}"
+    );
+
+    // A non-directory parent under a non-tmp root must also report an
+    // unresolvable path instead of claiming it resolves under /tmp.
+    let regular_file = parent.path().join("not-a-dir");
+    std::fs::write(&regular_file, "x").expect("create regular file");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--notify-socket",
+            "/run/skillfs-privtmp-test.sock",
+            "--ledger-backing-root",
+            regular_file.join("child").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--ledger-backing-root")
+            && combined.contains("cannot be reliably resolved")
+            && combined.contains("PrivateTmp")
+            && !combined.contains("/tmp or /var/tmp")
+            && !combined.contains("/run/user/$UID"),
+        "expected unresolvable PrivateTmp rejection without /tmp attribution for non-directory parent, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_symlink_to_non_tmp_passes_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_non_tmp = parent.path().join("non-tmp-missing-target");
+    assert!(!missing_non_tmp.exists());
+    let link = parent.path().join("non-tmp-dangling");
+    std::os::unix::fs::symlink(&missing_non_tmp, &link).expect("create non-tmp dangling symlink");
+
+    // Supply --trusted-peer-exe so startup actually evaluates the PrivateTmp
+    // gate and proceeds past it to control-socket enablement.
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        !combined.contains("PrivateTmp=true") && !combined.contains("/tmp or /var/tmp"),
+        "non-tmp dangling symlink must pass PrivateTmp gate, got: {combined}"
+    );
+    assert!(
+        combined.contains("control socket enabled"),
+        "expected startup to pass PrivateTmp gate and enable control socket, got: {combined}"
+    );
+}
+
+#[test]
 fn control_plane_cli_socket_with_config_trusted_peer_passes_gate() {
     // Mixed configuration: --control-socket on the CLI, trusted peer from
     // the config file. Both are daemon-visible (non-tmp), so the control
@@ -3565,6 +3870,104 @@ fn supervise_missing_instance_fails() {
         combined.contains("failed to load managed state"),
         "expected managed-state load error, got: {combined}"
     );
+}
+
+// Intercept only teardown in the child. Delegate mount setup to the system
+// helper and simulate a host where only the final lazy detach is permitted.
+fn unmount_shims(command: &mut Command, dir: &Path, deny_all: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["fusermount3", "umount"] {
+        let helper = dir.join(name);
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+export PATH="$REAL_PATH"
+case "$1" in
+    -u|-l) echo "${0##*/} $*" >> "$CALLS" ;;
+    *) exec fusermount3 "$@" ;;
+esac
+if [ "$1" = -l ] && [ "$DENY_ALL" = false ]; then
+    exec fusermount3 -u -z "$2"
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let mut prefixed = dir.as_os_str().to_owned();
+    prefixed.push(":");
+    prefixed.push(&path);
+    command
+        .env("PATH", prefixed)
+        .env("REAL_PATH", path)
+        .env("CALLS", dir.join("calls"))
+        .env("DENY_ALL", deny_all.to_string());
+}
+
+#[test]
+fn foreground_unmount_failure_cleans_runtime_files_and_allows_remount() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE unavailable");
+        return;
+    }
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().unwrap();
+    let root = non_tmp_socket_dir();
+    let socket = root.path().join("control.sock");
+    let lock = root.path().join("control.sock.lock");
+    let pid = root.path().join("worker.pid");
+    let path = mount.path().to_str().unwrap();
+    let expected = format!("fusermount3 -u {path}\nfusermount3 -u -z {path}\numount -l {path}\n");
+    let mut cmd = Command::new(bin_path());
+    cmd.args(["mount", "--foreground"])
+        .arg(source.path())
+        .arg(mount.path())
+        .args([
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+        ])
+        .arg(&socket)
+        .arg("--trusted-peer-exe")
+        .arg(test_exe())
+        .arg("--pid-file")
+        .arg(&pid)
+        .arg("--audit-log")
+        .arg(root.path().join("audit.jsonl"))
+        .stdout(std::process::Stdio::null());
+    let shims = tempfile::tempdir().unwrap();
+    unmount_shims(&mut cmd, shims.path(), true);
+    let mut first = RunningMount(cmd.spawn().unwrap(), mount.path().to_owned());
+    assert!(first.wait_until_mounted());
+    assert!(socket.exists() && lock.exists() && pid.exists());
+    assert_eq!(first.terminate().code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(shims.path().join("calls")).unwrap(),
+        expected
+    );
+    assert!(!socket.exists() && !lock.exists() && !pid.exists());
+    assert!(is_mounted(mount.path()), "expected a disconnected mount");
+
+    // The old entry already appears in /proc/mounts. Wait for the new
+    // worker to serve the mount before checking its signal path.
+    let retry = tempfile::tempdir().unwrap();
+    unmount_shims(&mut cmd, retry.path(), false);
+    let mut second = RunningMount(cmd.spawn().unwrap(), mount.path().to_owned());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !socket.exists() || std::fs::read_dir(mount.path().join("skills")).is_err() {
+        assert!(second.0.try_wait().unwrap().is_none(), "remount failed");
+        assert!(std::time::Instant::now() < deadline, "remount timed out");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let calls = retry.path().join("calls");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+    assert!(second.terminate().success());
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), expected.repeat(2));
+    assert!(!is_mounted(mount.path()));
+    assert!(!socket.exists() && !lock.exists() && !pid.exists());
 }
 
 #[test]
@@ -5325,12 +5728,12 @@ fn packages_keep_fixed_documents_and_isolate_writable_sources() {
                 .unwrap()
                 .all(|entry| entry.unwrap().file_name() != ".skill-meta")
         );
-        if mixed {
-            assert_eq!(
-                fs::create_dir(&meta).unwrap_err().raw_os_error(),
-                Some(libc::EACCES)
-            );
-        } else {
+        let errno = if mixed { libc::EACCES } else { libc::EROFS };
+        assert_eq!(
+            fs::create_dir(&meta).unwrap_err().raw_os_error(),
+            Some(errno)
+        );
+        if !mixed {
             assert!(!mount.join("skills/skill-discover/extra.md").exists());
         }
         assert!(fs::read_dir(&view).unwrap().all(|entry| {
@@ -5435,6 +5838,24 @@ fn packages_keep_fixed_documents_and_isolate_writable_sources() {
 
 struct RunningMount(Child, std::path::PathBuf);
 impl RunningMount {
+    fn terminate(&mut self) -> std::process::ExitStatus {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "SIGTERM did not exit");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn wait_until_mounted(&mut self) -> bool {
         // Allow 30 seconds for the CLI's environment probe on loaded hosts.
         for _ in 0..600 {
@@ -5449,8 +5870,12 @@ impl RunningMount {
 
 impl Drop for RunningMount {
     fn drop(&mut self) {
-        stop_mount_child(&mut self.0, &self.1);
-        let _ = self.0.wait();
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            force_unmount(&self.1);
+        } else {
+            stop_mount_child(&mut self.0, &self.1);
+            let _ = self.0.wait();
+        }
     }
 }
 

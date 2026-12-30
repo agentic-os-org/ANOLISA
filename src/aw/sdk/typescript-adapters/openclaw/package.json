@@ -1,6 +1,6 @@
 {
   "name": "@anolisa/aw-sdk-openclaw",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Single-use exec approvals for an application-owned OpenClaw Gateway",
   "license": "Apache-2.0",
   "type": "module",
@@ -17,7 +17,7 @@
     }
   },
   "peerDependencies": {
-    "@anolisa/aw-sdk": "0.3.0"
+    "@anolisa/aw-sdk": "0.3.2"
   },
   "files": [
     "dist"

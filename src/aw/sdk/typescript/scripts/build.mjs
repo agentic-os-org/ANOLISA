@@ -17,6 +17,7 @@ for (const file of [
   "client.mjs",
   "approval.mjs",
   "admission.mjs",
+  "async-publication.mjs",
   "configuration.mjs",
   "codex-gateway.mjs",
   "codex-gateway.d.ts",

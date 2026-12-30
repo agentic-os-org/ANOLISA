@@ -126,25 +126,41 @@ sudo lvextend -L +5G --resizefs /dev/vg_data/lv_data
 
 ### 缩减 LVM 卷
 
-**警告:** 如果不小心操作，可能导致数据丢失！
+**警告：缩容可能导致数据丢失。** 下面仅以单独挂载、使用默认挂载选项的普通 ext4
+数据卷从 10 GiB 缩至 8 GiB 为例。不要用于 XFS、根卷、加密层或共享卷。
+先验证可恢复的备份，在维护窗口停止读写和自动挂载，用 `lvs` 和 `df -hT`
+核对卷、挂载点及可用空间，确认目标大小能容纳数据并留有余量。
 
-**仅适用于 ext4 (XFS 无法缩减):**
+以下命令需要 `lvm2`、`e2fsprogs` 和 `util-linux`。按实际情况修改前三个变量。
+使用 [lvreduce --resizefs](https://man7.org/linux/man-pages/man8/lvreduce.8.html)
+先缩小文件系统，成功后再缩小逻辑卷。
+
 ```bash
-# 先卸载
-sudo umount /mnt/data
+(
+    lv=/dev/vg_data/lv_data
+    mnt=/mnt/data
+    size=8G
+    printf '确认已备份并将 %s（%s）缩至 %s？输入卷路径继续：' "$lv" "$mnt" "$size"
+    IFS= read -r answer || exit 1
+    [[ $answer == "$lv" ]] || exit 1
 
-# 检查文件系统
-sudo e2fsck -f /dev/vg_data/lv_data
+    dev=$(mountpoint -x "$lv") || exit 1
+    mounted=$(findmnt -nro MAJ:MIN,FSTYPE,FSROOT -M "$mnt") || exit 1
+    targets=$(findmnt -nro TARGET -S "$dev") || exit 1
+    if [[ -z $dev || $mounted != "$dev ext4 /" || $targets != "$mnt" ]]; then
+        echo "请核对设备、文件系统和挂载点，排除重复挂载" >&2
+        exit 1
+    fi
 
-# 先调整文件系统大小
-sudo resize2fs /dev/vg_data/lv_data 8G
-
-# 然后缩减 LV
-sudo lvreduce -L 8G /dev/vg_data/lv_data
-
-# 重新挂载
-sudo mount /dev/vg_data/lv_data /mnt/data
+    sudo umount "$mnt" || exit "$?"
+    sudo e2fsck -fn "$lv" || exit "$?"
+    sudo lvreduce --resizefs -L "$size" "$lv" || exit "$?"
+    sudo mount "$lv" "$mnt"
+)
 ```
+
+卸载后若检查或缩容失败，先保持卸载状态，核对文件系统、逻辑卷实际大小和报错。
+不要跳过检查单独运行 `lvreduce`。重新挂载成功后，用 `lvs`、`df -hT` 和抽样读取核验。
 
 ### LVM 快照
 
@@ -152,9 +168,12 @@ sudo mount /dev/vg_data/lv_data /mnt/data
 # 创建快照 (原始大小的 10% 用于变更)
 sudo lvcreate -L 1G -s -n lv_data_snap /dev/vg_data/lv_data
 
-# 挂载快照
+# 挂载快照（按文件系统二选一）
 sudo mkdir /mnt/snapshot
+# ext4
 sudo mount /dev/vg_data/lv_data_snap /mnt/snapshot
+# XFS：快照与原卷 UUID 相同，必须加 nouuid
+sudo mount -o nouuid /dev/vg_data/lv_data_snap /mnt/snapshot
 
 # 从快照恢复
 sudo lvconvert --merge /dev/vg_data/lv_data_snap
@@ -209,11 +228,22 @@ sudo mkdir /mnt/raid
 sudo mount /dev/md0 /mnt/raid
 ```
 
-**保存 RAID 配置:**
+**保存 RAID 配置 (Alinux4/RHEL):**
+
+`--config` 和 `MDADM_CONFIG_FILE` 指定的是配置文件路径。若该路径指向目录，或需要备份时 `<配置文件路径>.bak` 指向目录，脚本会报错并停止，不改写配置，也不重建 initramfs。首次创建配置或扫描结果不变时无需备份。
+
 ```bash
-sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf
-sudo update-initramfs -u
+# 在 alinux-admin 技能目录中运行，先核对阵列和目标系统
+sudo bash scripts/mdadm-config.sh
 ```
+
+脚本需要 root 权限。若 `mdadm --detail --scan` 失败或未找到阵列，脚本会停止，不写配置，也不重建 initramfs。有新增阵列行时，脚本先将已有的 `/etc/mdadm.conf` 备份为 `/etc/mdadm.conf.bak`，再合并写入，保留已有的 MAILADDR、PROGRAM、ARRAY 和注释；写入失败或收到 `HUP`/`INT`/`TERM` 中断信号时会先终止活动子进程、清理临时文件，并保留失败或中断退出码（`129`/`130`/`143`）。
+
+收到中断信号后，脚本先向活动子进程发送 `TERM`。如果子进程在宽限期后仍未退出，脚本会发送 `KILL`，等待回收子进程后再清理临时文件。`MDADM_TERM_GRACE_SECONDS` 可设为 1 到 60 的十进制整数（秒），未设置或格式无效时使用 5 秒。
+
+脚本每次都用 `awk` 检查合并结果，包括扫描没有新增行时的重试。若多条 `ARRAY` 记录指定了同一个设备名，脚本会报告该名称并停止，保留配置和备份，也不会重建 initramfs。请对照扫描结果核对现有阵列的 UUID 和设备名，确认冲突原因后再重试。完全相同的扫描行仍只写一次。
+
+如果 `dracut -f` 失败或被中断，先排查原因再重试。检查通过且扫描结果没有新增行时，脚本仍会重建 initramfs，并保留原备份。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`。
 
 **检查 RAID 状态:**
 ```bash
@@ -265,8 +295,8 @@ sudo umount /mnt/data
 <设备> <挂载点> <类型> <选项> <转储> <检查>
 ```
 
-**示例:**
-```bash
+**示例**（同一挂载点的写法任选一种，替换设备、UUID 或标签后再使用）
+```text
 # /etc/fstab
 
 # 按设备
@@ -299,11 +329,18 @@ tmpfs  /tmp  tmpfs  defaults,noatime,mode=1777  0  0
 - `nodiratime` - 不更新目录访问时间
 - `nofail` - 设备缺失时不导致启动失败
 
-**应用 fstab 变更:**
+**检查并应用 fstab 变更**
+
+1. 先用 `lsblk -f` 和 `findmnt --fstab -o SOURCE,TARGET,FSTYPE` 核对设备、文件系统类型和已有条目。确认 UUID 唯一，避免为同一挂载点重复添加配置。
+2. 确认变更范围。若挂载点不存在，先用 `sudo mkdir -p /mnt/data` 创建。备份 `/etc/fstab`，用 `sudoedit /etc/fstab` 编辑。先检查配置，再执行挂载。
+
 ```bash
-sudo mount -a                      # 挂载 fstab 中所有
-sudo findmnt --verify              # 验证 fstab 语法
+sudo findmnt --verify --verbose
 ```
+
+3. 即使退出码为 0，也要核实警告。若设备无法解析或类型不匹配，先修正条目或恢复备份，再重新检查。不要用 `mount -a` 做验证，它会尝试挂载其他条目。
+4. 在 systemd 主机上，通过检查后运行 `sudo systemctl daemon-reload`。用 `findmnt --mountpoint /mnt/data` 查看实际挂载。已挂载时核对来源、类型和选项，避免重复挂载。
+5. 仅在确认目录未挂载且为空、用户允许挂载时，执行 `sudo mount /mnt/data`，再用 `findmnt --mountpoint /mnt/data` 核实结果。
 
 ## 权限和 ACL
 
@@ -437,16 +474,14 @@ du -h /path | sort -rh | head -20
 # 查找大日志
 find /var/log -type f -size +10M
 
-# 截断日志 (不要删除 - 可能破坏应用)
-sudo truncate -s 0 /var/log/large.log
-
-# 轮转日志
-sudo logrotate -f /etc/logrotate.conf
-
-# 清理 systemd 日志
-sudo journalctl --vacuum-size=500M
-sudo journalctl --vacuum-time=7d
+# 只检查日志轮转计划和 journal 占用
+sudo logrotate --debug /etc/logrotate.conf
+journalctl --disk-usage
 ```
+
+确认应用、日志类型和保留要求后再决定是否清理。普通文件参见[应用文件日志轮转](../SKILL.md#应用文件日志轮转)。
+不要直接截断正在写入的日志，也不要为单个文件强制轮转全机日志。
+journal 的占用统计包含活动日志，清理只影响归档。请按[管理磁盘空间](../SKILL.md#管理磁盘空间)中的说明核对保留策略并征得用户同意。
 
 **软件包缓存:**
 ```bash
@@ -476,7 +511,7 @@ systemctl restart service_name
 ## 最佳实践
 
 1. **始终在 fstab 中使用 UUID** (设备名称可能改变)
-2. **重启前用 `mount -a` 测试 fstab**
+2. **重启前用 `findmnt --verify --verbose` 检查 fstab，并核实目标挂载点**
 3. **LVM 操作前备份数据**
 4. **使用 LVM 以获得灵活性** (易于调整大小)
 5. **定期监控 RAID 阵列**

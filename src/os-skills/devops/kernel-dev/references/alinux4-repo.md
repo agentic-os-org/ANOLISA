@@ -6,6 +6,7 @@
 |------|------|
 | 主仓库（x86_64） | https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/Packages/ |
 | 主仓库（aarch64） | https://mirrors.aliyun.com/alinux/4/updates/aarch64/os/Packages/ |
+| 源码包（两种架构共用） | https://mirrors.aliyun.com/alinux/4/updates/source/Packages/ |
 | Alinux4 官方文档 | https://www.alibabacloud.com/help/zh/alinux |
 
 ## 配置 YUM 仓库

@@ -40,7 +40,7 @@ AW 与 Provider 需单独安装；这些候选语言包不会升级 AW。
 | 场景 | 安装包 | 操作流程 |
 | --- | --- | --- |
 | 自研 Python 或 Node.js Agent（零 Rust Adapter） | 仅核心包 | 用 `LanguageSource` 插桩输入与工具方法（见[通用应用接入](#通用应用接入)）。 |
-| 现有 MCP 客户端，不改业务调用点 | 仅核心包 | 启用内置 Profile，通过 `aw run` 或 `aw instance setup` 启动（见[内置插桩 Profile](#内置插桩-profile)）。 |
+| 现有 MCP 客户端，不改业务调用点 | 仅核心包 | 启用内置 Profile，通过 `aw run`、`aw instance exec` 或 `aw instance setup` 启动（见[内置插桩 Profile](#内置插桩-profile)）。 |
 | 常驻框架应用 | 核心包 + 对应适配包 | 用 `aw config descriptor` 编译 Descriptor，原生启动后运行 `aw connect --sdk-pid`（见[部署 Descriptor](#部署-descriptor)）。 |
 
 如果策略使用 `aw/v1alpha2`，请在 `aw config descriptor` 中加上
@@ -63,8 +63,8 @@ aw config descriptor --config /absolute/aw.yaml --agent pi \
 - 在 `aw.yaml` 中把 `spec.daemon.endpoint` 或 `spec.daemon.state_dir` 设为明确的私有绝对路径；
   两项同时为 `auto` 时桥接会拒绝初始化。
 - 如果 `aw.yaml` 包含多个 `qoder-sdk` 目标，显式传入 `target`；仅有一个目标时自动选中。
-- 明确选择 `availability`：默认为 `native_fallback`，要求目标下每个已启用事件均为
-  `required: false`；存在必需事件时显式传入 `availability: "required"`。配置冲突会在初始化阶段失败。
+- 桥接默认使用 `native_fallback`。如果所选目标有必需事件，请传入
+  `availability: "required"`。配置冲突会导致初始化失败。
 
 1. 导入 `createQoderBridge`（从 `@anolisa/aw-sdk-qoder` 直接导入，或经由兼容转发路径
    `@anolisa/aw-sdk/qoder` 导入）并包装原生 `query`：
@@ -109,7 +109,7 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   若超出订阅范围（例如给仅工具前部署新增工具后压缩），AW 报告
   `qoder_bridge_reinstall_required`，需关闭桥接、更新配置与 Descriptor 后重建。AW 从不重放工具。
 - **效果与故障处理**：`qoder-public-hooks` 支持输入和工具前的 `observe`/`block`，以及工具后的
-  `observe` 与 `replace_result`。替换步骤使用 `on_error: report` 且在最后执行，各步骤均看到原始回调结果。
+  `observe` 与 `replace_result`。替换步骤使用 `on_error: report` 且在末尾执行；观察步骤看到原始回调结果，串联的替换步骤依次接收最新通过检查的输出。
   Adapter 通过 `PostToolUse` 的 `hookSpecificOutput.updatedToolOutput` 替换受支持文本槽并保留其他字段。
   对于受保护的成功结果，若 Service 确认并审计了可恢复的 Provider 故障，AW 用固定错误提示替换整份结果
   （含元数据）；工具已经执行，当前 Query 仍可调用其他工具。仅观察且为 `report` 的步骤失败不影响后续检查。
@@ -119,8 +119,11 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   的诊断：返回 `decision: "block"` 并将审核后文本写入 `reason`，Worker 加 `Error:` 前缀后交付，
   保留 `is_error: true` 与正文退出码，并将结构化退出元数据改为 `isHardFailure: true`。
   无需替换的失败保留原元数据，应用回调仍收到原错误。超长诊断被 Worker 截断后，AW 记录
-  `incomplete_input` 并跳过替换 Provider 调用。配置 `tool_output_mask: best_effort` 时，检查失败可能放行敏感原文；
-  常驻 Query 配 `on_error: withhold_result` 会在交付前关闭；公开桥接上受保护检查不可用时返回阻断决定。
+  `incomplete_input` 并跳过替换 Provider 调用。受保护结果配置 `on_error: report` 时，如果 Service
+  记录了诊断截断或可恢复的 Provider 故障，AW 仅用退出码首行和固定提示作为阻断原因。
+  当前 Query 可继续运行，AW 不设置 `integration.failure`。
+  配置 `tool_output_mask: best_effort` 时，检查失败可能放行敏感原文。
+  常驻 Query 配置 `on_error: withhold_result` 时会在交付前关闭。公开桥接上受保护检查不可用时返回阻断决定。
   Worker 会在回调后重新抛出工具直接抛出的异常，请在源头脱敏。中断、PTY 和后台输出（含超时转后台命令）不在覆盖范围内。
 - **辅助观察上限**：当工具某阶段无配置检查且辅助观察触及大小或次数上限时，AW 核实调用身份、
   记录审计缺口并放行工具。未命中任何选择器的超限回调在 Service 核实关联身份、受管调用参数且确认无已有事件占用后也可放行。
@@ -230,12 +233,15 @@ spec:
       sdk: {profiles: [mcp.client.ts]}
 ```
 
-2. 选择托管启动或应用自主启动：
+2. 将 `config` 设为配置文件的绝对路径，将 `target` 设为 SDK 目标。选择启动方式。
 
-   - **托管启动（`aw run`）**：将 `config` 设为配置绝对路径、`target` 设为 SDK 目标，执行
+   - **托管启动**。执行
      `aw run --config "$config" --agent "$target"`。AW 以 `required` 模式启动应用，管理预加载文件与进程组，
      并在进程组退出后清理文件。如果进程退出时未确认 SDK 排空，`aw run` 报告
      `source_cleanup_unconfirmed` 并以非零退出。
+   - **直接启动**。将 `directory` 设为新私有目录的绝对路径。
+     执行 [`aw instance exec --config "$config" --agent "$target" --directory "$directory"`](../../../../user-guide/zh/aw/cli-reference.md#aw-instance-exec)。
+     应用保留受监管的 PID。SDK 自动连接服务。AW 不检查就绪或清理回执。应用退出后，删除该目录。
    - **应用自主启动（`aw instance setup`）**：将 `directory` 设为私有绝对目录并生成启动环境：
 
 ```bash
@@ -247,6 +253,12 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    `aw connect --config "$config" --sdk-pid APPLICATION_PID` 挂接并记录返回的 `application_id`；
    空闲时可用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` 断开。
    应用退出后删除 `setup` 列出的启动文件。
+
+   在 Node.js 中，自动释放 Scope 失败时，SDK 保留同步或异步调用的结果、异常或取消原因。
+   Worker 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
+   如需在退出前确认清理完成，从 `@anolisa/aw-sdk/profile-preload` 导入
+   `preloadedProfileSource`，执行 `await preloadedProfileSource.teardown()`。
+   单独处理 `source_cleanup_unconfirmed`，保留原调用结果。
 
 3. 如需检查或直接向 SDK 传递 Descriptor，执行
    `aw config descriptor --config "$config" --agent "$target"` 并将输出安装为 `0400`。
@@ -293,7 +305,7 @@ sha256sum /opt/app/profiles/tools.json
    （使用与应用一致的包导出入口）。
 
 3. 将文件绝对路径与摘要填入
-   [`sdk.profile_files`](../../../../user-guide/zh/aw/configuration.md)，再按上文执行 `aw run` 或
+   [`sdk.profile_files`](../../../../user-guide/zh/aw/configuration.md)，再按上文执行 `aw run`、`aw instance exec` 或
    `aw instance setup`。
 4. 通过应用实际入口触发一次拒绝调用，确认被包装工具未产生任何副作用。
 
@@ -302,7 +314,34 @@ sha256sum /opt/app/profiles/tools.json
 将其复制到已安装 AW SDK 的应用目录，按实际入口调整包名、版本与参数映射（示例假设 `app-tools@1.0.0`
 导出同步 `run(input)`），在无同名 `tools.json` 的目录执行 `node custom-profile.mjs && sha256sum tools.json`。
 
+### 标记同步工具的执行线程
+
+线程标记默认关闭。启用时，向 `ProfileSource.probe()` 同时传入两个参数。
+Python 使用 `thread_carrier` 和 `session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。
+宿主持有 `SessionCarrier` 或 [`TidCarrier`](../providers/sec-core.md#自定义-sdk-工具的线程归属)，
+并保持载体可用，直至所有调用结束。传入派发时的非空白 epoch 字符串，或提供按已准入会话 ID
+返回该字符串的同步函数。
+
+SDK 仅在已准入的 `call: "sync"` 工具执行期间标记调用线程。工具返回或抛出异常时，SDK 恢复原标记。
+调用被拒绝、进入 `native_fallback` 或目标为 `async`、`sync_iter`、`async_iter` 时，
+SDK 跳过 epoch 查询和标记发布。请让工具返回已完成的结果。若已标记的工具返回可等待对象、
+Promise 或迭代器，SDK 会在工具执行后报错。若异常的 `tool_executed`（Python）
+或 `toolExecuted`（TypeScript）为 true，请勿重试该工具。
+
 ### 验证顺序与边界事项
+
+Python 限制同步 Profile 调用等待事件循环的时间。Node.js 限制每次等待 Profile Worker 回复的时间。
+取消异步调用后，调用方结束等待。Worker 保留 Scope，直到已取消的 RPC 清理完成。
+未收到回复时，SDK 可能报告 `source_unavailable`。重试前请检查执行标记。
+
+使用 `native_fallback` 时，如果已准入的后置观察在本地等待超时，SDK 可为默认的
+`$aw.observe` 步骤和配置了 `best_effort` 的步骤保留当前可交付的结果。
+所有受影响步骤都必须使用 `on_error: report` 且没有控制效果。
+SDK 仍传递 Hook 明确返回的错误和取消原因。受保护的结果须通过强制检查后才能交付。
+
+在 Python 中检查 `ProfileSource.last_bridge_code`，在 Node.js 中检查 `ProfileSource.lastBridgeCode`。
+初始值分别为 `None` 和 `undefined`。SDK 在上述超时后交付结果时，将该值设为 `source_unavailable`。
+同一 Profile 的所有并发调用共享该值。后续调用成功时保留该值。
 
 - **固定阶段顺序**：双语言 SDK 均按 `probe()`（检查声明与已加载目标）-> `install()`（安装导入钩子）->
   `verify()`（加载自定义模块并核验指纹和包装；内置目标仍按需加载）-> `activate()`（注册前复查绑定）执行。
@@ -490,6 +529,10 @@ asyncio.run(main())
   （支持 `required` 与 `native_fallback`）。每次请求开启一个独立会话（TypeScript 用
   `source.withSession(...)`／`source.session(...)`，Python 用 `async with source.session(...)`），
   持有单一 `Admission` 与不可变 `Task`。缩小会话事件列表无法跳过已准入路由（报 `source_route_coverage_incomplete`）。
+- **审批事件**。在 `LanguageSource.create` 中设置 `onApprovalRequested`（TypeScript）或
+  `on_approval_requested`（Python）后，省略 `events` 或按任意顺序传入默认集合
+  （`input.submit`、`tool.before`、`tool.after`），SDK 会自动加入 `permission.request`。
+  使用其他事件集合时，如需处理原生审批提示，请显式加入 `permission.request`。
 - **压缩观察**：在 Source 事件列表中加入 `compact.before`，配置 `observe` 步骤与 `on_error: report`。
   选定压缩内容后、首次折叠或生成摘要前调用 `await session.compactBefore("automatic")`（TypeScript）或
   `await session.compact_before("automatic")`（Python），按需使用 `manual` 或 `unknown`。
@@ -503,8 +546,13 @@ asyncio.run(main())
   与 `instrument`，Python 提供 `wrap_input`、`wrap_tool` 与 `instrument`。被阻断的 `input.submit` 和
   `tool.before` 在原生执行前抛出 `SourceDenied`。包装器在准入前深拷贝普通 JSON 参数，供提取与原生执行
   （含流首次读取）共用。类实例等自定义参数须提供 `snapshotArg`（TypeScript）或 `snapshot_arg`（Python）
-  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）；缺少回调或返回原对象报
-  `source_input_snapshot_required`。可在 `toolMethods`／`tool_methods` 中逐方法设置（Python 也支持在
+  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）。
+  TypeScript 的 `Uint8Array` 和 Python 的 `bytes` 等二进制参数也需要快照
+  （Python 示例为 `lambda v: memoryview(v).tobytes()`）。
+  使用 `extractInput` 或 `extract_input` 生成无损 JSON 投影。
+  缺少快照回调或返回原对象会触发 `source_input_snapshot_required`。
+  仅当参数是 Python 内置 `bytes` 类型的空对象时，快照回调可以返回原对象。
+  可在 `toolMethods`／`tool_methods` 中逐方法设置快照回调（Python 也支持在
   `instrument` 上设置默认值）。自定义提取器须读取参数副本并覆盖所有策略检查字段，SDK 会在派发前复核投影。
 - **工具执行上下文**。要在嵌套操作中识别当前工具，Python 调用 `aw_sdk.sources` 的
   `current_execution_context()`，Node.js 调用 `@anolisa/aw-sdk/sources` 的
@@ -512,6 +560,10 @@ asyncio.run(main())
   `task_id`、`session_id`、`call_id` 和 `tool_name`，在 Node.js 中包含
   `taskId`、`sessionId`、`callId` 和 `toolName`。任务 ID 标识已准入的子 Scope。
   这些字段仅用于关联操作。SDK 在被包装的原生工具调用及其管理的每次流操作期间设置上下文。
+  对于 `ProfileSource` 工具，上下文沿用 Hook 选定的会话 ID 和调用 ID。
+  如果映射的 ID 在准入期间发生变化，SDK 会在原生执行前拒绝已变更的调用。
+  嵌套的同步操作可按会话 ID 选择宿主已有的[线程归属绑定](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
+  宿主须保留该绑定已确认的 Task 和会话 epoch。
   嵌套调用结束时恢复调用方的上下文。被拒绝的调用不会发布身份。原生回退期间、调用范围外，
   或异步工作在所属操作结束后恢复执行时，读取函数返回 `None`（Python）或 `undefined`（Node.js）。
 - **流与结果收集**：在 TypeScript 中，如需 SDK 管理流清理或收集工具结果，使用 `wrapInputStream`、
@@ -525,9 +577,14 @@ asyncio.run(main())
   再恢复插桩方法并释放 Task。Python 会取消阻塞中的原生读取；Node 请将 `session.signal` 传给阻塞读取
   （需合并调用方取消时用 `AbortSignal.any` 合并后同时传给读取与 `extractSignal`；直接作为参数传入的
   `AbortSignal` 按引用保留）。若超过关闭超时（默认取会话超时，可用 `{ timeoutMs }`／`timeout_ms` 覆盖），
-  关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
+  显式关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
   `source.close()`，期间发生的原生清理失败会在重试时抛出）。`source.close()` 开始后，现有会话并发关闭，
   新会话报 `source_closed`。
+- **自动关闭**。在 Python 中用 `async with` 管理 Source 或会话，在 TypeScript 中用
+  `source.withSession()` 管理会话。清理失败时，SDK 保留原返回值、异常或取消。
+  读取 `source.last_cleanup_code` 或 `source.lastCleanupCode` 查看最近一次自动关闭失败的
+  AW 错误码或 `source_cleanup_unconfirmed`。后续成功不会清除此记录。
+  保留会话对象，调用 `await session.close()` 核实该会话的清理结果。方法恢复失败时，停用受影响的对象。
 - **单会话插桩**：同一对象实例的同一方法同一时刻仅允许一个活动 `SourceSession` 插桩
   （重复报 `source_already_instrumented`）。并发会话请按请求创建对象实例或直接包装函数。
 
@@ -537,7 +594,9 @@ asyncio.run(main())
 
 - **开启选项**：在 `LanguageSource.create(...)` 中传入 `replaceInput: true`、`replaceResult: true`、
   `withholdResult: true`（Python 为 `replace_input=True`、`replace_result=True`、`withhold_result=True`）。
-  路由确认会拒绝未声明对应效果或故障动作的策略步骤。
+  路由确认会拒绝未声明对应效果或故障动作的策略步骤。审批步骤要求对应事件声明 `ask`，
+  `on_error: block` 要求对应事件声明 `block`。SDK 仅接受 `report`、`block` 和
+  `withhold_result` 三种 `on_error` 值。路由省略 `on_error` 时，SDK 按 `report` 处理。
 - **`replace_input`**：`tool.before` 返回获准修改后的参数时，`wrapTool`／`wrap_tool` 安全重建普通 JSON
   object/dict（或调用 `applyInput`／`apply_input`）并在执行前复核投影；不支持的形态以
   `source_input_replace_unsupported` 失败关闭。
@@ -602,17 +661,188 @@ SDK 在本地计算 SHA-256，AW 仅收到
 [模型元数据](../providers/protocol.md#模型发送与上下文压缩)。通用函数 Profile 无法凭请求对象确认发送边界，
 内置 Agent 入口另行验收。
 
+## 在 Linux 上直接写入线程身份
+
+可信宿主提供派发时的身份，且读取端支持以下布局时，可使用 SDK 的可选写入器。
+部署前先确认双方使用同一布局。[注册表载体](../providers/sec-core.md)沿用独立的 16 字节记录。
+
+1. 为每个进程实例创建清零的可写 `BPF_F_MMAPABLE` 数组。使用 1,024 条记录、
+   32 位键和 1,024 字节的值。只委托该数组的文件描述符。测试可用相同总大小、
+   权限为 0600 的私有文件。
+2. Python 从 `aw_sdk.session_writer` 导入 `SessionWriter`，调用
+   `writer = SessionWriter(fd)`。Node.js 先[编译原生扩展](../providers/sec-core.md)，
+   从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSessionWriter`，在工作线程调用
+   `const writer = createSessionWriter(fd)`。创建完成后可以关闭原描述符。
+3. 每个写入器配一个宿主回调。每次写入非空身份前，回调须根据当前授权核验 SDK 实例、原始会话和派发代次。
+   不匹配时拒绝调用并保持原表项。写入器只存储传入的身份。
+   在执行线程上按顺序写入 SDK 实例 ID、会话 ID 和原始派发代次。
+   Python 传入三元组，JavaScript 传入含 `instanceId`、`sessionId` 和 `sessionEpoch` 的对象。
+   确认写入返回真值后再执行工具。在 `finally` 中恢复上层身份，最外层用 `None` 或 `null` 清除。
+   恢复失败时停用工作线程。全部调用结束后执行 `writer.close()`。
+
+读取端按已核验的进程实例选择数组。索引为 `local_tid % 1024`。
+每条记录含两个本机字节序的 64 位整数，随后是按上述顺序排列、尾部补零的 UTF-8 字段，
+分别占 256、512、240 字节。字段内含 NUL 或超长时写入失败。记录已占用时，其他写入器会被拒绝。
+
+按 acquire 语义读取偏移 8 的序号。复制偏移 0 的线程标识和偏移 16 开始的三个字段。
+确保复制在第二次读取序号前完成。要求两次序号相等且为偶数，线程标识等于
+`(local_tgid << 32) | local_tid`，三个字段均非空。使用写入端 PID 命名空间的进程和线程编号。
+允许访问前，读取端还需按生效策略核验身份和代次。表项仅表示执行身份，宿主提供策略和读取端。
+
+### 发布 AgentSight v3 身份摘要
+
+在 Linux x86_64 上联调候选 ABI 时，可使用源码中的可选写入器。
+已发布的 0.3.1 SDK 尚未提供此写入器。宿主为每次会话生命周期提供唯一键，
+向策略下发端和工具派发端传递同一个键。排队任务保留原键。重建会话时使用新键。
+
+#### 按部署配置选用载体
+
+派发工具前，在每个 Python 工作进程和每个 Node.js Worker 中各初始化一次。
+传入已确认准入的 `task` 或它所属的 AW 根实例 ID。两者同时提供时，ID 必须一致。
+按宿主选择入口。
+
+| 宿主 | 调用 | 关闭时的返回值 |
+| --- | --- | --- |
+| Python SDK | `aw_sdk.deployment.open_optional_session_carrier(task=task)` | `None` |
+| QwenPaw | `aw_sdk_qwenpaw.open_optional_sight_carrier(task=task)` | `None` |
+| Node.js | 从 `@anolisa/aw-sdk/tid-carrier` 导入并调用 `openOptionalSightSessionWriterSync({ task })` | `null` |
+
+显式布尔参数 `enabled` 优先。省略该参数时，显式传入 socket 路径、对端 UID、超时、
+登记 ID、实例键、FD 或交付数据中的任一项即可启用 Sight。Node.js 忽略值为 `undefined` 的选项。
+只传身份信息或未传参数时，设置 `AW_SIGHT_CARRIER_ENABLED=1` 启用 Sight。
+该变量未设置或值为 `0` 时，工厂跳过原生依赖加载、连接和映射。工厂读到其他值时报错。
+
+使用可信环境。显式参数优先于对应环境变量。
+通过 socket 交付时，设置 `AW_SIGHT_CARRIER_PEER_UID`，按需设置 `AW_SIGHT_CARRIER_SOCKET`。
+用 `AW_SIGHT_CARRIER_AW_INSTANCE_ID` 指定 AW 根实例。
+用 `AW_SIGHT_CARRIER_REGISTRATION_ID` 和 `AW_SIGHT_CARRIER_INSTANCE_KEY` 核对发送方的 UUID。
+使用启动器交付的 FD 时，提供 `fd`、`handoff` 和预期登记 ID，省略 socket 选项。
+按下文要求核验交付和就绪状态。
+
+对每个已准入的 Task，在 Python 中调用 `carrier.bind_session(task, session_key)`，
+在 Node.js 中调用 `writer.bindSession(task, sessionKey)`。用 `await binding.run(operation)` 执行工具。
+直接向 Python 线程池提交任务时，在执行线程调用 `binding.run_sync`。
+需要延后调用同步回调时，在工具内用 `carrier.capture` 绑定回调。
+
+使用 QwenPaw 插件时，向 `QwenPawPlugin` 传入 `tid_carrier=carrier`。
+在 `carrier.request(session_id, session_key)` 上下文中处理完整回复。
+QwenPaw 在关闭流和清理已挂起的工具时保留最后一次标记。
+
+正常退出时，停止派发，等待全部调用结束。用 `binding.close()` 逐一关闭绑定，
+再调用 Python 的 `carrier.close()` 或 Node.js 的 `writer.close()`。
+写入器忙时报告 `tid_carrier_busy`。等待在途任务完成后再重试关闭。
+如需提前撤销某个绑定，关闭该绑定。后续受保护的入口会报 `tid_carrier_session_unacknowledged`。
+其他绑定仍可继续使用。
+
+如果 Python 报告 `tid_carrier_cleanup_timeout`，该载体的所有绑定都会拒绝新调用和挂起工具的正常恢复，
+并报告 `tid_carrier_cleanup_fenced`。等待清理完成。关闭该载体并新建载体，然后再派发工具。
+
+#### 在工作进程启动时直接接收标记表
+
+在实际写表的工作进程中，派发工具前调用一次可选的 SDK 客户端。
+Node.js 需重新[编译原生扩展](../providers/sec-core.md)。
+从可信部署配置取得监听方 UID（`peer_uid` 或 `peerUid`）。
+使用已准入的 AW 实例 ID（`aw_id` 或 `awId`）在本地核对任务归属。
+
+```python
+from aw_sdk.sight_session_writer import SightSessionWriter
+
+writer = SightSessionWriter.connect(peer_uid=peer_uid, aw_instance_id=aw_id)
+```
+
+```js
+import { connectSightSessionWriterSync } from "@anolisa/aw-sdk/tid-carrier";
+
+const writer = connectSightSessionWriterSync({ peerUid, awInstanceId: awId });
+```
+
+客户端按下列顺序选用首个已配置的路径。使用可信的运行环境，保护端点及其父目录，防止其他进程替换端点。
+
+1. 显式指定的绝对路径（Python 首个位置参数或 Node.js 的 `socketPath`）。
+2. 环境变量 `AW_SIGHT_CARRIER_SOCKET`。
+3. `/run/agent-sec-core/carrier.sock`。
+
+工作进程通过 `AF_UNIX/SOCK_SEQPACKET` 连接并核验监听方 UID。
+发送方须先核验连接进程、登记归属、Map ID 和数组规格。
+在一个报文中通过 `SCM_RIGHTS` 发送一个 FD，并附上 `[3, 1024, 64, status]`。
+UTF-8 JSON 正文最多 4096 字节。工作进程须能建立共享可写映射，无需读取
+`/proc/self/fdinfo` 或调用 `bpf()`。
+
+SDK 要求 `status.carrier_abi = 3`，且 `status.registration_id` 和
+`status.instance_key` 均为非零 UUID。发送方从 Runtime 登记记录提供这两个值。
+宿主有独立登记记录时，可传入一个或两个预期值。Python 使用 `registration_id` 和
+`instance_key`，Node.js 使用 `registrationId` 和 `instanceKey`。不匹配时停止交付。
+
+映射成功后，SDK 在同一连接发送 `{registration_id, carrier_abi: 3}`，
+随即关闭连接及收到的 FD。接收超时默认为 1000 毫秒，取值范围为 1 至 60000 毫秒。
+
+失败时保持受保护任务暂停。发送方须核验回执。等待策略生效并确认防护覆盖后，
+按下方第 3、4 步使用和关闭写入器。
+
+#### 使用可信启动器交付的描述符
+
+1. 由可信启动器核验接收方、PID 命名空间、实例、Map ID 和数组规格。
+   使用带 `BPF_F_MMAPABLE` 的可写数组，键为 32 位，共 1,024 项，每项 64 字节。
+   通过私有通道交付设有 close-on-exec 的 FD 和 `[3, 1024, 64, status]`。
+   要求 `status.carrier_abi = 3`。工作进程只需能建立共享读写映射。
+   即使数组大小相同，写入器也会拒绝 v2 交付。
+2. 从可信登记数据取得预期的 AgentSight 登记 UUID 和 AW 实例 ID。
+   写入器会核对 `status.registration_id` 与预期 UUID 是否一致。
+   请区分登记 UUID、`status.instance_key` 和 AW 实例 ID。
+   Python 从 `aw_sdk.sight_session_writer` 导入 `SightSessionWriter`。
+   Node.js 重新[编译原生扩展](../providers/sec-core.md)，
+   从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSightSessionWriter`。
+
+   ```python
+   writer = SightSessionWriter(
+       fd, handoff, registration_id=registration_id, aw_instance_id=aw_id
+   )
+   ```
+
+   ```js
+   const writer = createSightSessionWriter(fd, handoff, {
+     registrationId, awInstanceId: awId,
+   });
+   ```
+
+3. 构造完成后关闭借出的 FD。确认映射成功后再回执。等待该会话的授权生效。
+   在实际执行线程上使用已确认的 SDK 任务和原键调用同步工具。
+
+   ```python
+   result = writer.run_tool_sync(task, session_key, operation)
+   ```
+
+   ```js
+   const result = writer.runToolSync(task, sessionKey, operation);
+   ```
+
+4. 确认嵌套调用结束后恢复外层标记，最外层调用结束后清空表项。
+   恢复失败时停用该工作线程。全部调用结束后执行 `writer.close()`。
+
+会话键必须包含非空白字符，不能带控制字符，UTF-8 编码最长 256 字节。
+写入器依次拼接 `agentsight/session-carrier/v3`、一个 NUL 字节和会话键的
+UTF-8 原始字节，再计算 SHA-256。`a` 的摘要为
+`5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525`。
+仅在布局测试中使用 `test_file=True` 或 `testFile: true`，传入权限为 0600、
+大小为 65,536 字节的私有文件。该文件没有防护能力。
+
+自行管理发布与恢复的宿主可以直接调用写入器。Python 从写入器模块导入
+`SessionKeyIdentity` 并传入 `SessionKeyIdentity(aw_id, session_key)`，
+JavaScript 传入 `{ instanceId: awId, sessionKey }`。用 `None` 或 `null` 清除标记。
+每次操作前确认写入成功。写入器拒绝槽位冲突，也拒绝在线程带标记时切换发布方式。
+宿主负责确认策略就绪并将身份传递到各执行线程。
+
 ## 安装与连接
 
 1. 在应用目录安装核心候选 tarball，并按需安装所用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.2.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.2.tgz
 ```
 
 2. 在应用用户持有的私有目录配置绝对状态目录与 socket 路径，并以同一用户独立启动 Service：
@@ -621,8 +851,9 @@ npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
 aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 ```
 
-   SDK 从不启动 Service 或 Agent。选择 `native_fallback` 时，目标下所有已启用事件均须设 `required: false`；
-   Provider 的明确拒绝仍会生效。
+   SDK 从不启动 Service 或 Agent。只有目标没有必需事件时，才能选择 `native_fallback`。
+   检查目标下适用的已启用事件。只要事件设为 `required: true`，或任一适用步骤声明了
+   `assurance: enforce`，该事件就是必需的。Provider 的明确拒绝仍会生效。
 
 3. 如需显式控制 Qoder 生命周期（配置式桥接示例见 `@anolisa/aw-sdk-qoder` 内的 `examples/qoder.mjs`）：
    - 构造 `Instance` 时显式传入 `endpoint`、`target` 和 `availability`。配合使用 `qoderProfile`、
@@ -640,9 +871,13 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | 方法 | 作用 |
 | --- | --- |
 | `await instance.connect()` | 执行一次有界连接尝试。仅在 `native_fallback` 下传输不可用或登记未完成时返回 `false`。 |
-| `instance.start()` | 启动单一后台重连循环。通过 `state` 与 `lastError` 查看状态。 |
-| `await instance.stop()` | 停止后台重连。不影响共享 Service 与原生 daemon。 |
-| `await instance.close()` | 停止重连并释放本应用的 Scope 与登记。不影响 Service 与 daemon。 |
+| `instance.start()` | 启动单一后台重连循环。应用工作结束后，即使后台仍在尝试连接，Node.js 也可自然退出。如需等待结果，调用 `await instance.connect()`。通过 `state` 与 `lastError` 查看状态。 |
+| `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
+| `await instance.retryRelease()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
+| `await instance.close()` | 停止后台工作，尝试释放所有剩余 Scope 和实例登记。原生 daemon 和共享 Service 继续运行。 |
+
+Node.js SDK 尝试将诊断写到标准错误输出。管道已满或关闭、套接字处于阻塞模式、
+流归 Worker 所有时，SDK 可能丢弃这条诊断。请检查 SDK 状态和显式关闭结果，确认清理情况。
 
 ## 可用性与任务归属
 
@@ -651,8 +886,10 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `required` | 拒绝操作 | 保留错误或拒绝 |
 | `native_fallback` | 有界检测后返回中性 AW 回调 | 保留错误或拒绝 |
 
-- **超时边界**：生命周期 RPC 默认超时 1000 ms；回调 RPC 至少覆盖准入事件预算加 1000 ms 传输余量，
-  Service 在有序步骤间共享同一事件截止时间。
+- **超时边界**。生命周期 RPC 默认超时为 1000 ms。`LanguageSource.create()` 为注册（`register_sdk`）和
+  打开任务 Scope（`open_scope`）分别提供 5000 ms 的默认超时。Service 在这两个阶段都会发现 Provider。
+  显式指定的 `timeoutMs` 适用于所有生命周期 RPC。
+  回调 RPC 至少覆盖准入事件预算加 1000 ms 传输余量。Service 在有序步骤间共享同一事件截止时间。
 - **失联与恢复**：首次传输故障使当前连接退役。`native_fallback` 下活动任务固定为回退，后续回调立即返回；
   `required` 下活动任务保持失败，恢复前拒绝新受保护任务。两种模式的后台重连均重试传输不可用，
   但遇到明确协议或配置错误即停止。恢复时重新登记并确认 Ready，仅作用于新任务。AW 从不重放回调、工具或结果未知的
@@ -663,6 +900,154 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 - **事件清理**：Service 仍可达时，失败或取消的回调 RPC 会先排空该事件再抛出错误。原生代码在有序步骤间提前结束时，
   调用 `await task.closeEvent(hook, originalPayload)`（即使调用方 signal 已取消，仍使用独立有界请求执行清理）。
   成功关闭后 Task 保持可用，且阻止迟到步骤重开该事件。
+
+## 在工具执行线程上标记派发身份
+
+运行时提供同步线程写入函数并负责确认策略就绪时，使用 `SessionCarrier`。每个写入函数复用一个实例。
+首次访问私有数据前，确认策略已生效且 SDK Task 已获确认。使用可信派发携带的会话 ID 和代次。
+任务恢复时沿用原代次。写入函数须核对 SDK 实例并拒绝过期代次。
+
+示例中的文件读取函数由应用提供，在调用线程上同步执行。`publish` 接收只读身份。
+Python 字段为 `instance_id`、`session_id`、`session_epoch`，Node.js 字段为
+`instanceId`、`sessionId`、`sessionEpoch`。将身份写入当前线程。收到 `None` 或 `null` 时清除标记。
+仅在写入成功后返回 `true`（Python 使用 `True`）。拒绝写入时保留原状态。
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+在运行时管理的线程上调用同步工具。若任务由其他线程执行，在实际工作线程内调用载体。
+工具返回或抛出异常时，SDK 恢复上一层标记。恢复失败时立即停用该 Worker，防止其他任务复用该线程。
+异步调度、生成器和 Node.js 的 `fs.promises` 需在此边界之外处理。
+若工具返回异步可迭代对象，SDK 会在读取前抛出 `tid_carrier_unsupported_tool` 错误。
+
+此路径无需 Slot 注册表或策略 RPC。应用提供写入函数，并单独验证防护效果。
+使用现有 Linux 数组 ABI 时，参见 [TidCarrier](../providers/sec-core.md)。
+
+### 在 Node.js 异步回调间传递身份
+
+每个事件循环使用一个 `AsyncSessionCarrier`。提供同步且不会重入的写入函数。
+在返回的 Promise 完成前，保持已确认的 SDK Task 有效。使用可信派发提供的原始 `sessionKey`。
+为每个会话生命周期分配唯一键。同名会话重建时使用新键。排队任务保留原键。
+键必须为非空白字符串，UTF-8 编码不超过 256 字节，且不含控制字符。载体保留键的原值。
+
+写入函数收到冻结的 `{ instanceId, sessionKey }` 时发布标记，收到 `null` 时清除标记。
+每次写入成功后返回 `true`。让工具返回一个原生 Promise，覆盖本次调用的全部异步工作。
+
+```js
+import { AsyncSessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+import { readFile } from "node:fs/promises";
+
+const carrier = new AsyncSessionCarrier(publish);
+const data = await carrier.runTool(task, sessionKey, () => readFile(path));
+```
+
+多次或并发调用工具时，只需绑定一次可信的会话键。每次 `binding.run` 都使用原 Task 和连接。
+任一项更换后，在新准入完成后重新绑定。下例依次读取 `paths` 中的文件。
+`signal` 与创建 Task 时传给 `instance.task({ signal })` 的信号相同。
+
+```js
+const binding = carrier.bindSession(task, sessionKey);
+try {
+  for (const path of paths) {
+    await binding.run(() => readFile(path, { signal }));
+  }
+} finally {
+  binding.close();
+}
+```
+
+默认情况下，调用 `binding.close()` 后，`AsyncSessionCarrier` 允许已接收的调用完成。
+新调用会报 `tid_carrier_closed`。在已接收的调用全部结束前，保持 Task 有效。
+
+可选 Sight 写入器使用 `revokeOnClose: true`。也可以用
+`new AsyncSessionCarrier(publish, { revokeOnClose: true })` 选择此行为。
+关闭绑定后，新调用和已绑定回调的入口立即报 `tid_carrier_session_unacknowledged`。
+在途调用恢复时，载体停止发布该键。原本会成功的在途调用在结束时报同一个错误。
+普通 Promise 后续代码仍可在没有标记的情况下执行。用 `bindCallback` 绑定每个受保护的入口。
+如需取消在途操作，将 Task 的取消信号传给各工具。工具另有取消信号时，用 `AbortSignal.any` 合并。
+在实际访问资源时独立执行权限检查。
+
+Node 创建异步资源时，载体记录当前派发。进入回调时，载体发布该身份。
+每次返回时恢复先前的标记，同一资源嵌套调用时逐层恢复。在派发外创建的异步资源按空标记执行。
+操作完成后，脱离该操作的任务失去这份身份。为后台操作单独申请执行周期。
+在每个 Worker 中创建独立载体。避免在同一线程混用多个写入函数。
+
+共享 EventEmitter 在发送方的上下文中调用监听器。如果监听器属于注册它的派发，
+在 `runTool` 或 `binding.run` 内调用 `carrier.bindCallback(onMessage)`。用返回的函数注册和移除监听器。
+下例中，`emitter` 是共享事件源，`onMessage` 处理事件，`drain()` 等待本次派发的全部工作完成。
+
+```js
+await carrier.runTool(task, sessionKey, async () => {
+  const listener = carrier.bindCallback(onMessage);
+  emitter.on("message", listener);
+  try {
+    await drain();
+  } finally {
+    emitter.off("message", listener);
+  }
+});
+```
+
+绑定函数在入口核验原 Task 并发布捕获的键，在监听器返回或抛出异常时恢复发送方标记。
+绑定失效或发布失败时，绑定函数在进入监听器前同步抛出异常。请在调用点处理异常。
+绑定监听器无法延长派发周期。若敏感操作需要入口检查，请在 `await` 后通过绑定函数执行各项操作。
+
+入口写入失败时，工具不会执行。后续写入失败时，载体停止接受新任务，当前调用无法成功返回。
+如果工具和标记恢复同时失败，`runTool` 报告 `tid_carrier_publication_failed`，并在 `cause` 中保留工具异常。
+钩子失败后回调仍可能执行。停止新派发并停用受影响的工作线程。禁止重试效果未知的操作。
+强制隔离需要独立的执行端防护。
+
+#### 可选的 libuv 文件线程池实验
+
+SDK 包含 `examples/libuv`。JavaScript 发布只覆盖调用线程。可选的启动器示例将 v3 摘要传给文件工作线程。
+验证环境为 Linux x86-64、原版 Node 24.14.0 和 libuv 1.51.0。
+使用 libbpf 1.2.2 在具备 BPF 原子操作的 5.10.134 内核和 6.6 内核上通过冒烟测试。
+请核验每个目标内核和 Node 构建。
+
+在初始 PID 命名空间中使用可信启动器和 libbpf 1.2 或更高版本。
+内核须支持 PID 命名空间辅助函数和 64 位 BPF 原子比较交换。
+提供私有、可写、可映射的 BPF 数组，共 1024 行，每行 64 字节。
+核验 AgentSight v3 交付信息。让匹配的写入函数使用同一张表。仅检查布局无法确认摘要格式。
+首次执行受保护操作前，确认派发键对应的策略已就绪。默认的 `createSessionWriter` 使用另一种布局。
+
+1. 核对 Node 构建和私有符号 `uv__work_submit`、`uv__fs_work`、`uv__fs_done`。
+   验证该构建的参数布局与文件调度路径。核验程序对象和表的归属。
+2. 在 exec 前暂停新建的子进程。将 `aw_uv_attachment` 初始化为零。
+   调用 `attach.h` 中的 `aw_uv_attach`，传入宿主机子进程 PID、已核验的 Node FD、表 FD 和程序对象路径。
+   加载或挂载失败时，保持启动门关闭并停止子进程。成功后执行同一个二进制文件。
+   保持挂接至子进程退出。仅启动器持有 BPF 权限。
+3. 完成受控文件操作后调用 `aw_uv_read`。确认错误数为零，进入和清理计数相同且大于零。
+   排空时提交数应等于进入数加取消数。子进程退出后调用 `aw_uv_detach`。
+   对于不支持的构建、槽位冲突或覆盖未确认的情况，拒绝受保护任务准入。
+
+探针跟踪文件线程池提交，回收已取消的请求。探针无法阻止系统调用。
+其他线程池、io_uring 和子进程不在覆盖范围内。在隔离主机上执行特权冒烟测试前，先审查源码。
+进入 `examples/libuv` 的私有副本，将 `NODE_BIN` 设为已核验的 Node 绝对路径。
+在每个目标内核上运行 `--check`。它加载实际的探针程序，检查内核能力和启动器权限。
+预期输出 `libuv session profile loaded without attaching probes`。
+再运行 Node 测试，确认挂载和文件线程池执行，预期输出 `libuv session smoke passed`。
+
+如果验证器对 `enter_file` 报告 `BPF_STX uses reserved fields`，
+请检查内核是否支持 `BPF_CMPXCHG`。仅凭内核版本号无法确认是否回移了该能力。
+检查失败时保持此路径关闭。SDK 写入函数和探针必须以原子操作认领表行。
+
+```sh
+clang -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -c session.bpf.c -o session.bpf.o
+cc -Wall -Werror -O2 smoke.c -lbpf -o smoke
+timeout 15s sudo ./smoke --check
+timeout 15s sudo ./smoke "$NODE_BIN"
+```
 
 ## 协作式 attach 与 detach
 

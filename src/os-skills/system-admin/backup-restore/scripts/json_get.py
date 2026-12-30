@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Read a dotted JSON field from stdin without eval."""
+
+import json
+import re
+import sys
+
+
+def reject_constant(token: str):
+    raise ValueError(f"non-standard number {token}")
+
+
+def reject_duplicate_keys(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON key")
+        fields[key] = value
+    return fields
+
+
+def configure_streams():
+    """Force UTF-8 on inherited stdio so the caller's locale cannot corrupt JSON."""
+    for stream, encoding, errors in (
+        (sys.stdin, "utf-8-sig", "strict"),
+        (sys.stdout, "utf-8", "strict"),
+        (sys.stderr, "utf-8", "backslashreplace"),
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding=encoding, errors=errors)
+        except (ValueError, OSError, AttributeError):
+            continue
+
+
+def write_output(output):
+    """Write one line as UTF-8 even if stdout still uses a legacy codec."""
+    text = output + "\n"
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        buffer.write(text.encode("utf-8"))
+    finally:
+        sys.stdout.flush()
+
+def reject_invalid_unicode(value):
+    """Reject lone surrogates anywhere in the decoded document."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("unpaired surrogate in input") from exc
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
+def load_json(stream):
+    try:
+        data = json.load(
+            stream,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+        reject_invalid_unicode(data)
+        return data
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def get_path(data, path):
+    if not path or path == ".":
+        raise ValueError("path must name at least one field")
+    current = data
+    fields = path[1:] if path.startswith(".") else path
+    for key in fields.split("."):
+        if not key:
+            raise ValueError(f"empty path segment in {path!r}")
+        if not isinstance(current, dict):
+            raise ValueError(f"cannot read {key!r} from non-object value")
+        if key not in current:
+            raise ValueError(f"missing field {key!r}")
+        current = current[key]
+    return current
+
+
+def format_value(value):
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def main(argv):
+    configure_streams()
+    if len(argv) == 2 and argv[1] in ("-h", "--help"):
+        write_output("Usage: json_get.py <dotted.path>  (reads JSON from stdin)")
+        return 0
+    if len(argv) != 2:
+        print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)", file=sys.stderr)
+        return 2
+    try:
+        data = load_json(sys.stdin)
+        value = get_path(data, argv[1])
+        output = format_value(value)
+        # stdout may allow surrogateescape, silently producing invalid UTF-8.
+        if re.search(r"[\ud800-\udfff]", output):
+            raise ValueError("unpaired surrogate in field value")
+        write_output(output)
+    except (ValueError, RecursionError) as exc:
+        print(f"json_get: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

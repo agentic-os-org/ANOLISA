@@ -92,17 +92,12 @@ fn dispatch(
     if !before && !(value["operation"] == "post_tool" && value["event"]["name"] == "tool.after") {
         return Err("unsupported_operation_event");
     }
-    let rewrite = before
-        && value["allowed_effects"]
-            .as_array()
-            .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_input"));
-    if !rewrite
-        && !value["allowed_effects"].as_array().is_some_and(|effects| {
-            effects
-                .iter()
-                .any(|effect| effect == if before { "block" } else { "replace_result" })
-        })
-    {
+    let effects = value["allowed_effects"]
+        .as_array()
+        .ok_or("replacement_not_admitted")?;
+    let admitted = |name: &str| effects.iter().any(|effect| effect == name);
+    let rewrite = before && admitted("replace_input");
+    if !rewrite && !admitted(if before { "block" } else { "replace_result" }) {
         return Err("replacement_not_admitted");
     }
     let neutral = json!({"input_digest":value["input_digest"],"effects":[]});
@@ -129,18 +124,15 @@ fn dispatch(
     let deadline = started
         .checked_add(budget.min(timeout))
         .ok_or("invalid_budget")?;
-    let session = protocol::Session::new(event, cli, data_dir, deadline);
+    let session = protocol::Session::new(event, cli, data_dir, deadline)?;
     if before {
-        return session?.pre_tool(value, rewrite, data_dir);
+        return session.pre_tool(value, rewrite, data_dir);
     }
-    let replacement =
-        session.and_then(|session| replacement(&session, &event["tool"], optimization));
-    match replacement {
-        Ok(Some(output)) => Ok(json!({"input_digest":value["input_digest"],"effects":[{
+    match replacement(&session, &event["tool"], optimization)? {
+        Some(output) => Ok(json!({"input_digest":value["input_digest"],"effects":[{
             "type":"replace_result","text":output,"reason_code":"tokenless_compressed"
         }]})),
-        Ok(None) => Ok(neutral),
-        Err(code) => Err(code),
+        None => Ok(neutral),
     }
 }
 

@@ -86,7 +86,7 @@ printf '[backend]\ntype = "btrfs-base"\n[backend.btrfs-base]\nbtrfs_mount = "%s"
 uid=$(id -u nobody)
 gid=$(id -g nobody)
 chmod 0755 "$root"
-install -d -m 0700 -o "$uid" -g "$gid" "$root/home" "$root/launch" "$root/workspace"
+install -d -m 0700 -o "$uid" -g "$gid" "$root/home" "$root/launch"
 # The Provider resolves its policy path through the account database.
 awk -F: -v OFS=: -v uid="$uid" -v home="$root/home" '$3 == uid { $6 = home; found = 1 } 1; END { if (!found) exit 1 }' \
     /etc/passwd > "$root/passwd"

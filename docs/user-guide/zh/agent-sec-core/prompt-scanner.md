@@ -51,8 +51,10 @@ ModelScope 仓库拉取。执行一次
 
 ### 模型服务必须部署在本机
 
-L2/L4 的模型服务地址来自 `AGENT_SEC_MODEL_SERVICE_BASE_URL`（默认
-`http://localhost:11434`），只接受 loopback 主机——`localhost`、`127.x.x.x`、
+在 CLI 环境中设置 `AGENT_SEC_MODEL_SERVICE_BASE_URL`，可为本次 L2/L4 扫描或预热指定模型服务地址。
+未设置或值为空白时沿用 Daemon 配置（默认 `http://localhost:11434`）。`fast` 模式不使用模型。
+调用方指定的地址只允许 HTTP 或 HTTPS 协议和可选端口，不能包含凭据、非根路径、查询参数或片段。
+Daemon 不跟随该地址返回的重定向。只接受 loopback 主机——`localhost`、`127.x.x.x`、
 `::1`。交给扫描器的 prompt 经常含有凭据与个人数据，因此扫描器拒绝将它们
 发往本机以外的任何地址。主机由 HTTP 客户端所用的同一个 URL 解析器解析，因此
 `http://localhost@attacker.example/` 这类值也会被拒绝——真正的主机是 `@`
@@ -142,13 +144,15 @@ L2 和 L4 由模型支撑，负责规则做不到的部分：改写后的指令�
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | 全部六个 | 设为 `false` 时在读取输入前跳过 hook |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder、Codex、Qwen Code | `observe` 静默审计；`deny` 会在 prompt scanner 返回 `warn` 或 `deny` finding 时阻断。`ask` 和 `block` 不是 prompt scanner 的有效模式。 |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | 全部六个 | 传给 `scan-prompt` 的扫描强度：`fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder、Codex、Qwen Code | Scanner 超时秒数 |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder、Codex、Qwen Code | Scanner 超时秒数；Codex 对非正数回退为 `10`，并将大于 `300` 的值封顶为 `300` |
 
 cosh、Hermes 和 OpenClaw 只读取 `PROMPT_SCANNER_HOOK_ENABLED` 和 `PROMPT_SCANNER_SCAN_MODE`，
 在这些宿主上设置 `PROMPT_SCANNER_MODE` 或 `PROMPT_SCANNER_TIMEOUT` 不会生效。OpenClaw 的阻断
 行为由 `promptScanBlock` 决定，scanner 超时固定为 10 秒；Hermes 的 `prompt-scan-user-input`
 capability 本身是非阻断设计，没有阻断开关；cosh 也没有 prompt 策略开关。Qoder、Codex 和
-Qwen Code 需要使用 `PROMPT_SCANNER_MODE=deny` 阻断 prompt scanner finding。
+Qwen Code 需要使用 `PROMPT_SCANNER_MODE=deny` 阻断 prompt scanner finding。在 Codex 上，
+`PROMPT_SCANNER_TIMEOUT` 有边界限制：非正数或非法值回退为 `10`，大于 `300` 的有效值封顶为
+`300`；Qoder 和 Qwen Code 保持原有超时语义。
 
 对于确实会读取的环境变量，其优先于对应宿主配置。宿主 Agent 在加载插件时读取这些变量，
 修改后需重启承载该 hook 的 Agent 进程。
@@ -158,9 +162,13 @@ Scanner verdict `deny` 描述扫描风险。对于 Qoder、Codex 和 Qwen Code p
 
 ## Security Event 与 Observability
 
-每次扫描都会进入现有 `prompt_scan` Security Event 链路。Event 包含 source、verdict、summary、threat type、
-confidence 以及经过清理的规则或 ML findings，不包含原始 prompt 文本。
+每次扫描都会进入现有 `prompt_scan` Security Event 链路。事件包含来源、判定、威胁类型、
+置信度和规则或 ML 命中项 ID，摘要记录判定和命中数量。事件使用 `details.request.text_sha256`
+进行关联，不记录提示词、对话历史、助手回复或命中片段。直接返回的扫描结果仍可能包含命中片段。
+此次变更不会改写历史事件。
 
 Scanner 出错时宿主 hook 保持 fail-open：`error` verdict 会被审计，但不会用于阻断底层操作。
 
-Observability 使用现有 trace context 和输入 hash 与 Security Event 建立关联，不重复存储 finding 明细。
+当 Qwen Code 的 run ID 全为零时，时间线通过时间窗口和 `metrics.prompt_scan_input_sha256`
+匹配扫描事件。hook 在脱敏前计算该摘要，与 `scan-prompt` 读取标准输入时一样去掉首尾空白，
+保留内部空白。PII 扫描仍使用原始输入的独立摘要。

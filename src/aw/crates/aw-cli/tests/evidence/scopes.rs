@@ -25,6 +25,18 @@ fn task(fixture: &Fixture, root: &aw_service::Binding) -> Operation {
     }
 }
 
+fn acknowledge(service: &Running, child: &aw_service::Binding) {
+    service
+        .client
+        .call(
+            Operation::AcknowledgeScope {
+                instance_id: child.instance_id.clone(),
+            },
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
+}
+
 fn observe(service: &Running, id: &str) -> Result<Value, aw_service::Error> {
     service.client.call(
         Operation::StartObservation {
@@ -61,10 +73,7 @@ fn owned_roots_keep_their_run_metadata_while_tasks_observe_independently() {
     for own_first in [false, true] {
         let fixture = Fixture::new();
         let source = Source::new(&fixture, trajectory(0));
-        let mut document = fixture.document();
-        source.configure(&mut document);
-        let service = Running::start(&fixture, &document);
-        let root = fixture.bind(&service.client);
+        let (service, root) = source.start_bound(&fixture);
         if own_first {
             own(&service, &root);
         }
@@ -88,15 +97,7 @@ fn owned_roots_keep_their_run_metadata_while_tasks_observe_independently() {
             observe(&service, &child.instance_id).is_err(),
             "unacknowledged scope observed"
         );
-        service
-            .client
-            .call(
-                Operation::AcknowledgeScope {
-                    instance_id: child.instance_id.clone(),
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap();
+        acknowledge(&service, &child);
         let child_observation = observe(&service, &child.instance_id).unwrap();
         assert!(child_observation["audit_key"].is_string());
         assert_ne!(child_observation["audit_key"], observation["audit_key"]);
@@ -110,10 +111,7 @@ fn owned_roots_keep_their_run_metadata_while_tasks_observe_independently() {
 fn preparing_scopes_are_closed_to_observation_until_acknowledgement() {
     let fixture = Fixture::new();
     let source = Source::new(&fixture, trajectory(0));
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let root = fixture.bind(&service.client);
+    let (service, root) = source.start_bound(&fixture);
     own(&service, &root);
     fs::write(fixture.0.join("describe-gate"), "held").unwrap();
     let count = fixture.calls("describe").len();
@@ -130,15 +128,7 @@ fn preparing_scopes_are_closed_to_observation_until_acknowledgement() {
         fs::write(fixture.0.join("prepare-release"), "ready").unwrap();
         serde_json::from_value(pending.join().unwrap().unwrap()).unwrap()
     });
-    service
-        .client
-        .call(
-            Operation::AcknowledgeScope {
-                instance_id: child.instance_id.clone(),
-            },
-            Instant::now() + TIMEOUT,
-        )
-        .unwrap();
+    acknowledge(&service, &child);
     assert!(matches!(observe(&service, &root.instance_id),
         Err(aw_service::Error::Rejected(code)) if code == "scope_observation_unsupported"));
     assert!(observe(&service, &child.instance_id).unwrap()["audit_key"].is_string());
@@ -158,10 +148,7 @@ fn preparing_scopes_are_closed_to_observation_until_acknowledgement() {
 fn parallel_task_observations_do_not_share_source_sessions_and_release_claims() {
     let fixture = Fixture::new();
     let source = Source::new(&fixture, trajectory(1));
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let root = fixture.bind(&service.client);
+    let (service, root) = source.start_bound(&fixture);
     own(&service, &root);
     let children: Vec<aw_service::Binding> = (0..2)
         .map(|_| {
@@ -172,15 +159,7 @@ fn parallel_task_observations_do_not_share_source_sessions_and_release_claims() 
                     .unwrap(),
             )
             .unwrap();
-            service
-                .client
-                .call(
-                    Operation::AcknowledgeScope {
-                        instance_id: child.instance_id.clone(),
-                    },
-                    Instant::now() + TIMEOUT,
-                )
-                .unwrap();
+            acknowledge(&service, &child);
             child
         })
         .collect();
@@ -233,10 +212,7 @@ fn worker_exit_drains_task_observation_and_reclaims_its_scope() {
     let fixture = Fixture::new();
     let source = Source::new(&fixture, trajectory(1));
     *source.delay.lock().unwrap() = std::time::Duration::from_secs(2);
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let root = fixture.bind(&service.client);
+    let (service, root) = source.start_bound(&fixture);
     own(&service, &root);
     let mut worker = Worker(
         std::process::Command::new("/bin/sleep")
@@ -255,15 +231,7 @@ fn worker_exit_drains_task_observation_and_reclaims_its_scope() {
             .unwrap(),
     )
     .unwrap();
-    service
-        .client
-        .call(
-            Operation::AcknowledgeScope {
-                instance_id: child.instance_id.clone(),
-            },
-            Instant::now() + TIMEOUT,
-        )
-        .unwrap();
+    acknowledge(&service, &child);
     let metadata = observe(&service, &child.instance_id).unwrap();
     let _event = hook(&service.client, &child, native_event(&child, "tool.before"));
     source.wait_for(2);

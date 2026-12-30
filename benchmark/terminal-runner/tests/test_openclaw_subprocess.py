@@ -117,7 +117,11 @@ os._exit(0)
     elapsed = time.monotonic() - start
     assert elapsed < 2.5, f"inherited pipe blocked for {elapsed:.2f}s"
     assert "subprocess timeout" in caplog.text
-    assert result == (0, "parent stdout\n", "parent stderr\n")
+    returncode, stdout, stderr = result
+    assert returncode != 0
+    assert stdout == "parent stdout\n"
+    assert stderr.startswith("parent stderr\n")
+    assert "total timeout after 1s" in stderr
     assert processes[0].stdout.closed
     assert processes[0].stderr.closed
 
@@ -162,6 +166,16 @@ os._exit(0)
     assert "no stdout" in caplog.text
 
 
+def test_exact_output_limits_preserve_success(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "4")
+    monkeypatch.setenv("OPENCLAW_MAX_STDERR_BYTES", "4")
+    code = "import os; os.write(1, b'done'); os.write(2, b'info')"
+    result = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    assert result == (0, "done", "info")
+
+
 def test_descendant_output_respects_stdout_cap(
     adapter: ModuleType,
     processes: list[subprocess.Popen[bytes]],
@@ -193,6 +207,28 @@ def test_eof_does_not_skip_waiting_for_process(
     assert result == (7, "", "")
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux select FD_SETSIZE")
+def test_high_numbered_pipes_keep_output_and_exit_status(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]]
+) -> None:
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 1100:
+        pytest.skip("requires room for descriptors above 1023")
+    reserved = []
+    try:
+        # Simulate an active worker with many existing files and pipes.
+        while not reserved or reserved[-1] < 1024:
+            reserved.append(os.open(os.devnull, os.O_RDONLY))
+        code = "import os; os.write(1, b'reply'); os.write(2, b'note'); os._exit(7)"
+        result = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    finally:
+        for fd in reserved:
+            os.close(fd)
+    assert result == (7, "reply", "note")
+
+
 def test_collects_large_output_and_exit_status(
     adapter: ModuleType, processes: list[subprocess.Popen[bytes]]
 ) -> None:
@@ -221,6 +257,43 @@ def test_timeout_still_kills_running_process(
     assert returncode == -signal.SIGKILL
     assert stdout == ("hello" if has_output else "")
     if has_output:
-        assert stderr == ""
+        assert "total timeout after 1s" in stderr
     else:
         assert "no stdout for 1s (likely API hang)" in stderr
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_collection_error_after_exit_cannot_report_success(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    real_read = os.read
+
+    def fail_on_stdout_eof(fd: int, count: int) -> bytes:
+        chunk = real_read(fd, count)
+        if processes and fd == processes[0].stdout.fileno() and not chunk:
+            processes[0].wait(timeout=2)
+            raise OSError("simulated pipe error")
+        return chunk
+
+    monkeypatch.setattr(adapter.os, "read", fail_on_stdout_eof)
+    code = f"import os; os.write(1, b'partial'); os._exit({status})"
+    rc, out, err = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    assert rc == (status or -1)
+    assert out == "partial"
+    assert "output collection failed (OSError)" in err
+    assert processes[0].stdout.closed and processes[0].stderr.closed
+
+
+def test_collection_error_reaps_running_child(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_selector() -> None:
+        raise OSError("simulated selector failure")
+
+    monkeypatch.setattr(adapter.selectors, "DefaultSelector", fail_selector)
+    rc, _, err = adapter.OpenClawExternalAgent._sync_run_openclaw(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    assert processes[0].returncode == rc == -signal.SIGKILL
+    assert "output collection failed" in err

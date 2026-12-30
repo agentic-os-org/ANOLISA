@@ -1,5 +1,6 @@
 """Select native wiring from trusted deployment hints or the offline parser."""
 
+from importlib import import_module
 import json
 import os
 import selectors
@@ -7,6 +8,7 @@ import signal
 import time
 from pathlib import Path
 import subprocess
+from types import ModuleType
 
 from aw_sdk.transport import AwError
 
@@ -127,3 +129,19 @@ def _configuration_output(executable: str, config_file: str, adapter: str, targe
                 pass
             process.wait(timeout=5)
             raise
+
+
+def load_adapter(name: str, label: str) -> ModuleType:
+    module = f"aw_sdk_{name}"
+    try:
+        return import_module(module)
+    except ModuleNotFoundError as error:
+        if error.name not in {module, f"{module}._native"}:
+            raise
+        package = f"anolisa-aw-sdk-{name}"
+        raise ModuleNotFoundError(
+            f"Optional {label} adapter package '{package}' is not installed. "
+            f"Install '{package}' alongside 'anolisa-aw-sdk' "
+            f"or import directly from '{module}'.",
+            name=module,
+        ) from error

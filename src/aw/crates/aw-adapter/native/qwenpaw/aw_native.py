@@ -31,6 +31,8 @@ def invocation():
 
 
 def track_hook(callback, call, *, after=False):
+    denied = object()
+
     def start(*args, **kwargs):
         async def run():
             try:
@@ -41,7 +43,13 @@ def track_hook(callback, call, *, after=False):
                         call.owner.lease.redact(response.model_dump(mode="json"))
                     )
                     return await callback(response, *tail, **kwargs)
-                return await callback(*args, **kwargs)
+                try:
+                    return await callback(*args, **kwargs)
+                except PermissionError as error:
+                    # An OS access failure can leave Hook state uncertain.
+                    if error.errno is not None:
+                        raise
+                    return denied
             except BaseException as error:
                 call.failure = True
                 call.owner.failed = True
@@ -53,7 +61,16 @@ def track_hook(callback, call, *, after=False):
         task = asyncio.create_task(run())
         call.hooks.add(task)
         return task
-    return start
+
+    async def before(*args, **kwargs):
+        # QwenPaw catches the refusal. Keep the tracked task successful so
+        # joining it cannot raise the refusal again or expose callback details.
+        result = await start(*args, **kwargs)
+        if result is denied:
+            call.reject_dispatch("The native Hook denied permission to run the tool.")
+        return result
+
+    return start if after else before
 
 
 class HookRegistry:
@@ -468,7 +485,11 @@ def bind_coordinator(coordinator):
         if call.entry is not entry or not call.native_done:
             raise ResidentFailure("AW native finalization preceded callback drain")
         entry.final_response, entry.end_state = pending_results.pop(call.identity)
-        return await original["_finalize_completed"](entry)
+        finalized = await original["_finalize_completed"](entry)
+        if not call.offloaded and (call.buffer_output or call.rejection):
+            # Native context pruning mutates this response after tool.after.
+            call.reviewed_response = (finalized, finalized.model_copy(deep=True))
+        return finalized
 
     async def supervise(self, entry, processor):
         call = current_call.get()

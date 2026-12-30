@@ -217,6 +217,19 @@ class SettingsMergeTests(unittest.TestCase):
         self.assertEqual(self.backups(), [],
                          "a refused merge changed nothing, so it must not back anything up")
 
+    def test_duplicate_json_keys_are_left_alone(self):
+        duplicate = '{"env": {"A": "1"}, "env": {"B": "2"}}\n'
+        self.write_settings(duplicate)
+        result = self.run_installer("sk-dup")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), duplicate,
+                         "duplicate keys must not be silently dropped on merge")
+        self.assertIn("untouched", self.output_of(result))
+        self.assertIn("duplicate JSON key", self.output_of(result))
+        self.assertEqual(self.backups(), [],
+                         "a refused merge changed nothing, so it must not back anything up")
+
     def test_without_python3_an_existing_file_is_left_alone(self):
         self.write_settings(json.dumps(EXISTING_SETTINGS))
         result = self.run_installer("sk-nopy", search_path=self.without_python3())

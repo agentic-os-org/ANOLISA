@@ -78,6 +78,18 @@ class TestAgentConfig:
         with pytest.raises(ValidationError, match="mutually exclusive"):
             AgentConfig(name="openclaw", use_skill=True, per_case_prompt=True)
 
+    def test_temperature_rejects_non_finite_and_out_of_range_values(self) -> None:
+        """Verify non-finite and out-of-range temperatures are rejected clearly."""
+        import pytest
+        from pydantic import ValidationError
+
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValidationError, match="finite"):
+                AgentConfig(name="openclaw", temperature=non_finite)
+        for out_of_range in (-0.1, 2.5):
+            with pytest.raises(ValidationError):
+                AgentConfig(name="openclaw", temperature=out_of_range)
+
 
 class TestDatasetConfig:
     """Tests for DatasetConfig."""

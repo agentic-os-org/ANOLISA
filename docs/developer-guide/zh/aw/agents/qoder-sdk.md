@@ -3,7 +3,9 @@
 [English](../../../en/aw/agents/qoder-sdk.md)
 
 本指南说明如何在 Node.js 22+ 上将 `@qoder-ai/qoder-agent-sdk`（已验证基线 `1.0.56` / Worker `1.1.78`；
-最终工具结果检查使用 `1.0.57` / Worker `1.1.81`）接入 AW。如需应用原生启动并显式选择 `native_fallback`，
+最终工具结果检查使用 `1.0.57` / Worker `1.1.81`）接入 AW。
+可选的[共享 Worker 预加载模块](#在共享-nodejs-daemon-内绑定工具)对 Node.js 有更高的版本要求。
+如需应用原生启动并显式选择 `native_fallback`，
 见 [TypeScript SDK](../deployment/native-sdk.md)。
 
 按场景选择接入方式：
@@ -139,6 +141,57 @@ execFileSync("aw", ["instance", "release", "--binding", instance.binding],
   { encoding: "utf8", timeout: 10000 });
 ```
 
+## 在共享 Node.js Daemon 内绑定工具
+
+此模块需要 [`module.registerHooks`](https://nodejs.org/api/module.html#moduleregisterhooksoptions)。
+使用 Node.js 22.x 时，版本须为 22.15.0 或更高。使用其他主版本时，版本须为 23.5.0 或更高。
+缺少该 API 时，安装预加载钩子会在 Worker 启动前报错。
+
+实验性预加载模块 `@anolisa/aw-sdk-qoder/session` 在同一个 Node.js Worker
+中传播可信会话身份。逐调用授权由公开的 `PreToolUse` Hook 和原生权限检查负责。
+工具可能在 Hook 执行前检查文件。请在资源侧实施私有文件访问控制，并拒绝缺标访问。
+
+Worker 需要从 ESM 模块 `async_hooks` 导入 `AsyncLocalStorage`，并在每次工具调用时
+用原生会话 ID 进入同一上下文。首次命中已登记 ID 时选定该实例，无需校准 Query。
+其他模块继续使用 Node 原实现。每个构建均须在部署前验证。SDK 1.0.56 和 Worker 1.1.78
+已在 Global 和 CN 验证 Read、Write 和前台 Bash。检查会话终态和每次工具调用的结果。
+并发会话复用工具调用 ID 时，启用和停用预加载模块均出现过 Shell 执行失败。
+适配器不使用工具调用 ID。
+
+恢复会话时，`stat` 等文件元数据检查可能在绑定范围外执行。
+后台任务、子进程和内核判权需单独验证。
+
+1. 从可信清单获取 Worker 的绝对路径和小写 SHA-256 摘要。直启时将 `launcher` 设为
+   `undefined`。通过 ESM 启动器启动时使用 `{ path, sha256, runtimePath }`，
+   提供绝对路径和获准的启动器摘要。在 `startDaemon` 的 `executableArgs` 中
+   用 `--import` 加载下列模块。保留已有参数。
+
+   ```js
+   import { installQoderSessionDispatch } from "@anolisa/aw-sdk-qoder/session";
+
+   const dispatch = installQoderSessionDispatch({ runtimeSha256, launcher });
+   ```
+
+2. 等待 Daemon 就绪和 `dispatch.loaded`。该标志确认已核验的 Worker 请求了专属导入。
+   失败或超时即停止 Daemon。新建或恢复会话前，通过宿主私有通道向该 Worker
+   交付准确的原生 ID（`resume ?? sessionId`）和可信绑定信息。在 Worker 内使用
+   支持 `bindSession` 的载体绑定已准入的 Task 和原始会话键。已发布的 0.3.1 SDK
+   尚未提供该方法。
+
+   ```js
+   const binding = carrier.bindSession(task, sessionKey);
+   const release = dispatch.bind(nativeSessionId, binding);
+   ```
+
+3. 仅在 `bind` 成功后确认登记。**每次提交前**都要核对该 Daemon 和会话的确认结果。
+   首次匹配前，未知 ID 可能空标执行。宿主必须拒绝未经确认的请求。
+   禁止从模型输出或工具参数推断绑定。
+4. 停止新提交，调用 `binding.close()` 拒绝新派发。存在排队或执行中的请求时保留登记。
+   遵守原生取消信号。所有请求结束后再调用 `release()` 并释放 Task。
+   过早移除登记会使旧请求空标执行或使用新绑定。`dispatch.active` 只统计适配器内
+   正在执行的调用。释放全部登记后调用 `dispatch.close()`。要停用预加载模块，
+   去除该模块后重启 Daemon。
+
 ## 原生配置
 
 - **保留原生设置**：普通常驻 Query 保留 user/project/local 配置源、未知字段、插件、MCP、Hook 顺序、权限与会话，
@@ -147,8 +200,9 @@ execFileSync("aw", ["instance", "release", "--binding", instance.binding],
   与 `headless-fast-hooks`。AW 检查 `PreToolUse` 可见输入；后续原生 Hook 或权限改写不再复检，原生拒绝保持优先级。
 - **一次性预热**：调用 `await bridge.startup({ options })`，`warm.query(prompt)` 再次校验 Scope；未使用或空闲更新前务必调用
   `await warm.close()`。详见 [接流前准备](../deployment/lifecycle.md#接流前准备)。
-- **进程内与外部 MCP**：原生进程内 SDK MCP 保留 schema 默认值／transform（AW 检查解析后 handler 输入与最终响应）；
-  外部 MCP 仅检查公开 Hook 参数。
+- **进程内与外部 MCP**：原生进程内 SDK MCP 保留 schema 默认值和转换。AW 检查解析后的输入和 SDK 最终响应。
+  若强制 `replace_input` 步骤选中此类工具，AW 在激活前拒绝该 Query。请通过受管工厂注册该服务器。
+  直接配置外部 MCP 时只能检查公开 Hook 参数。需要在派发时检查，请使用[远端 MCP 工厂](#远端-mcp-客户端)。
 - **Pilot 启动器**：通过 `qoder_sdk.runtime_launchers` 授权 runtime wrapper 并保留 preload 资产与环境。
   `declarative_plugins: true` 与 `awNativeExecutionFactory` 维持受限模式。
 
@@ -174,6 +228,49 @@ execFileSync("aw", ["instance", "release", "--binding", instance.binding],
 - 通过 `options.awExecutionFactory` 开启私有执行：handler 消费 `executionEnvironment()`，结果在 Post 与交付前脱敏
   （内建 Bash 无环境注入接点）。详见[私有执行](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)与
   [结构化 MCP](../../../../../src/aw/docs/design/zh/adapters/structured-mcp.md)。
+
+### 远端 MCP 客户端
+
+使用同一份源码构建的常驻 bridge 和 `@anolisa/aw-sdk-qoder`。
+通过 HTTP 或 SSE 将 MCP 客户端 `client` 连接到可信的 `catalog` 服务器。
+沿用启动示例中的受管 daemon、bridge 和 prompt。
+用 `consume` 处理消息。为每个 Query 新建一个 server。
+
+```javascript
+import { createQoderRemoteMcpServer } from "@anolisa/aw-sdk-qoder";
+import { z } from "zod";
+
+const catalog = await createQoderRemoteMcpServer(bridge, {
+  server: "catalog",
+  tools: [{ name: "read", description: "Read an item", inputSchema: { key: z.string() } }],
+  callTool: ({ tool, arguments: args }, { signal }) =>
+    client.callTool({ name: tool, arguments: args }, undefined, { signal }),
+});
+const current = await bridge.createQuery({
+  prompt, options: { daemon, cwd: process.cwd(), settingSources: [], mcpServers: { catalog } },
+});
+try {
+  for await (const message of current) consume(message);
+} finally {
+  await current.return();
+}
+```
+
+使用 `mcporter` 客户端时，实现相同的回调。将收到的 `{ server, tool, arguments }`
+转发一次，并将取消信号传给传输层。返回完整的 MCP 结果。应用负责建立和关闭连接。
+仅凭 Shell 命令无法确认内层 MCP 调用身份。
+
+事件中的工具名为 `tool_name: mcp__catalog__read`。要选中此工具，请在策略步骤中设置
+`match: { tools: ["native:qoder-sdk:mcp__catalog__read"] }`。
+策略拒绝或强制检查失败时，客户端调用次数应为零。
+最后一次 `tool.before` 回执确认改写后，客户端才会收到获批参数。Worker 只提供 Query 级身份。
+工厂拒绝 `parentIdentity: "required"` 和公开 Hook bridge。
+公开 Hook 的 `native_fallback` 入口无法保证 `withhold_result`。
+
+`replace_result` 只支持没有 `structuredContent` 的单个文本块。
+若强制改写缺少安全的文本槽位或归一化后的文本投影，AW 在交付前关闭相关 Query。
+若选中的改写步骤均为 `best_effort` 且配置了 `on_error: report`，AW 记录诊断并保留原始结果。
+结果被扣留后，禁止重放工具调用。
 
 ## 原生 Bash 命令消费者
 

@@ -3,7 +3,7 @@
 Validate parameter shape before running remote diagnosis. Avoid collecting
 credentials in the conversation.
 
-## Global Parameters
+## Remote Target Parameters
 
 | Parameter | Required | Description | Example |
 |-----------|----------|-------------|---------|
@@ -11,7 +11,10 @@ credentials in the conversation.
 | `--instance` | Remote cross-instance | ECS instance ID | `i-bp1cg751dz3lssnbd14a` |
 
 When running on the target ECS instance, sysom-osops can auto-detect both values
-from ECS metadata. For diagnosing another instance, use both flags together.
+from ECS metadata. For a remote `memory classify`, supply both flags together.
+For commands discovered at runtime, check the action's `--help` once the SysOM
+catalog is available. If discovery fails, the CLI may reject a flag or report
+a catalog error without returning a diagnostic envelope.
 
 ## Mode Summary
 

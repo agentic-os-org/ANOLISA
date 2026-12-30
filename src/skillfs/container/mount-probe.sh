@@ -55,19 +55,23 @@ die() {
 while (($# > 0)); do
 	case "$1" in
 	--mode)
-		MODE="${2:-}"
+		(($# >= 2)) || die "$EX_CONFIG" "missing value for '$1'"
+		MODE="$2"
 		shift 2
 		;;
 	--timeout)
-		PROBE_TIMEOUT="${2:-}"
+		(($# >= 2)) || die "$EX_CONFIG" "missing value for '$1'"
+		PROBE_TIMEOUT="$2"
 		shift 2
 		;;
 	--mountpoint)
-		MOUNTPOINT="${2:-}"
+		(($# >= 2)) || die "$EX_CONFIG" "missing value for '$1'"
+		MOUNTPOINT="$2"
 		shift 2
 		;;
 	--file)
-		PROBE_FILE="${2:-}"
+		(($# >= 2)) || die "$EX_CONFIG" "missing value for '$1'"
+		PROBE_FILE="$2"
 		shift 2
 		;;
 	--startup | --readiness | --liveness)
@@ -94,10 +98,17 @@ esac
 
 # --- 1. the mountpoint must be a live fuse mount -----------------------------
 #
-# mountinfo field 5 is the mount point and field 9 the filesystem type. Matching
-# the type as well as the path prevents a bare shared-volume directory from
-# passing as a successful SkillFS mount.
-mount_fstype="$(awk -v target="$MOUNTPOINT" '
+# Field 5 stores an escaped mount path. The filesystem type follows the "-"
+# separator because the mount may have optional fields.
+mount_fstype="$(MOUNTPOINT="$MOUNTPOINT" awk '
+	BEGIN {
+		# ENVIRON preserves literal backslashes unlike an awk -v assignment.
+		target = ENVIRON["MOUNTPOINT"]
+		gsub(/\\/, "\\134", target)
+		gsub(/ /, "\\040", target)
+		gsub(/\t/, "\\011", target)
+		gsub(/\n/, "\\012", target)
+	}
 	$5 == target {
 		for (i = 7; i <= NF; i++) {
 			if ($i == "-") { print $(i + 1); exit }

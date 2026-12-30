@@ -40,7 +40,7 @@ import {
   copyFileSync,
   rmSync,
 } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { arch, platform } from 'node:os';
 import {
@@ -187,9 +187,9 @@ function buildTarget(target, hostPlatform) {
   return binaryPath;
 }
 
-function packagePlatform(target, binaryPath) {
+export function packagePlatform(target, binaryPath, outputDir = distDir) {
   const pkgName = platformPackageName(target.npm_os, target.npm_cpu);
-  const pkgDir = join(distDir, `cli-${target.pkg_suffix}`);
+  const pkgDir = join(outputDir, `cli-${target.pkg_suffix}`);
 
   console.log(`📦 Packaging ${pkgName}@${version}...`);
 
@@ -198,8 +198,10 @@ function packagePlatform(target, binaryPath) {
   mkdirSync(join(pkgDir, 'bin'), { recursive: true });
 
   // Copy binary
-  copyFileSync(binaryPath, join(pkgDir, 'bin', 'anolisa'));
-  execSync(`chmod 755 "${join(pkgDir, 'bin', 'anolisa')}"`, { stdio: 'pipe' });
+  for (const name of ['anolisa', 'anolisa-telemetry']) {
+    copyFileSync(join(dirname(binaryPath), name), join(pkgDir, 'bin', name));
+    execSync(`chmod 755 "${join(pkgDir, 'bin', name)}"`, { stdio: 'pipe' });
+  }
   copyIntegrationContracts(workspaceRoot, pkgDir);
 
   const template = platformPackageTemplate(
@@ -306,7 +308,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

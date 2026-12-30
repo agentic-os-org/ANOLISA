@@ -396,7 +396,8 @@ required.
 | `COSH_SHELL_INTEGRATION` | `native` or `enhanced` Shell integration for the next session |
 | `COSH_SHELL_LOGIN_IDENTITY` | `on`/`off` real login identity for the next Enhanced login shell (default on) |
 | `COSH_SHELL_BOOTSTRAP_PATH` | Set to `0` to disable startup PATH discovery and the Bash login PATH handoff |
-| `COSH_SHELL_LANG`, `COSH_SHELL_AI`, `COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS` | Shell language, AI toggle, and input-wait timeout |
+| `COSH_SHELL_LANG`, `COSH_SHELL_AI` | Shell language and AI toggle |
+| `COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS` | Seconds an approved command can [wait for terminal input](shell/approval.md#configuration). Use `0` to disable automatic interruption. |
 | `COSH_SHELL_UPGRADE_CHECK` | Login upgrade notice check; enabled by default, set `off`, `0`, `false`, or `no` to disable |
 | `COSH_SHELL_UPGRADE_CHECK_CACHE` | Override the login upgrade notice cache path (default `~/.copilot-shell/cosh/upgrade-check.json`) |
 | `COSH_RECOMMENDATIONS_BASH_HISTORY` | Opt in to Bash-history recommendations |

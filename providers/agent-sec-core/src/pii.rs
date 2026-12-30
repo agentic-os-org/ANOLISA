@@ -1,5 +1,6 @@
 //! Shared CLI and daemon PII scanning for user and tool boundaries.
 
+use crate::config::Severity;
 use aw_exec::{CommandSpec, Limits};
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,7 +37,7 @@ impl Source {
 pub enum Verdict {
     /// No configured PII risk was detected.
     Pass,
-    /// The backend reported warn or deny.
+    /// The backend verdict meets the configured severity threshold.
     Risk,
 }
 
@@ -67,33 +68,125 @@ impl From<&'static str> for Error {
 }
 
 #[derive(Deserialize)]
+struct Finding {
+    #[serde(rename = "type")]
+    kind: String,
+    span: std::ops::Range<usize>,
+}
+
+#[derive(Deserialize)]
 struct ScanResult {
     ok: bool,
     verdict: String,
     summary: Value,
     #[serde(default)]
     redacted_text: Option<String>,
+    #[serde(default)]
+    findings: Vec<Finding>,
 }
 
 pub(super) struct ScannedText {
-    pub(super) verdict: Verdict,
+    severity: Option<Severity>,
     pub(super) ruleset_id: Option<String>,
     redacted_text: Option<String>,
     redacted_text_omitted: bool,
+    findings: Vec<Finding>,
 }
 
 impl ScannedText {
-    pub(super) fn redaction(self) -> Option<String> {
-        if self.verdict == Verdict::Risk && !self.redacted_text_omitted {
-            self.redacted_text
+    pub(super) fn verdict(&self, minimum: Severity) -> Verdict {
+        if self.severity.is_some_and(|level| level >= minimum) {
+            Verdict::Risk
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    // A single deny can trigger masking of every finding in a JSON slot.
+    // Keep warning redactions for verification of individual decoded strings.
+    pub(super) fn redaction(&self) -> Option<&str> {
+        if self.severity.is_some() && !self.redacted_text_omitted {
+            self.redacted_text.as_deref()
         } else {
             None
         }
     }
 
-    pub(super) fn changed_redaction(self, original: &str) -> Option<String> {
+    pub(super) fn changed_redaction(&self, original: &str) -> Option<&str> {
         self.redaction()
-            .filter(|text| !text.is_empty() && text != original)
+            .filter(|text| !text.is_empty() && *text != original)
+    }
+
+    // V2 reports Unicode scalar offsets. A match can start inside an escape
+    // (e.g. the 'n' before an email) or glue trailing escaped whitespace onto
+    // a token, but every quoted finding must map to a decoded finding.
+    pub(super) fn covers_quoted(&self, slot: &str, quoted: &Self) -> bool {
+        if quoted.findings.is_empty() || self.findings.is_empty() {
+            return false;
+        }
+        let decoded: std::collections::BTreeSet<_> = self
+            .findings
+            .iter()
+            .map(|f| (&f.kind, f.span.start, f.span.end))
+            .collect();
+        let chars: Vec<char> = slot.chars().collect();
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        offsets.push(1); // Skip the opening JSON quote.
+        let mut offset = 1;
+        for &ch in &chars {
+            offset += match ch {
+                '"' | '\\' | '\n' | '\t' | '\r' | '\u{8}' | '\u{c}' => 2,
+                '\0'..='\u{1f}' => 6,
+                _ => 1,
+            };
+            offsets.push(offset);
+        }
+        quoted.findings.iter().all(|f| {
+            let start = offsets.partition_point(|&i| i < f.span.start);
+            let end = offsets.partition_point(|&i| i < f.span.end);
+            if f.span.start == 0 || start >= end || end > chars.len() {
+                return false;
+            }
+            if offsets[end] == f.span.end && decoded.contains(&(&f.kind, start, end)) {
+                return true;
+            }
+            let mut trimmed = end;
+            while trimmed > start && matches!(chars[trimmed - 1], '\n' | '\r' | '\t') {
+                trimmed -= 1;
+                if decoded.contains(&(&f.kind, start, trimmed)) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    pub(super) fn covers_contextual(
+        &self,
+        prefix: &str,
+        middle: Option<&str>,
+        slot: &str,
+        contextual: &Self,
+    ) -> bool {
+        if contextual.findings.is_empty() || self.findings.is_empty() {
+            return false;
+        }
+        let decoded: std::collections::BTreeSet<_> = self
+            .findings
+            .iter()
+            .map(|f| (&f.kind, f.span.start, f.span.end))
+            .collect();
+        let len = slot.chars().count();
+        let first = prefix.chars().count() + 1;
+        let second = middle.map(|mid| first + len + mid.chars().count() + 2);
+        contextual.findings.iter().all(|f| {
+            let base = if f.span.start >= first && f.span.end <= first + len {
+                Some(first)
+            } else {
+                second.filter(|&s| f.span.start >= s && f.span.end <= s + len)
+            };
+            base.is_some_and(|b| decoded.contains(&(&f.kind, f.span.start - b, f.span.end - b)))
+        })
     }
 }
 
@@ -113,7 +206,7 @@ pub fn call(
     trace_context: &Value,
     timeout: Duration,
 ) -> Result<Verdict, Error> {
-    Ok(scan_cli(cli, socket, text, source, trace_context, timeout, false)?.verdict)
+    Ok(scan_cli(cli, socket, text, source, trace_context, timeout, false)?.verdict(Severity::Warn))
 }
 
 pub(super) fn scan_cli(
@@ -194,7 +287,7 @@ pub fn call_daemon(
     trace_context: &Value,
     timeout: Duration,
 ) -> Result<Verdict, Error> {
-    Ok(scan_daemon(socket, text, source, trace_context, timeout, false)?.verdict)
+    Ok(scan_daemon(socket, text, source, trace_context, timeout, false)?.verdict(Severity::Warn))
 }
 
 pub(super) fn scan_daemon(
@@ -268,13 +361,21 @@ fn parse_result(
     if Instant::now() >= deadline {
         return Err("deadline_exceeded".into());
     }
-    let verdict = match result.verdict.as_str() {
-        "pass" => Verdict::Pass,
-        "warn" | "deny" => Verdict::Risk,
+    let severity = match result.verdict.as_str() {
+        "pass" => None,
+        "warn" => Some(Severity::Warn),
+        "deny" => Some(Severity::Deny),
         _ => return Err("invalid_scan_result".into()),
     };
     Ok(ScannedText {
-        verdict,
+        severity,
+        findings: if summary.get("findings_truncated").is_none_or(|v| v == false)
+            && summary["total"].as_u64() == Some(result.findings.len() as u64)
+        {
+            result.findings
+        } else {
+            Vec::new()
+        },
         ruleset_id: match summary.get("ruleset_id") {
             None => None,
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),

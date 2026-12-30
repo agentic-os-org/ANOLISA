@@ -783,6 +783,27 @@ fn hermes_untrusted_exact_skill_meta_denied() {
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn hermes_root_skill_meta_lookup_is_caller_specific() {
+    skip_if_no_fuse!();
+
+    let fx = HermesMetaViewFixture::new(
+        |src| std::fs::create_dir(src.join(".skill-meta")).unwrap(),
+        Some(TrustedWriterConfig::with_process_name(self_comm())),
+        |_| None,
+    );
+    let meta = fx.mountpoint.path().join(".skill-meta");
+    assert!(meta.is_dir());
+    // A second process must not inherit the trusted caller's lookup result.
+    let status = std::process::Command::new("test")
+        .arg("-d")
+        .arg(meta)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // H3. Trusted read-only open/stat of category/skill/.skill-meta/... succeeds
 //     and reads live source even when the skill is fallback

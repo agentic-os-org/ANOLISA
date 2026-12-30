@@ -59,6 +59,7 @@ import time
 import subprocess
 import tempfile
 import shutil
+from contextlib import suppress
 from pathlib import Path
 
 # Allow importing from repo root (for tests/) and scripts/ (for run_task_compare)
@@ -67,11 +68,24 @@ _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_SCRIPT_DIR))
 
-from run_task_compare import (
-    run_native_batch, run_ce_runner_batch, CLAW_EVAL_DIR,
+from report_formatting import (
+    pass_count_bounds,
+    unique_batch_fields,
+    validate_batch_average,
+    validate_pass_flags,
+    validate_pass_rate,
 )
-from tests.helpers import TRACES_DIR
+from run_task_compare import (
+    CLAW_EVAL_DIR,
+    _resolve_config,
+    _validate_file_path,
+    _validate_task_id,
+    run_ce_runner_batch,
+    run_native_batch,
+)
+
 from ce_runner._common import DEFAULT_AGENT_TIMEOUT_S as DEFAULT_TIMEOUT
+from tests.helpers import TRACES_DIR
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -81,6 +95,15 @@ DEFAULT_TYPE = "T"
 DEFAULT_COUNT = 5
 DEFAULT_PARALLEL = 4
 DEFAULT_TRIALS = 1
+
+
+def _configure_stdio() -> None:
+    """Keep progress banners printable when stdout/stderr use a legacy encoding."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(OSError, ValueError):
+                reconfigure(errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -104,8 +127,11 @@ def _discover_tasks(task_type: str | None) -> list[str]:
         sys.exit(1)
 
     all_tasks = sorted(
-        d.name for d in tasks_base.iterdir()
-        if d.is_dir() and (task_type is None or d.name.startswith(task_type)) and (d / "task.yaml").exists()
+        d.name
+        for d in tasks_base.iterdir()
+        if d.is_dir()
+        and (task_type is None or d.name.startswith(task_type))
+        and (d / "task.yaml").is_file()
     )
 
     type_label = task_type or "ALL"
@@ -180,26 +206,29 @@ def _create_temp_tasks_dir(task_ids: list[str]) -> str:
     """
     tmpdir = tempfile.mkdtemp(prefix="ce-integ-")
     base = Path(tmpdir)
+    try:
+        # Symlink sibling directories that claw-eval resolves relative to tasks/../
+        for sibling in ("mock_services", "config"):
+            src = CLAW_EVAL_DIR / sibling
+            if src.exists():
+                (base / sibling).symlink_to(src)
 
-    # Symlink sibling directories that claw-eval resolves relative to tasks/../
-    for sibling in ("mock_services", "config"):
-        src = CLAW_EVAL_DIR / sibling
-        if src.exists():
-            (base / sibling).symlink_to(src)
+        # Create tasks/ subdirectory with symlinks to selected tasks only
+        tasks_sub = base / "tasks"
+        tasks_sub.mkdir()
+        tasks_base = CLAW_EVAL_DIR / "tasks"
+        for tid in task_ids:
+            src = tasks_base / tid
+            dst = tasks_sub / tid
+            if src.exists():
+                dst.symlink_to(src)
+            else:
+                print(f"  \u26a0\ufe0f  \u4efb\u52a1\u76ee\u5f55\u4e0d\u5b58\u5728: {src}", file=sys.stderr)
 
-    # Create tasks/ subdirectory with symlinks to selected tasks only
-    tasks_sub = base / "tasks"
-    tasks_sub.mkdir()
-    tasks_base = CLAW_EVAL_DIR / "tasks"
-    for tid in task_ids:
-        src = tasks_base / tid
-        dst = tasks_sub / tid
-        if src.exists():
-            dst.symlink_to(src)
-        else:
-            print(f"  \u26a0\ufe0f  \u4efb\u52a1\u76ee\u5f55\u4e0d\u5b58\u5728: {src}", file=sys.stderr)
-
-    return str(tasks_sub)
+        return str(tasks_sub)
+    except BaseException:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
 
 
 def _create_temp_tasks_file(task_ids: list[str]) -> str:
@@ -230,10 +259,21 @@ def _cleanup_old_traces(keep_latest: int = 1):
     print(f"🧹 清理 {len(to_remove)} 个旧trace目录...")
     for d in to_remove:
         print(f"   删除: {d.name}")
-        import shutil
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d)
 
     print(f"✅ 保留最新 {keep_latest} 个目录")
+
+
+def _default_config_path() -> str:
+    """Return the default claw-eval config path anchored to CLAW_EVAL_DIR."""
+    return str(CLAW_EVAL_DIR / "config.yaml")
+
+
+def _anchor_report_path(report_file: str) -> str:
+    """Validate and anchor a pytest report path to the caller's working directory."""
+    validated = _validate_file_path(report_file, label="--report")
+    # Preserve symlinks while anchoring relative paths before pytest changes cwd.
+    return str(Path(validated).absolute())
 
 
 def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
@@ -258,37 +298,122 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
         "-rs",  # show skip reasons
     ]
 
-    if report_file:
-        cmd.extend(["--json-report", f"--json-report-file={report_file}"])
+    if report_file is not None:
+        report_path = _anchor_report_path(report_file)
+        cmd.extend(["--json-report", f"--json-report-file={report_path}"])
 
     print(f"\n🔍 运行: {' '.join(cmd)}")
     print(f"📂 工作目录: {_REPO_ROOT}")
 
-    result = subprocess.run(
-        cmd,
-        cwd=str(_REPO_ROOT),
-        timeout=300,  # 5-minute timeout
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(_REPO_ROOT),
+            timeout=300,  # 5-minute timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        print(f"❌ pytest 超时（{error.timeout:g} 秒）", file=sys.stderr)
+        return False
 
     return result.returncode == 0
 
 
-def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> bool:
+def _check_batch_artifacts(
+    run_dir: Path, task_ids: list[str], trials: int, *, native: bool = False
+) -> bool:
     """Check both required files even if one is missing or malformed."""
     ok = True
     results = run_dir / "batch_results.json"
+    task_count = None
+    all_key = f"pass_hat_{trials}"
+    any_key = f"pass_at_{trials}"
+    bounds: dict[str, tuple[int, int]] = {}
+    mixed = 0
+    pass_ranges: list[tuple[int, int]] = []
     try:
-        data = json.loads(results.read_text(encoding="utf-8"))
+        data = json.loads(
+            results.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=unique_batch_fields,
+        )
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
-        by_id = {row["task_id"]: row for row in data}
+        requested = set(task_ids)
+        seen = set()
+        by_id = {}
+        for row in data:
+            task_id = row["task_id"]
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("expected a non-empty task_id")
+            if task_id in seen:
+                raise ValueError(f"duplicate task {task_id}")
+            seen.add(task_id)
+            if task_id in requested:
+                by_id[task_id] = row
+        task_count = len(seen)
+        # Only an absent or null verdict can still go either way. Check
+        # the requested rows before computing bounds for either backend.
+        validate_pass_flags(list(by_id.values()))
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
-            entries = by_id[task_id].get("trials")
-            if not isinstance(entries, list) or len(entries) != trials:
+            row = by_id[task_id]
+            entries = row.get("trials", [])
+            if len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
+            # Native successes omit the number and native errors count from
+            # zero. ce-runner numbers from one. Keep legacy unnumbered rows.
+            numbers = set()
+            first = 0 if native else 1
+            for entry in entries:
+                if "trial" not in entry:
+                    continue
+                number = entry["trial"]
+                if type(number) is not int or not first <= number < first + trials:
+                    raise ValueError(f"{task_id}: invalid trial number {number!r}")
+                if number in numbers:
+                    raise ValueError(f"{task_id}: duplicate trial {number}")
+                numbers.add(number)
+            if not native and numbers and len(numbers) != trials:
+                raise ValueError(f"{task_id}: incomplete trial numbering")
+            if not native and "error" in row:
+                # One explicitly error-free attempt rules out a task error.
+                # A missing field proves neither success nor failure.
+                if row["error"]:
+                    conflict = any("error" in t and not t["error"] for t in entries)
+                else:
+                    conflict = all(t.get("error") for t in entries)
+                if conflict:
+                    raise ValueError(f"{task_id}: task error disagrees with trials")
+        # Extra native tasks and missing verdicts can still pass or fail.
+        min_any = min_all = 0
+        max_any = max_all = task_count - len(by_id)
+        pass_ranges = [(0, trials)] * (task_count - len(by_id))
+        for row in by_id.values():
+            if row.get("error"):
+                pass_ranges.append((0, 0))
+                continue
+            confirmed = possible = 0
+            for entry in row["trials"]:
+                if not entry.get("error"):
+                    confirmed += entry.get("passed") is True
+                    possible += entry.get("passed") is not False
+            pass_ranges.append((confirmed, possible))
+            min_any += confirmed > 0
+            max_any += possible > 0
+            min_all += confirmed == trials
+            max_all += possible == trials
+            mixed += confirmed > 0 and possible < trials
+        bounds[all_key] = (min_all, max_all)
+        bounds[any_key] = (min_any, max_any)
+        if not native:
+            # A task error covers every attempt, even if the trial rows omit it.
+            errors = sum(
+                1
+                for row in by_id.values()
+                if row.get("error") or any(t.get("error") for t in row["trials"])
+            )
+            bounds["errored"] = (errors, errors + task_count - len(by_id))
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -296,31 +421,89 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
 
     summary = run_dir / "batch_summary.json"
     try:
-        data = json.loads(summary.read_text(encoding="utf-8"))
-        key = f"pass_hat_{trials}"
-        if not isinstance(data, dict) or key not in data:
-            raise ValueError(f"expected a summary object containing {key}")
-        print(f"   ✅ {summary.name}: {key}")
-    except (OSError, ValueError) as error:
+        data = json.loads(
+            summary.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=unique_batch_fields,
+        )
+        if not isinstance(data, dict) or all_key not in data:
+            raise ValueError(f"expected a summary object containing {all_key}")
+        for key, expected in (("tasks", task_count), ("total_tasks", task_count), ("trials_per_task", trials)):
+            if key in data and expected is not None and (type(data[key]) is not int or data[key] != expected):
+                raise ValueError(f"{key} must match the expected count of {expected}")
+        keys = [all_key, any_key] if any_key in data else [all_key]
+        if not native and "errored" in data:
+            keys.append("errored")
+        for key in keys:
+            count = data[key]
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{key} must be a nonnegative task count")
+            if task_count is not None and count > task_count:
+                raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
+            if key in bounds:
+                low, high = bounds[key]
+                if not low <= count <= high:
+                    raise ValueError(
+                        f"{key}={count} contradicts recorded trials (expected {low}..{high})"
+                    )
+        if any_key in data:
+            # A mixed task contributes to pass_at only, even when other
+            # tasks have unknown outcomes. A single attempt cannot be mixed.
+            difference = data[any_key] - data[all_key]
+            if difference < mixed or (trials == 1 and difference != 0):
+                raise ValueError(
+                    f"{any_key}={data[any_key]} and {all_key}={data[all_key]} "
+                    "cannot describe the same trials"
+                )
+        if ok and pass_ranges and "mean_pass_at_1" in data:
+            low, high = pass_count_bounds(
+                pass_ranges, trials, data.get(any_key), data[all_key]
+            )
+            validate_pass_rate(
+                data["mean_pass_at_1"], len(pass_ranges) * trials, low, high
+            )
+            keys.append("mean_pass_at_1")
+        if ok and not native and task_count == len(by_id) and "avg_score" in data:
+            # Never infer the batch score from just the requested subset.
+            markers = ("trial_score_sum", "task_mean_sum")
+            methods = [data[key] for key in markers if key in data]
+            if methods and all(method == "fsum" for method in methods):
+                # A task error means every attempt errored, even if the
+                # individual diagnostics are missing from the archive.
+                groups = [
+                    row["trials"] for row in by_id.values() if not row.get("error")
+                ]
+                if validate_batch_average(data, groups, len(groups) * trials):
+                    keys.append("avg_score")
+        print(f"   ✅ {summary.name}: {', '.join(keys)}")
+    except (OSError, OverflowError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
         ok = False
     return ok
 
 
-def _print_summary(phase1_ok: bool, phase2_ok: bool, phase3_ok: bool, elapsed: float):
-    """Print final summary."""
+def _print_summary(
+    phase1_ok: bool | None, phase2_ok: bool | None, phase3_ok: bool | None, elapsed: float
+) -> bool:
+    """Report skipped phases separately from the ones that actually passed."""
+
+    def outcome(value: bool | None) -> str:
+        if value is None:
+            return "⏭️ 跳过"
+        return "✅ 通过" if value else "❌ 失败"
+
     print(f"\n{'='*72}")
     print("  📊 集成测试总结")
     print(f"{'='*72}")
-    print(f"  Phase 1 (批量执行):   {'✅ 通过' if phase1_ok else '❌ 失败'}")
-    print(f"  Phase 2 (产物检查):   {'✅ 通过' if phase2_ok else '❌ 失败'}")
-    print(f"  Phase 3 (全量测试):   {'✅ 通过' if phase3_ok else '❌ 失败'}")
+    print(f"  Phase 1 (批量执行):   {outcome(phase1_ok)}")
+    print(f"  Phase 2 (产物检查):   {outcome(phase2_ok)}")
+    print(f"  Phase 3 (全量测试):   {outcome(phase3_ok)}")
     print(f"  总耗时:               {elapsed:.1f}s")
     print(f"{'='*72}")
 
-    all_ok = phase1_ok and phase2_ok and phase3_ok
+    ran = [ok for ok in (phase1_ok, phase2_ok, phase3_ok) if ok is not None]
+    all_ok = bool(ran) and all(ran)
     if all_ok:
-        print("\n🎉 全部通过！")
+        print("\n🎉 全部通过！" if len(ran) == 3 else "\n🎉 已执行阶段全部通过！")
     else:
         print("\n❌ 存在失败项，请检查上方输出")
 
@@ -332,6 +515,7 @@ def _print_summary(phase1_ok: bool, phase2_ok: bool, phase3_ok: bool, elapsed: f
 # Main
 # ---------------------------------------------------------------------------
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="一键完整集成测试：批量运行任务 → 对比结果 → 执行全量pytest测试",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -365,9 +549,9 @@ def main():
     )
 
     # Task selection
-    parser.add_argument("--type", choices=["T", "M", "C", "ALL"], default=DEFAULT_TYPE,
+    parser.add_argument("--type", choices=["T", "M", "C", "ALL"],
                         help=f"任务类型，ALL 表示全部类型 (默认: {DEFAULT_TYPE})")
-    parser.add_argument("--count", type=int, default=DEFAULT_COUNT,
+    parser.add_argument("--count", type=int,
                         help=f"该类型的任务数量（0=全部，默认: {DEFAULT_COUNT}）。与 --range 互斥")
     parser.add_argument("--range", dest="range_str", default=None,
                         help="按位置范围选取任务，格式 L-R（1-based 闭区间）或 L-R:S（带步长），"
@@ -391,7 +575,7 @@ def main():
                         help=f"每任务重复次数 (默认: {DEFAULT_TRIALS}，同 task 内 trials 串行执行)")
     parser.add_argument("--sandbox", action="store_true", default=True,
                         help="使用沙盒模式 (默认)")
-    parser.add_argument("--config", default="claw-eval/config.yaml",
+    parser.add_argument("--config", default=None,
                         help="配置文件路径 (默认: claw-eval/config.yaml)")
 
     # Advanced options
@@ -401,10 +585,9 @@ def main():
                         help="不清理旧trace (默认)")
     parser.add_argument("--keep-traces", type=int, default=1,
                         help="清理时保留最新的N个trace目录 (默认: 1)")
-    parser.add_argument("--no-pytest", action="store_true",
-                        help="跳过pytest测试")
-    parser.add_argument("--pytest-only", action="store_true",
-                        help="仅执行pytest，跳过任务运行")
+    test_mode = parser.add_mutually_exclusive_group()
+    test_mode.add_argument("--no-pytest", action="store_true", help="跳过pytest测试")
+    test_mode.add_argument("--pytest-only", action="store_true", help="仅执行pytest，跳过任务运行")
     parser.add_argument("--verbose", action="store_true",
                         help="pytest详细输出")
     parser.add_argument("--report", type=str, default=None,
@@ -412,13 +595,36 @@ def main():
 
     args = parser.parse_args()
 
-    # When --range is used alone without --type explicitly set, auto-switch to all-types mode
-    # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
-    type_explicitly_set = any(a.startswith("--type") for a in sys.argv[1:])
-    if args.range_str and not type_explicitly_set:
-        args.type = "ALL"
+    # Explicit empty selectors must never fall back to the default batch.
+    if args.range_str is not None and not args.range_str.strip():
+        parser.error("--range 不能为空")
+    if args.count is not None and args.count < 0:
+        parser.error("--count 必须为非负整数（0 表示全部）")
+    if args.parallel < 1:
+        parser.error("--parallel 必须为正整数")
+    if args.timeout < 1:
+        parser.error("--timeout 必须为正整数")
+    if args.trials < 1:
+        parser.error("--trials 必须为正整数")
+    if args.keep_traces < 0:
+        parser.error("--keep-traces 必须为非负整数")
+    try:
+        config_arg = _default_config_path() if args.config is None else args.config
+        resolved_config = _resolve_config(config_arg)
+        report_file = _validate_file_path(args.report, label="--report") if args.report is not None else None
+    except ValueError as error:
+        parser.error(str(error))
 
-    task_type = None if args.type == "ALL" else args.type
+    if report_file and resolved_config and not args.no_pytest:
+        # _run_pytest() anchors relative report paths to the caller's working directory.
+        target = Path(report_file).absolute()
+        try:
+            if target.resolve() == Path(resolved_config) or target.samefile(resolved_config):
+                parser.error("--report would overwrite --config")
+        except FileNotFoundError:
+            pass  # A new report has no file identity yet.
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot compare --report with --config: {error}")
 
     total_start = time.time()
 
@@ -430,16 +636,21 @@ def main():
     print(f"{'='*72}")
 
     # Select tasks: --tasks-string takes priority, mutually exclusive with --type/--count/--range
-    if args.tasks_string:
-        type_explicitly = any(a.startswith("--type") for a in sys.argv[1:])
-        count_explicitly = any(a.startswith("--count") for a in sys.argv[1:])
-        if type_explicitly or count_explicitly or args.range_str:
+    if args.tasks_string is not None:
+        if args.type is not None or args.count is not None or args.range_str:
             print("❌ --tasks-string 与 --type/--count/--range 互斥", file=sys.stderr)
             sys.exit(1)
         requested = [n.strip() for n in args.tasks_string.split(",") if n.strip()]
         if not requested:
             print("❌ --tasks-string 为空", file=sys.stderr)
             sys.exit(1)
+        try:
+            for tid in requested:
+                _validate_task_id(tid, label="--tasks-string")
+        except ValueError as error:
+            parser.error(str(error))
+        if len(set(requested)) != len(requested):
+            parser.error("--tasks-string 包含重复任务，请使用 --trials 重复执行")
         all_tasks = set(_discover_tasks(None))
         missing = [t for t in requested if t not in all_tasks]
         if missing:
@@ -449,20 +660,33 @@ def main():
         print(f"📋 按 --tasks-string 选择 {len(task_ids)} 个任务:")
         for i, tid in enumerate(task_ids, 1):
             print(f"   {i}. {tid}")
+    elif args.pytest_only:
+        # A tests-only checkout does not need the external task corpus.
+        task_ids = []
     else:
-        task_ids = _select_tasks(task_type, args.count, range_str=args.range_str, mode=args.mode)
-    if not task_ids:
+        # A range spans all types only when the caller omitted --type.
+        task_type = args.type or ("ALL" if args.range_str else DEFAULT_TYPE)
+        count = DEFAULT_COUNT if args.count is None else args.count
+        task_ids = _select_tasks(
+            None if task_type == "ALL" else task_type, count, range_str=args.range_str, mode=args.mode
+        )
+    if not args.pytest_only and not task_ids:
         print("❌ 未选择任何任务", file=sys.stderr)
         sys.exit(1)
 
     # Cleanup old traces
     if args.cleanup:
-        _cleanup_old_traces(keep_latest=args.keep_traces)
+        try:
+            _cleanup_old_traces(keep_latest=args.keep_traces)
+        except OSError as error:
+            print(f"❌ 无法清理旧 trace：{error}", file=sys.stderr)
+            sys.exit(1)
 
     # =====================================================================
     # Phase 1: Batch task execution
     # =====================================================================
-    phase1_ok = True
+    phase1_ok = None if args.pytest_only else True
+    batch_traces: dict[str, dict[str, Path | None]] = {}
 
     if not args.pytest_only:
         print(f"\n{'='*72}")
@@ -472,8 +696,6 @@ def main():
         run_native_mode = args.mode in ("native", "both")
         run_ce_mode = args.mode in ("ce-runner", "both")
 
-        trace_results = {}  # task_id -> {mode: trace_path}
-
         # --- Native claw-eval ---
         if run_native_mode:
             print(f"\n📦 运行原生 claw-eval (并行={args.parallel})...")
@@ -482,7 +704,7 @@ def main():
             try:
                 native_map = run_native_batch(
                     task_ids=task_ids,
-                    config=args.config,
+                    config=resolved_config,
                     sandbox=args.sandbox,
                     timeout=args.timeout,
                     parallel=args.parallel,
@@ -494,15 +716,15 @@ def main():
                 shutil.rmtree(Path(tmp_tasks_dir).parent, ignore_errors=True)
             native_elapsed = time.time() - t0
 
+            batch_traces["native"] = native_map
             for tid, path in native_map.items():
-                trace_results.setdefault(tid, {})["native"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
             print(f"⏱️  原生耗时: {native_elapsed:.1f}s")
 
             # Check for failures
-            native_failures = [tid for tid, path in native_map.items() if path is None]
+            native_failures = [tid for tid in task_ids if native_map.get(tid) is None]
             if native_failures:
                 print(f"⚠️  原生失败: {', '.join(native_failures)}")
                 phase1_ok = False
@@ -515,7 +737,7 @@ def main():
             try:
                 ce_map = run_ce_runner_batch(
                     task_ids=task_ids,
-                    config=args.config,
+                    config=resolved_config,
                     sandbox=args.sandbox,
                     timeout=args.timeout,
                     parallel=args.parallel,
@@ -526,15 +748,15 @@ def main():
                 os.unlink(tmp_tasks_file)
             ce_elapsed = time.time() - t0
 
+            batch_traces["ce-runner"] = ce_map
             for tid, path in ce_map.items():
-                trace_results.setdefault(tid, {})["ce-runner"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
             print(f"⏱️  ce-runner耗时: {ce_elapsed:.1f}s")
 
             # Check for failures
-            ce_failures = [tid for tid, path in ce_map.items() if path is None]
+            ce_failures = [tid for tid in task_ids if ce_map.get(tid) is None]
             if ce_failures:
                 print(f"⚠️  ce-runner失败: {', '.join(ce_failures)}")
                 phase1_ok = False
@@ -547,59 +769,60 @@ def main():
         print(f"  {'─'*40} {'─'*10} {'─'*12}")
 
         for tid in task_ids:
-            native_ok = "✅" if trace_results.get(tid, {}).get("native") else "❌"
-            ce_ok = "✅" if trace_results.get(tid, {}).get("ce-runner") else "❌"
+            native_ok = "✅" if batch_traces.get("native", {}).get(tid) else "❌"
+            ce_ok = "✅" if batch_traces.get("ce-runner", {}).get(tid) else "❌"
             native_label = native_ok if run_native_mode else "-"
             ce_label = ce_ok if run_ce_mode else "-"
             print(f"  {tid:<40s} {native_label:<10s} {ce_label:<12s}")
     else:
         print("\n⏭️  跳过任务执行 (--pytest-only)")
-        trace_results = {}
 
     # =====================================================================
     # Phase 2: Output artifact checks
     # =====================================================================
-    phase2_ok = True
+    phase2_ok = None if args.pytest_only else True
 
-    if not args.pytest_only and trace_results:
+    if not args.pytest_only:
         print(f"\n{'='*72}")
         print("  Phase 2: 产物格式检查")
         print(f"{'='*72}")
 
-        # Check batch output files
-        latest_trace_dir = None
-        if TRACES_DIR.exists():
-            dirs = sorted(
-                [d for d in TRACES_DIR.iterdir() if d.is_dir() and d.name.startswith("openclaw")],
-                key=lambda d: d.stat().st_mtime,
-                reverse=True
-            )
-            if dirs:
-                latest_trace_dir = dirs[0]
+        # Each backend writes one batch alongside its task traces. The shared
+        # trace root can also contain newer runs from other invocations.
+        for mode, traces in batch_traces.items():
+            paths = [traces.get(tid) for tid in task_ids]
+            if any(path is None for path in paths):
+                print(f"\n❌ {mode}: 缺少任务 trace，无法确定批次目录")
+                phase2_ok = False
+                continue
+            run_dirs = {path.parent for path in paths if path is not None}
+            if len(run_dirs) != 1:
+                print(f"\n❌ {mode}: 任务 trace 来自不同批次目录")
+                phase2_ok = False
+                continue
 
-        if latest_trace_dir:
-            print(f"\n📁 最新trace目录: {latest_trace_dir.name}")
-            phase2_ok = _check_batch_artifacts(latest_trace_dir, task_ids, args.trials)
-        else:
-            print("\n⚠️  未找到trace目录")
-            phase2_ok = False
+            run_dir = run_dirs.pop()
+            print(f"\n📁 {mode} trace 目录: {run_dir.name}")
+            if not _check_batch_artifacts(run_dir, task_ids, args.trials, native=mode == "native"):
+                phase2_ok = False
     else:
-        print("\n⏭️  跳过产物检查 (--pytest-only 或无trace)")
+        print("\n⏭️  跳过产物检查 (--pytest-only)")
 
     # =====================================================================
     # Phase 3: Full pytest suite
     # =====================================================================
     if args.no_pytest:
         print("\n⏭️  跳过pytest测试 (--no-pytest)")
-        phase3_ok = True
+        phase3_ok = None
     else:
-        # Give gateway time to stabilise after batch cleanup restart
-        STABILISE_WAIT = 10
-        print(f"\n⏳ 等待 {STABILISE_WAIT}s 让 gateway 稳定...")
-        time.sleep(STABILISE_WAIT)
+        if not args.pytest_only:
+            # Only a batch may have restarted the gateway during cleanup.
+            stabilise_wait = 10
+            print(f"\n⏳ 等待 {stabilise_wait}s 让 gateway 稳定...")
+            time.sleep(stabilise_wait)
         phase3_ok = _run_pytest(
             verbose=args.verbose,
-            report_file=args.report,
+            report_file=report_file,
         )
 
     # =====================================================================

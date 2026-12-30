@@ -194,7 +194,18 @@ fn result_replacement_can_have_shadow_steps_on_either_side() {
     let plan = parse(&document).unwrap();
     assert_eq!(serde_json::to_value(&plan).unwrap(), document);
 
-    // Making the trailing observe step enforcing restores the last-step constraint.
+    let mut chain = document.clone();
+    let steps = chain["hooks"]["tool.after"]["steps"]
+        .as_array_mut()
+        .unwrap();
+    let mut second = steps[0].clone();
+    second["step_id"] = json!("second-writer");
+    steps.push(second);
+    assert_eq!(serde_json::to_value(parse(&chain).unwrap()).unwrap(), chain);
+    chain["hooks"]["tool.after"]["steps"][1]["shadow"] = json!(false);
+    assert!(parse(&chain).is_err());
+
+    // An enforcing observer cannot follow a replacement.
     document["hooks"]["tool.after"]["steps"][1]["shadow"] = json!(false);
     assert!(parse(&document).is_err());
 

@@ -2,9 +2,15 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
-import { AwError, rpc, sameIdentity } from "./transport.mjs";
+import { AwError, diagnostics, rpc, sameIdentity } from "./transport.mjs";
 
 const VERSION = "aw-sdk-control/v1";
+export async function processOwner() {
+  const stat = await readFile("/proc/self/stat", "utf8");
+  const ticks = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  return { pid: process.pid, start_ticks: ticks };
+}
+
 export class Controller {
   constructor(instance, automatic) {
     this.instance = instance;
@@ -89,17 +95,8 @@ export class Controller {
       this.identity = discovery.identity;
     }
     if (!instance.controlKey) {
-      const stat = await readFile("/proc/self/stat", "utf8");
-      instance.controlKey = {
-        request_id: randomUUID(),
-        owner: {
-          pid: process.pid,
-          start_ticks: stat
-            .slice(stat.lastIndexOf(")") + 1)
-            .trim()
-            .split(/\s+/)[19],
-        },
-      };
+      const owner = await processOwner();
+      instance.controlKey = { request_id: randomUUID(), owner };
     }
     const connection = instance.connection;
     const poll = {
@@ -137,7 +134,7 @@ export class Controller {
         throw error;
       // A failed discovery poll says nothing about installed Task policy.
       // Keep the existing reconnect intent and retry on the next control tick.
-      if (!this.pollFailed) process.stderr.write("AW attachment control poll failed\n");
+      if (!this.pollFailed) diagnostics.write("AW attachment control poll failed\n");
       this.pollFailed = true;
       return;
     }
@@ -239,16 +236,18 @@ export function scheduleReleaseRetry(
     return;
   instance.releaseTimer = setTimeout(() => {
     instance.releaseTimer = undefined;
-    if (!instance.closed && !instance.releasePaused) void instance.retryRelease();
+    if (!instance.closed && !instance.releasePaused)
+      void retryPendingReleases(instance);
   }, delayMs);
   instance.releaseTimer.unref();
 }
 
-export function retryPendingReleases(instance) {
+export function retryPendingReleases(instance, { allowPaused = false } = {}) {
   if (instance.closed || !instance.releases.size) return Promise.resolve();
   instance.reconciling ??= (async () => {
     const limit = Math.min(instance.releases.size, 4);
     for (let i = 0; i < limit && !instance.closed; i++) {
+      if (instance.releasePaused && !allowPaused) break;
       const [task] = instance.releases;
       if (!task) break;
       try {
@@ -335,10 +334,8 @@ export async function releaseTask(task) {
       }
     }
   }
-  const firstFailure = !task.instance.releases.has(task);
   task.instance.tasks.delete(task);
   if (!confirmedGone && !connection.released && !task.closed) {
-    if (firstFailure) task.instance.releasePaused = false;
     task.environment = {};
     task.pendingReleaseError = failure;
     task.instance.releases.delete(task);
@@ -359,7 +356,7 @@ export function throwCleanup(failures) {
   const first = errors.find((error) => error?.name === "AbortError") ?? errors[0];
   for (const error of errors)
     if (error !== first)
-      process.stderr.write(`AW cleanup error suppressed; cause=${
+      diagnostics.write(`AW cleanup error suppressed; cause=${
         /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "cleanup_failed"}\n`);
   throw first;
 }
@@ -409,13 +406,13 @@ export async function shutdownInstance(instance) {
   if (!released) instance.connection = instance.retired = instance.pending = undefined;
   else if (released.unavailable && !stopped && !children.length) {
     // Offline shutdown is best effort. Retain the handle for a later close.
-    process.stderr.write("AW registration release pending\n");
+    diagnostics.write("AW registration release pending\n");
     return;
   }
   throwCleanup([stopped, ...children, released]);
 }
 
-export async function releaseRegistration(instance, connection) {
+export async function releaseRegistration(instance, connection, attempt) {
   const { result } = await rpc(
     instance.options.endpoint,
     connection.identity,
@@ -424,6 +421,8 @@ export async function releaseRegistration(instance, connection) {
       command: { action: "release", handle: connection.handle },
     },
     instance.options.timeoutMs,
+    undefined,
+    attempt,
   );
   if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
     throw new AwError("release_not_confirmed");

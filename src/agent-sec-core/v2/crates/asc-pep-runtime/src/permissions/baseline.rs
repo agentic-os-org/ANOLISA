@@ -5,23 +5,9 @@ use std::fs;
 use std::io::ErrorKind;
 
 use asc_daemon_protocol::authorization::LaunchSpec;
+use asc_sandbox_types::launch_baseline::{LOADER_CACHE, RESOLVER_FILES, SYSTEM_DIRS};
 
 use super::{PermissionInput, PermissionInputError};
-
-const SYSTEM_DIRS: &[&str] = &[
-    "/bin",
-    "/usr/bin",
-    "/lib",
-    "/usr/lib",
-    "/lib64",
-    "/usr/lib64",
-];
-const RESOLVER_FILES: &[&str] = &[
-    "/etc/hosts",
-    "/etc/host.conf",
-    "/etc/nsswitch.conf",
-    "/etc/resolv.conf",
-];
 
 fn inspect(path: &str, error: impl std::fmt::Display) -> PermissionInputError {
     PermissionInputError::Unsupported(format!("cannot bind launch dependency {path}: {error}"))
@@ -33,7 +19,7 @@ pub(super) fn input(
 ) -> Result<PermissionInput, PermissionInputError> {
     let mut points = BTreeSet::from([launch.cwd.clone(), launch.resolved_program.clone()]);
     let mut trees = BTreeSet::new();
-    for path in SYSTEM_DIRS.iter().copied().chain(["/etc/ld.so.cache"]) {
+    for path in SYSTEM_DIRS.iter().copied().chain([LOADER_CACHE]) {
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(inspect(path, error)),
@@ -44,7 +30,7 @@ pub(super) fn input(
             .to_str()
             .ok_or_else(|| inspect(path, "non-UTF-8 target"))?;
         let metadata = fs::metadata(&target).map_err(|e| inspect(path, e))?;
-        if path == "/etc/ld.so.cache" {
+        if path == LOADER_CACHE {
             if !metadata.is_file() {
                 return Err(inspect(path, "expected a loader cache file"));
             }

@@ -98,6 +98,7 @@ class BeforeAgentRunMetrics(ObservabilityMetrics):
     system_prompt: Any = None
     user_input: Any = None
     pii_scan_input_sha256: Any = None
+    prompt_scan_input_sha256: Any = None
     history_messages_count: Any = None
     images_count: Any = None
     context_window_utilization: Any = None

@@ -60,11 +60,11 @@ fn check_file(file: &File, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn open_private(path: &Path) -> Result<File> {
+fn open_private(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(create)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -74,7 +74,20 @@ fn open_private(path: &Path) -> Result<File> {
 }
 
 pub(super) fn lock(state: &Path, deadline: Instant, cancelled: &AtomicBool) -> Result<File> {
-    let file = open_private(&state.join("launch.lock"))?;
+    let file = open_private(&state.join("launch.lock"), true)?;
+    wait_for_lock(file, deadline, cancelled)
+}
+
+// A manually started service need not have a launcher lock.
+pub(super) fn lock_existing(state: &Path, deadline: Instant) -> Result<Option<File>> {
+    match open_private(&state.join("launch.lock"), false) {
+        Ok(file) => wait_for_lock(file, deadline, &AtomicBool::new(false)).map(Some),
+        Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_for_lock(file: File, deadline: Instant, cancelled: &AtomicBool) -> Result<File> {
     loop {
         super::check_cancelled(cancelled)?;
         let remaining = process::remaining(deadline)?;

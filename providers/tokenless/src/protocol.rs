@@ -158,14 +158,14 @@ impl Session {
         let profile = cache.confirmed().unwrap_or(Profile::LosslessPostTool);
         match compress(profile) {
             Err(Failure::Rejected) if profile == Profile::LosslessPostTool => {}
-            result => return pretool::reply(request, &result.map_err(Failure::code)?),
+            result => return pretool::reply(request, &result.map_err(Failure::code)?, rewrite),
         }
 
         let result = compress(Profile::Baseline).map_err(|error| match error {
             Failure::InvalidResponse => "cli_failed",
             other => other.code(),
         })?;
-        let reply = pretool::reply(request, &result).map_err(|_| "cli_failed")?;
+        let reply = pretool::reply(request, &result, rewrite).map_err(|_| "cli_failed")?;
         cache.remember(Profile::Baseline);
         Ok(reply)
     }

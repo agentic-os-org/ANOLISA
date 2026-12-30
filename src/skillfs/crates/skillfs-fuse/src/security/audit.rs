@@ -21,7 +21,6 @@
 //! the field names; downstream consumers may rely on them.
 
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +38,10 @@ use super::event::{SkillEvent, SkillEventAction, SkillEventKind, SkillEventSink}
 /// Sized so a short FUSE burst (rapid `readdir` + `open` storms) is unlikely
 /// to drop events while still keeping memory usage modest.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 1024;
+
+/// The channel allocates all event slots at startup. Limit its initial
+/// allocation to 64 default queues, even when the input fits in a usize.
+pub const MAX_AUDIT_QUEUE_CAPACITY: usize = 65_536;
 
 /// Configuration for [`JsonlFileAuditSink`].
 #[derive(Debug, Clone)]
@@ -261,7 +264,12 @@ fn resolve_audit_path(audit_log: &Path) -> std::io::Result<PathBuf> {
     if audit_log.exists() {
         return audit_log.canonicalize();
     }
-    let parent = audit_log.parent().unwrap_or_else(|| Path::new("."));
+    // `Path::parent()` returns `Some("")` for bare filenames like "audit.jsonl",
+    // whose canonicalize() fails with ENOENT and would bypass containment checks.
+    let parent = audit_log
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent_canonical = parent.canonicalize()?;
     let file_name = audit_log.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -383,11 +391,14 @@ impl JsonlFileAuditSink {
             config.queue_capacity
         };
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&config.path)?;
+        if capacity > MAX_AUDIT_QUEUE_CAPACITY {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("audit queue capacity must not exceed {MAX_AUDIT_QUEUE_CAPACITY}"),
+            ));
+        }
+
+        let file = skillfs_core::startup_io::open_log(&config.path)?;
 
         let (tx, rx) = sync_channel::<SkillEvent>(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -821,6 +832,22 @@ mod tests {
     }
 
     #[test]
+    fn audit_capacity_is_checked_before_creating_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        for capacity in [MAX_AUDIT_QUEUE_CAPACITY + 1, usize::MAX] {
+            let config = AuditConfig::new(&path).with_queue_capacity(capacity);
+            let error = JsonlFileAuditSink::new(config)
+                .err()
+                .expect("oversized queue");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!path.exists());
+        }
+        let config = AuditConfig::new(&path).with_queue_capacity(MAX_AUDIT_QUEUE_CAPACITY);
+        JsonlFileAuditSink::new(config).expect("upper bound is inclusive");
+    }
+
+    #[test]
     fn runtime_config_zero_capacity_normalizes_to_default() {
         let cfg = AuditRuntimeConfig {
             path: None,
@@ -969,5 +996,27 @@ mod tests {
             msg.contains(&inside.display().to_string()),
             "missing audit log in: {msg}"
         );
+    }
+
+    #[test]
+    fn validate_audit_path_outside_source_rejects_bare_relative_filename_in_source() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let rel = Path::new("nonexistent-skillfs-relative-audit.jsonl");
+        let resolved =
+            resolve_audit_path(rel).expect("bare relative filename must resolve against cwd");
+        assert_eq!(resolved, cwd.join(rel));
+
+        let cfg = AuditRuntimeConfig::enabled(rel);
+        let err = cfg
+            .validate_audit_path_outside_source(&cwd)
+            .expect_err("bare relative audit path inside source root must be rejected");
+        assert!(
+            matches!(err, AuditPathError::InsideSource { .. }),
+            "expected InsideSource for bare relative path, got {err:?}"
+        );
+
+        let empty_err =
+            resolve_audit_path(Path::new("")).expect_err("empty audit path must remain an error");
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

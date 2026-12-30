@@ -1,5 +1,7 @@
 /** Controller-side integration for a local Codex 0.166.0 Responses gateway. */
+import { randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
+import { SourceDenied } from "./sources.mjs";
 
 const reviewedEvents = ["user_prompt_submit", "pre_tool_use", "post_tool_use"];
 
@@ -119,4 +121,41 @@ export function forwardCodexResponses(request, redactText, forward, { allowImage
     throw new Error("Unsupported Codex tool result at credential gate");
   });
   return forward({ ...request, input }, { scanned, changed });
+}
+
+/**
+ * One sender per logical inference. The controller authenticates the thread
+ * for each attempt and supplies a single-send UTF-8 transport. A policy veto
+ * is terminal even if the caller retries the same inference.
+ */
+export function createCodexResponsesSender(session, { turnId, signal } = {}) {
+  const requestId = randomUUID();
+  const sessionId = session.sessionId;
+  let attempt = 0;
+  let stopped = false;
+
+  return async (request, redactText, forward, { threadId, allowImageOutput } = {}) => {
+    if (!threadId || threadId !== sessionId || session.sessionId !== sessionId || stopped)
+      throw new Error("Codex model request requires its active thread");
+    // A failed filter or check ends this inference. Allow transport retries only.
+    stopped = true;
+    return forwardCodexResponses(request, redactText, async (checked, counts) => {
+      signal?.throwIfAborted();
+      if (typeof checked.toJSON === "function" || typeof checked.model !== "string")
+        throw new Error("Expected a Codex Responses JSON request with a model");
+      const body = JSON.stringify(checked);
+      const result = await session.beforeModelRequest({
+        requestId, attempt: ++attempt, model: checked.model, api: "responses",
+        body, turnId, sessionId, signal,
+      });
+      signal?.throwIfAborted();
+      if (result?.decision === "block")
+        throw new SourceDenied("model.before_request", { sessionId, turnId });
+      if (result?.decision !== "continue" || result.coverage !== "checked"
+          || session.closed || session.sessionId !== sessionId)
+        throw new Error("Codex model request blocked");
+      stopped = false;
+      return forward(body, counts);
+    }, { allowImageOutput });
+  };
 }

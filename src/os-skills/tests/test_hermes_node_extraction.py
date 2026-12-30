@@ -71,6 +71,50 @@ class HermesNodeExtractionTest(unittest.TestCase):
             self.assertEqual(list((commands / "npx").iterdir()), [])
             self.assertTrue((home / ".hermes/node/bin/node").is_file())
 
+    def test_check_node_broken_managed_runtime_preserves_occupied_path_and_path_env(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home, bindir = Path(root), Path(root) / "empty-bin"
+            managed_bin = home / ".hermes/node/bin"
+            bindir.mkdir()
+            managed_bin.mkdir(parents=True)
+            broken_node = managed_bin / "node"
+            broken_node.write_text("#!/bin/sh\necho broken >&2\nexit 127\n", encoding="utf-8")
+            broken_node.chmod(0o755)
+            source = SCRIPT.read_text(encoding="utf-8")
+            check_start, install_start = source.index("check_node() {"), source.index("install_node() {")
+            check_fn = source[check_start : source.index("\n}", check_start) + 2]
+            install_fn = source[install_start : source.index("\n}", install_start) + 2]
+            script = (
+                f"set -e\n{check_fn}\n{install_fn}\n"
+                'DISTRO=linux OS=linux NODE_VERSION=22 HAS_NODE=true HERMES_HOME="$HOME/.hermes"\n'
+                'log_info() { echo "INFO: $1"; }; log_success() { echo "SUCCESS: $1"; }; log_warn() { echo "WARN: $1"; }\n'
+                'check_node\necho "continued=$HAS_NODE"\necho "final_path=$PATH"\n'
+            )
+            result = subprocess.run(["/bin/bash", "-c", script], cwd=home, capture_output=True, text=True, env={"PATH": str(bindir), "HOME": str(home), "LC_ALL": "C"}, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("continued=false", result.stdout)
+            self.assertIn(f"final_path={bindir}", result.stdout)
+            self.assertNotIn(str(managed_bin), result.stdout.split("final_path=", 1)[1])
+            self.assertIn("Keeping existing path", result.stdout)
+            self.assertTrue(broken_node.is_file())
+
+    def test_index_or_staging_failure_skips_download_and_continues(self) -> None:
+        for failure in ("no-index", "partial-index", "missing-tmp"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                output = self.run_install(home, failure=failure, pipefail=failure == "no-index")
+                self.assertIn("continued=false", output)
+                self.assertNotIn("download=", output)
+                self.assertFalse((home / ".hermes/node").exists())
+                self.assertFalse((home / ".local/bin").exists())
+
+    def test_pipefail_keeps_gzip_fallback_and_prefers_xz(self) -> None:
+        for suffix, expected in (("gz", "gz"), ("both", "xz")):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as root:
+                output = self.run_install(Path(root), suffix=suffix, pipefail=True)
+                self.assertIn(f"download=node-v22.1.0-linux-x64.tar.{expected}", output)
+                self.assertIn("continued=true", output)
+
     def run_install(
         self,
         home: Path,
@@ -78,6 +122,8 @@ class HermesNodeExtractionTest(unittest.TestCase):
         suffix: str = "xz",
         complete: bool = True,
         occupied: bool = False,
+        failure: str = "",
+        pipefail: bool = False,
     ) -> str:
         source = SCRIPT.read_text(encoding="utf-8")
         start = source.index("install_node() {")
@@ -95,9 +141,16 @@ uname() { echo x86_64; }
 mktemp() { command mktemp -d "$TMPDIR/node.XXXXXXXX"; }
 curl() {
     if [ "$3" = "-o" ]; then
+        echo "download=${2##*/}"
         : > "$4"
+    elif [ "$FAILURE" = no-index ]; then
+        return 22
+    elif [ "$SUFFIX" = both ]; then
+        echo "node-v22.1.0-linux-x64.tar.gz"
+        echo "node-v22.1.0-linux-x64.tar.xz"
     else
         echo "node-v22.1.0-linux-x64.tar.$SUFFIX"
+        if [ "$FAILURE" = partial-index ]; then return 18; fi
     fi
 }
 tar() {
@@ -121,14 +174,15 @@ echo "continued=$HAS_NODE"
         tmp = home / "tmp"
         tmp.mkdir()
         result = subprocess.run(
-            ["bash", "-c", script],
+            ["bash", *(["-o", "pipefail"] if pipefail else []), "-c", script],
             cwd=home,
             capture_output=True,
             text=True,
             env={
                 "PATH": os.environ["PATH"],
                 "HOME": str(home),
-                "TMPDIR": str(tmp),
+                "TMPDIR": str(tmp / "missing" if failure == "missing-tmp" else tmp),
+                "FAILURE": failure,
                 "SUFFIX": suffix,
                 "COMPLETE": "yes" if complete else "no",
                 "OCCUPIED": "yes" if occupied else "no",

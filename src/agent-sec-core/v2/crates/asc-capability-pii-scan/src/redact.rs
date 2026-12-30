@@ -64,7 +64,8 @@ pub(crate) fn value(value: &str, kind: &str, category: &str) -> String {
         | "aliyun_access_key_id"
         | "aliyun_access_key_secret"
         | "generic_secret_field" => {
-            if value.chars().take(9).count() <= 8 {
+            // Retain eight characters only when they reveal less than half.
+            if value.chars().nth(16).is_none() {
                 "[REDACTED]".into()
             } else {
                 format!(

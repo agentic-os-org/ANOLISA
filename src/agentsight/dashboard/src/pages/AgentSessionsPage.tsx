@@ -87,6 +87,10 @@ export const AgentSessionsPage: React.FC = () => {
   const [semanticError, setSemanticError] = useState(false);
   const [page, setPage] = useState(1);
   const [autoRefresh, setAutoRefresh] = useState(false);
+  // The ranking request sends search.trim(), so its identity is the trimmed
+  // query: adding/removing surrounding whitespace must not re-run the effect
+  // and discard a settled result or supersede a request still in flight.
+  const semanticQuery = search.trim();
   // Filter changes re-issue `loadData` immediately and the 10 s auto-refresh
   // poll re-issues it on a timer, so responses can interleave; only the newest
   // request may write state, or a slow older response lands last and the table
@@ -183,8 +187,7 @@ export const AgentSessionsPage: React.FC = () => {
   );
 
   useEffect(() => {
-    const query = search.trim();
-    if (!query || !semanticEnabled) {
+    if (!semanticQuery || !semanticEnabled) {
       setSemanticMatches({});
       setSemanticError(false);
       setSemanticLoading(false);
@@ -216,7 +219,7 @@ export const AgentSessionsPage: React.FC = () => {
 
       setSemanticError(false);
       setSemanticLoading(true);
-      semanticSearchSessions({ query, candidates })
+      semanticSearchSessions({ query: semanticQuery, candidates })
         .then((res) => {
           if (cancelled) return;
           const next: Record<string, SemanticSearchResult> = {};
@@ -244,12 +247,12 @@ export const AgentSessionsPage: React.FC = () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [search, semanticEnabled, semanticCandidateKey]);
+  }, [semanticQuery, semanticEnabled, semanticCandidateKey]);
 
   // Reset to page 1 when filters change
   useEffect(() => {
     setPage(1);
-  }, [sourceFilter, agentFilter, search, rangeMs]);
+  }, [sourceFilter, agentFilter, semanticQuery, rangeMs]);
 
   // Agent filter options, deduplicated case-insensitively: the eBPF side
   // reports "Qoder" while the log collector writes "qoder" — they are the

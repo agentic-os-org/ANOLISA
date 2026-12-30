@@ -699,8 +699,12 @@ fn scope_compensation_runs_without_bindings_and_shutdown_joins_the_call() {
         let scope = pap
             .create_scope_assignment(&spec.scope.selector, &refs, None)
             .unwrap();
-        asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[spec.scope.process])
-            .unwrap();
+        asc_pap::ScopeBindingSink::sync_instances(
+            &pap,
+            &scope.scope_id,
+            &[spec.scope.instance.process().unwrap().clone()],
+        )
+        .unwrap();
         let binding_id = pap.list_bindings(1, 0).unwrap().items[0]
             .spec
             .binding_id
@@ -833,7 +837,7 @@ fn pap_notification_observes_committed_state_and_failed_admission_never_notifies
         asc_pap::ScopeBindingSink::sync_instances(
             &pap,
             &id(999),
-            std::slice::from_ref(&spec.scope.process)
+            std::slice::from_ref(spec.scope.instance.process().unwrap())
         )
         .is_err()
     );
@@ -841,12 +845,16 @@ fn pap_notification_observes_committed_state_and_failed_admission_never_notifies
     asc_pap::ScopeBindingSink::sync_instances(
         &pap,
         &scope.scope_id,
-        std::slice::from_ref(&spec.scope.process),
+        std::slice::from_ref(spec.scope.instance.process().unwrap()),
     )
     .unwrap();
     let created = repo.list_bindings(10, 0).unwrap().items.remove(0);
-    asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[spec.scope.process])
-        .unwrap();
+    asc_pap::ScopeBindingSink::sync_instances(
+        &pap,
+        &scope.scope_id,
+        &[spec.scope.instance.process().unwrap().clone()],
+    )
+    .unwrap();
     pap.delete_scope(&scope.scope_id).unwrap();
     let deleted = pap.get_binding(&created.spec.binding_id).unwrap();
     pap.delete_scope(&scope.scope_id).unwrap();
@@ -1227,7 +1235,14 @@ fn exercise_independent_pap_crud(repo: &Arc<SqlitePolicyRepository>, q: &Arc<Wor
                 None,
             )
             .unwrap();
-        let mut instance = record(1).binding.spec.scope.process;
+        let mut instance = record(1)
+            .binding
+            .spec
+            .scope
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         instance.pid = pid;
         asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[instance]).unwrap();
         wait_until(|| {

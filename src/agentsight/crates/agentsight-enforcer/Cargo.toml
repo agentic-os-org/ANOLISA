@@ -8,6 +8,8 @@ publish = false
 default = ["mock-backend"]
 mock-backend = []
 actplane = ["dep:actplane-ifc-compiler", "dep:ebpf-ifc-engine"]
+# 独立验证入口；不自动加入现有发布版或 Host PID 执行链路。
+cgroup-file-guard = ["dep:libbpf-rs"]
 
 [dependencies]
 agentsight-enforcement-protocol = { path = "../enforcement-protocol" }
@@ -15,6 +17,7 @@ anyhow = { workspace = true }
 ctrlc = { workspace = true }
 env_filter = { workspace = true }
 libc = { workspace = true }
+libbpf-rs = { workspace = true, optional = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -29,6 +32,10 @@ agentsight-audit = { path = "../agentsight-audit" }
 [[example]]
 name = "enforce_unlink_demo"
 required-features = ["actplane"]
+
+[[example]]
+name = "cgroup_file_guard"
+required-features = ["cgroup-file-guard"]
 
 # Live audit-chain demo: a real file-delete denial must reach System Audit.
 [[example]]

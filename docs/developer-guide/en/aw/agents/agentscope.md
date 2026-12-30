@@ -55,7 +55,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
   [SDK lifecycle example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml),
   replace paths, and map your Toolkit's exact tool names and argument pointers
   in `sec-core`. Security runs before Tokenless PreTool; completion observers
-  and custom Hooks run before the single final `replace_result` step (in
+  and custom Hooks run before any trailing `replace_result` steps (in
   declared order when replacement is enabled; observe-only chains keep native
   reverse unwind order). PreTool denies the original call and returns full retry
   arguments so the retry passes native permissions and `sec-core` again;
@@ -127,6 +127,19 @@ subprocess.run(
 )
 ```
 
+If all applicable events are optional and all steps use `best_effort`,
+the registered worker can continue when Service fails. A failed tool
+registration or cleanup leaves the native result available. AW skips the
+remaining tool checks for that reply. A later reply can use AW again if
+the same Service recovers. Private execution still requires its lease.
+
+To add required checks, release the optional instance and prepare a new
+one. An idle update that adds required checks fails with
+`native_fallback_policy_conflict`. If Service cannot respond, the original
+worker can release its local binding files. AW reports that Service cleanup
+is unconfirmed. A live Service can reclaim the registration when the worker
+exits.
+
 ## Check user input before a reply
 
 Enable `input.submit` in the
@@ -177,6 +190,42 @@ Input checking rules:
   `on_error: withhold_result`, AW suppresses intermediate tool chunks and
   delivers the checked final text (or withheld placeholder) to both
   `reply_stream` and the model after all checks and cleanup finish.
+
+## Check Chat Completions before sending
+
+For the main inference in `reply` and `reply_stream`, use the factory above with
+`agentscope==2.0.6`, `openai==3.46.0` and `httpx2==2.17.0`. Use the stock
+`OpenAIChatModel` with the default async client for both primary and fallback.
+The bridge checks streamed and non-streamed requests. Custom HTTP clients,
+authentication hooks and redirects are outside this entry point. Automatic
+compression summaries and direct model calls bypass the main inference path.
+
+Both `aw run` and `aw instance prepare` check the package versions in the
+configured Python environment. If a model client is missing or its version
+differs, AW rejects policies that enable `model.before_request`. A rejected
+idle update leaves the current policy active. Install the specified versions
+and restart the worker before you retry the update.
+
+Configure a Provider for `model.before_request`. For example, use the
+[model allowlist](../../../../../providers/model-policy/README.md) with
+`{"allow":{"chat-completions":["primary"]}}` in its `config`, replacing
+`primary` with the exact permitted model name. To enforce the check, enable
+a step with `block` and `on_error: block`, or use the example's
+`admission: enforce`. With `on_error: report`, AW reports a Provider or
+callback failure and continues while the Scope is valid and time remains.
+All callbacks for one send share a deadline. If time expires, AW applies
+each remaining step's `on_error` without starting another callback.
+A mandatory check failure stops the send.
+
+AW checks each send, including SDK retries and fallback, using the final
+model name and a SHA-256 digest of the serialized body. One inference keeps
+its request ID and increments the attempt number. A denial raises
+`aw_submission.ModelRequestDenied` before that send and stops further retries
+and fallback. Cancelling a pending check stops that send. With AgentScope's
+default interruption handling, the reply ends as `interrupted` and the same
+task can start a new reply. After an idle policy update, new and existing
+Agents use the policy confirmed for each reply. Removing the route restores
+native model dispatch.
 
 ## Task-private tool credentials
 

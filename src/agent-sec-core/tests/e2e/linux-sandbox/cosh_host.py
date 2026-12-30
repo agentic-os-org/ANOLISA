@@ -20,6 +20,34 @@ def run_host(
     trace = home / "pre.jsonl"
     marker = work / ("stock-" + case)
     command = "rm -rf cache; printf done > " + shlex.quote(str(marker))
+    drift_case = case in {"drift-block", "drift-disabled"}
+    if drift_case:
+        if case == "drift-disabled":
+            states = home / "states"
+            states.mkdir()
+            (states / "hooks.json").write_text(
+                json.dumps({"disabled": ["intent-drift"]})
+            )
+        # Keep the native host, extension and command dispatch real. Replay only
+        # the CLI verdict and record any attempt to propose or authorize a command.
+        command = "printf done > " + shlex.quote(str(marker))
+        adapter = home / "agent-sec-cli"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            'echo "$*" >> "$HOME/cli.calls"\n'
+            'case " $* " in\n'
+            '*" intent drift-hook "*) echo "task conflict" >&2; exit 2;;\n'
+            '*" intent propose-command "*) echo \'{"outcome":"candidate","policy":"","caveats":[]}\';;\n'
+            '*" sandbox hook prepare "*) echo "sandbox refused" >&2; exit 1;;\n'
+            "*) exit 1;;\nesac\n"
+        )
+        adapter.chmod(0o700)
+        env = env | {
+            "PATH": str(home) + os.pathsep + env["PATH"],
+            "ASC_INTENT_DRIFT_MODE": "block",
+            "AGENT_SEC_COSH_SANDBOX_ALL_SHELL": "1",
+            "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE": "command",
+        }
     if case == "v3-subject":
         command = (
             "read line < public && ! (read line < private/key) && printf done > "
@@ -82,15 +110,27 @@ def run_host(
         for event, groups in events.items():
             for group in groups:
                 for definition in group["hooks"]:
-                    if not definition["command"].endswith("/sandbox-guard.py"):
+                    if definition["command"].endswith("/sandbox-guard.py"):
+                        tool_command = base
+                    elif (
+                        drift_case
+                        and event == "PreToolUse"
+                        and definition["name"] == "intent-drift"
+                    ):
+                        # A second shell matcher would submit the same action twice.
+                        tool_command = definition["command"].replace(
+                            "${extensionPath}", shlex.quote(str(hook.parents[1]))
+                        )
+                    else:
                         continue
-                    tool_command = base
-                    if event == "PreToolUse":
+                    if event == "PreToolUse" and tool_command == base:
                         tool_command += " | tee -a " + shlex.quote(str(trace))
                     text += f"[[hooks.{event}]]\ncommand={json.dumps(tool_command)}\n"
                     text += f'name={json.dumps(definition["name"])}\ntimeout={definition["timeout"]}\n'
                     if "matcher" in group:
                         text += f'matcher={json.dumps(group["matcher"])}\n'
+                    if "require_output_when_env" in definition:
+                        text += f'require_output_when_env={json.dumps(definition["require_output_when_env"])}\n'
         if case == "blocked":
             blocker = (
                 """printf '%s' '{"decision":"block","reason":"another hook blocked"}'"""
@@ -164,6 +204,28 @@ def run_host(
     assert trace.exists(), (case, messages, (home / "stderr").read_text())
     preparations = [json.loads(line) for line in trace.read_text().splitlines()]
     assert len(preparations) == (2 if case == "blocked" else 1), preparations
+    if case == "drift-disabled":
+        calls = (home / "cli.calls").read_text().splitlines()
+        assert not any("intent drift-hook" in call for call in calls), calls
+        assert sum("intent propose-command" in call for call in calls) == 1, calls
+        assert sum("sandbox hook prepare" in call for call in calls) == 1, calls
+        assert (
+            preparations[0]["decision"] == "block"
+            and "sandbox refused" in preparations[0]["reason"]
+        ), preparations
+        assert not marker.exists(), messages
+        return
+    if case == "drift-block":
+        assert preparations[0]["decision"] == "block", preparations
+        assert preparations[0]["reason"] == "task conflict", preparations
+        assert not marker.exists(), messages
+        calls = (home / "cli.calls").read_text().splitlines()
+        assert sum("intent drift-hook" in call for call in calls) == 1, calls
+        assert not any(
+            "propose-command" in call or "sandbox hook prepare" in call
+            for call in calls
+        ), calls
+        return
     decisions = []
     for pre in preparations:
         assert pre["decision"] == (

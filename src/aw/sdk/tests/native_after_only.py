@@ -98,15 +98,19 @@ with tempfile.TemporaryDirectory(prefix="aw-after-app-") as directory:
                 }
             )
         )
+        # Input or tool admission can start before the CLI begins its 15-second wait.
+        attach_ms = 20000
         if a.configured or a.boundary != "after":
             code = (
-                "from aw_sdk.qwenpaw import QwenPawPlugin\nplugin=QwenPawPlugin.from_config(%r,target='app',executable=%r,attach_timeout_ms=5000)\n"
-                % (str(root / "aw.json"), str(a.aw))
+                "from aw_sdk.qwenpaw import QwenPawPlugin\n"
+                "plugin=QwenPawPlugin.from_config(%r,target='app',executable=%r,attach_timeout_ms=%d)\n"
+                % (str(root / "aw.json"), str(a.aw), attach_ms)
             )
         else:
             code = (
-                "from aw_sdk.qwenpaw import AfterOnlyPlugin\nplugin=AfterOnlyPlugin(endpoint=%r,target='app',attach_timeout_ms=5000)\n"
-                % str(root / "state/aw.sock")
+                "from aw_sdk.qwenpaw import AfterOnlyPlugin\n"
+                "plugin=AfterOnlyPlugin(endpoint=%r,target='app',attach_timeout_ms=%d)\n"
+                % (str(root / "state/aw.sock"), attach_ms)
             )
         (plugin / "plugin.py").write_text(code)
         doc = json.loads((root / "home/config.json").read_text())
@@ -272,6 +276,7 @@ print(json.dumps(r))
                     "model accepted prompt before AW startup",
                 )
             assert not (root / "state/aw.sock").exists()
+            # One CLI deadline covers service startup, SDK discovery and acknowledgement.
             result = subprocess.run(
                 [
                     str(a.aw),
@@ -281,11 +286,11 @@ print(json.dumps(r))
                     "--sdk-pid",
                     str(app.pid),
                     "--timeout-ms",
-                    "5000",
+                    "15000",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=25,
                 env=env,
             )
             (a.output / "attach.json").write_text(result.stdout)

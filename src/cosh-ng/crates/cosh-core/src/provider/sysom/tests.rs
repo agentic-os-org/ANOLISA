@@ -204,6 +204,34 @@ fn region_id_strips_single_zone_suffix() {
 }
 
 #[test]
+fn region_id_strips_zone_letter_after_numeric_region() {
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1a").as_deref(),
+        Some("ap-southeast-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("us-east-1b").as_deref(),
+        Some("us-east-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1").as_deref(),
+        Some("ap-southeast-1")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1ab").as_deref(),
+        Some("ap-southeast-1ab")
+    );
+    assert_eq!(
+        region_id_from_zone_id("ap-southeast-1A").as_deref(),
+        Some("ap-southeast-1A")
+    );
+    assert_eq!(
+        region_id_from_zone_id("1a").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
 fn generate_console_url_uses_region_and_instance_id() {
     assert_eq!(
         generate_console_url("i-test123", "cn-hangzhou"),
@@ -250,6 +278,23 @@ fn test_provider() -> SysomProvider {
         instance_id: OnceCell::new(),
         test_copilot_endpoint: None,
     }
+}
+
+#[test]
+fn build_request_omits_recorded_reasoning() {
+    // A DeepSeek history resumed on SysOM still carries the field in memory.
+    let messages = vec![
+        Message::user("hello"),
+        Message::assistant("done").with_reasoning("private chain of thought"),
+    ];
+
+    let body = test_provider()
+        .build_request_body(&messages, &[], &GenerateConfig::default())
+        .expect("build request body");
+    let inner = wire_inner(&body);
+
+    assert_eq!(inner["messages"][1]["content"], "done", "{inner}");
+    assert!(inner["messages"][1].get("reasoning_content").is_none(), "{inner}");
 }
 
 /// Parses the inner request the SysOM wrapper actually sends.

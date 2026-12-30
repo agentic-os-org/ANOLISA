@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import test from "node:test";
+import { diagnostics } from "../src/transport.mjs";
 import { allowed, decodeJSON, decodeNativeFrame, directCatalog, frameLimit, frameLines, frames, verifyInventory, verifyLiveInventory } from "../src/codex-worker-rpc.mjs";
 
 const cwd = "/workspace", provider = "gateway", aw = "/opt/aw";
@@ -279,7 +280,7 @@ test("an early gateway item waits for the worker turn and retains its original i
 
 test("unrepresentable tool events preserve observation gaps, selected checks and approvals", async t => {
   const { checkUnrepresentableTool } = await import("../src/codex-worker.mjs");
-  const log = t.mock.method(process.stderr, "write", () => true);
+  const log = t.mock.method(diagnostics, "write", () => true);
   const shadow = { event_tools: ["*"], step_tools: ["native:codex:read"], only: false };
   const hooks = [{ step_tools: ["write"], shadow }];
   checkUnrepresentableTool(hooks, "other");
@@ -292,4 +293,37 @@ test("unrepresentable tool events preserve observation gaps, selected checks and
   assert.match(log.mock.calls[2].arguments[0], /observation skipped/);
   assert.throws(() => checkUnrepresentableTool(hooks, "write"), /Unrepresentable/);
   assert.throws(() => checkUnrepresentableTool([], "read", true), /Unrepresentable/);
+});
+
+test("final delivery preserves each writer's tool and assurance in either order", async () => {
+  const { protectsResults } = await import("../src/codex-worker-rpc.mjs");
+  const { acceptsToolReply, protectsResult } = await import("../src/source-helpers.mjs");
+  const { toolRoutes } = await import("../src/source-profile.mjs");
+  const event = "tool.after";
+  const capabilities = { adapter: "sdk", events: { [event]: ["observe", "replace_result"] } };
+  for (const strictFirst of [true, false]) {
+    const last = strictFirst ? "compress" : "mask";
+    function hooks(adapter) {
+      const common = { event, on_error: "report", budget_ms: 5000, event_tools: ["*"] };
+      const mask = { ...common, step: "mask", step_tools: [`native:${adapter}:Bash`] };
+      const compress = { ...common, step: "compress", step_tools: [`native:${adapter}:Read`], assurance: "best_effort" };
+      const [first, final] = strictFirst ? [mask, compress] : [compress, mask];
+      return [
+        { ...first, replace_result: false, protects_result: strictFirst },
+        { ...final, replace_result: true, delivery_tools: [...first.step_tools, ...final.step_tools] },
+      ];
+    }
+    const routes = {
+      events: { [event]: { replacement_step: last, steps: { mask: "report", compress: "report" } } },
+      hooks: hooks("codex"),
+    };
+    assert.equal(protectsResults(routes), true);
+    const compiled = toolRoutes(capabilities, { hooks: hooks("sdk") }, [event]);
+    for (const name of ["Bash", "Read", "Other"]) {
+      assert.equal(routes.hooks.some(h => protectsResult(h, name, "codex", last)), name === "Bash");
+      assert.equal(acceptsToolReply(routes.hooks[1], name, "codex"), name !== "Other");
+      assert.equal(compiled.strict(name), name === "Bash");
+      assert.equal(compiled.after(name), name !== "Other");
+    }
+  }
 });

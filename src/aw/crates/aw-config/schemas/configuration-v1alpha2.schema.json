@@ -73,6 +73,13 @@
               "minItems": 1,
               "maxItems": 128
             },
+            "reply": { "const": "decision" },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 55000,
+              "default": 1000
+            },
             "effect": {
               "enum": [
                 "observe",
@@ -81,7 +88,12 @@
             },
             "reason_code": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_.-]+$",
+              "not": {
+                "pattern": "[^A-Za-z0-9_.-]"
+              }
             },
             "provider": {
               "type": "string",
@@ -161,6 +173,12 @@
                   {
                     "required": [
                       "command"
+                    ]
+                  },
+                  { "required": ["reply"] },
+                  {
+                    "required": [
+                      "timeout_ms"
                     ]
                   },
                   {

@@ -52,7 +52,8 @@ events:
 ```
 
 - 返回 `true` 触发步骤声明的 `effects`，返回 `false` 不触发效果。
-- 非零退出、超时、非法或超限输出按 `on_error` 处理。
+- 此示例省略了 `reply`。空输出、非零退出、超时、非法或超限输出按 `on_error` 处理。
+- 若要静默通过或返回拒绝原因，请先确认退出码 2 的 stderr 可向调用方公开。然后在命令项中设置 `reply: decision`，并按需提高 `max_output_bytes`。参见[命令 Hook 回复](../configuration.md#命令-hook-回复)。
 - 若要生成带布尔规则的新配置，在[安装指南](../../../../user-guide/zh/aw/installation.md)的 `aw config init` 末尾追加 `--provider command --check /usr/bin/python3 --effect block -- /absolute/check.py`，或按[配置编辑命令](../reference/configuration-editor.md)逐步添加。
 
 ## 复用原生命令

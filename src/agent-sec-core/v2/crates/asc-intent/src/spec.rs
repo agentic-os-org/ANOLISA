@@ -186,17 +186,21 @@ pub fn compile_spec(spec: &IntentSpec) -> Result<Artifact, SpecError> {
 /// A path literal or a directory subtree; the subtree prefix never carries a trailing slash
 /// except for the root itself.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PathPattern {
+pub(crate) enum PathPattern {
     Exact(String),
     Subtree(String),
 }
 
-fn parse_path(raw: &str) -> Result<PathPattern, SpecError> {
+pub(crate) fn parse_path(raw: &str) -> Result<PathPattern, SpecError> {
     // `char::is_control` misses bidi controls, and line or paragraph separators would reflow the
     // verbatim preview a reviewer reads.
     if raw.chars().any(|ch| {
         matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }) {
+        return Err(SpecError::InvalidPath(raw.to_owned()));
+    }
+    // Stripping the subtree suffix first would turn "//*" and "//**" into a valid root path.
+    if raw.contains("//") {
         return Err(SpecError::InvalidPath(raw.to_owned()));
     }
     // Cedar `like` treats every '*' as a wildcard; refusing the character keeps the rendered
@@ -273,7 +277,7 @@ fn push_network_rule(out: &mut String, effect: &str) {
     );
 }
 
-fn cedar_string(value: &str) -> String {
+pub(crate) fn cedar_string(value: &str) -> String {
     // Path validation already rejects backslashes and control characters, so quotes are the only
     // character that still needs escaping inside a Cedar string literal.
     format!("\"{}\"", value.replace('"', "\\\""))
@@ -339,6 +343,8 @@ mod tests {
         let double = compile_spec(&spec_with_read("/data/**")).unwrap();
         assert_eq!(star.text, double.text);
         let root = compile_spec(&spec_with_read("/**")).unwrap();
+        let root_star = compile_spec(&spec_with_read("/*")).unwrap();
+        assert_eq!(root.text, root_star.text);
         assert!(root.text.contains("resource.path like \"/*\""));
     }
 
@@ -370,6 +376,8 @@ mod tests {
     fn invalid_paths_programs_and_versions_are_rejected() {
         for path in [
             "relative/file",
+            "//*",
+            "//**",
             "/data/../etc",
             "/data//x",
             "/data/./x",

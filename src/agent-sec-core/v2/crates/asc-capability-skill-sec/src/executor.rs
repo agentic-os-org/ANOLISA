@@ -28,6 +28,8 @@ pub struct DiscoveryError {
 
 struct PreparedRoots {
     roots: Vec<SkillRoot>,
+    /// Terminal bad-input verdict for an Analyze root classified as invalid during preparation.
+    analyze_bad_input: Option<crate::scanner::AnalyzeResult>,
     /// Identities returned only as a minimal check verdict to a non-owner shared reader.
     shared: std::collections::BTreeSet<crate::SkillIdentity>,
     errors: Vec<DiscoveryError>,
@@ -252,6 +254,7 @@ impl SkillSecExecutor {
             errors.clear();
         }
         let mut roots = Vec::new();
+        let mut analyze_bad_input = None;
         let mut shared = std::collections::BTreeSet::new();
         for identity in identities {
             if !self.allowed(&identity)? {
@@ -284,7 +287,16 @@ impl SkillSecExecutor {
                     continue;
                 }
             };
-            if isolation && !administrator {
+            // Classify Analyze roots during preparation and keep the result terminal: an
+            // invalid root exempted from access checks must never become a scan target.
+            let analyze_result =
+                if matches!(command, SkillSecCommand::Analyze { .. }) && root.host_backed() {
+                    crate::scanner::bad_input(&root.io_dir)
+                } else {
+                    None
+                };
+            let invalid_analyze_root = analyze_result.is_some();
+            if isolation && !administrator && !invalid_analyze_root {
                 let access = self.access(&identity, &mut root, &caller, shared_capable, deadline);
                 match access {
                     Ok(Access::Full) => {}
@@ -300,10 +312,14 @@ impl SkillSecExecutor {
                     Err(error) => return Err(error),
                 }
             }
+            if let Some(result) = analyze_result {
+                analyze_bad_input = Some(result);
+            }
             roots.push(root);
         }
         Ok(PreparedRoots {
             roots,
+            analyze_bad_input,
             shared,
             errors,
         })
@@ -408,7 +424,10 @@ impl SkillSecExecutor {
                     deadline,
                 )
                 .map(|value| (value, 0)),
-            SkillSecCommand::Analyze { .. } => analyze(root()?, deadline),
+            SkillSecCommand::Analyze { .. } => match &prepared.analyze_bad_input {
+                Some(result) => Ok((result.data.clone(), i64::from(result.exit_code))),
+                None => analyze(root()?, deadline),
+            },
             SkillSecCommand::Check { all, .. } => {
                 self.check(roots, &prepared.shared, *all, deadline)
             }
@@ -691,6 +710,14 @@ fn event_verdict(command: &SkillSecCommand, output: &Value) -> Option<&'static s
 }
 
 fn analyze(root: &SkillRoot, deadline: Instant) -> Result<(Value, i64), SkillSecError> {
+    // Invalid host-backed roots already carry a terminal bad-input result; rechecking here
+    // catches a prepared-valid root that became invalid before execution. Authenticated
+    // mappings keep their resolver IntegrityError instead of inspecting the mount path.
+    if root.host_backed()
+        && let Some(result) = crate::scanner::bad_input(&root.io_dir)
+    {
+        return Ok((result.data, i64::from(result.exit_code)));
+    }
     // Analyze consumes the very descriptor authorization was evaluated on; a path swapped
     // between preparation and execution cannot redirect the read.
     let directory = root.open_verified()?;
@@ -1267,6 +1294,46 @@ mod tests {
     }
 
     #[test]
+    fn analyze_invalid_roots_keep_structured_bad_input_and_exit_code_two() {
+        let (_temporary, service, root) = uninitialized_fixture();
+        let base = root.io_dir.parent().unwrap();
+        let missing = base.join("missing");
+        let file = base.join("afile");
+        std::fs::write(&file, "").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&root.io_dir, &link).unwrap();
+        let executor = SkillSecExecutor::new(service);
+        for (path, code) in [
+            (&missing, "root-not-found"),
+            (&file, "root-not-directory"),
+            (&link, "root-symlink"),
+        ] {
+            let outcome = executor.execute(
+                &ExecutionControl {
+                    deadline: deadline(),
+                    cancelled: false,
+                },
+                &SkillSecRequest {
+                    command: SkillSecCommand::Analyze {
+                        skill_dir: crate::SkillIdentity::new(path).unwrap(),
+                    },
+                    caller_uid: 1001,
+                    caller_gid: 0,
+                },
+            );
+            assert_eq!(outcome.exit_code, 2, "{path:?}: {outcome:?}");
+            assert_eq!(outcome.error_type, "SkillLedgerError");
+            let output = &outcome.data["output"];
+            assert_eq!(output["schema_version"], "1");
+            assert_eq!(output["status"], "error");
+            assert_eq!(output["coverage_complete"], false);
+            assert_eq!(output["scanners"], json!([]));
+            assert_eq!(output["errors"][0]["code"], code);
+        }
+        assert!(!base.join("state/signing-key.pk8").exists());
+    }
+
+    #[test]
     fn protocol_model_refuses_claimed_identity_and_invalid_selector_combinations() {
         for value in [
             json!({"command":"rotate-keys","uid":0}),
@@ -1303,6 +1370,9 @@ mod tests {
 
     /// An identity that never exists in the local account database.
     const FOREIGN: u32 = 0xF000_0001;
+
+    /// Explicit nonzero request UID for ownership-isolation tests.
+    const NON_ADMIN_UID: u32 = 1001;
 
     fn caller_identity() -> (u32, u32) {
         (
@@ -1388,6 +1458,129 @@ mod tests {
             json!({"configured":true,"enforced":true,"source":"system configuration"})
         );
         assert_eq!(status.data["skillCount"], 0);
+    }
+
+    #[test]
+    fn analyze_bad_input_roots_stay_structured_under_ownership_isolation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = base.join("afile");
+        std::fs::write(&file, "").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        let service = isolation_service(&base, state);
+        service.initialize().unwrap();
+        let executor = SkillSecExecutor::new(service);
+        let (_, gid) = caller_identity();
+        for (path, code) in [
+            (base.join("missing"), "root-not-found"),
+            (file, "root-not-directory"),
+            (link, "root-symlink"),
+        ] {
+            let identity = crate::SkillIdentity::new(&path).unwrap();
+            let outcome = executor.execute(
+                &control(),
+                &request(
+                    SkillSecCommand::Analyze {
+                        skill_dir: identity,
+                    },
+                    NON_ADMIN_UID,
+                    gid,
+                ),
+            );
+            assert_eq!(outcome.exit_code, 2, "{path:?}: {outcome:?}");
+            assert_eq!(outcome.data["output"]["errors"][0]["code"], code);
+        }
+    }
+
+    fn analyze_after_replacing_prepared_invalid_root(uid: u32, gid: u32) -> (Value, i64, u32) {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let skill = base.join("swap");
+        let service = isolation_service(&base, state);
+        service.initialize().unwrap();
+        let executor = SkillSecExecutor::new(service);
+        let request = request(
+            SkillSecCommand::Analyze {
+                skill_dir: crate::SkillIdentity::new(&skill).unwrap(),
+            },
+            uid,
+            gid,
+        );
+        let prepared = executor.prepare(&request, deadline()).unwrap();
+        assert!(prepared.analyze_bad_input.is_some());
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: swapped\ndescription: swapped\n---\n",
+        )
+        .unwrap();
+        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&skill).unwrap());
+        let (output, exit_code) = executor.run(&request, &prepared, deadline()).unwrap();
+        (output, exit_code, owner)
+    }
+
+    fn assert_terminal_bad_input(output: &Value, exit_code: i64) {
+        assert_eq!(exit_code, 2, "{output}");
+        assert_eq!(output["schema_version"], "1");
+        assert_eq!(output["status"], "error");
+        assert_eq!(output["coverage_complete"], false);
+        assert_eq!(output["scanners"], json!([]));
+        assert_eq!(output["errors"][0]["code"], "root-not-found");
+    }
+
+    #[test]
+    fn analyze_foreign_root_replacement_after_preparation_stays_bad_input() {
+        let (_, gid) = caller_identity();
+        let (output, exit_code, owner) =
+            analyze_after_replacing_prepared_invalid_root(FOREIGN, gid);
+        assert_ne!(owner, FOREIGN);
+        assert_terminal_bad_input(&output, exit_code);
+    }
+
+    #[test]
+    fn analyze_owned_root_replacement_after_preparation_stays_bad_input() {
+        let (uid, gid) = caller_identity();
+        if uid == 0 {
+            return;
+        }
+        let (output, exit_code, owner) = analyze_after_replacing_prepared_invalid_root(uid, gid);
+        assert_eq!(owner, uid);
+        assert_terminal_bad_input(&output, exit_code);
+    }
+
+    #[test]
+    fn analyze_resolver_failure_for_mapped_root_stays_an_integrity_error() {
+        let (_temporary, service, root) = uninitialized_fixture();
+        let identity =
+            crate::SkillIdentity::new(root.io_dir.with_file_name("mapped-missing")).unwrap();
+        let mapped = SkillRoot::unavailable(identity.clone(), "mapped resolver failed".into());
+        let executor =
+            SkillSecExecutor::new(service).with_environment(Arc::new(MappedEnvironment(mapped)));
+        let (_, gid) = caller_identity();
+        let outcome = executor.execute(
+            &control(),
+            &request(
+                SkillSecCommand::Analyze {
+                    skill_dir: identity,
+                },
+                NON_ADMIN_UID,
+                gid,
+            ),
+        );
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.error_type, "IntegrityError");
+        assert_eq!(outcome.data["output"]["status"], "error");
     }
 
     #[test]

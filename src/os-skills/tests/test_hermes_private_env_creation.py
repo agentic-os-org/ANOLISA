@@ -298,6 +298,53 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
                 "TELEGRAM_BOT_TOKEN=real-secret\n",
             )
 
+    def test_directory_config_and_soul_symlinks_are_replaced_without_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / "cli-config.yaml.example").write_text(
+                "model: fallback\n", encoding="utf-8"
+            )
+
+            curated_bin = root / "curated-bin"
+            curated_bin.mkdir()
+            for tool in ("bash", "mkdir", "mktemp", "cat", "chmod", "mv", "rm", "grep", "ls", "cp"):
+                resolved = Path("/usr/bin") / tool
+                if not resolved.exists():
+                    resolved = Path("/bin") / tool
+                if resolved.exists():
+                    (curated_bin / tool).symlink_to(resolved)
+
+            config_target = root / "cfg-target"
+            soul_target = root / "soul-target"
+            config_target.mkdir()
+            soul_target.mkdir()
+            config_file = hermes_home / "config.yaml"
+            soul_file = hermes_home / "SOUL.md"
+            config_file.symlink_to(config_target, target_is_directory=True)
+            soul_file.symlink_to(soul_target, target_is_directory=True)
+
+            res = _run_copy_config_templates(
+                root,
+                hermes_home,
+                install_dir,
+                with_venv=False,
+                python_path="",
+                env={"PATH": str(curated_bin), "HOME": str(root)},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(list(config_target.iterdir()), [])
+            self.assertEqual(list(soul_target.iterdir()), [])
+            self.assertTrue(config_file.is_file() and not config_file.is_symlink())
+            self.assertTrue(soul_file.is_file() and not soul_file.is_symlink())
+            self.assertEqual(config_file.read_text(encoding="utf-8"), "model: fallback\n")
+            self.assertIn("# Hermes Agent Persona", soul_file.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(config_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(soul_file.stat().st_mode), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

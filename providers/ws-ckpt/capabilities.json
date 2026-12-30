@@ -1,6 +1,6 @@
 {
   "apiVersion": "aw-provider-capabilities/v1alpha1",
-  "version": "0.1.0",
+  "version": "0.3.2",
   "capabilities": {
     "auto_snapshot": {
       "modes": ["best_effort"],

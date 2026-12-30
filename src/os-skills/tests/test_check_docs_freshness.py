@@ -96,6 +96,131 @@ class FreshnessTimestampTests(unittest.TestCase):
                 self.assertIs(fresh, False)
                 self.assertIn(reason, message)
 
+    def test_long_first_line_does_not_hide_timestamp_on_later_physical_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "long-header.md"
+            doc.write_text(
+                "# " + ("x" * (10 * 4096)) + "\n\n> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def test_timestamp_beyond_tenth_physical_line_is_still_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "late-stamp.md"
+            doc.write_text(
+                "\n" * 10 + "> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(check_docs.get_crawl_time(doc))
+
+    def test_title_with_crawl_prefix_does_not_override_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "title-prefix.md"
+            doc.write_text(
+                "# 数据爬取: 2026-10-02 12:00:00\n\n"
+                "> **爬取时间**: 2026-09-01T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, datetime(2026, 9, 1, 12, tzinfo=timezone.utc))
+
+    def test_multiline_title_still_finds_metadata_in_header_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "multiline-title.md"
+            doc.write_text(
+                "# " + "\n".join(f"Title line {index}" for index in range(12)) + "\n\n"
+                "> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def test_blank_lines_inside_title_do_not_hide_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "blank-title.md"
+            doc.write_text(
+                "# " + "\n" * 10 + "\n> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def test_title_only_crawl_prefix_has_no_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "title-only.md"
+            doc.write_text("# 数据爬取: 2026-10-02 12:00:00\n", encoding="utf-8")
+            self.assertIsNone(check_docs.get_crawl_time(doc))
+
+    def test_prose_crawl_prefix_is_not_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "prose.md"
+            doc.write_text(
+                "# Title\n\n正文 爬取: 2026-10-02 12:00:00\n", encoding="utf-8"
+            )
+            self.assertIsNone(check_docs.get_crawl_time(doc))
+
+    def test_metadata_directly_after_title_without_blank_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "compact.md"
+            doc.write_text(
+                "# Title\n**爬取时间**: 2026-10-02T12:00:00Z\n", encoding="utf-8"
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def _write_valid_pages(self, folder: Path, count: int) -> None:
+        stamp = NOW.isoformat()
+        for index in range(count):
+            (folder / f"page{index}.md").write_text(
+                f"**爬取时间**: {stamp}\nbody\n", encoding="utf-8"
+            )
+
+    def _run_with_fixed_clock(self, folder: Path):
+        with patch.object(check_docs, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda tz=None: (
+                NOW.astimezone(tz)
+                if tz is not None
+                else NOW.astimezone().replace(tzinfo=None)
+            )
+            return check_docs.check_freshness(folder)
+
+    def test_non_utf8_extra_page_rejects_cache_and_names_file(self) -> None:
+        for name, payload in (
+            ("whole-file", b"\xff\xfe bad"),
+            (
+                "after-header",
+                (f"**爬取时间**: {NOW.isoformat()}\n" + "\n" * 12).encode("utf-8")
+                + b"\xff\xfe bad",
+            ),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                self._write_valid_pages(folder, 13)
+                (folder / "broken.md").write_bytes(payload)
+                fresh, message = self._run_with_fixed_clock(folder)
+                self.assertIsNone(fresh, message)
+                self.assertIn("broken.md", message)
+
+    def test_unreadable_extra_page_rejects_cache_and_names_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self._write_valid_pages(folder, 13)
+            target = folder / "locked.md"
+            target.write_text(f"**爬取时间**: {NOW.isoformat()}\n", encoding="utf-8")
+            real_open = Path.open
+
+            def fake_open(path_self: Path, *args, **kwargs):
+                if path_self == target:
+                    raise PermissionError(13, "Permission denied", str(path_self))
+                return real_open(path_self, *args, **kwargs)
+
+            with patch.object(Path, "open", fake_open):
+                fresh, message = self._run_with_fixed_clock(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("locked.md", message)
+
 
 if __name__ == "__main__":
     unittest.main()

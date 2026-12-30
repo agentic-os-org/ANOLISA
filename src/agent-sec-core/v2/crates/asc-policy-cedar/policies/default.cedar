@@ -87,19 +87,19 @@ when {
     // || resource.path == "/workspace" || resource.path like "/workspace/*"
 };
 
-// System trees may run, covering workload programs and the dynamic linker
-// under /lib and /lib64; data files inside these trees carry no execute bit.
+// Pair each root with its descendants so Landlock can project execution
+// for both system programs and the dynamic linker.
 permit(
     principal,
     action == SecCore::Action::"file.exec",
     resource
 )
 when {
-    resource.path like "/bin/*" ||
-    resource.path like "/usr/*" ||
-    resource.path like "/lib/*" ||
-    resource.path like "/lib64/*"
-    // || resource.path like "/workspace/*"
+    resource.path == "/bin" || resource.path like "/bin/*" ||
+    resource.path == "/usr" || resource.path like "/usr/*" ||
+    resource.path == "/lib" || resource.path like "/lib/*" ||
+    resource.path == "/lib64" || resource.path like "/lib64/*"
+    // || resource.path == "/workspace" || resource.path like "/workspace/*"
 };
 
 // No statement permits SecCore::Action::"network.use", so outbound network

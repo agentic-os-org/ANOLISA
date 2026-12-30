@@ -188,7 +188,8 @@ PDP 的请求转换按请求类型复用，不按每个 PEP 建立 adaptor；不
 
 Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的 `asc-policy-cedar`、`PolicySource::Cedar` 和精确 schema 引用为基础，复用其 PST（公共语法树），还原 `PolicySet` 后由进程内 `cedar-policy::Authorizer` 求值。策略快照固定版本，Request 表达本次主体、动作、资源引用和 context，Entities 提供所引用对象的属性。
 
-共享 schema revision 1 支持 `Subject.agentType`、主体条件、`process.spawn` 和约定的 `@advice`。OS 授权 PDP 对请求主体求值；AgentSight 使用 Scope/Binding 选择进程，拒绝带主体条件或注解的策略。
+OS 授权 PDP 对请求主体求值。AgentSight 使用 Scope/Binding 选择进程，文件规则转换时将
+`@id` 和经过校验的 `forbid` 文案作为元数据处理，详见[转换契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)。
 
 ### 4.1 程序调用与文件执行
 
@@ -208,6 +209,35 @@ Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的
 ### 4.2 五态与处理要求
 
 Cedar 给出每次查询的 Allow/Deny、原因规则 ID 和 diagnostics；PDP 结合调用授权、范围计算及相关 permit 的 advice，形成五态与有效权限。不能仅凭一次目录查询或 Cedar Allow 启动；advice 汇总也不能遗漏其他相关许可规则。
+
+PDP 通过 `evaluate_detailed` 向 daemon 返回决定和可选的 `Denial`。只有 DENY 带有结构化原因。
+RPC 仍通过 `Decision.reason` 返回可读文案，不回传内部规则标识、路径探针或 Cedar 诊断。
+导致拒绝的规则可提供[静态文案](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#cedar-policy-源码)。
+目录裁剪、未命中的规则和求值出错的规则均不贡献拒绝文案。
+
+daemon 将原因与原决定一起保存。回执校验通过后，`authorization_receipt.details.denial`
+中的 `message` 取自原决定，`reason_code` 区分以下情况。
+
+| 原因码 | 诊断依据 |
+|---|---|
+| `explicit_forbid` | `matched_rules` 记录导致拒绝的规则，启动检查合并两个视角 |
+| `missing_permission` | `actions` 列出缺少授权的操作，启动时任一视角获准即可满足该项 |
+| `evaluation_error` | `failed_rules` 记录 Cedar 报错的规则，构造查询失败时可为空 |
+| `unsupported_projection` | 无法将权限投影为可执行的沙箱约束 |
+| `invalid_transform` | 命令替换无效或存在冲突 |
+| `execution_restriction` | 请求中的启动限制阻止执行，例如初始程序位于 noexec 范围 |
+
+规则引用包含 `action`、`policy_id`、`revision` 和原始 `statement_id`。
+可选 `rule_id` 取自不超过 128 字节且满足拒绝文案显示要求的 `@id`。
+含控制字符、双向文本控制符或只含空白和零宽字符的标签会从回执中省略，策略仍按原规则求值。
+每次最多保存 16 条引用，`omitted_rules` 记录其余数量。
+回执沿用决定时的 `policy_version`，不重新求值，
+也不从调用方上报的 `result.error` 推断原因。未收到回执时不会单独写入拒绝事件。
+
+`sec.events.list` 和 `sec.events.get` 沿用 UID 查询范围，仅 root 可跨 UID 查询。
+daemon 根据已认证的调用方角色返回事件详情。`PolicyAdministrator` 可查看完整的
+`details.denial`，普通用户只能查看其中的 `reason_code`、`message` 和 `actions`。
+此过滤仅作用于查询响应，SQLite 和 JSONL 保留完整审计记录。
 
 advice 沿用 AGT 的 `warn / escalate / transform` JSON 结构，例如 `{"verdict":"escalate","reason":"approval_required"}`；transform 使用 `{"path":"$target.args","value":["--safe"]}` 结构。普通 permit 不能取消重叠规则的审批要求；带 advice 的 permit 本身也必须包含完整授权条件。
 
@@ -390,12 +420,37 @@ PDP 求值该路径的 file.read，Linux 后端在私有根中创建目录并挂
 当前 PAP 集合的参与条件及独立授权配置移除见 Sandbox 指南；任务限制须实际参与
 请求策略集并以 forbid 或受约束的 permit 表达，不能依赖旧的分层交集语义。
 安装约束与回归见 DPROC-V2-SANDBOX-TEMPLATE-1。Hook 准备最终决定，
-通过 `authorization.claim(accept)` 在期限内接收；Cosh 原生 ask 后，前台执行入口用
+通过 `authorization.claim(accept)` 在期限内接收。默认由 Cosh 原生 ask 确认，前台执行入口用
 `claim(execute)` 一次性取回 daemon 保管的请求与决定，再调用 `PepRuntime::resume`。
 这一步不重新求值，也不把权限、环境或审批状态放进可修改的本地凭据。
 执行器正常结束时上报回执。Cosh NG 的 PostToolUse 在工具成功和失败后都会触发，已领取决定但缺少回执时记为结果未知。
 若其他前置 Hook 阻断，Cosh NG 不通知 sandbox。只有同一轮再次申请 sandbox 时才能回收该名额；若本轮就此结束，名额会保留到 daemon 重启。等待审批不设清理时限。
 原版 Cosh 中，同一次调用只由 sandbox Hook 改写命令。交接按 peer UID 隔离，daemon 重启后失效。
 Gateway/ACP 接入仍不包含在本期。
+
+在 command 模式中，可通过 [Guardian](../../../../docs/user-guide/zh/agent-sec-core/sandbox.md#guardian)
+委托本次沙箱审批。Guardian 和意图漂移共用 UserPromptSubmit 和 Stop 两个事件的处理入口，可独立启用。
+Guardian 绑定本轮原话，意图漂移保留已确认的会话目标。候选生成仍只接收命令与目录。
+只有 STEP_UP 交接进入复核。追加资源通过同一请求的 additional_permissions 传入，
+先经 PAP 投影，再要求确认。permission_removals 记录收紧的文件权限，即使同一请求还需要审批。
+没有通过审批的计划不能启动。
+auto 仅在复核通过时免去当前 Hook 的询问，shadow 保留人工审批。
+[asc-guardian](../../v2/crates/asc-guardian/src/lib.rs) 在首次复核时只根据用户任务提取操作类别和文件范围。
+逐字校验引用后按绑定缓存操作标记和路径约束，不缓存命令审批结果。缺少路径列表或无法核实禁止项时，
+不缓存本次提取结果并保留人工确认。更换绑定会隔离旧结果。
+对比 `requested_permissions`、`additional_permissions` 与最终计划。新增文件权限需要用户原话中对应的
+路径及操作。每项追加权限都需要独立的授权和必要性结论，缺项、重复或顺序不符均不能自动通过。
+[计划检查](../../v2/crates/asc-guardian/src/policy/plan.rs) 复用 PEP 的 Linux 启动依赖列表，
+检查已保存计划的读写范围、路径别名和网络目标。父目录写权限覆盖 `.git` 时按元数据写入处理。
+通过后在 pending 锁外
+等待提取并对照原始任务复核具体命令，复核总时限最多 20 秒。引用匹配仅验证来源，不能证明语义正确。
+[通用风险策略](../../v2/crates/asc-guardian/prompts/policy.md) 规定授权、风险和数据流判断标准，
+与[复核输入和输出协议](../../v2/crates/asc-guardian/prompts/reviewer.md) 编译成同一条系统提示词。
+[任务约束提取](../../v2/crates/asc-guardian/prompts/task.md) 只接收用户任务。
+多个公开 HTTPS 目标只可用于公开读取。目标缺失时转人工，不推断默认包源。远端变更仍要求单个明确目标。
+本地根据任务相关性、授权程度、风险、作用范围和网络数据流复核模型建议，返回前
+重新确认任务及交接仍有效。Guardian 复用 Intent 的模型提供方与并发预算，不读取 advice。
+已有 PDP 五态、权限上限和一次领取规则保持不变。依赖宿主正确标识用户输入，
+同 UID 的 session_id 与 run_id 只用于关联，不能证明调用方是 Cosh。
 
 参考：[Cedar 前端开发基线](https://github.com/agentic-os-org/ANOLISA/tree/af1bc18a99ba02e7d800eb8e940a6ba107075fe8/src/agent-sec-core/v2/crates/asc-policy-cedar) · [Codex 权限模型](https://github.com/openai/codex/blob/1c0c45bfc372fb7d7d581508fdef5eef8235eab7/codex-rs/protocol/src/permissions.rs) · [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) · [Cedar 授权规则](https://docs.cedarpolicy.com/auth/authorization.html) · [AGT advice](https://github.com/microsoft/agent-governance-toolkit/blob/70a4ab8e8a0434f481ba85a52ccf988a0572ceeb/policy-engine/spec/schema/cedar_advice.schema.json) · [Linux 挂载选项](https://man7.org/linux/man-pages/man2/mount.2.html) · [bubblewrap 挂载接口](https://github.com/containers/bubblewrap/blob/main/bwrap.xml)。

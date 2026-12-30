@@ -11,6 +11,17 @@ heterogeneous Agents and Providers. AW replaces repeated per-framework and
 per-component wiring with shared semantic Hook contracts, thin runtime adapters,
 independently deployable Providers, and consistent lifecycle management.
 
+**P0 — Preserve native Agent behavior.** When no policy applies, keep AW silent.
+Preserve startup, actions, cancellation, output, and exit status. If a policy
+permits continuation after an AW failure, preserve the native result or error.
+Never replay an action. Limit mandatory enforcement to the affected action or
+protected result. Respect native denials and deadlines. Never infer that no
+policy applies when the policy state is unknown.
+
+Bound cleanup of AW resources. Background cleanup must not keep the Agent
+alive or stop native work. Report unconfirmed cleanup through AW. Test
+lifecycle changes against the same Agent without AW, including natural exit.
+
 AW MUST stay strictly neutral:
 
 - Do NOT take over Agent UX, model configuration or routing, native permissions,

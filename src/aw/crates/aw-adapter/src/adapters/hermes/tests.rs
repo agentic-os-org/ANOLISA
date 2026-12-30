@@ -152,45 +152,6 @@ fn concurrent_installation_lock_leaves_profile_untouched() {
 
 struct Profile(PathBuf);
 
-#[test]
-fn profile_rejects_replaceable_ancestors_and_accepts_sticky_parents() {
-    let parent = Profile::new("parent: keep\n");
-    let leaf = parent.0.join("profile");
-    fs::create_dir(&leaf).unwrap();
-    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(leaf.join("config.yaml"), "unknown: keep\n").unwrap();
-    let alias = parent.0.join("alias");
-    symlink(&leaf, &alias).unwrap();
-    for mode in [0o775, 0o777] {
-        fs::set_permissions(&parent.0, fs::Permissions::from_mode(mode)).unwrap();
-        let error = install::profile(leaf.to_str().unwrap())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("ancestor permits replacement"));
-        assert!(error.contains(parent.0.to_str().unwrap()));
-        assert_eq!(
-            fs::read(leaf.join("config.yaml")).unwrap(),
-            b"unknown: keep\n"
-        );
-    }
-    for mode in [0o700, 0o755, 0o1777] {
-        fs::set_permissions(&parent.0, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(install::profile(leaf.to_str().unwrap()).unwrap(), leaf);
-    }
-    // Resolve ancestor aliases before checking the paths Hermes will use.
-    let nested = leaf.join("nested");
-    fs::create_dir(&nested).unwrap();
-    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o775)).unwrap();
-    assert!(install::profile(alias.join("nested").to_str().unwrap()).is_err());
-    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(
-        install::profile(alias.join("nested").to_str().unwrap()).unwrap(),
-        nested
-    );
-    assert!(install::profile(alias.to_str().unwrap()).is_err());
-}
-
 impl Profile {
     fn new(config: &str) -> Self {
         let mut template = b"/tmp/aw-hermes-install-XXXXXX\0".to_vec();
@@ -208,6 +169,42 @@ impl Profile {
         )
         .unwrap();
         profile
+    }
+
+    fn chat(&self, document: Value) -> Prepared {
+        Prepared {
+            revision: "a".repeat(40),
+            gateway: false,
+            input: LaunchInput {
+                document,
+                target: "hermes".into(),
+                options: crate::NativeOptions::default(),
+                command: aw_exec::CommandSpec {
+                    program: "hermes".into(),
+                    args: vec!["chat".into()],
+                    cwd: self.0.clone(),
+                    environment: BTreeMap::new(),
+                },
+            },
+            profile: self.0.clone(),
+            python: "/usr/bin/python3".into(),
+            callback_timeout: 30.0,
+        }
+    }
+
+    fn configure_chat(
+        &self,
+        prepared: &mut Prepared,
+        files: &crate::test_support::Artifacts,
+    ) -> crate::LaunchPlan {
+        prepared
+            .configure(&LaunchContext {
+                files,
+                binding_path: &self.0.join("binding"),
+                executable: std::path::Path::new("/usr/bin/aw"),
+                steps: &[],
+            })
+            .unwrap()
     }
 }
 

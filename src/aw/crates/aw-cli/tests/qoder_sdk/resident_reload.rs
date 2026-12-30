@@ -203,15 +203,7 @@ fn empty_policies_capture_tool_facts_without_sight_in_both_launch_modes() {
             }
             assert!(fixture.root.join("query-closed").exists());
             let mut events = Vec::new();
-            for entry in fs::read_dir(fixture.root.join("state/journal")).unwrap() {
-                let path = entry.unwrap().path();
-                if path
-                    .extension()
-                    .is_none_or(|extension| extension != "jsonl")
-                {
-                    continue;
-                }
-                let text = fs::read_to_string(path).unwrap();
+            for text in fixture.journals() {
                 let initial: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
                 let event = &initial["record"]["plan"]["executionEvent"];
                 if matches!(

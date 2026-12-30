@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
-from swe_runner.trace_extraction.helpers import ExtractionError
+from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path
+from swe_runner.trace_extraction.openclaw_jsonl import _iter_session_files
 from swe_runner.trace_extraction.recording import record_openclaw_jsonl_traces_in_window
 from swe_runner.trace_extraction.sources import (
     TraceSourcePlan,
@@ -42,14 +43,29 @@ class OpenClawJsonlTraceSourcePlan:
     name: str = "openclaw_jsonl"
     session_instances: dict[str, str] | None = None
 
-    def collect(self, trace_root: Path) -> list[Path]:
+    def input_files(self) -> list[Path]:
+        """Include every transcript read to decide which sessions match."""
+        return _iter_session_files(self.profiles_root, self.profile_dirs)
+
+    def collect(self, trace_root: Path | str) -> list[Path]:
         """Record OpenClaw JSONL traces into runner trace JSON files."""
+        resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+        profiles_root = (
+            resolve_trace_io_path(self.profiles_root, label="profiles_root", expect_dir=True)
+            if self.profiles_root is not None
+            else None
+        )
+        profile_dirs = (
+            [resolve_trace_io_path(path, label="profile_dirs", expect_dir=True) for path in self.profile_dirs]
+            if self.profile_dirs is not None
+            else None
+        )
         return record_openclaw_jsonl_traces_in_window(
             start_ns=self.start_ns,
             end_ns=self.end_ns,
-            profiles_root=self.profiles_root.expanduser() if self.profiles_root is not None else None,
-            profile_dirs=self.profile_dirs,
-            trace_root=trace_root,
+            profiles_root=profiles_root,
+            profile_dirs=profile_dirs,
+            trace_root=resolved_trace_root,
             instance_ids=self.instance_ids,
             session_ids=self.session_ids,
             session_instances=self.session_instances,
@@ -65,8 +81,11 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     if context.run_metadata_path is not None and not session_instances:
         raise ExtractionError("OpenClaw JSONL trace collection from run metadata requires session_ids")
 
+    explicit_profiles_root = _explicit_profiles_root(context)
     profiles_root = _resolve_profiles_root(context)
-    profile_dirs = _resolve_profile_dirs(metadata, profiles_root)
+    # Explicit --openclaw-profiles-dir overrides recorded per-profile paths;
+    # otherwise non-empty profile_dirs suppresses root discovery in the collector.
+    profile_dirs = None if explicit_profiles_root is not None else _resolve_profile_dirs(metadata, profiles_root)
 
     return OpenClawJsonlTraceSourcePlan(
         start_ns=context.start_ns,
@@ -79,11 +98,22 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     )
 
 
-def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
+def _explicit_profiles_root(context: TraceSourceResolveContext) -> Path | None:
     raw_profiles_root = context.source_options.get("openclaw_profiles_dir")
-    profiles_root = raw_profiles_root if isinstance(raw_profiles_root, Path) else None
+    if isinstance(raw_profiles_root, (str, Path)):
+        return resolve_trace_io_path(raw_profiles_root, label="--openclaw-profiles-dir", expect_dir=True)
+    return None
+
+
+def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
+    profiles_root = _explicit_profiles_root(context)
     if profiles_root is None and context.run_metadata_path is not None:
-        profiles_root = context.run_metadata_path.parent / "openclaw-profiles"
+        resolved_metadata_path = resolve_trace_io_path(
+            context.run_metadata_path, label="run_metadata_path", expect_file=True
+        )
+        profiles_root = resolve_trace_io_path(
+            resolved_metadata_path.parent / "openclaw-profiles", label="profiles_root", expect_dir=True
+        )
     return profiles_root
 
 
@@ -119,7 +149,11 @@ def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Pat
     raw = metadata.get("openclaw_profile_dirs")
     if not isinstance(raw, dict):
         return None
-    paths = {key: Path(value) for key, value in raw.items() if isinstance(value, str) and value}
+    paths: dict[str, Path] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        paths[key] = resolve_trace_io_path(value, label=f"openclaw_profile_dirs[{key!r}]", expect_dir=True)
     if not paths:
         return None
     # Explicit directories suppress root discovery in the recorder. After a

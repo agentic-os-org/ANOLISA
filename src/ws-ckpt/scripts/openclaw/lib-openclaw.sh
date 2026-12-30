@@ -97,6 +97,51 @@ is_unset_config_path() {
     [[ "$output" == *"valid but unset"* ]] || [[ "$output" == *"Config path not found"* ]]
 }
 
+# Capture stdout and stderr separately so CLI warnings on stderr (for example
+# Node.js security warnings) never corrupt JSON payloads when `config get`
+# succeeds, while legacy "Config path not found" messages written to stderr are
+# still recognized on non-zero exits.
+read_openclaw_config_json() {
+    local openclaw_bin="$1"
+    local state_dir="$2"
+    local config_path="$3"
+    local err_file stdout stderr="" rc read_ok=1 rm_ok=1
+
+    err_file="$(mktemp)" || return 1
+    stdout="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$state_dir" \
+        "$openclaw_bin" config get "$config_path" --json 2>"$err_file")" && rc=0 || rc=$?
+    if ! stderr="$(cat "$err_file")"; then
+        echo "ERROR: failed to read stderr log for 'openclaw config get $config_path --json'" >&2
+        read_ok=0
+    fi
+    if ! rm -f "$err_file"; then
+        echo "ERROR: failed to remove temporary stderr log '$err_file'" >&2
+        rm_ok=0
+    fi
+    if [ "$read_ok" != "1" ] || [ "$rm_ok" != "1" ]; then
+        OPENCLAW_CONFIG_STATE="error"
+        OPENCLAW_CONFIG_VALUE=""
+        return 1
+    fi
+
+    if [ "$rc" = "0" ]; then
+        OPENCLAW_CONFIG_STATE="value"
+        OPENCLAW_CONFIG_VALUE="$stdout"
+    elif is_unset_config_path "$stdout" || is_unset_config_path "$stderr"; then
+        OPENCLAW_CONFIG_STATE="absent"
+        OPENCLAW_CONFIG_VALUE=""
+    else
+        OPENCLAW_CONFIG_STATE="error"
+        OPENCLAW_CONFIG_VALUE="$stdout"
+        if [ -n "$stderr" ]; then
+            if [ -n "$OPENCLAW_CONFIG_VALUE" ]; then
+                OPENCLAW_CONFIG_VALUE+=$'\n'
+            fi
+            OPENCLAW_CONFIG_VALUE+="$stderr"
+        fi
+    fi
+}
+
 root_config_uses_include() {
     local config_path="$1"
 

@@ -36,9 +36,11 @@ agent-sec-cli --socket /run/agent-sec-core/daemon.sock \
 ```
 
 The default V2 engine uses embedded regex rules. `--mode llm` sends the scan to
-the daemon's local Ollama-compatible model service. V2 does not yet accept
-`--trace-context` or write code-scan telemetry, so Agent hooks that depend on
-those features remain deferred until their migration is complete.
+the daemon's local Ollama-compatible model service. `--mode` accepts only
+`regex` or `llm`; any other value is rejected locally with a usage error before
+the daemon is contacted. V2 does not yet accept `--trace-context` or write
+code-scan telemetry, so Agent hooks that depend on those features remain
+deferred until their migration is complete.
 
 ### Source input channels
 
@@ -63,11 +65,11 @@ counts as absent, so `--code "" --code-file <path>` reads the file. The resolved
 source is still sent in `CodeScanParams.code`, so the daemon request contract is
 unchanged.
 
-File and stdin input must be valid UTF-8 and are read up to the daemon's 4 MiB
-business frame (4194304 bytes). That ceiling bounds the raw bytes read: JSON
-escaping and the request envelope add overhead, so a source below 4 MiB can
-still be undeliverable once serialized. The CLI rejects these cases locally,
-before connecting, and exits nonzero:
+File and stdin input must be valid UTF-8. The daemon's 4 MiB business frame
+(4194304 bytes) bounds the encoded request, not the raw source: JSON escaping
+and the request envelope add overhead, so a source below 4 MiB can still be
+undeliverable once serialized. The CLI measures the request the same way the
+transport does and rejects it locally, before connecting, with a nonzero exit:
 
 | Condition | Message |
 |---|---|
@@ -75,7 +77,7 @@ before connecting, and exits nonzero:
 | More than one source channel | `Error: --code cannot be combined with --code-file or --stdin` |
 | Unreadable file or stdin | `agent-sec-cli: cannot read scan-code input: <reason>` |
 | Non-UTF-8 input | `agent-sec-cli: scan-code input must be valid UTF-8` |
-| Raw input over 4 MiB | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
+| Encoded request over the 4 MiB business frame | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
 
 ## LLM Mode
 

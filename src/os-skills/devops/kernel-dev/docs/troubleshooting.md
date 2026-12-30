@@ -43,9 +43,9 @@ sudo yum install -y perl-Data-Dumper
 # Or install all recommended dependencies
 sudo yum install -y \
   gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl perl-devel python3 python3-devel \
-  git ccache dwarves wget curl kmod \
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  bc dwarves perl perl-devel python3 python3-devel \
+  git wget curl kmod \
   rpm-build rpmdevtools yum-utils asciidoc
 ```
 
@@ -153,15 +153,15 @@ module verification failed: signature/verification failed
 
 **Solution:**
 ```bash
-# For development, disable module signature enforcement
-# Add to /etc/modprobe.d/disable-signature.conf
-install * /bin/true
+# For development, disable Secure Boot module signature validation
+# (this does not disable module loading)
+sudo mokutil --disable-validation
+sudo reboot
 
 # Or disable Secure Boot in BIOS/UEFI
 
 # For production, properly sign modules
-sudo mokutil --disable-validation
-sudo reboot
+# See docs/module-signing.md
 ```
 
 ### Issue 8: GRUB2 Not Updated
@@ -207,11 +207,10 @@ sudo yum install dwarves
 
 **Solutions:**
 
-1. **Enable ccache:**
+1. **Enable ccache (optional; not available in Alinux4 repositories — only `ccache-swig` exists, which installs `/usr/bin/ccache-swig`, not `/usr/bin/ccache`; use only if installed separately):**
 ```bash
-sudo yum install ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
+make CC="ccache gcc" -j"$(nproc)" bzImage
+make CC="ccache gcc" -j"$(nproc)" modules
 ```
 
 2. **Use more parallel jobs:**
@@ -232,6 +231,37 @@ make -j8 bzImage
 make M=drivers/net -j8
 ```
 
+### Issue 11: Missing Distribution Certificate Keys (Upstream Current Config)
+
+**Error:**
+```
+make[1]: *** No rule to make target 'debian/canonical-certs.pem', needed by 'certs/x509_certificate_list'.  Stop.
+```
+
+**Cause:** `/boot/config-$(uname -r)` from a distribution kernel often points `CONFIG_SYSTEM_TRUSTED_KEYS` or `CONFIG_SYSTEM_REVOCATION_KEYS` to vendor PEM files that do not exist in an upstream kernel.org source tree.
+
+**Solution:** Clear the missing certificate paths before `make olddefconfig` (or use `./scripts/build-kernel.sh upstream <version> <jobs> current`, which clears missing paths automatically):
+```bash
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
+make olddefconfig
+```
+
+### Issue 12: `menuconfig` Fails or Garbles Terminal Output
+
+**Error:**
+```
+menuconfig requires an interactive terminal (TTY on stdin and stdout); use defconfig, tinyconfig, or current for non-interactive builds
+```
+
+**Cause:** Linux Kconfig's `make menuconfig` (`mconf`/ncurses) requires a real interactive terminal on both stdin and stdout. Piping stdout through `tee` or running without a TTY breaks ncurses screen sizing and dumps raw escape codes into the build log.
+
+**Solution:** Run `build-kernel.sh upstream <version> <jobs> menuconfig` directly in an interactive terminal (for SSH, allocate a PTY with `ssh -t`) without piping stdout. For CI or non-interactive scripts, use a non-interactive config target instead:
+```bash
+sudo ./scripts/build-kernel.sh upstream 6.12.9 4 defconfig
+# or: tinyconfig / current
+```
+
 ## Performance Comparison
 
 | Method | Time (8 cores) | Time (4 cores) | Disk Usage |
@@ -244,7 +274,7 @@ make M=drivers/net -j8
 
 ```bash
 # Check build logs
-tail -100 /tmp/kernel-build.log
+tail -100 /root/kernel-build.log
 tail -100 /tmp/kernel-rpmbuild.log
 tail -100 /tmp/upstream-kernel-build.log
 
@@ -259,6 +289,8 @@ top -n 1
 # Verify dependencies
 ./scripts/verify-env.sh
 ```
+
+When testing kernel modules with `./scripts/test-module.sh <module_name>`, Step 6 (`tail -n 10`) and Step 10 (`tail -n 5`) filter `dmesg` by bounded module token (including its underscore-normalized kernel name) before truncation so unrelated kernel log bursts do not hide module logs or match similarly named modules. Step 5 resolves `DEVICE_NAME`/`PROC_NAME` from the example Makefile or C source, so `char_device` checks `/dev/chardev` and `proc_module` checks `/proc/hello_proc`; when an example declares an entry that is missing, the script exits 1 instead of reporting "No device or proc entry". The `Invalid module name` and `Module file not found` diagnostics print the rejected name and path literally, so backslash sequences such as `\c`, `\n` or `\033[31m` in an argument or directory name are not interpreted as terminal escapes.
 
 ## Quick Recovery
 

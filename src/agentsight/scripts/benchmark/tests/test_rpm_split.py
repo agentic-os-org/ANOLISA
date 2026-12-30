@@ -181,12 +181,12 @@ class RpmSplitTests(unittest.TestCase):
             "etc/agentsight/config.json",
         ):
             self.assertEqual((buildroot / relative).stat().st_mode & 0o777, 0o644)
-        for unit, binary in (
+        for unit, command in (
             ("agentsight.service", "agentsight-start"),
-            ("agentsight-enforcer.service", "agentsight-enforcer"),
+            ("agentsight-enforcer.service", "agentsight-start --enforcer"),
         ):
             text = (buildroot / "usr/lib/systemd/system" / unit).read_text()
-            self.assertIn("ExecStart=/usr/bin/" + binary, text)
+            self.assertIn("ExecStart=/usr/bin/" + command, text.splitlines())
             self.assertNotIn("/usr/local/bin/", text)
             template = (self.payload / "packaging/systemd" / (unit + ".in")).read_text()
             self.assertEqual(text, template.replace("@BINDIR@", "/usr/bin"))
@@ -224,12 +224,12 @@ class RpmSplitTests(unittest.TestCase):
         launcher = buildroot / "opt/agentsight/bin/agentsight-start"
         self.assertIn("/opt/agentsight/bin/agentsight trace &", launcher.read_text())
         self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
-        for name, binary in (
+        for name, command in (
             ("agentsight.service", "agentsight-start"),
-            ("agentsight-enforcer.service", "agentsight-enforcer"),
+            ("agentsight-enforcer.service", "agentsight-start --enforcer"),
         ):
             unit = buildroot / "usr/lib/systemd/system" / name
-            self.assertIn(f"ExecStart=/opt/agentsight/bin/{binary}", unit.read_text())
+            self.assertIn(f"ExecStart=/opt/agentsight/bin/{command}", unit.read_text().splitlines())
             self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
 
     def test_missing_plugin_and_stale_enforcer_receipt_fail(self):

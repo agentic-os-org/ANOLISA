@@ -101,6 +101,8 @@ const FALLBACK_FILE_TOOLS = [
   "NotebookRead",
   "notebook_read",
   "notebookread",
+  "Write",
+  "Edit",
 ];
 
 const FALLBACK_SHELL_TOOLS = [

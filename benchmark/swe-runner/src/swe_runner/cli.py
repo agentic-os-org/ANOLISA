@@ -15,20 +15,28 @@
 """CLI entry point for swe-runner."""
 
 import json
+import os
+import tempfile
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
+from rich.text import Text
 
 from swe_runner.agents import AgentEnvironmentError, list_available_agent_names
+from swe_runner.agents.openclaw.profile import conflicts_with_profile_inputs
 from swe_runner.cli_commands import (
     CommandUsageError,
     analyze_traces_command,
     evaluate_patches_command,
     run_instances_command,
+    validate_token_report_inputs,
 )
-from swe_runner.evaluation import PredictionInputError
+from swe_runner.evaluation import EvaluationError, PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
+from swe_runner.run.io.output_store import ResultScanError, RunResumeError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
 app = typer.Typer(
@@ -57,7 +65,7 @@ def run(
         help="Dataset subset (lite/verified/full/multilingual or custom path)",
     ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
-    output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     timeout: int = typer.Option(1200, "--timeout", help="Agent timeout in seconds"),
     step_limit: int = typer.Option(0, "--step-limit", help="Max agent steps (0=unlimited)"),
     slice_range: str | None = typer.Option(None, "--slice", help="Instance slice (e.g., 0:5)"),
@@ -65,7 +73,7 @@ def run(
     instance_id: str | None = typer.Option(
         None, "--instance-id", "-i", help="Instance ID(s), comma-separated for multiple"
     ),
-    instances_file: Path | None = typer.Option(
+    instances_file: str | None = typer.Option(
         None, "--instances-file", help="UTF-8 file of instance IDs, one per line; excludes --instance-id"
     ),
     workers: int = typer.Option(1, "--workers", "-w", help="Number of parallel workers (default: 1)"),
@@ -79,7 +87,7 @@ def run(
         "--use-skill",
         help="Enable SWE-bench skill guidance from --skills-dir; mutually exclusive with --per-case-prompt",
     ),
-    skills_dir: Path | None = typer.Option(
+    skills_dir: str | None = typer.Option(
         None,
         "--skills-dir",
         help="Directory containing skills as <skill-name>/SKILL.md",
@@ -99,12 +107,12 @@ def run(
         "--per-case-prompt",
         help="Enable per-instance prompt guidance from --prompts-dir; mutually exclusive with --use-skill",
     ),
-    prompts_dir: Path | None = typer.Option(
+    prompts_dir: str | None = typer.Option(
         None,
         "--prompts-dir",
         help="Directory containing per-instance prompt files named by instance_id",
     ),
-    base_config: Path | None = typer.Option(
+    base_config: str | None = typer.Option(
         None,
         "--base-config",
         help="Agent base configuration file copied into every per-instance profile",
@@ -155,14 +163,17 @@ def run(
             retry_failed=retry_failed,
             verbose=verbose,
         )
+    except (ResultScanError, RunResumeError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
+        raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
-        console.print(f"[red]Environment check failed:[/red] {e}")
+        console.print("[red]Environment check failed:[/red]", Text(str(e)), soft_wrap=True)
         raise typer.Exit(code=1) from None
     except KeyError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print("[red]Error:[/red]", Text(str(e)), soft_wrap=True)
         raise typer.Exit(code=1) from None
 
     if report.total == 0:
@@ -170,7 +181,7 @@ def run(
         raise typer.Exit(code=0)
 
     console.print(f"\n[green]Done:[/green] {report.succeeded}/{report.total} succeeded")
-    console.print(f"[green]Run metadata:[/green] {report.metadata_path}")
+    console.print("[green]Run metadata:[/green]", Text(str(report.metadata_path)), soft_wrap=True)
 
     # A batch where every instance failed (agent crashes, timeouts, prepare or
     # post-processing errors) produced no usable work. Pipelines that chain
@@ -186,7 +197,7 @@ def run(
 
 @app.command()
 def evaluate(
-    predictions: Path = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
+    predictions: str = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
     subset: str = typer.Option(
         "lite",
         "--subset",
@@ -194,7 +205,7 @@ def evaluate(
         help="Dataset alias (lite/verified/full/multilingual), custom dataset ID, or dataset path",
     ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
-    output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel workers"),
     timeout: int = typer.Option(1800, "--timeout", help="Evaluation timeout in seconds per instance"),
     run_id: str | None = typer.Option(None, "--run-id", help="Unique run identifier (auto-generated if not set)"),
@@ -220,28 +231,28 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
-    except (CommandUsageError, PredictionInputError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+    except (CommandUsageError, EvaluationError, PredictionInputError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
 
 @app.command("analyze-traces")
 def analyze_traces(
-    trace_root: Path | None = typer.Option(
+    trace_root: str | None = typer.Option(
         None,
         "--trace-root",
         help="Trace JSON root directory (default: <output>/analyze-traces/traces)",
     ),
-    output: Path = typer.Option(Path("./output"), "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     trim_ratio: float = typer.Option(0.1, "--trim-ratio", help="Tail trim ratio for trimmed means"),
-    openclaw_profiles_dir: Path | None = typer.Option(
+    openclaw_profiles_dir: str | None = typer.Option(
         None,
         "--openclaw-profiles-dir",
         help="OpenClaw local profiles directory containing <profile>/agents/<agent>/sessions/*.jsonl",
     ),
     start: str | None = typer.Option(None, "--start", help="Trace window start timestamp (ISO-8601 or epoch)"),
     end: str = typer.Option("now", "--end", help="Trace window end timestamp (default: now)"),
-    run_metadata: Path | None = typer.Option(None, "--run-metadata", help="Path to run_metadata.json from run command"),
+    run_metadata: str | None = typer.Option(None, "--run-metadata", help="Path to run_metadata.json from run command"),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -261,8 +272,8 @@ def analyze_traces(
             run_metadata=run_metadata,
             dry_run=dry_run,
         )
-    except ExtractionError as e:
-        console.print(f"[red]Error:[/red] {e}")
+    except (CommandUsageError, ExtractionError, OSError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
@@ -271,36 +282,98 @@ def analyze_traces(
 
     if result.recorded_trace_count is not None:
         console.print(f"[green]Recorded traces:[/green] {result.recorded_trace_count}")
-    console.print(f"[green]Per-trace CSV dir:[/green] {result.detail_dir}")
-    console.print(f"[green]Per-case summary CSV:[/green] {result.summary_csv}")
-    console.print(f"[green]Trace metrics CSV:[/green] {result.trace_metrics_csv}")
+    console.print("[green]Per-trace CSV dir:[/green]", Text(str(result.detail_dir)), soft_wrap=True)
+    console.print("[green]Per-case summary CSV:[/green]", Text(str(result.summary_csv)), soft_wrap=True)
+    console.print("[green]Trace metrics CSV:[/green]", Text(str(result.trace_metrics_csv)), soft_wrap=True)
+    console.print("[green]Per-model summary CSV:[/green]", Text(str(result.model_summary_csv)), soft_wrap=True)
+
+
+def _conflicts_with_token_store(profiles: Path, destination: Path) -> bool:
+    from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
+
+    # Superseded stores are absent from the totals but still belong to the run.
+    exists = destination.exists()
+    for store in profiles.glob(f"*/{AGENT_STORE_GLOB}"):
+        if not store.is_file():
+            continue
+        if exists and destination.samefile(store):
+            return True
+        # A WAL can hold committed turns. Reserve SQLite's companion names
+        # even between transactions, before creating any output directories.
+        database = store.resolve()
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = database.with_name(database.name + suffix)
+            if destination.is_relative_to(sidecar) or (exists and sidecar.is_file() and destination.samefile(sidecar)):
+                return True
+    return False
+
+
+def _write_token_report(output: Path, report: dict[str, Any]) -> None:
+    """Publish a complete report without replacing any input transcript."""
+    # Follow an existing report symlink without re-expanding relative './~/...' paths.
+    destination = output.resolve()
+    profiles = Path(report["profiles_root"])
+    if conflicts_with_profile_inputs(profiles, destination):
+        raise SqliteUsageError(f"report output would change profile metadata or discovery: {output}")
+    if _conflicts_with_token_store(profiles, destination):
+        raise SqliteUsageError(f"report output refers to an input SQLite store or its sidecar: {output}")
+    previous_mode = None
+    if destination.exists():
+        if not destination.is_file():
+            raise OSError(f"report output is not a regular file: {output}")
+        if not os.access(destination, os.W_OK):
+            raise PermissionError(f"report output is not writable: {output}")
+        previous_mode = destination.stat().st_mode & 0o777
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".token-report-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if previous_mode is not None:
+            os.chmod(temporary, previous_mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 @app.command("token-report")
 def token_report(
-    profiles_dir: Path = typer.Option(..., "--profiles-dir", help="OpenClaw profiles root of a finished run"),
+    profiles_dir: str = typer.Option(..., "--profiles-dir", help="OpenClaw profiles root of a finished run"),
     arm: str = typer.Option(..., "--arm", help="Arm label recorded in the report, e.g. a-baseline"),
-    output: Path = typer.Option(..., "--output", "-o", help="Path to write report.json"),
+    output: str = typer.Option(..., "--output", "-o", help="Path to write report.json"),
 ) -> None:
     """Write per-arm token totals read from OpenClaw's SQLite transcript stores.
 
     Exits non-zero when an instance's per-turn sum disagrees with the aggregate the
     agent recorded for the same session: the numbers stay in the report so the
     disagreement can be inspected, but they must not pass as corroborated.
-    If a store contains billed turns from multiple sessions, the command exits
-    non-zero before writing a report.
+    If a store contains billed turns from multiple sessions or two profiles
+    refer to the same SQLite store, the command exits non-zero before writing
+    a report. Use a regular output file separate from the SQLite stores,
+    their -wal, -shm and -journal files, run metadata and profile owner markers.
+    Failed writes leave the previous report intact.
     """
     try:
-        report = build_usage_report(arm=arm, profiles_root=profiles_dir)
-    except SqliteUsageError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        expanded_profiles_dir, validated_arm, expanded_output = validate_token_report_inputs(
+            profiles_dir=profiles_dir,
+            arm=arm,
+            output=output,
+        )
+        report = build_usage_report(arm=validated_arm, profiles_root=expanded_profiles_dir)
+        _write_token_report(expanded_output, report)
+    except (CommandUsageError, SqliteUsageError, OSError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
     totals = report["totals"]
-    console.print(f"[green]Token report:[/green] {output}")
+    assert isinstance(totals, dict)
+    console.print("[green]Token report:[/green]", Text(str(expanded_output)), soft_wrap=True)
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"
     )
@@ -308,11 +381,19 @@ def token_report(
 
     without_aggregate = totals["instances_without_aggregate"]
     if without_aggregate:
-        console.print(f"[yellow]No aggregate to cross-check (uncorroborated):[/yellow] {', '.join(without_aggregate)}")
+        console.print(
+            "[yellow]No aggregate to cross-check (uncorroborated):[/yellow]",
+            Text(", ".join(without_aggregate)),
+            soft_wrap=True,
+        )
 
     disagreeing = totals["instances_with_disagreeing_aggregate"]
     if disagreeing:
-        console.print(f"[red]Per-turn sum disagrees with the recorded aggregate:[/red] {', '.join(disagreeing)}")
+        console.print(
+            "[red]Per-turn sum disagrees with the recorded aggregate:[/red]",
+            Text(", ".join(disagreeing)),
+            soft_wrap=True,
+        )
         raise typer.Exit(code=1)
 
 

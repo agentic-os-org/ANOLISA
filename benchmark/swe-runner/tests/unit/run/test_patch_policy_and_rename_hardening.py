@@ -104,6 +104,7 @@ def test_cached_diff_propagates_prefix_and_rename_config_without_changing_args(t
     assert config_map["diff.srcPrefix"] == "a/"
     assert config_map["diff.dstPrefix"] == "b/"
     assert config_map["diff.renames"] == "false"
+    assert config_map["diff.submodule"] == "short"
 
 
 def test_cached_diff_expands_pure_rename_under_diff_renames_true(tmp_path: Path) -> None:
@@ -437,6 +438,36 @@ def test_extract_patch_strips_real_nested_git_repo_gitlink(tmp_path: Path) -> No
     assert "+new = 2" in result
 
 
+@pytest.mark.parametrize("display", ["short", "log", "diff"])
+def test_extract_patch_ignores_nested_repository_under_submodule_display(tmp_path: Path, display: str) -> None:
+    base_rev = _init_repo(tmp_path, {"foo.py": "old = 1\n"})
+    _init_repo(tmp_path / "bundle", {"other.py": "unrelated = 1\n"})
+    _run_git(tmp_path, "config", "diff.submodule", display)
+
+    assert extract_patch(work_dir=tmp_path, base_revision=base_rev) is None
+
+    # A source edit in the outer project must still be captured without the
+    # nested repository's gitlink or its files leaking into the prediction.
+    (tmp_path / "foo.py").write_text("new = 2\n", encoding="utf-8")
+    patch = extract_patch(work_dir=tmp_path, base_revision=base_rev)
+    assert patch is not None
+    assert "diff --git a/foo.py b/foo.py" in patch
+    assert "+new = 2" in patch
+    assert "bundle" not in patch
+    assert "160000" not in patch
+    assert "Subproject commit" not in patch
+
+
+def test_extract_patch_ignores_nested_repository_with_submodule_diff(tmp_path: Path) -> None:
+    """A top-level diff.submodule=diff config must not inline nested files."""
+    base_rev = _init_repo(tmp_path, {"foo.py": "old = 1\n"})
+    _init_repo(tmp_path / "bundle", {"other.py": "unrelated = 1\n"})
+    _run_git(tmp_path, "config", "diff.submodule", "diff")
+
+    patch = extract_patch(work_dir=tmp_path, base_revision=base_rev)
+    assert patch is None
+
+
 # ---------------------------------------------------------------------------
 # Root-helper stripping hardening (copy to / rename to / --- /dev/null)
 # ---------------------------------------------------------------------------
@@ -572,8 +603,20 @@ def test_clean_trailing_newline_and_whitespace_canonicalization() -> None:
     assert clean_model_patch_diff(trailing_stripped) == _VALID_FOO_DIFF
 
 
-@pytest.mark.skipif(shutil.which("patch") is None, reason="GNU patch binary not available on PATH")
-def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Path) -> None:
+@pytest.fixture
+def gnu_patch() -> str:
+    # macOS ships a non-GNU patch and Homebrew installs GNU patch as gpatch.
+    for name in ("patch", "gpatch"):
+        binary = shutil.which(name)
+        if binary is None:
+            continue
+        version = subprocess.run([binary, "--version"], capture_output=True, timeout=5)
+        if version.returncode == 0 and version.stdout.startswith(b"GNU patch "):
+            return binary
+    pytest.skip("GNU patch not available as patch or gpatch on PATH")
+
+
+def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Path, gnu_patch: str) -> None:
     repo = tmp_path / "work"
     pure_move_content = "".join(f"pure_{idx} = {idx}\n" for idx in range(12))
     move_edit_content = "".join(f"edit_{idx} = {idx}\n" for idx in range(12))
@@ -639,7 +682,7 @@ def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Pa
     patch_file.write_text(extracted, encoding="utf-8", newline="\n")
 
     patch_proc = subprocess.run(
-        ["patch", "-p1", "--batch", "--forward", "-i", str(patch_file)],
+        [gnu_patch, "-p1", "--batch", "--forward", "-i", str(patch_file)],
         cwd=str(clean_checkout),
         capture_output=True,
         text=True,

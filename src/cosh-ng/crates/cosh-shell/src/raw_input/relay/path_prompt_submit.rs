@@ -58,9 +58,8 @@ pub(super) fn route_missing_path_submission(
     if let Ok(mut mode) = relay.input_mode.lock() {
         *mode = new_delay_input_mode();
     }
-    let _ = relay
-        .input_events
-        .send(RawInputEvent::SyntheticPromptRepaint);
+    // Do not arm SyntheticPromptRepaint here: the accept echo of this replay
+    // looks blank, but it carries the line break the notice below relies on.
     let sensitive = redact_sensitive_text(&input).1;
     // Register before replay so a drain-before-feed host queues the intercept;
     // its starting epoch also releases it after a feed-before-drain boundary.

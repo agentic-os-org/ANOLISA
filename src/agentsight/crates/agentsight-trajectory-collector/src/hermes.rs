@@ -332,9 +332,9 @@ fn load_messages(
 fn last_activity_timestamp(session: &HermesSession, messages: &[HermesMessage]) -> f64 {
     messages
         .iter()
-        .rev()
         .filter_map(|message| message.timestamp)
-        .find(|&timestamp| timestamp_ns(timestamp) > 0)
+        .filter(|&timestamp| timestamp_ns(timestamp) > 0)
+        .max_by(f64::total_cmp)
         .or_else(|| {
             session
                 .ended_at

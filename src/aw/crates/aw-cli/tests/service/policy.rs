@@ -23,7 +23,7 @@ fn call(client: &Client, operation: Operation) -> Result<Value, aw_service::Erro
     client.call(operation, Instant::now() + TIMEOUT)
 }
 
-fn bind(fixture: &Fixture, client: &Client, adapter: &str) -> Binding {
+fn enable_reload(fixture: &Fixture, client: &Client, adapter: &str) -> Binding {
     let mut operation = fixture.bind_operation();
     if let Operation::Bind { capabilities, .. } = &mut operation {
         capabilities.adapter = adapter.into();
@@ -44,6 +44,10 @@ fn bind(fixture: &Fixture, client: &Client, adapter: &str) -> Binding {
         },
     )
     .unwrap();
+    binding
+}
+
+fn associate(client: &Client, binding: &Binding) {
     call(
         client,
         Operation::AssociateProcess {
@@ -52,6 +56,11 @@ fn bind(fixture: &Fixture, client: &Client, adapter: &str) -> Binding {
         },
     )
     .unwrap();
+}
+
+fn bind(fixture: &Fixture, client: &Client, adapter: &str) -> Binding {
+    let binding = enable_reload(fixture, client, adapter);
+    associate(client, &binding);
     lifecycle(client, &binding, LifecyclePhase::Ready, "");
     binding
 }
@@ -540,28 +549,8 @@ fn missing_bridge_or_unconfirmed_idle_is_never_treated_as_idle() {
         ),
         "unsupported",
     );
-    let mut operation = fixture.bind_operation();
-    if let Operation::Bind { capabilities, .. } = &mut operation {
-        capabilities.version = "1.1.73".into();
-        capabilities.entrypoint = "tui".into();
-    }
-    let binding: Binding =
-        serde_json::from_value(call(&service.client, operation).unwrap()).unwrap();
-    call(
-        &service.client,
-        Operation::EnableReload {
-            instance_id: binding.instance_id.clone(),
-        },
-    )
-    .unwrap();
-    call(
-        &service.client,
-        Operation::AssociateProcess {
-            instance_id: binding.instance_id.clone(),
-            pid: std::process::id(),
-        },
-    )
-    .unwrap();
+    let binding = enable_reload(&fixture, &service.client, "qoder");
+    associate(&service.client, &binding);
     rejected(
         call(
             &service.client,
@@ -594,33 +583,13 @@ fn startup_ack_race_waits_for_launcher_process_corroboration() {
     let fixture = Fixture::new();
     let baseline = fixture.document();
     let service = Running::start(&fixture, &baseline);
-    let mut operation = fixture.bind_operation();
-    if let Operation::Bind { capabilities, .. } = &mut operation {
-        capabilities.version = "1.1.73".into();
-        capabilities.entrypoint = "tui".into();
-    }
-    let binding: Binding =
-        serde_json::from_value(call(&service.client, operation).unwrap()).unwrap();
-    call(
-        &service.client,
-        Operation::EnableReload {
-            instance_id: binding.instance_id.clone(),
-        },
-    )
-    .unwrap();
+    let binding = enable_reload(&fixture, &service.client, "qoder");
     lifecycle(&service.client, &binding, LifecyclePhase::Ready, "");
     assert_eq!(
         call(&service.client, Operation::Status).unwrap()["instances"][0]["ready"],
         false
     );
-    call(
-        &service.client,
-        Operation::AssociateProcess {
-            instance_id: binding.instance_id.clone(),
-            pid: std::process::id(),
-        },
-    )
-    .unwrap();
+    associate(&service.client, &binding);
     assert_eq!(
         call(&service.client, Operation::Status).unwrap()["instances"][0]["ready"],
         true

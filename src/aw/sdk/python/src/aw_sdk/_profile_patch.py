@@ -14,6 +14,7 @@ from importlib.machinery import ModuleSpec
 from types import ClassMethodDescriptorType, CodeType, ModuleType
 from typing import Any
 
+from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, parse_path
 from aw_sdk.transport import AwError
 
 ABSENT = object()
@@ -87,6 +88,32 @@ def function_code_sha256(fn: Callable[..., Any] | staticmethod | classmethod) ->
     ).hexdigest()
 
 
+def loaded_module(name: str) -> ModuleType | None:
+    module = sys.modules.get(name)
+    if name in sys.modules and not isinstance(module, ModuleType):
+        raise AwError("source_probe_target_unavailable")
+    return module
+
+
+def probe_targets(targets: list[dict]) -> dict[str, list[dict]]:
+    """Check field support and resolve targets that are already imported."""
+    grouped: dict[str, list[dict]] = {}
+    for target in targets:
+        fields, hooks = target["fields"], target["hooks"]
+        if (
+            ("permission.request" in hooks and "input" not in fields)
+            or ("input" in fields and fields["input"]["codec"] == "text")
+            or ("turn.stop" in hooks and "output" in fields)
+        ):
+            raise AwError("source_probe_field_unsupported")
+        name = target["module"]
+        grouped.setdefault(name, []).append(target)
+        module = loaded_module(name)
+        if module is not None:
+            Seam.resolve(module, target)
+    return grouped
+
+
 def _holder(module: ModuleType, qualname: str) -> tuple[ModuleType | type, str]:
     *path, name = qualname.split(".")
     holder = module
@@ -148,12 +175,25 @@ class Seam:
             signature = inspect.signature(fn)
         except (TypeError, ValueError):
             signature = None
-        if receiver and "tool.before" in target["hooks"]:
-            path = target["fields"]["input"]["from"]
-            first = next(iter(signature.parameters), None) if signature else None
-            if path.split(".")[0] == "receiver" or (
-                first
-                and (path == f"kwarg.{first}" or path.startswith(f"kwarg.{first}."))
+        if receiver and INPUT_ISOLATION_EVENTS.intersection(target["hooks"]):
+            root, _ = parse_path(target["fields"]["input"]["from"])
+            params = list(signature.parameters.values()) if signature else []
+            first = params[0] if params else None
+            can_pass_first_as_kwarg = (
+                first is not None
+                and first.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                and any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in params
+                )
+            )
+            if root == "receiver" or (
+                first is not None
+                and not can_pass_first_as_kwarg
+                and root == f"kwarg.{first.name}"
             ):
                 raise AwError("source_probe_receiver_input_unsupported")
         return cls(

@@ -70,6 +70,23 @@ class BatchExportTests(unittest.TestCase):
         self.assertIn("Done: 1 exported, 0 skipped, 0 failed", result.stderr)
         self.assertFalse(list(self.output.glob(".atif-*")))
 
+    def test_export_preserves_lone_cache_creation_without_inventing_prompt_total(self) -> None:
+        usage_record = {
+            "type": "assistant",
+            "message": {"content": [], "usage": {"cache_creation_input_tokens": 500}},
+        }
+        with self.source.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(usage_record) + "\n")
+
+        result = self.export()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = Path(json.loads(result.stdout)["_atif_file"])
+        user, assistant = json.loads(artifact.read_text(encoding="utf-8"))["steps"]
+        self.assertEqual(
+            (user["source"], assistant["source"], assistant["step_id"]), ("user", "agent", 2)
+        )
+        self.assertEqual(assistant["metrics"], {"extra": {"cache_creation_input_tokens": 500}})
+
     def test_export_never_spawns_an_analyzer(self) -> None:
         arguments = [
             "batch-analyze.py",

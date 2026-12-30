@@ -3,37 +3,61 @@
 
 import argparse
 import json
+import re
 import tomllib
 from pathlib import Path
 
 
+def require_object(value: object, field: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field}: expected an object")
+    return value
+
+
+def read_manifest(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(text) if path.suffix == ".json" else tomllib.loads(text)
+    except RecursionError as error:
+        raise ValueError(f"{path}: manifest nesting too deep") from error
+    return require_object(data, str(path))
+
+
 def verify(root: Path) -> str:
     """Return the Cargo version after checking all shipped version declarations."""
-    package = tomllib.loads((root / "Cargo.toml").read_text())["package"]
-    if package["name"] != "agent-memory":
+    cargo = read_manifest(root / "Cargo.toml")
+    package = require_object(cargo.get("package"), "Cargo.toml package")
+    if package.get("name") != "agent-memory":
         raise ValueError("expected agent-memory Cargo package")
-    version = package["version"]
+    version = package.get("version")
+    # The same version is substituted in TOML and in sed replacement strings.
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
+        raise ValueError("invalid Cargo version")
     for relative in (
         "adapters/agent-memory/manifest.json",
         "adapters/agent-memory/openclaw/package.json",
         "adapters/agent-memory/openclaw/openclaw.plugin.json",
         "config/mcp-server.json",
     ):
-        if json.loads((root / relative).read_text())["version"] != version:
+        if read_manifest(root / relative).get("version") != version:
             raise ValueError(f"{relative}: version does not match Cargo {version}")
-    lock = json.loads((root / "adapters/agent-memory/openclaw/package-lock.json").read_text())
-    if lock["version"] != version or lock["packages"][""]["version"] != version:
+    lock = read_manifest(root / "adapters/agent-memory/openclaw/package-lock.json")
+    packages = require_object(lock.get("packages"), "package-lock.json packages")
+    plugin = require_object(packages.get(""), "package-lock.json root package")
+    if lock.get("version") != version or plugin.get("version") != version:
         raise ValueError("plugin lockfile version does not match Cargo")
     for kind in ("rpm", "raw"):
-        contract = tomllib.loads(
-            (root / "packaging/anolisa" / kind / "component.toml.in")
-            .read_text()
-            .replace("@VERSION@", version)
-        )
-        if (
-            contract["component"]["name"] != "agent-memory"
-            or contract["component"]["version"] != version
-        ):
+        path = root / "packaging/anolisa" / kind / "component.toml.in"
+        template = path.read_text(encoding="utf-8")
+        try:
+            component = require_object(tomllib.loads(template).get("component"), f"{kind} component")
+            if component.get("version") != "@VERSION@":
+                raise ValueError(f"{kind} contract: component.version must be @VERSION@")
+            contract = tomllib.loads(template.replace("@VERSION@", version))
+        except RecursionError as error:
+            raise ValueError(f"{path}: manifest nesting too deep") from error
+        rendered = require_object(contract.get("component"), f"{kind} component")
+        if rendered.get("name") != "agent-memory" or rendered.get("version") != version:
             raise ValueError(f"{kind} contract: component identity does not match Cargo")
     return version
 

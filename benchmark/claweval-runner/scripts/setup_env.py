@@ -33,6 +33,8 @@ Environment variables:
     MODEL_API_KEY        API key shared by agent model, judge, and user-agent model.
 
   Optional:
+    MODEL_BASE_URL       Override base URL shared by all roles
+                         (default: https://dashscope.aliyuncs.com/compatible-mode/v1).
     MODEL_ID             Override agent model id (default: qwen3.6-plus).
     JUDGE_MODEL_ID       Override judge model id (default: qwen3.6-plus).
                          Use this together with MODEL_ID to evaluate one model
@@ -54,18 +56,278 @@ if sys.version_info < (3, 11):
     sys.exit(1)
 
 import argparse
+import inspect
 import json
+import math
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _is_bare_home_target(raw: str) -> bool:
+    return raw == "~" or (os.name != "nt" and raw.startswith("~") and "/" not in raw and not raw.startswith("~\\"))
+
+
+def _control_char_error(raw: str, *, label: str) -> ValueError:
+    detail = "NUL or control characters" if "\x00" in raw else "control characters"
+    return ValueError(f"{label} must not contain {detail}")
+
+
+def _has_available_home(raw: str = "~") -> bool:
+    """Return True when the home directory referenced by leading ``~`` is usable."""
+    is_current = _is_current_user_tilde(raw)
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            return _valid_home(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
+        return _valid_home(os.environ.get("HOME", ""))
+    if not is_current:
+        if raw.startswith("~\\"):
+            return False
+        try:
+            import pwd
+
+            getpwnam = getattr(pwd, "getpwnam", None)
+            return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
+        except (ImportError, KeyError, AttributeError):
+            return False
+    if "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
+    try:
+        return _valid_home(str(Path.home()))
+    except RuntimeError:
+        return False
+
+
+def _expand_path(path: str | Path, *, label: str = "--config") -> Path:
+    raw = os.fsdecode(os.fspath(path))
+    if _has_control_chars(raw):
+        raise _control_char_error(raw, label=label)
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
+    seps = _platform_separators()
+    if (
+        raw.endswith(seps)
+        or raw in (".", "..")
+        or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps)
+    ):
+        raise ValueError(f"{label} must be a file, not a directory: {raw}")
+    if raw.startswith("~"):
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not _has_available_home(raw):
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if _is_bare_home_target(raw):
+                raise ValueError(f"{label} must be a file, not a directory: {raw}")
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and is_current and _valid_home(home_env):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
+                else:
+                    raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if not _valid_home(expanded):
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if expanded.endswith(seps):
+                raise ValueError(f"{label} must be a file, not a directory: {raw}")
+            return Path(expanded)
+    resolved = Path(raw)
+    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
+        return Path.cwd() / resolved
+    return resolved
+
+
+def _validate_config_file_target(path: Path, *, label: str = "--config") -> Path:
+    """Reject directory targets, broken symlinks, non-regular files, bad ancestors, and ELOOP."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        for ancestor in path.parents:
+            try:
+                anc_st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError as exc:
+                raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from exc
+            except OSError as exc:
+                raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    anc_st = os.stat(ancestor)
+                except FileNotFoundError:
+                    raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from None
+                except OSError as exc:
+                    raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
+            break
+        return path
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            raise ValueError(f"{label} is a broken symlink: {path}") from None
+        except OSError as exc:
+            raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} is a directory, not a file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    return path
+
+
+def _resolve_home_dir() -> Path | None:
+    """Resolve the current user's home directory using the same guarded HOME fallback."""
+    if not _has_available_home("~"):
+        return None
+    try:
+        expanded = os.path.expanduser("~")
+    except RuntimeError:
+        expanded = "~"
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        if os.name == "nt" and _valid_home(home_env):
+            expanded = home_env
+        else:
+            return None
+    return Path(expanded) if _valid_home(expanded) else None
+
+
+def _default_openclaw_config() -> Path | None:
+    home_dir = _resolve_home_dir()
+    return (home_dir / ".openclaw" / "openclaw.json") if home_dir is not None else None
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+_DEFAULT_OPENCLAW_CONFIG = _default_openclaw_config()
+
+
+def _initial_openclaw_config() -> Path | None:
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    try:
+        return _expand_path(raw_env, label="OPENCLAW_CONFIG") if raw_env and raw_env.strip() else _DEFAULT_OPENCLAW_CONFIG
+    except ValueError:
+        return None
+
+
+_INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
+OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 VENV_DIR = REPO_ROOT / ".venv"
+
+
+def _validate_explicit_config_path(config_path: str | Path) -> str:
+    """Validate an explicit --config / config_path value without stripping valid paths."""
+    raw = os.fspath(config_path)
+    if not isinstance(raw, str):
+        raw = os.fsdecode(raw)
+    if _has_control_chars(raw):
+        raise _control_char_error(raw, label="--config")
+    if not raw.strip():
+        raise ValueError("--config must not be empty")
+    return raw
+
+
+def _nonblank_config_arg(value: str) -> str:
+    try:
+        return _validate_explicit_config_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path is not None:
+        return _expand_path(_validate_explicit_config_path(config_path), label="--config")
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise _control_char_error(raw_env, label="OPENCLAW_CONFIG")
+        if raw_env.strip():
+            return _expand_path(raw_env, label="OPENCLAW_CONFIG")
+    if not _has_available_home("~"):
+        raise ValueError("Cannot resolve default openclaw config path: home directory is unavailable or blank")
+    return _expand_path("~/.openclaw/openclaw.json", label="OPENCLAW_CONFIG")
+
+
+def validate_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve and validate the OpenClaw config file target before filesystem or gateway use."""
+    label = "--config" if config_path is not None else "OPENCLAW_CONFIG"
+    return _validate_config_file_target(resolve_openclaw_config_path(config_path), label=label)
+
+
+def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config."""
+    abs_config = os.path.abspath(validate_openclaw_config_path(config_path))
+    env = os.environ.copy()
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
+    env.pop("OPENCLAW_HOME", None)
+    env.pop("OPENCLAW_PROFILE", None)
+    return env
+
+
+def _call_check_openclaw_plugins(check_fn, env: dict[str, str]) -> list[str]:
+    """Invoke *check_fn* with *env* when accepted, preserving zero-arg stubs."""
+    try:
+        params = inspect.signature(check_fn).parameters
+    except (TypeError, ValueError):
+        return check_fn()
+    env_param = params.get("env")
+    accepts_env = (
+        env_param is not None
+        and env_param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_env:
+        return check_fn(env=env)
+    return check_fn()
 
 # claw-eval upstream repo and pinned revision. In the anolisa monorepo claw-eval
 # is not tracked as a git submodule, so the pin lives here explicitly to keep
@@ -117,6 +379,13 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
         help="skip the fixture step during full setup",
     )
     parser.add_argument(
+        "--config",
+        "-c",
+        default=None,
+        type=_nonblank_config_arg,
+        help="path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
+    parser.add_argument(
         "--help", "-h", action="store_true", help="show the script help and exit"
     )
     return parser.parse_args(argv)
@@ -144,12 +413,17 @@ def log_verbose(msg: str):
         print(f"[setup][DEBUG] {msg}")
 
 
-def run(cmd: list[str], check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str],
+    check: bool = True,
+    timeout: int = 300,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     cmd_str = " ".join(cmd)
     log_verbose(f"$ {cmd_str}")
     t0 = time.time()
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         elapsed = time.time() - t0
         log(f"TIMEOUT after {elapsed:.1f}s (limit {timeout}s): {cmd_str}")
@@ -257,7 +531,8 @@ def ensure_uv():
         sys.exit(1)
 
     # The installer places the binary in ~/.local/bin (or ~/.cargo/bin on some systems)
-    for candidate in [Path.home() / ".local" / "bin", Path.home() / ".cargo" / "bin"]:
+    home_dir = _resolve_home_dir()
+    for candidate in ([home_dir / ".local" / "bin", home_dir / ".cargo" / "bin"] if home_dir else []):
         if (candidate / "uv").exists():
             os.environ["PATH"] = str(candidate) + os.pathsep + os.environ.get("PATH", "")
             break
@@ -323,7 +598,9 @@ def check_prerequisites() -> tuple[list[str], list[str]]:
             log_verbose(f"  node: {node_ver}")
             # Extract major version from vXX.Y.Z
             match = re.match(r"v?(\d+)", node_ver)
-            if match and int(match.group(1)) < 18:
+            if not match:
+                errors.append(f"node: cannot parse version {node_ver!r}")
+            elif int(match.group(1)) < 18:
                 errors.append(f"Node.js >= 18 required, found {node_ver}")
     except FileNotFoundError:
         errors.append("node (Node.js) not installed (required for openclaw and mcporter)")
@@ -340,26 +617,29 @@ def check_prerequisites() -> tuple[list[str], list[str]]:
     # openclaw: version must be >= 2026.4.22
     try:
         result = run(["openclaw", "--version"], check=False)
-        version = result.stdout.strip().split("\n")[0].strip()
-        # Extract version number from strings like "OpenClaw 2026.4.22 (00bd2cf)"
-        match = re.search(r"(\d+\.\d+\.\d+)", version)
-        if not match:
-            errors.append(f"openclaw: cannot parse version {version!r}")
+        if result.returncode != 0:
+            errors.append("openclaw installed but not working")
         else:
-            version_clean = match.group(1)
-            version_tuple = _parse_version_tuple(version_clean)
-            if version_tuple is None:
+            version = result.stdout.strip().split("\n")[0].strip()
+            # Extract version number from strings like "OpenClaw 2026.4.22 (00bd2cf)"
+            match = re.search(r"(\d+\.\d+\.\d+)", version)
+            if not match:
                 errors.append(f"openclaw: cannot parse version {version!r}")
-            elif version_tuple < _REQUIRED_VERSION_TUPLE:
-                errors.append(
-                    f"openclaw version too old: found {version!r}, "
-                    f"require >= {REQUIRED_OPENCLAW_VERSION}"
-                )
-            elif version_tuple > _REQUIRED_VERSION_TUPLE:
-                warnings.append(
-                    f"openclaw {version_clean}: newer than tested {REQUIRED_OPENCLAW_VERSION}, "
-                    f"compatibility not guaranteed"
-                )
+            else:
+                version_clean = match.group(1)
+                version_tuple = _parse_version_tuple(version_clean)
+                if version_tuple is None:
+                    errors.append(f"openclaw: cannot parse version {version!r}")
+                elif version_tuple < _REQUIRED_VERSION_TUPLE:
+                    errors.append(
+                        f"openclaw version too old: found {version!r}, "
+                        f"require >= {REQUIRED_OPENCLAW_VERSION}"
+                    )
+                elif version_tuple > _REQUIRED_VERSION_TUPLE:
+                    warnings.append(
+                        f"openclaw {version_clean}: newer than tested {REQUIRED_OPENCLAW_VERSION}, "
+                        f"compatibility not guaranteed"
+                    )
     except FileNotFoundError:
         errors.append("openclaw not installed")
 
@@ -443,20 +723,27 @@ def _setup_claw_eval_venv(main_reqs: Path, sandbox_reqs: Path) -> None:
         run(claw_pip + ["-r", str(sandbox_reqs), "-q"])
 
 
-def _gateway_is_running() -> bool:
-    """Check if openclaw gateway is currently running."""
-    try:
-        status = run(["openclaw", "gateway", "status"], check=False)
-    except FileNotFoundError:
-        return False
-    combined = (status.stdout + "\n" + status.stderr).lower()
+def _gateway_status_is_running(text: str) -> bool:
+    """Return True only when gateway status reports a running runtime."""
+    combined = text.lower()
     return ("runtime: running" in combined) or ("runtime running" in combined)
 
 
-def _start_gateway() -> bool:
-    """Attempt to install (if needed) and start the gateway. Returns True if running."""
+def _gateway_is_running(config_path: str | Path | None = None) -> bool:
+    """Check if openclaw gateway is currently running."""
     try:
-        status = run(["openclaw", "gateway", "status"], check=False)
+        status = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(config_path))
+    except FileNotFoundError:
+        return False
+    return _gateway_status_is_running(status.stdout + "\n" + status.stderr)
+
+
+def _start_gateway(config_path: str | Path | None = None) -> bool:
+    """Attempt to install (if needed) and start the gateway. Returns True if running."""
+    resolved_config = resolve_openclaw_config_path(config_path)
+    env = _gateway_env(resolved_config)
+    try:
+        status = run(["openclaw", "gateway", "status"], check=False, env=env)
     except FileNotFoundError:
         return False
 
@@ -469,38 +756,42 @@ def _start_gateway() -> bool:
     )
     if any(m in combined for m in install_markers):
         log("  Gateway service missing/disabled, running 'openclaw gateway install'...")
-        install = run(["openclaw", "gateway", "install"], check=False)
+        install = run(["openclaw", "gateway", "install"], check=False, env=env)
         if install.returncode != 0:
             return False
         log("  ✅ gateway service installed")
 
     # Already running?
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         return True
 
     # Start
-    start = run(["openclaw", "gateway", "start"], check=False)
+    start = run(["openclaw", "gateway", "start"], check=False, env=env)
     if start.returncode != 0:
         return False
 
-    return _gateway_is_running()
+    return _gateway_is_running(resolved_config)
 
 
-def setup_openclaw_config():
+def setup_openclaw_config(config_path: str | Path | None = None):
     """Configure openclaw settings for ce-runner.
 
     Verifies gateway health BEFORE modifying config (fatal if already broken),
     then applies config changes, then re-verifies gateway (diagnoses config issue
     if it broke).
     """
-    if not OPENCLAW_CONFIG.exists():
-        log(f"ERROR: openclaw config not found at {OPENCLAW_CONFIG}")
+    resolved_config = resolve_openclaw_config_path(config_path)
+    if not resolved_config.exists():
+        log(f"ERROR: openclaw config not found at {resolved_config}")
         log("  Run 'openclaw' once to initialize, then re-run this script.")
+        sys.exit(1)
+    if resolved_config.is_dir():
+        log(f"ERROR: openclaw config path is a directory: {resolved_config}")
         sys.exit(1)
 
     # Pre-config health check: gateway must be startable with current config
     log("Verifying gateway health before config changes...")
-    if not _start_gateway():
+    if not _start_gateway(resolved_config):
         log("ERROR: openclaw gateway cannot start with current (unmodified) config")
         log("  Fix your openclaw installation before running setup_env.")
         log("  Try: openclaw gateway status / openclaw gateway install")
@@ -511,33 +802,33 @@ def setup_openclaw_config():
     log("Configuring openclaw settings...")
     configure_script = REPO_ROOT / "scripts" / "configure_openclaw.py"
     if configure_script.exists():
-        run([sys.executable, str(configure_script)])
+        run([sys.executable, str(configure_script), "--config", str(resolved_config)])
     else:
         log(f"WARNING: {configure_script} not found, skipping openclaw config")
         return
 
     # Post-config health check: restart gateway with new config
     log("Restarting gateway to verify new config...")
-    run(["openclaw", "gateway", "restart"], check=False)
+    run(["openclaw", "gateway", "restart"], check=False, env=_gateway_env(resolved_config))
 
-    if _gateway_is_running():
+    if _gateway_is_running(resolved_config):
         log("  ✅ gateway healthy (post-config)")
     else:
         log("ERROR: gateway failed to start after config changes")
-        log(f"  Config file: {OPENCLAW_CONFIG}")
+        log(f"  Config file: {resolved_config}")
         log("  The config modification likely introduced an error.")
         log("  Inspect with: openclaw gateway status")
         sys.exit(1)
 
 
-def ensure_openclaw_gateway():
+def ensure_openclaw_gateway(config_path: str | Path | None = None):
     """Final gateway check — ensure it's running before proceeding."""
     log("Checking openclaw gateway status...")
-    if _gateway_is_running():
+    if _gateway_is_running(config_path):
         log("  ✅ openclaw gateway running")
         return
 
-    if _start_gateway():
+    if _start_gateway(config_path):
         log("  ✅ openclaw gateway started")
     else:
         log("ERROR: openclaw gateway cannot start")
@@ -547,7 +838,7 @@ def ensure_openclaw_gateway():
 
 def setup_model_config():
     """Configure model settings for claw-eval (non-interactive, uses env var)."""
-    api_key = os.environ.get("MODEL_API_KEY")
+    api_key = os.environ.get("MODEL_API_KEY", "").strip()
     if not api_key:
         print()
         log("╔" + "═" * 58 + "╗")
@@ -564,10 +855,13 @@ def setup_model_config():
         log("WARNING: configure_model.py not found, skipping")
         return
 
-    cmd = [str(_venv_python()), str(configure_script), "--api-key", api_key]
-    if model_id := os.environ.get("MODEL_ID"):
+    # run() prints the command on failure. The script reads the key from MODEL_API_KEY.
+    cmd = [str(_venv_python()), str(configure_script), "--non-interactive"]
+    if base_url := os.environ.get("MODEL_BASE_URL", "").strip():
+        cmd += ["--base-url", base_url]
+    if model_id := os.environ.get("MODEL_ID", "").strip():
         cmd += ["--model-id", model_id]
-    if judge_model_id := os.environ.get("JUDGE_MODEL_ID"):
+    if judge_model_id := os.environ.get("JUDGE_MODEL_ID", "").strip():
         cmd += ["--judge-model-id", judge_model_id]
 
     log("Configuring model settings...")
@@ -594,6 +888,18 @@ def setup_mcporter():
     log(f"  ✅ mcporter installed: {ver.stdout.strip()}")
 
 
+@contextmanager
+def _stage_dockerfile(target: Path, content: bytes) -> Iterator[Path]:
+    """Prepare complete bytes on the destination filesystem before publishing."""
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as directory:
+        staged = Path(directory) / target.name
+        with staged.open("xb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield staged
+
+
 def patch_dockerfile_remove_tuna_mirror():
     """Remove Tsinghua (TUNA) PyPI mirror lines from claw-eval/Dockerfile.agent.
 
@@ -607,14 +913,27 @@ def patch_dockerfile_remove_tuna_mirror():
         log("  Dockerfile.agent not found, skipping TUNA mirror patch")
         return
 
+    target = dockerfile.resolve(strict=True)
     backup = dockerfile.with_suffix(dockerfile.suffix + ".bak")
+    if not target.is_file():
+        raise OSError(f"Expected a regular Dockerfile: {target}")
+    contents = target.read_bytes()
     if not backup.exists():
-        shutil.copy2(dockerfile, backup)
+        with _stage_dockerfile(backup, contents) as staged:
+            shutil.copystat(target, staged)
+            # Never replace a backup published by a concurrent installer.
+            if os.name == "nt":
+                os.rename(staged, backup)  # Windows refuses an existing destination.
+            else:
+                os.link(staged, backup)
         log(f"  Backed up original Dockerfile.agent to {backup.name}")
     else:
+        if not backup.is_file() or backup.resolve(strict=True) == target:
+            raise OSError(f"Expected a separate Dockerfile backup: {backup}")
         log(f"  Backup already exists at {backup.name}, leaving untouched")
 
-    original = dockerfile.read_text(encoding="utf-8")
+    # Decode bytes directly so editing a mirror line preserves other line endings.
+    original = contents.decode("utf-8")
     new_lines: list[str] = []
     removed = 0
     for line in original.splitlines(keepends=True):
@@ -632,7 +951,14 @@ def patch_dockerfile_remove_tuna_mirror():
         log("  No TUNA mirror lines found; Dockerfile.agent unchanged")
         return
 
-    dockerfile.write_text(new_content, encoding="utf-8")
+    with _stage_dockerfile(target, new_content.encode("utf-8")) as staged:
+        # A rename alone can replace a read-only file in a writable directory.
+        # Recheck write access and the bytes we based the patch on without truncating.
+        with target.open("r+b") as current:
+            if current.read() != contents:
+                raise OSError(f"Dockerfile changed during setup: {target}")
+        shutil.copymode(target, staged)
+        os.replace(staged, target)
     log(f"  ✅ Removed {removed} TUNA mirror line(s) from Dockerfile.agent")
 
 
@@ -665,33 +991,12 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
         return {}
 
     scan_script = (
-        "import json, os, yaml\n"
+        "import json, sys\n"
         "from pathlib import Path\n"
-        "tasks_dir = Path({tasks!r})\n"
-        "missing = {{}}\n"
-        "for tyaml in tasks_dir.glob('*/task.yaml'):\n"
-        "    try:\n"
-        "        ty = yaml.safe_load(tyaml.read_text())\n"
-        "    except Exception:\n"
-        "        continue\n"
-        "    file_list = ty.get('sandbox_files') or []\n"
-        "    if not file_list:\n"
-        "        env = ty.get('environment') or {{}}\n"
-        "        file_list = env.get('fixtures') or []\n"
-        "    if not file_list:\n"
-        "        continue\n"
-        "    task_root = tyaml.parent\n"
-        "    not_found = []\n"
-        "    for rel in file_list:\n"
-        "        if (task_root / rel).exists():\n"
-        "            continue\n"
-        "        if (tasks_dir.parent / rel).exists():\n"
-        "            continue\n"
-        "        not_found.append(rel)\n"
-        "    if not_found:\n"
-        "        missing[str(tyaml)] = not_found\n"
-        "print(json.dumps(missing))\n"
-    ).format(tasks=str(CLAW_EVAL_TASKS_DIR))
+        "sys.path.insert(0, {src!r})\n"
+        "from ce_runner.preflight import find_missing_fixtures_in_tasks_dir\n"
+        "print(json.dumps(find_missing_fixtures_in_tasks_dir(Path({tasks!r}))))\n"
+    ).format(src=str(REPO_ROOT / "src"), tasks=str(CLAW_EVAL_TASKS_DIR))
 
     venv_py = _venv_python()
     if not venv_py.exists():
@@ -701,7 +1006,8 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
     try:
         result = subprocess.run(
             [str(venv_py), "-c", scan_script],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
             cwd=str(REPO_ROOT),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -716,7 +1022,7 @@ def _scan_missing_fixtures() -> dict[str, list[str]] | None:
     import json as _json
     try:
         return _json.loads(result.stdout)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         log_verbose(f"fixture scan produced invalid JSON: {result.stdout[:200]}")
         return None
 
@@ -750,10 +1056,17 @@ def _download_fixtures_archive() -> bool:
     )
 
     env = os.environ.copy()
-    result = subprocess.run(
-        [str(venv_py), "-c", download_script],
-        text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
-    )
+    try:
+        result = subprocess.run(
+            [str(venv_py), "-c", download_script],
+            text=True, timeout=7200, cwd=str(REPO_ROOT), env=env,
+        )
+    except subprocess.TimeoutExpired:
+        log("  ?? fixture download timed out after 7200s; partial file kept for resume")
+        return False
+    except OSError as exc:
+        log(f"  ?? fixture download failed to start: {exc}")
+        return False
     return result.returncode == 0
 
 
@@ -769,48 +1082,103 @@ hf_dataset = {hf_dataset!r}
 part = archive.with_suffix(archive.suffix + ".part")
 resume_from = part.stat().st_size if part.exists() else 0
 
-headers = {{}}
+base_headers = {{}}
 token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 if token:
-    headers["Authorization"] = f"Bearer {{token}}"
+    base_headers["Authorization"] = f"Bearer {{token}}"
+headers = dict(base_headers)
 if resume_from:
     headers["Range"] = f"bytes={{resume_from}}-"
     print(f"  Resuming download from {{resume_from / 1e6:.1f}} MB...", flush=True)
 else:
     print(f"  Downloading fixtures archive (~2.7 GB) from {{hf_dataset}}...", flush=True)
 
-mode = "ab" if resume_from else "wb"
-try:
-    with httpx.stream("GET", url, headers=headers,
-                      follow_redirects=True, timeout=60.0) as resp:
-        if resp.status_code == 416:
-            pass  # .part is already complete
-        elif resp.status_code not in (200, 206):
-            print(f"  \\u274c download failed: HTTP {{resp.status_code}}", flush=True)
-            print(f"     URL: {{url}}", flush=True)
-            if resp.status_code in (401, 403):
-                print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
-                      f"accept the terms at "
-                      f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
-            sys.exit(1)
 
-        total = int(resp.headers.get("content-length", 0)) + resume_from
-        downloaded = resume_from
-        next_mark = 5
-        with open(part, mode) as f:
-            for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                f.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    pct = downloaded * 100 // total
-                    if pct >= next_mark:
-                        print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
-                              f"{{total / 1e9:.2f}} GB)", flush=True)
-                        next_mark = pct - (pct % 5) + 5
-except httpx.HTTPError as e:
-    print(f"  \\u274c download error: {{e}}", flush=True)
-    print("     Partial file kept for resume; re-run to continue.", flush=True)
-    sys.exit(1)
+def content_length(resp):
+    raw = resp.headers.get("content-length", "")
+    return int(raw) if raw.isdigit() else 0
+
+
+def parse_range_start(value):
+    if not value.startswith("bytes "):
+        return None
+    spec = value[6:].split("/", 1)[0].strip()
+    start, sep, _end = spec.partition("-")
+    return int(start) if sep and start.isdigit() else None
+
+
+def parse_range_total(value):
+    if not value.startswith("bytes "):
+        return None
+    _spec, sep, total = value[6:].partition("/")
+    total = total.strip()
+    return int(total) if sep and total.isdigit() else None
+
+
+for attempt in range(2):
+    try:
+        with httpx.stream("GET", url, headers=headers,
+                          follow_redirects=True, timeout=60.0) as resp:
+            status = resp.status_code
+            if status == 416:
+                total_size = parse_range_total(resp.headers.get("content-range", ""))
+                if attempt == 0 and resume_from and total_size == resume_from:
+                    break
+                if attempt == 0 and resume_from:
+                    print("  Partial file does not match the remote archive; "
+                          "restarting from byte 0...", flush=True)
+                    part.unlink(missing_ok=True)
+                    resume_from = 0
+                    headers = dict(base_headers)
+                    continue
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                sys.exit(1)
+            if status not in (200, 206):
+                print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
+                print(f"     URL: {{url}}", flush=True)
+                if status in (401, 403):
+                    print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
+                          f"accept the terms at "
+                          f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
+                sys.exit(1)
+            if status == 206:
+                start = parse_range_start(resp.headers.get("content-range", ""))
+                if start != resume_from:
+                    if attempt == 0 and resume_from:
+                        print("  Server returned an unexpected byte range; "
+                              "restarting from byte 0...", flush=True)
+                        part.unlink(missing_ok=True)
+                        resume_from = 0
+                        headers = dict(base_headers)
+                        continue
+                    print(f"  \\u274c download failed: unexpected HTTP 206 range "
+                          f"({{resp.headers.get('content-range', '')!r}})", flush=True)
+                    sys.exit(1)
+                mode = "ab" if resume_from else "wb"
+                downloaded = resume_from
+                total = content_length(resp) + resume_from
+            else:
+                mode = "wb"
+                downloaded = 0
+                total = content_length(resp)
+
+            next_mark = 5
+            with open(part, mode) as f:
+                for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded * 100 // total
+                        if pct >= next_mark:
+                            print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
+                                  f"{{total / 1e9:.2f}} GB)", flush=True)
+                            next_mark = pct - (pct % 5) + 5
+            break
+    except httpx.HTTPError as e:
+        print(f"  \\u274c download error: {{e}}", flush=True)
+        print("     Partial file kept for resume; re-run to continue.", flush=True)
+        sys.exit(1)
 
 part.replace(archive)
 print(f"  \\u2705 downloaded: {{archive}} "
@@ -851,15 +1219,30 @@ def _extract_fixtures_archive() -> bool:
             safe_members = []
             for member in tar.getmembers():
                 name = member.name
-                if name.startswith("/") or ".." in Path(name).parts:
+                if not name or "\x00" in name:
+                    log("  ⚠️  skipping invalid archive member")
+                    continue
+                member_path = Path(name)
+                if (
+                    name.startswith(("/", "\\"))
+                    or member_path.is_absolute()
+                    or member_path.drive
+                    or ".." in member_path.parts
+                ):
                     log(f"  ⚠️  skipping unsafe archive member: {name}")
+                    continue
+                if not (member.isfile() or member.isdir()):
+                    log(f"  ⚠️  skipping non-regular archive member: {name}")
                     continue
                 dest = CLAW_EVAL_TASKS_DIR / name
                 if not _is_within_directory(CLAW_EVAL_TASKS_DIR, dest):
                     log(f"  ⚠️  skipping out-of-tree archive member: {name}")
                     continue
                 safe_members.append(member)
-            tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members, filter="data")
+            else:
+                tar.extractall(path=CLAW_EVAL_TASKS_DIR, members=safe_members)
     except (tarfile.TarError, OSError) as e:
         log(f"  ❌ extraction failed: {e}")
         return False
@@ -914,10 +1297,11 @@ def prepare_fixtures(force: bool = False) -> None:
         log("  ✅ all declared task fixtures present after extraction")
 
 
-def verify_installation():
+def verify_installation(config_path: str | Path | None = None):
     """Run basic verification checks."""
     log("Verifying installation...")
     errors = []
+    resolved_config = resolve_openclaw_config_path(config_path)
 
     # Check ce-runner CLI
     try:
@@ -941,8 +1325,9 @@ def verify_installation():
 
     # Check openclaw gateway
     try:
-        result = run(["openclaw", "gateway", "status"], check=False)
-        if "running" in result.stdout.lower():
+        result = run(["openclaw", "gateway", "status"], check=False, env=_gateway_env(resolved_config))
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        if _gateway_status_is_running(combined):
             log("  ✅ openclaw gateway running")
         else:
             log("  ⚠️  openclaw gateway not running (start with: openclaw gateway start)")
@@ -954,13 +1339,18 @@ def verify_installation():
         result = run(["docker", "info"], check=False)
         if result.returncode == 0:
             log("  ✅ Docker running")
+        else:
+            errors.append("Docker daemon is not running (run `docker info` to verify)")
     except FileNotFoundError:
         errors.append("Docker not installed")
 
     # Check environment
     env_check = REPO_ROOT / "scripts" / "check_openclaw_env.py"
     if env_check.exists():
-        result = run([sys.executable, str(env_check)], check=False)
+        result = run(
+            [sys.executable, str(env_check), "--config", str(resolved_config)],
+            check=False,
+        )
         if result.returncode == 0:
             log("  ✅ openclaw environment clean")
         else:
@@ -975,7 +1365,124 @@ def verify_installation():
         log("\n✅ Setup complete!")
 
 
-def run_check_mode():
+_CLAWEVAL_MCP_PREFIXES = ("claw-eval-", "ce-mock-", "ce-sb-")
+
+
+def _is_claweval_mcp_server(key: object) -> bool:
+    """Return True when *key* names a ce-runner MCP server (case-insensitive)."""
+    return isinstance(key, str) and key.lower().startswith(_CLAWEVAL_MCP_PREFIXES)
+
+
+def _list_dir_entries(directory: Path) -> tuple[list[Path], str | None]:
+    """Return sorted child paths or an error string when listing fails."""
+    try:
+        return sorted(directory.iterdir()), None
+    except OSError as exc:
+        return [], f"cannot inspect directory {directory}: {exc}"
+
+
+def _residual_artifact_errors(
+    resolved_config: Path, config_suffix: str
+) -> list[str]:
+    """Return residual ce-runner artifacts in config and OpenClaw state dir."""
+    errors: list[str] = []
+    openclaw_dir = resolved_config.parent
+    fix_hint = f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
+
+    if resolved_config.exists():
+        try:
+            with open(resolved_config, encoding="utf-8-sig") as f:
+                oc_config = json.load(f)
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError):
+            oc_config = None
+        if isinstance(oc_config, dict):
+            agents_section = oc_config.get("agents")
+            agents_list = (
+                agents_section.get("list", [])
+                if isinstance(agents_section, dict)
+                else []
+            )
+            if not isinstance(agents_list, list):
+                agents_list = []
+            leftover_agents = [
+                a["id"]
+                for a in agents_list
+                if isinstance(a, dict)
+                and isinstance(a.get("id"), str)
+                and a["id"].lower().startswith("claweval-")
+            ]
+            if leftover_agents:
+                errors.append(
+                    f"Residual claweval agents: {leftover_agents}. {fix_hint}"
+                )
+            mcp_section = oc_config.get("mcp")
+            servers = (
+                mcp_section.get("servers", {})
+                if isinstance(mcp_section, dict)
+                else {}
+            )
+            if not isinstance(servers, dict):
+                servers = {}
+            leftover_servers = [k for k in servers if _is_claweval_mcp_server(k)]
+            if leftover_servers:
+                errors.append(
+                    f"Residual MCP servers: {leftover_servers}. {fix_hint}"
+                )
+
+    if openclaw_dir.is_dir():
+        entries, err = _list_dir_entries(openclaw_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_dirs = [
+            d for d in entries if d.name.lower().startswith("workspace-claweval-")
+        ]
+        if leftover_dirs:
+            errors.append(
+                f"Residual workspace dirs: {len(leftover_dirs)} found. {fix_hint}"
+            )
+
+    agents_dir = openclaw_dir / "agents"
+    if agents_dir.is_dir():
+        entries, err = _list_dir_entries(agents_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_agent_dirs = [
+            d for d in entries if d.name.lower().startswith("claweval-")
+        ]
+        if leftover_agent_dirs:
+            errors.append(
+                f"Residual agent dirs: {len(leftover_agent_dirs)} found. {fix_hint}"
+            )
+
+    mcporter_dir = openclaw_dir / "mcporter"
+    if mcporter_dir.is_dir():
+        entries, err = _list_dir_entries(mcporter_dir)
+        if err is not None:
+            errors.append(err)
+        leftover_mcporter = [
+            f
+            for f in entries
+            if f.name.lower().startswith("claw-eval-")
+            and f.name.lower().endswith(".json")
+        ]
+        if leftover_mcporter:
+            errors.append(
+                f"Residual mcporter configs: {len(leftover_mcporter)} found. {fix_hint}"
+            )
+
+    return errors
+
+
+def _has_config_value(value: object) -> bool:
+    """Match ce_runner._common.clean_config_value without importing the runner during setup."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def run_check_mode(config_path: str | Path | None = None):
     """Read-only environment validation: pass = ce-runner batch will work.
 
     Checks every condition that would cause a batch run to fail, without
@@ -983,6 +1490,17 @@ def run_check_mode():
     """
     import importlib
     import socket
+
+    try:
+        resolved_config = validate_openclaw_config_path(config_path)
+    except ValueError as exc:
+        print(f"[setup] ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    config_suffix = (
+        f" --config {shlex.quote(str(resolved_config))}"
+        if config_path is not None
+        else ""
+    )
 
     print("=" * 60)
     print("  ce-runner Environment Check (read-only)")
@@ -1077,30 +1595,54 @@ def run_check_mode():
 
     # ── 5. openclaw config well-formed ────────────────────────────────────
     log("Checking openclaw config...")
-    if not OPENCLAW_CONFIG.exists():
+    if not resolved_config.exists():
         errors.append(
-            f"openclaw config not found: {OPENCLAW_CONFIG}. "
+            f"openclaw config not found: {resolved_config}. "
             f"Fix: run 'openclaw' once, then python scripts/configure_openclaw.py"
+            f"{config_suffix}"
         )
     else:
         try:
-            with open(OPENCLAW_CONFIG) as f:
+            with open(resolved_config, encoding="utf-8-sig") as f:
                 oc_config = json.load(f)
-            gateway = oc_config.get("gateway", {})
-            if "port" not in gateway:
-                errors.append("openclaw.json missing gateway.port")
-            if not gateway.get("auth", {}).get("token"):
-                errors.append("openclaw.json missing gateway.auth.token")
-            endpoints = gateway.get("http", {}).get("endpoints", {})
-            cc = endpoints.get("chatCompletions", {})
-            if cc.get("enabled") is not True:
-                errors.append(
-                    "gateway.http.endpoints.chatCompletions.enabled not set. "
-                    "Fix: python scripts/configure_openclaw.py"
-                )
+            cfg_errors: list[str] = []
+            if not isinstance(oc_config, dict):
+                cfg_errors.append("openclaw.json root must be a JSON object")
             else:
+                gateway = oc_config.get("gateway")
+                gateway = gateway if isinstance(gateway, dict) else {}
+                if "port" not in gateway or gateway.get("port") is None:
+                    cfg_errors.append("openclaw.json missing gateway.port")
+                else:
+                    port = gateway.get("port")
+                    if (
+                        isinstance(port, bool)
+                        or not isinstance(port, int)
+                        or not (1 <= port <= 65535)
+                    ):
+                        cfg_errors.append(
+                            "openclaw.json gateway.port must be an integer "
+                            "between 1 and 65535"
+                        )
+                auth = gateway.get("auth")
+                auth = auth if isinstance(auth, dict) else {}
+                if not auth.get("token"):
+                    cfg_errors.append("openclaw.json missing gateway.auth.token")
+                http_cfg = gateway.get("http")
+                http_cfg = http_cfg if isinstance(http_cfg, dict) else {}
+                endpoints = http_cfg.get("endpoints")
+                endpoints = endpoints if isinstance(endpoints, dict) else {}
+                cc = endpoints.get("chatCompletions")
+                cc = cc if isinstance(cc, dict) else {}
+                if cc.get("enabled") is not True:
+                    cfg_errors.append(
+                        "gateway.http.endpoints.chatCompletions.enabled not set. "
+                        f"Fix: python scripts/configure_openclaw.py{config_suffix}"
+                    )
+            errors.extend(cfg_errors)
+            if not cfg_errors:
                 log("  ✅ openclaw config well-formed")
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError) as e:
             errors.append(f"openclaw config unreadable: {e}")
     print()
 
@@ -1115,7 +1657,9 @@ def run_check_mode():
         check_openclaw_plugins = None
         check_docker = None
     if check_openclaw_plugins:
-        plugin_errs = check_openclaw_plugins()
+        plugin_errs = _call_check_openclaw_plugins(
+            check_openclaw_plugins, _gateway_env(resolved_config)
+        )
         if plugin_errs:
             for pe in plugin_errs:
                 errors.append(f"openclaw plugin: {pe}")
@@ -1158,20 +1702,29 @@ def run_check_mode():
 
     # ── 9. Gateway running + healthy ──────────────────────────────────────
     log("Checking openclaw gateway...")
-    if OPENCLAW_CONFIG.exists():
+    if resolved_config.exists():
         try:
-            with open(OPENCLAW_CONFIG) as f:
+            with open(resolved_config, encoding="utf-8-sig") as f:
                 oc_config = json.load(f)
-            port = oc_config.get("gateway", {}).get("port")
-            if port:
+            gateway = oc_config.get("gateway") if isinstance(oc_config, dict) else None
+            port = gateway.get("port") if isinstance(gateway, dict) else None
+            port_valid = (
+                isinstance(port, int)
+                and not isinstance(port, bool)
+                and 1 <= port <= 65535
+            )
+            if port_valid:
                 try:
                     import httpx
                 except ImportError:
                     log("  (skipped gateway health check — httpx not available)")
-                    port = None
-                if port:
+                else:
                     try:
-                        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=5)
+                        r = httpx.get(
+                            f"http://127.0.0.1:{port}/health",
+                            timeout=5,
+                            trust_env=False,
+                        )
                         if r.status_code == 200:
                             log(f"  ✅ Gateway healthy (port {port})")
                         else:
@@ -1184,7 +1737,7 @@ def run_check_mode():
                             f"Gateway unreachable at 127.0.0.1:{port}: {e}. "
                             f"Fix: openclaw gateway start"
                         )
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeError, RecursionError):
             pass  # already reported above
     print()
 
@@ -1196,23 +1749,50 @@ def run_check_mode():
     else:
         try:
             import yaml as _yaml
-            with open(cfg_path) as f:
-                data = _yaml.safe_load(f) or {}
-            for role, env_prefix in [("model", "MODEL"), ("judge", "JUDGE")]:
-                section = data.get(role, {})
-                api_key = section.get("api_key") or os.environ.get(f"{env_prefix}_API_KEY", "")
-                base_url = section.get("base_url") or os.environ.get(f"{env_prefix}_BASE_URL", "")
-                model_id = section.get("model_id") or os.environ.get(f"{env_prefix}_MODEL_ID", "")
-                missing = [k for k, v in {
-                    "api_key": api_key, "base_url": base_url, "model_id": model_id
-                }.items() if not v]
-                if missing:
-                    errors.append(
-                        f"{role} config missing: {missing}. "
-                        f"Fix: python scripts/configure_model.py --api-key sk-XXX"
-                    )
-            if not any(role in e for e in errors for role in ("model config", "judge config")):
-                log("  ✅ Model + judge config complete")
+            with open(cfg_path, encoding="utf-8") as f:
+                loaded_yaml = _yaml.safe_load(f)
+            if loaded_yaml is None:
+                data = {}
+            elif not isinstance(loaded_yaml, dict):
+                errors.append(
+                    f"Invalid model config root in {cfg_path}: expected mapping, "
+                    f"got {type(loaded_yaml).__name__}"
+                )
+                data = None
+            else:
+                data = loaded_yaml
+
+            if data is not None:
+                model_cfg_errors: list[str] = []
+                for role, env_prefix in [("model", "MODEL"), ("judge", "JUDGE")]:
+                    raw_section = data.get(role)
+                    if raw_section is not None and not isinstance(raw_section, dict):
+                        model_cfg_errors.append(
+                            f"{role} config invalid: expected mapping, "
+                            f"got {type(raw_section).__name__}. "
+                            f"Fix: python scripts/configure_model.py --api-key sk-XXX"
+                        )
+                        continue
+                    section = raw_section if isinstance(raw_section, dict) else {}
+                    fallbacks = {
+                        "api_key": f"{env_prefix}_API_KEY",
+                        "base_url": f"{env_prefix}_BASE_URL",
+                        "model_id": "MODEL_ID" if role == "model" else "JUDGE_MODEL_ID",
+                    }
+                    missing = [
+                        field
+                        for field, variable in fallbacks.items()
+                        if not _has_config_value(section.get(field))
+                        and not _has_config_value(os.environ.get(variable))
+                    ]
+                    if missing:
+                        model_cfg_errors.append(
+                            f"{role} config missing: {missing}. "
+                            f"Fix: python scripts/configure_model.py --api-key sk-XXX"
+                        )
+                errors.extend(model_cfg_errors)
+                if not model_cfg_errors:
+                    log("  ✅ Model + judge config complete")
         except Exception as e:
             errors.append(f"Cannot read {cfg_path}: {e}")
     print()
@@ -1231,7 +1811,7 @@ def run_check_mode():
     if occupied:
         errors.append(
             f"Mock service ports occupied: {occupied}. "
-            f"Fix: python scripts/check_openclaw_env.py --fix"
+            f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
         )
     else:
         log("  ✅ Mock service ports free")
@@ -1239,35 +1819,9 @@ def run_check_mode():
 
     # ── 12. No residual ce-runner artifacts ───────────────────────────────
     log("Checking for residual artifacts...")
-    if OPENCLAW_CONFIG.exists():
-        try:
-            with open(OPENCLAW_CONFIG) as f:
-                oc_config = json.load(f)
-            agents_list = oc_config.get("agents", {}).get("list", [])
-            leftover_agents = [a["id"] for a in agents_list
-                               if a.get("id", "").startswith("claweval-")]
-            if leftover_agents:
-                errors.append(
-                    f"Residual claweval agents: {leftover_agents}. "
-                    f"Fix: python scripts/check_openclaw_env.py --fix"
-                )
-            servers = oc_config.get("mcp", {}).get("servers", {})
-            leftover_servers = [k for k in servers
-                                if k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))]
-            if leftover_servers:
-                errors.append(
-                    f"Residual MCP servers: {leftover_servers}. "
-                    f"Fix: python scripts/check_openclaw_env.py --fix"
-                )
-        except (json.JSONDecodeError, OSError):
-            pass
-    leftover_dirs = list((Path.home() / ".openclaw").glob("workspace-claweval-*"))
-    if leftover_dirs:
-        errors.append(
-            f"Residual workspace dirs: {len(leftover_dirs)} found. "
-            f"Fix: python scripts/check_openclaw_env.py --fix"
-        )
-    if not any("Residual" in e for e in errors):
+    residual_errors = _residual_artifact_errors(resolved_config, config_suffix)
+    errors.extend(residual_errors)
+    if not residual_errors:
         log("  ✅ No residual artifacts")
     print()
 
@@ -1281,14 +1835,23 @@ def run_check_mode():
         for e in errors:
             log(f"  ✗ {e}")
         print()
-        log("Fix the issues above, then re-run: python scripts/setup_env.py --check")
+        log(
+            "Fix the issues above, then re-run: "
+            f"python scripts/setup_env.py --check{config_suffix}"
+        )
         sys.exit(1)
     else:
         log("✅ All checks passed — ce-runner is ready to run")
         sys.exit(0)
 
 
-def main():
+def main(config_path: str | Path | None = None):
+    try:
+        config_path = validate_openclaw_config_path(config_path)
+    except ValueError as exc:
+        print(f"[setup] ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     print("=" * 60)
     print("  claw-eval + ce-runner Environment Setup")
     print("=" * 60)
@@ -1356,14 +1919,14 @@ def main():
     # Step 6: openclaw config
     log("Step 6: Configure openclaw...")
     t0 = time.time()
-    setup_openclaw_config()
+    setup_openclaw_config(config_path=config_path)
     log(f"  ({time.time() - t0:.1f}s)")
     print()
 
     # Step 7: ensure openclaw gateway is running
     log("Step 7: Ensure openclaw gateway...")
     t0 = time.time()
-    ensure_openclaw_gateway()
+    ensure_openclaw_gateway(config_path=config_path)
     log(f"  ({time.time() - t0:.1f}s)")
     print()
 
@@ -1408,7 +1971,7 @@ def main():
     # Step 13: Verify
     log("Step 13: Verify installation...")
     t0 = time.time()
-    verify_installation()
+    verify_installation(config_path=config_path)
     log(f"  ({time.time() - t0:.1f}s)")
 
     total = time.time() - setup_start
@@ -1422,7 +1985,7 @@ if __name__ == "__main__":
         print(__doc__)
         sys.exit(0)
     if cli.check:
-        run_check_mode()
+        run_check_mode(config_path=cli.config)
     elif cli.fixtures:
         # Standalone fixture preparation: download + extract only.
         print("=" * 60)
@@ -1431,4 +1994,4 @@ if __name__ == "__main__":
         print()
         prepare_fixtures(force=True)
     else:
-        main()
+        main(config_path=cli.config)

@@ -8,6 +8,9 @@ mod management;
 mod metadata;
 #[path = "packages/output.rs"]
 mod output;
+#[cfg(target_os = "linux")]
+#[path = "packages/provider_capabilities.rs"]
+mod provider_capabilities;
 #[path = "packages/scope.rs"]
 mod scope;
 #[path = "packages/support.rs"]
@@ -84,6 +87,83 @@ fn unified_install_init_and_uninstall_preserve_external_and_unowned_files() {
     );
 }
 
+#[test]
+fn short_init_leaves_no_binding_when_the_config_name_is_too_long() {
+    let mut f = Fixture::new();
+    // Stay within the schema's character limit but exceed the filesystem's byte limit.
+    f.config = f.root.join(format!("aw.{}", "\u{e9}".repeat(128)));
+    let result = support::invoke(f.init().arg("--short"));
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        error.contains(&std::io::Error::from_raw_os_error(libc::ENAMETOOLONG).to_string()),
+        "{error}"
+    );
+    assert!(!fs::read_dir(&f.root).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .ends_with(b".deployment.json")));
+}
+
+#[test]
+fn short_init_preserves_conflicts_and_can_retry_after_config_creation_fails() {
+    let mut f = Fixture::new();
+    f.config = f.root.join("aw.yml");
+    let binding = f.root.join("aw.deployment.json");
+    let init = || support::invoke(f.init().arg("--short"));
+    fs::write(&f.config, b"existing").unwrap();
+    assert_eq!(init().status.code(), Some(1));
+    assert_eq!(fs::read(&f.config).unwrap(), b"existing");
+    assert!(!binding.exists());
+    fs::remove_file(&f.config).unwrap();
+
+    fs::write(&binding, b"existing binding").unwrap();
+    let result = init();
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains(binding.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(&binding).unwrap(), b"existing binding");
+    assert!(!f.config.exists());
+    fs::remove_file(&binding).unwrap();
+
+    assert!(init().status.success());
+    assert!(f.config.is_file());
+    let deployment: Value = serde_json::from_slice(&fs::read(binding).unwrap()).unwrap();
+    assert_eq!(deployment["policy_file"], "aw.yml");
+}
+
+#[test]
+fn config_init_identifies_rejected_check_programs_and_agent_entrypoints() {
+    let f = Fixture::new();
+    let missing = f.root.join("missing");
+    let relative = std::path::Path::new("bundle/payload/bin/provider");
+    let non_executable = f.root.join("check");
+    fs::write(&non_executable, b"").unwrap();
+    let absolute = "an existing absolute file";
+    let executable = "executable by the current user";
+    for mode in [None, Some("--short")] {
+        for (path, requirement) in [
+            (missing.as_path(), absolute),
+            (relative, absolute),
+            (non_executable.as_path(), executable),
+        ] {
+            let mut check = f.init();
+            check.args(["--provider", "command", "--check"]).arg(path);
+            check.args(["--effect", "block", "--reason-code", "R"]);
+            let mut agent = f.init();
+            agent.args(["--openclaw", "/bin/true", "--node"]).arg(path);
+
+            for (mut command, label) in [(check, "Check program"), (agent, "Agent entrypoint")] {
+                let output = support::invoke(command.args(mode));
+                assert_eq!(output.status.code(), Some(1));
+                let expected = format!("aw: {label} must be {requirement}: {}\n", path.display());
+                assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+            }
+        }
+    }
+}
+
 /// The documented `~/.local` core prefix combined with XDG state
 /// (`~/.local/state/aw`) is a supported layout: state is a writable
 /// sibling of the installed payloads, not one of them, so `config init`
@@ -119,18 +199,7 @@ fn config_init_accepts_xdg_state_beside_payloads_under_the_prefix() {
         for parent in [config.parent().unwrap(), state.parent().unwrap()] {
             make_private_dir(parent);
         }
-        success(
-            f.command()
-                .args(["config", "init", "--prefix"])
-                .arg(&local)
-                .arg("--config")
-                .arg(&config)
-                .arg("--state-dir")
-                .arg(&state)
-                .args(["--qoder", "/bin/true"])
-                .output()
-                .unwrap(),
-        );
+        success(f.init_at(&local, &config, &state).output().unwrap());
         assert!(config.is_file());
         assert!(!state.exists(), "configuration must not start a runtime");
 
@@ -147,14 +216,7 @@ fn config_init_accepts_xdg_state_beside_payloads_under_the_prefix() {
         ] {
             let target = f.root.join(format!(".config/aw/aw2-{root}.yaml"));
             failure(
-                f.command()
-                    .args(["config", "init", "--prefix"])
-                    .arg(&local)
-                    .arg("--config")
-                    .arg(&target)
-                    .arg("--state-dir")
-                    .arg(local.join(root))
-                    .args(["--qoder", "/bin/true"])
+                f.init_at(&local, &target, &local.join(root))
                     .output()
                     .unwrap(),
             );
@@ -405,16 +467,19 @@ fn unified_config_validate_keeps_relative_paths_and_policy_update_validation() {
 
 #[test]
 fn package_help_uses_the_unified_frontend_name() {
+    let help = |args: &[&str]| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_aw"))
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
     for (args, usage) in [
         (vec!["install", "--help"], "Usage: aw install"),
         (vec!["config", "init", "--help"], "Usage: aw config init"),
     ] {
-        let output = success(
-            Command::new(env!("CARGO_BIN_EXE_aw"))
-                .args(&args)
-                .output()
-                .unwrap(),
-        );
+        let output = help(&args);
         assert!(output.contains(usage));
         assert!(output.contains("--prefix <ABS_DIR>"));
         if args[0] == "install" {
@@ -425,30 +490,15 @@ fn package_help_uses_the_unified_frontend_name() {
         }
         assert!(!output.contains("aw-package"));
     }
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "--help"])
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["config", "--help"]);
     assert!(output.contains("Usage: aw config <COMMAND>"));
     assert!(output.contains("init"));
     assert!(output.contains("validate"));
     assert!(!output.contains("aw-package"));
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "validate", "--help"])
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["config", "validate", "--help"]);
     assert!(output.contains("--config <FILE>"));
     assert!(output.contains("--against <BASELINE_FILE>"));
-    let output = success(
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .arg("--help")
-            .output()
-            .unwrap(),
-    );
+    let output = help(&["--help"]);
     assert!(output.contains("Install a local Provider extension"));
     assert!(output.contains("Provider bundles with package.json"));
 }
@@ -471,16 +521,7 @@ fn config_init_reports_prefix_overlap_before_parent_io() {
             } else {
                 f.state.clone()
             };
-            let mut command = f.command();
-            command
-                .args(["config", "init", "--prefix"])
-                .arg(&f.prefix)
-                .arg("--config")
-                .arg(&config)
-                .arg("--state-dir")
-                .arg(&state)
-                .args(["--qoder", "/bin/true"]);
-            let output = support::invoke(&command);
+            let output = support::invoke(&f.init_at(&f.prefix, &config, &state));
             if destination != "outside" {
                 assert_eq!(output.status.code(), Some(1));
                 assert!(output.stdout.is_empty());

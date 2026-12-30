@@ -44,13 +44,22 @@ fn setup(fixture: &Fixture) -> Value {
     document
 }
 
+fn provider_document(fixture: &Fixture) -> Value {
+    let mut document = setup(fixture);
+    fixture.provider(&mut document);
+    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
+        "/usr/bin/python3",
+        action(),
+        fixture.root,
+        "provider",
+        "policy"
+    ]);
+    document
+}
+
 fn launch(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
-    command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qwenpaw"])
-        .env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
+    let mut command = fixture.agent_command("run", "qwenpaw");
+    command.env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
     command
 }
 
@@ -185,15 +194,7 @@ fn native_commands_keep_onion_order_literal_argv_and_profile() {
 #[test]
 fn provider_block_is_adopted_and_observed_after_without_a_tool() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    fixture.provider(&mut document);
-    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
-        "/usr/bin/python3",
-        action(),
-        fixture.root,
-        "provider",
-        "policy"
-    ]);
+    let document = provider_document(&fixture);
     let service = Service::start(&fixture, &document);
     let mut command = launch(&fixture);
     command.env("FAKE_QWENPAW_DENY", "1");
@@ -208,6 +209,78 @@ fn provider_block_is_adopted_and_observed_after_without_a_tool() {
     assert_eq!(event["tool"]["input"]["nested"][1], Value::Null);
     preserved(&fixture);
     service.released(&fixture);
+}
+
+#[test]
+fn command_hook_middleware_denies_or_runs_the_tool_once() {
+    for (mode, reply, denied) in [
+        ("enforce", "exit 0", false),
+        ("best_effort", "exit 1", false),
+        ("best_effort", "echo private >&2; exit 2", false),
+        ("enforce", "exit 1", true),
+        ("enforce", "echo 'command denied' >&2; exit 2", true),
+        (
+            "enforce",
+            r#"echo '{"decision":"block","reason":"command denied"}'"#,
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let config = setup(&fixture);
+        let deployment =
+            json!({"apiVersion":"aw-deployment/v1alpha1","configuration":config,"capabilities":{}});
+        fs::write(
+            fixture.root.join("aw.deployment.json"),
+            deployment.to_string(),
+        )
+        .unwrap();
+        let policy = json!({"apiVersion":"aw/v1alpha2","providers":{},"hooks":{"tool.before":[{
+            "id":"gate","mode":mode,"reply":"decision","command":["/bin/sh","-c",format!("cat >/dev/null; {reply}")]
+        }]}});
+        let service = Service::start(&fixture, &policy);
+        let result = fixture.successful(launch(&fixture));
+        assert_eq!(result["tool_executed"], !denied);
+        assert_eq!(fixture.root.join("tool-executed").exists(), !denied);
+        let responses = result["results"].as_array().unwrap();
+        assert_eq!(responses.len(), 1);
+        if denied {
+            assert_eq!(responses[0]["state"], "denied");
+            if reply != "exit 1" {
+                assert_eq!(responses[0]["content"][0]["text"], "command denied");
+            }
+        } else {
+            assert_eq!(responses[0]["content"][0]["text"], "native result");
+        }
+        service.released(&fixture);
+    }
+}
+
+#[test]
+fn default_command_keeps_diagnostics_private_and_honors_failure_actions() {
+    for action in ["block", "report"] {
+        let fixture = Fixture::new();
+        let mut document = setup(&fixture);
+        document["spec"]["providers"]["check"] = json!({
+            "transport":{"type":"stdio","location":"agent",
+                "argv":["/bin/sh","-c","cat >/dev/null; echo private-diagnostic >&2; exit 2"]},
+            "timeout_ms":1000,"max_output_bytes":32
+        });
+        document["spec"]["events"]["tool.before"] = json!({"enabled":true,"steps":[
+            {"id":"check","provider":"check","effects":["block"],"on_error":action}
+        ]});
+        let service = Service::start(&fixture, &document);
+        let output = fixture.run(launch(&fixture));
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-diagnostic"));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!result.to_string().contains("private-diagnostic"));
+        assert_eq!(result["tool_executed"], action == "report");
+        assert_eq!(
+            fixture.root.join("tool-executed").exists(),
+            action == "report"
+        );
+        service.released(&fixture);
+    }
 }
 
 #[test]
@@ -417,15 +490,7 @@ fn independent_calls_keep_native_concurrency_and_separate_event_identity() {
 #[test]
 fn native_callback_environment_preserves_profile_changes_without_rebinding_provider() {
     let fixture = Fixture::new();
-    let mut document = setup(&fixture);
-    fixture.provider(&mut document);
-    document["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
-        "/usr/bin/python3",
-        action(),
-        fixture.root,
-        "provider",
-        "policy"
-    ]);
+    let mut document = provider_document(&fixture);
     native(&fixture, &mut document, "tool.before", "environment");
     let service = Service::start(&fixture, &document);
     let mut command = launch(&fixture);

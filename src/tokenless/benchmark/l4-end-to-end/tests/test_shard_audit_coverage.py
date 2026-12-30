@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -107,3 +108,60 @@ def test_shard_metrics_require_prompts_and_gold_for_every_requested_id(
         "host1": summary["shard_coverage"],
         "host2": None,
     }
+
+
+@pytest.fixture
+def audit() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("audit_headers", SCRIPT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_gold_files_only_counts_real_patch_headers(audit: ModuleType) -> None:
+    patch = (
+        "diff --git a/docs/example patch.md b/docs/example patch.md\n"
+        "--- a/docs/example patch.md\t\n"
+        "+++ b/docs/example patch.md\t\n"
+        "@@ -1,2 +1,2 @@\n"
+        " diff --git a/context.py b/context.py\n"
+        "-diff --git a/removed.py b/removed.py\n"
+        "+diff --git a/example.py b/example.py\n"
+        "diff --git a/old.py b/new.py\n"
+        "similarity index 100%\nrename from old.py\nrename to new.py\n"
+    )
+    assert audit.gold_files(patch) == {"docs/example patch.md", "old.py"}
+
+
+@pytest.mark.parametrize(
+    ("header", "source"),
+    [
+        (r'"a/pkg/caf\303\251.py" "b/pkg/caf\303\251.py"', "pkg/café.py"),
+        (r'"a/docs/a\"b.md" b/new name.md', 'docs/a"b.md'),
+        (r'a/old name.md "b/caf\303\251.md"', "old name.md"),
+        (r'"a/lib/a\\b.py" "b/lib/a\\b.py"', r"lib/a\b.py"),
+        (r'"a/caf\303\251 b/pkg.py" "b/new\tname.py"', "café b/pkg.py"),
+    ],
+)
+def test_gold_files_decodes_quoted_paths(
+    audit: ModuleType, header: str, source: str
+) -> None:
+    patch = f"diff --git {header}\r\n"
+    assert audit.gold_files(patch) == {source}
+
+
+def test_gold_files_skips_unreadable_and_embedded_headers(audit: ModuleType) -> None:
+    patch = "\n".join(
+        [
+            r'diff --git "a/\377.py" "b/\377.py"',
+            r'diff --git "a/bad\xZZ.py" b/new.py',
+            r'diff --git a/old.py "b/bad\400.py"',
+            'diff --git "a/" "b/new.py"',
+            'diff --git "a/old.py" "b/"',
+            'diff --git "a/unclosed.py b/other.py',
+            "diff --git a/real.py b/real.py",
+            r'+diff --git "a/caf\303\251.py" "b/caf\303\251.py"',
+        ]
+    )
+    assert audit.gold_files(patch) == {"real.py"}

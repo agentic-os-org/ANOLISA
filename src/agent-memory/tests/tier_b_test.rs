@@ -532,6 +532,52 @@ fn get_context_skips_meta_dir() {
 // ---------- error paths ----------
 
 #[test]
+fn malformed_agent_scope_cannot_fall_back_to_shared_search() {
+    let (_tmp, mut svc) = setup();
+    let index = svc.index.as_ref().unwrap();
+    for id in ["alpha", "beta"] {
+        index
+            .reindex_file(id, "private note", 100, 12, Some(id))
+            .unwrap();
+    }
+    for mode in ["bm25", "vector", "hybrid"] {
+        let search = |scope| svc.memory_search("private", 5, Some(mode), None, Some(scope));
+        let own = search("isolated:alpha").unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].path, "alpha");
+        for bad in ["isolated", "ISOLATED:alpha", " isolated:alpha", ""] {
+            let result = search(bad);
+            assert!(
+                matches!(&result, Err(MemoryError::InvalidArgument(msg)) if msg.contains("agent_scope")),
+                "{mode} {bad:?}: {result:?}"
+            );
+        }
+    }
+    // Invalid modes must never become audit path prefixes, even on scope errors.
+    let unknown = Some("untrusted-mode");
+    let result = svc.memory_search("private", 5, unknown, None, Some("filter"));
+    let audit = std::fs::read_to_string(svc.mount.audit_log_path()).unwrap();
+    assert!(audit.contains("bm25:len=7"));
+    assert!(!audit.contains("untrusted-mode"));
+    assert!(matches!(
+        result,
+        Err(MemoryError::InvalidArgument(msg)) if msg.contains("unknown search mode")
+    ));
+
+    svc.index = None;
+    for (mode, scope) in [
+        (None, None),
+        (None, Some("filter")),
+        (unknown, Some("filter")),
+    ] {
+        assert!(matches!(
+            svc.memory_search("private", 5, mode, None, scope),
+            Err(MemoryError::NotImplemented(msg)) if msg.contains("index disabled")
+        ));
+    }
+}
+
+#[test]
 fn search_empty_query_errors() {
     let (_tmp, svc) = setup();
     let err = svc.memory_search("   ", 5, None, None, None).unwrap_err();

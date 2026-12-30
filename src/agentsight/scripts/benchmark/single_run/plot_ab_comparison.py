@@ -248,11 +248,13 @@ def _interpolate(
     grid: Sequence[float],
 ) -> list[float | None]:
     """Linearly sample one run at shared times, keeping gaps outside its range."""
-    points = sorted(
-        (float(time), float(value))
+    # Use the last observed value at each instant for both adjoining segments.
+    by_time = {
+        float(time): float(value)
         for time, value in zip(times, values)
         if time is not None and value is not None
-    )
+    }
+    points = sorted(by_time.items())
     if not points:
         return [None] * len(grid)
     result: list[float | None] = []
@@ -267,11 +269,8 @@ def _interpolate(
             result.append(left_value)
         else:
             right_time, right_value = points[index + 1]
-            if right_time == left_time:
-                result.append(left_value)
-            else:
-                ratio = (time - left_time) / (right_time - left_time)
-                result.append(left_value + (right_value - left_value) * ratio)
+            ratio = (time - left_time) / (right_time - left_time)
+            result.append(left_value + (right_value - left_value) * ratio)
     return result
 
 

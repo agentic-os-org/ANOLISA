@@ -29,8 +29,8 @@ mod xattr;
 
 pub use fs::SkillFs;
 pub use mount::{
-    MountConfig, MountedListingObserver, mount_background_configured, mount_configured,
-    mount_configured_observed,
+    MountConfig, MountedListingObserver, cleanup_stale_mount, mount_background_configured,
+    mount_configured, mount_configured_observed,
 };
 pub use path::{SkillLayout, detect_skill_layout};
 
@@ -243,14 +243,80 @@ impl MountHandle {
         ]
     }
 
-    /// One best-effort unmount pass: plain `fusermount3 -u`, then lazy
-    /// `fusermount3 -u -z`, then `umount -l`. All failures are ignored; the
-    /// caller re-checks `/proc/mounts` to decide whether to retry.
     #[cfg(target_os = "linux")]
-    fn try_unmount_once(path: &std::path::Path) {
-        for (program, args) in Self::unmount_commands(path) {
-            let _ = std::process::Command::new(program).args(&args).output();
+    fn unmanaged_fuse_at(path: &std::path::Path) -> std::io::Result<bool> {
+        let mounts = std::fs::read("/proc/mounts")?;
+        let mut layers = proc_mounts::sources_at(&mounts, path.as_os_str().as_encoded_bytes());
+        Ok(layers.next() == Some((b"/dev/fuse", b"fuse")) && layers.next().is_none())
+    }
+
+    /// Unmount a foreground session at its absolute mountpoint. The caller
+    /// must verify managed ownership. Managed stop retains busy mounts for
+    /// retry, so only a single unmanaged FUSE layer permits lazy detach.
+    #[cfg(target_os = "linux")]
+    pub fn unmount_foreground(path: &std::path::Path, managed: bool) -> Result<(), FuseError> {
+        let Some(id) = Self::path_mount_id(path) else {
+            return Ok(());
+        };
+        if !managed && !Self::unmanaged_fuse_at(path)? {
+            return Err(FuseError::UnmountFailed(format!(
+                "cannot identify a single unmanaged FUSE mount at '{}'",
+                path.display()
+            )));
         }
+        Self::unmount_by_id(path, id, !managed)
+    }
+
+    /// A lazy detach can leave a session alive after a different mount
+    /// takes its path. Recheck the original mount ID before each command.
+    #[cfg(target_os = "linux")]
+    fn unmount_by_id(path: &std::path::Path, id: u64, allow_lazy: bool) -> Result<(), FuseError> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let commands = Self::unmount_commands(path);
+        let attempts = if allow_lazy {
+            &commands[..]
+        } else {
+            &commands[..1]
+        };
+        for (program, args) in attempts {
+            if Self::path_mount_id(path) != Some(id) {
+                return Ok(());
+            }
+            // A stuck helper must not prevent escalation. Avoid pipes that
+            // a descendant could keep open after the helper exits.
+            let mut child = match Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::warn!(program, %error, "cannot start unmount helper");
+                    continue;
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait()? {
+                    Some(status) if status.success() => return Ok(()),
+                    Some(status) => {
+                        tracing::warn!(program, %status, "unmount helper failed");
+                        break;
+                    }
+                    None if Instant::now() >= deadline => {
+                        tracing::warn!(program, "unmount helper timed out");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+        Err(FuseError::UnmountFailed(path.display().to_string()))
     }
 
     /// Bounded, non-panicking force cleanup of a mountpoint. Returns as soon
@@ -261,11 +327,14 @@ impl MountHandle {
     /// than a slow teardown.
     #[cfg(target_os = "linux")]
     fn force_unmount_path(path: &std::path::Path) {
+        let Some(id) = Self::path_mount_id(path) else {
+            return;
+        };
         for _ in 0..50 {
-            if !Self::path_is_mounted(path) {
+            let _ = Self::unmount_by_id(path, id, true);
+            if Self::path_mount_id(path) != Some(id) {
                 return;
             }
-            Self::try_unmount_once(path);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 

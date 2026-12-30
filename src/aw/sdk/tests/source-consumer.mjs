@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
 import { LanguageSource, SourceDenied, currentExecutionContext } from "@anolisa/aw-sdk/sources";
 
 class BrandNewJsAgent {
@@ -46,7 +47,21 @@ async function checkToolSnapshots(session) {
       assert.equal(identity.sessionId, session.sessionId);
       assert.equal(identity.toolName, "readTool");
       assert.ok(identity.callId);
-      yield value.command;
+      const marks = [];
+      const carrier = new SessionCarrier((marker) => {
+        marks.push(marker);
+        return true;
+      });
+      const result = carrier.runToolSync(session.task, identity.sessionId, "first", () => {
+        assert.deepEqual(marks, [{
+          instanceId: session.task.connection.handle.binding.instance_id,
+          sessionId: session.sessionId,
+          sessionEpoch: "first",
+        }]);
+        return value.command;
+      });
+      assert.equal(marks.at(-1), null);
+      yield result;
     }
     const options = { extractInput: (value) => ({ command: value.command }) };
     if (request instanceof Request) {
@@ -375,4 +390,60 @@ try {
   );
 } finally {
   await fallbackSource.close();
+}
+
+// Fixed ownership cannot fall back to unverified callbacks on a connection error.
+for (const options of [{ availability: "native_fallback" }, { reloadable: true }]) {
+  assert.throws(
+    () => LanguageSource.create({
+      endpoint: missingEndpoint, target: "app", nativeToolHooks: {}, ...options,
+    }),
+    { code: "sdk_tool_sources_unsupported" },
+  );
+}
+
+// Even an after-only registration must fail before installing an automatic wrapper.
+const afterOnly = LanguageSource.create({
+  endpoint: missingEndpoint, target: "app", events: ["tool.after"],
+  nativeToolHooks: {
+    "tool.after": { mode: "observe", effects: ["observe"], failure_actions: [] },
+  },
+});
+try {
+  const session = afterOnly.session();
+  const original = agent.shell;
+  const unsupported = { code: "sdk_tool_sources_unsupported" };
+  assert.throws(() => session.wrapTool(original), unsupported);
+  assert.throws(() => session.wrapToolStream(original), unsupported);
+  assert.throws(() => session.instrument(agent, { toolMethods: ["shell"] }), unsupported);
+  assert.equal(agent.shell, original);
+} finally {
+  await afterOnly.close();
+}
+
+for (const canBlock of [true, false]) {
+  const source = LanguageSource.create({
+    endpoint,
+    target: "app",
+    nativeToolHooks: {
+      "tool.before": {
+        mode: canBlock ? "control" : "observe",
+        effects: canBlock ? ["observe", "block"] : ["observe"],
+        failure_actions: [],
+      },
+    },
+  });
+  try {
+    await source.connect();
+    await source.withSession({ sessionId: "mixed" }, async (session) => {
+      const owners = session.toolOwners;
+      assert(Object.isFrozen(owners));
+      assert.deepEqual(owners, {
+        "tool.before": canBlock ? "native" : "js",
+        "tool.after": "js",
+      });
+    });
+  } finally {
+    await source.close();
+  }
 }

@@ -504,7 +504,7 @@ fn entrypoint_passes_exact_foreground_mount_argv_to_supervisor() {
     let supervisor = write_executable(
         temp.path(),
         "supervisor",
-        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$TEST_ARGS_FILE\"\n",
+        "#!/usr/bin/env bash\nprintf '%s\\0' \"$@\" > \"$TEST_ARGS_FILE\"\n",
     );
     let entrypoint = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../container/entrypoint.sh");
 
@@ -517,7 +517,10 @@ fn entrypoint_passes_exact_foreground_mount_argv_to_supervisor() {
         .env("SKILLFS_SOURCE", "/source")
         .env("SKILLFS_MOUNTPOINT", "/mount")
         .env("SKILLFS_DISCOVER_ROOT", "/discover")
-        .env("SKILLFS_EXTRA_ARGS", "--security --decision-command helper")
+        .env(
+            "SKILLFS_EXTRA_ARGS",
+            "\n--security\r\n\n--decision-command \thelper\n",
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -526,7 +529,7 @@ fn entrypoint_passes_exact_foreground_mount_argv_to_supervisor() {
     assert!(status.success());
     let args: Vec<_> = fs::read_to_string(args_file)
         .expect("captured argv")
-        .lines()
+        .split_terminator('\0')
         .map(str::to_owned)
         .collect();
     assert_eq!(

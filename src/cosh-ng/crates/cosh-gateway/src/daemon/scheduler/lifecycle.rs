@@ -106,6 +106,10 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             active: None,
             shutting_down: false,
             #[cfg(test)]
+            fail_next_brokered_post_ack_task_load: false,
+            #[cfg(test)]
+            fail_next_brokered_result_prepare: false,
+            #[cfg(test)]
             fail_next_brokered_result_completion: false,
             #[cfg(test)]
             fail_next_terminal_lease_release: false,
@@ -115,6 +119,26 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             fail_next_input_request_install: false,
             #[cfg(test)]
             fail_next_input_unknown_cleanup: false,
+            #[cfg(test)]
+            fail_next_tick_open_guard: None,
+            #[cfg(test)]
+            expire_lease_before_provider_dispatch_start: false,
+            #[cfg(test)]
+            expire_lease_after_provider_permission_write: false,
+            #[cfg(test)]
+            fail_provider_post_write_clock: false,
+            #[cfg(test)]
+            expire_lease_before_input_dispatch_start: false,
+            #[cfg(test)]
+            expire_lease_after_input_dispatch_write: false,
+            #[cfg(test)]
+            fail_input_post_write_clock: false,
+            #[cfg(test)]
+            expire_lease_before_brokered_dispatch_start: false,
+            #[cfg(test)]
+            expire_lease_after_brokered_dispatch_write: false,
+            #[cfg(test)]
+            fail_brokered_post_write_clock: false,
         })
     }
 
@@ -171,6 +195,11 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
     #[cfg(test)]
     fn fail_next_input_unknown_cleanup_for_test(&mut self) {
         self.fail_next_input_unknown_cleanup = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_tick_open_guard_for_test(&mut self, guard: &'static str) {
+        self.fail_next_tick_open_guard = Some(guard);
     }
 
 }

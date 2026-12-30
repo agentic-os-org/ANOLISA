@@ -27,6 +27,23 @@ export interface NativeQuery extends AsyncIterable<unknown> {
   close(): Promise<void>;
 }
 
+/** Route a connected HTTP, SSE or mcporter client through the resident MCP boundary. */
+export function createQoderRemoteMcpServer<S>(
+  bridge: { createRemoteMcpServer(options: object,
+    callTool: (tool: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>): Promise<S> },
+  options: {
+    server: string;
+    version?: string;
+    awSite?: string;
+    parentIdentity?: "query";
+    tools: readonly { name: string; description: string; inputSchema: object;
+      handler?: never; [field: string]: unknown }[];
+    callTool: (request: { server: string; tool: string; arguments: Record<string, unknown> },
+      options: { signal: AbortSignal }) => Promise<{ content: readonly unknown[];
+        structuredContent?: object; isError?: boolean }>;
+  },
+): Promise<S>;
+
 export interface QoderBridge<Q extends NativeQuery, I> {
   readonly state: "detached" | "ready" | "unavailable" | "closed";
   readonly lastError?: Error;

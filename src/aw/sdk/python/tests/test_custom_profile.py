@@ -4,8 +4,7 @@ import asyncio
 
 from aw_sdk.profile_source import function_code_sha256
 from aw_sdk.sources import SourceDenied
-from test_profile_eval import field
-from test_profile_source import BLOCK, CONTINUE, ProfileFixture, tool_target
+from profile_fixture import BLOCK, CONTINUE, ProfileFixture, field, tool_target
 
 
 class CustomProfileTests(ProfileFixture):

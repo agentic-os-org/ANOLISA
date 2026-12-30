@@ -205,7 +205,7 @@ impl MemoryMcpServer {
     // ---- Tier B: structured search/write API for weak models or batch use ----
 
     #[tool(
-        description = "Tier B: search the indexed memory store. Default BM25 keyword search. Set mode=vector for semantic (embedding) search, or mode=hybrid for combined ranking. Requires [memory.embedding] config for vector/hybrid. Optional category filters results to a fact category (e.g. 'lesson', 'interest', 'working-context'). Optional agent_scope overrides [memory].agent_scope for this call; accepted values: 'shared' (no filtering), 'isolated:<id>' (only memories tagged with <id>), or 'filter:<id>' (<id>'s own memories plus unscoped ones). When agent_scope is set to isolated/filter, vector/hybrid degrade to scoped BM25 so the isolation boundary is preserved."
+        description = "Tier B: search indexed memories. Default mode is BM25. Vector and hybrid search require embeddings and fall back to BM25 without them or when a scope is supplied. Optional category filters by fact category (e.g. 'lesson', 'interest', 'working-context'). Omit agent_scope to use [memory].agent_scope. Exact, case-sensitive overrides are 'shared' (all memories), 'isolated:<id>' (exact agent ID) and 'filter:<id>' (that ID plus untagged memories). The ID may be empty or contain colons, but cannot contain quotes, semicolons, slashes, backslashes or control characters. An empty or malformed scope is an error."
     )]
     async fn memory_search(
         &self,
@@ -231,7 +231,7 @@ impl MemoryMcpServer {
                 k,
                 mode.as_deref(),
                 category.as_deref().filter(|s| !s.is_empty()),
-                agent_scope.as_deref().filter(|s| !s.is_empty()),
+                agent_scope.as_deref(),
             )
             .map_err(|e| {
                 let mut message = fmt_err(

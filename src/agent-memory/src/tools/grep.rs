@@ -132,6 +132,13 @@ pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec
                 line.truncate(cut);
             }
             if re.is_match(&line) {
+                // Truncation keeps the original allocation. Copy only the
+                // visible prefix when the line buffer exceeds the hit limit.
+                let line = if line.capacity() > MAX_LINE_LEN {
+                    line.as_str().to_owned()
+                } else {
+                    line
+                };
                 hits.push(GrepHit {
                     path: rel_path.clone(),
                     line: idx + 1,
@@ -169,6 +176,27 @@ mod tests {
         config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
         let svc = MemoryService::new(config).unwrap();
         (tmp, svc)
+    }
+
+    #[test]
+    fn grep_does_not_retain_full_line_buffers_for_clipped_hits() {
+        let (_tmp, svc) = setup();
+        let line = "x".repeat(MAX_LINE_LEN * 16);
+        let content = format!("{line}\nother\n{line}\n{line}");
+        svc.write("notes/long.log", &content, false).unwrap();
+
+        let hits = grep(&svc, "^x", GrepOptions::default()).unwrap();
+        assert_eq!(hits.len(), 3);
+        for (hit, number) in hits.iter().zip([1, 3, 4]) {
+            assert_eq!(hit.path, "notes/long.log");
+            assert_eq!(hit.line, number);
+            assert_eq!(hit.text, &line[..MAX_LINE_LEN]);
+        }
+
+        // Leave room for allocator rounding. All three prefixes together
+        // should retain less memory than one of the original lines.
+        let retained: usize = hits.iter().map(|hit| hit.text.capacity()).sum();
+        assert!(retained < line.len(), "retained {retained} bytes");
     }
 
     /// A single line that crosses MAX_LINE_LEN inside a multi-byte UTF-8

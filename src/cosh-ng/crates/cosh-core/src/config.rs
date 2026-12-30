@@ -1102,13 +1102,16 @@ impl CoreConfig {
         if let Ok(val) = std::env::var("COSH_APPROVAL_MODE") {
             self.agent.approval_mode = ApprovalMode::from_config(&val);
         }
-        if let Ok(val) = std::env::var("COSH_MODEL") {
+        // An empty or blank variable means "not set": it must not erase the
+        // configured model, provider or language.
+        let non_blank = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+        if let Some(val) = non_blank("COSH_MODEL") {
             self.ai.active_model = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_AI_PROVIDER") {
+        if let Some(val) = non_blank("COSH_AI_PROVIDER") {
             self.ai.active_provider = Some(val);
         }
-        if let Ok(val) = std::env::var("COSH_OUTPUT_LANGUAGE") {
+        if let Some(val) = non_blank("COSH_OUTPUT_LANGUAGE") {
             self.ai.output_language = Some(val);
         }
         if let Ok(val) = std::env::var("COSH_MAX_TURNS") {
@@ -1124,7 +1127,17 @@ impl CoreConfig {
     }
 
     pub(crate) fn resolve_named_provider(&self, provider_name: &str) -> ResolvedProvider {
+        self.resolve_named_provider_with_env(provider_name, |key| std::env::var(key).ok())
+    }
+
+    fn resolve_named_provider_with_env(
+        &self,
+        provider_name: &str,
+        env_var: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedProvider {
         let provider_cfg = self.ai.providers.get(provider_name);
+        let non_empty = |val: String| (!val.trim().is_empty()).then_some(val);
+        let env_non_empty = |key: &str| env_var(key).and_then(non_empty);
 
         // SysOM's API host, kept deliberately separate from `base_url`.
         //
@@ -1136,19 +1149,22 @@ impl CoreConfig {
         let sysom_endpoint = provider_cfg
             .and_then(|p| p.sysom_endpoint.as_deref())
             .map(expand_env_vars)
+            .and_then(non_empty)
             .unwrap_or_default();
 
         let base_url = provider_cfg
             .and_then(|p| p.base_url.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("OPENAI_BASE_URL"))
             .unwrap_or_else(|| "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string());
 
         let api_key = provider_cfg
             .and_then(|p| p.api_key.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("DASHSCOPE_API_KEY").ok())
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("DASHSCOPE_API_KEY"))
+            .or_else(|| env_non_empty("OPENAI_API_KEY"))
             .unwrap_or_default();
 
         let explicit_model = self
@@ -1180,19 +1196,22 @@ impl CoreConfig {
         let access_key_id = provider_cfg
             .and_then(|p| p.access_key_id.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_ID").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_ACCESS_KEY_ID"))
             .unwrap_or_default();
 
         let access_key_secret = provider_cfg
             .and_then(|p| p.access_key_secret.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET").ok())
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
             .unwrap_or_default();
 
         let security_token = provider_cfg
             .and_then(|p| p.security_token.as_deref())
             .map(expand_env_vars)
-            .or_else(|| std::env::var("ALIBABA_CLOUD_SECURITY_TOKEN").ok());
+            .and_then(non_empty)
+            .or_else(|| env_non_empty("ALIBABA_CLOUD_SECURITY_TOKEN"));
 
         let explicit_cache = provider_cfg.and_then(|p| p.explicit_cache).unwrap_or(false);
 
@@ -2372,6 +2391,51 @@ model = "qwen-max"
     }
 
     #[test]
+    fn resolve_provider_empty_and_unset_env_fields_fall_back_to_env_chain() {
+        let toml_str = r#"
+[ai]
+active_provider = "p"
+active_model = "model-x"
+
+[ai.providers.p]
+type = "openai_compat"
+base_url = ""
+api_key = "${COSH_TEST_UNSET_API_KEY_14482}"
+access_key_id = "   "
+access_key_secret = "${COSH_TEST_UNSET_AK_SECRET_14482}"
+security_token = ""
+model = "model-x"
+"#;
+        let config: CoreConfig = toml::from_str(toml_str).unwrap();
+        let resolved = config.resolve_named_provider_with_env("p", |key| match key {
+            "OPENAI_BASE_URL" => Some("http://127.0.0.1:9999/v1".to_string()),
+            "DASHSCOPE_API_KEY" => Some("   ".to_string()),
+            "OPENAI_API_KEY" => Some("sk-env-fallback".to_string()),
+            "ALIBABA_CLOUD_ACCESS_KEY_ID" => Some("ak-env".to_string()),
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET" => Some("sk-env-secret".to_string()),
+            "ALIBABA_CLOUD_SECURITY_TOKEN" => Some("sts-env".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(resolved.base_url, "http://127.0.0.1:9999/v1");
+        assert_eq!(resolved.api_key, "sk-env-fallback");
+        assert_eq!(resolved.access_key_id, "ak-env");
+        assert_eq!(resolved.access_key_secret, "sk-env-secret");
+        assert_eq!(resolved.security_token.as_deref(), Some("sts-env"));
+
+        // Blank OPENAI_BASE_URL also falls through to the DashScope default URL.
+        let default_url = config.resolve_named_provider_with_env("p", |key| match key {
+            "OPENAI_BASE_URL" => Some("".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            default_url.base_url,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(default_url.security_token, None);
+    }
+
+    #[test]
     fn expand_env_vars_in_api_key() {
         std::env::set_var("TEST_COSH_KEY", "sk-from-env");
         let result = expand_env_vars("${TEST_COSH_KEY}");
@@ -2435,9 +2499,23 @@ active_model = "test-model"
         config2.apply_env_overrides();
         assert_eq!(config2.agent.max_turns, 50);
 
+        // Phase 3: empty or blank overrides keep the configured values
+        std::env::set_var("COSH_MODEL", "");
+        std::env::set_var("COSH_AI_PROVIDER", "  ");
+        std::env::set_var("COSH_OUTPUT_LANGUAGE", "");
+        let mut config3 = CoreConfig::default();
+        config3.ai.active_model = Some("qwen-plus".to_string());
+        config3.ai.active_provider = Some("work".to_string());
+        config3.ai.output_language = Some("en-US".to_string());
+        config3.apply_env_overrides();
+        assert_eq!(config3.ai.active_model.as_deref(), Some("qwen-plus"));
+        assert_eq!(config3.ai.active_provider.as_deref(), Some("work"));
+        assert_eq!(config3.ai.output_language.as_deref(), Some("en-US"));
+
         // Cleanup
         std::env::remove_var("COSH_APPROVAL_MODE");
         std::env::remove_var("COSH_MODEL");
+        std::env::remove_var("COSH_AI_PROVIDER");
         std::env::remove_var("COSH_MAX_TURNS");
         std::env::remove_var("COSH_OUTPUT_LANGUAGE");
     }

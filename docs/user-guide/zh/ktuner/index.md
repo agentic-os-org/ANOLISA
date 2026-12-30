@@ -58,8 +58,9 @@ ktuner check --conservative    # 仅高置信度建议
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
-# 预览改动但不应用（dry-run）
-sudo ktuner tune --dry-run
+# 预览改动但不应用（无需 root）
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
 
 # 应用建议（需要 root）
 sudo ktuner tune               # 应用全部
@@ -69,7 +70,6 @@ sudo ktuner tune --only vm.swappiness       # 只应用点名的参数
 
 # 修复单个参数
 sudo ktuner fix vm.swappiness
-sudo ktuner fix vm.swappiness --dry-run   # 预览单个参数，不做实际变更
 
 # 解释参数为何应该改 —— 多个参数共用一份诊断
 ktuner why net.core.somaxconn vm.swappiness
@@ -85,7 +85,9 @@ sudo ktuner rollback --category net   # 只恢复账本中该分类的条目
 sudo ktuner rollback --list --category net   # 预览同一集合
 ```
 
-`sudo ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
+运行 `fix` 示例时，请选用本机 `ktuner check` 推荐的参数；`vm.swappiness` 仅作示例。
+
+`ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
 单参数写入（`dry_run`、`status`、`blocked`、`would_apply`、`would_skip`，
 写入会清零互斥孪生时两者都会多出 `would_clear`），不写入任何东西并以 `0` 退出，
 便于改参数前先看清结果。它不需要 root；参数不在计划里、不可写或运行时危险时，
@@ -137,6 +139,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 `network`、`memory`、`io`、`cpu`——各自等于以同名分类运行 `check --category`
 时保留的建议条数（安全类建议只计入 `security` 一次）。与其他计数一样，它们跟随
 `--category`、`--only`、`--exclude` 过滤后剩下的报告。
+在混合使用 cgroup v1 和 v2 的主机上，`check` 从
+`/sys/fs/cgroup/unified` 读取 v2 限制，从同级的控制器挂载目录读取 v1 限制。
+例如，若 v1 将内存限制为 1 GiB，v2 的 cpuset 只允许使用一个 CPU，
+`system.memory_gb` 和 `system.cpu_cores` 就都会显示 1。
+若 v2 直接挂载在 `/sys/fs/cgroup`，名为 `unified` 的子组按普通 cgroup 处理。
+
 报告中的 `system` 对象描述这台机器本身：原有的 `kernel`、`cpu_cores`、
 `memory_gb`、`numa_nodes` 之外，新增 `os_distro`、`cpu_model`、`disks`
 清单（每块磁盘一条，携带磁盘规则的门槛字段 `hidden`、`holders`、
@@ -145,6 +153,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 用于缩放的生效值，会被约束进程的 cgroup 限额夹紧；`cpu_cores_host` 与
 `memory_gb_host` 是宿主本身的值——没有限额约束时两者相等，有限额时宿主值
 更大。
+
+例如，所有 cgroup v1 控制器可以共同挂载在 `/sys/fs/cgroup`。若宿主有 64 个
+CPU 和 128 GiB 内存，作业的 cpuset 只允许使用 2 个 CPU，内存上限为 4 GiB，
+则 `ktuner check` 会报告 `cpu_cores: 2` 和 `memory_gb: 4`，同时保留
+`cpu_cores_host: 64` 和 `memory_gb_host: 128`。
+
 `ktuner why <param>…` 解释一个或多个参数。单个参数保持原有的平铺形态：推荐项携带
 `check` 对同一参数发布的字段（没有任何写路径会采纳时带 `skip_reason`），已达推荐值的
 参数输出 `{"param": …, "current": …, "status": "optimal"}`。两个及以上参数在一次运行里
@@ -188,12 +202,29 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 退出码 `0`），账本保留；`rollback <param>…` 与 `--category` 同时给出是用法错误（`2`，stderr JSON），
 未知类别按 `check`、`tune` 的报错文字拒绝。
 
+## 检查报告中的网卡速率
+
+绑定接口可能把 veth 固定的 10,000 Mbps 加到物理端口速率上。
+例如，千兆网卡与 veth 绑定后，内核可能报告 11,000 Mbps。KTuner
+会过滤该虚高速率以及通过 VLAN、网桥传递的虚高读数。混合绑定接口
+以其余端口的速率之和为上限，求和时排除已断开和备用的成员。
+网桥以其余端口的最高速率为上限。若可能参与计算的端口速率未知，
+KTuner 跳过这项比较。
+
+如果绑定速率中包含多个活动物理端口的贡献，`system.network` 可以在
+绑定接口名下保留它们的合计速率。KTuner 会检查各成员的链路状态，
+并核对包括虚拟端口在内的活动成员速率之和是否与内核读数一致。
+例如，两条 5 Gbps 链路与一个活动 veth 绑定后，即使内核报告
+20,000 Mbps，调优也按 10,000 Mbps 计算。veth 断开或处于备用状态时，
+实际的 10,000 Mbps 聚合速率也会保留。这里的速率表示链路能力，
+不代表实测吞吐量。
+
 ## 权限边界
 
 | 命令 | Root | 作用 |
 |------|------|------|
 | `check`、`why` | 否 | 只读诊断；绝不写内核 |
-| `tune --dry-run` | 否 | 预览改动，不写入 |
+| `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
 
 安全保证：
@@ -201,7 +232,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 - **代码执行 deny-list**：可能导致代码执行的参数（`kernel.core_pattern`、`kernel.modprobe`、`kernel.hotplug` 等）在所有写入路径上被无条件阻止。匹配基于解析后的文件系统路径，因此拼写变体无法绕过。
 - **并发操作**：tune、fix、库导入和 rollback 通过同一把锁串行执行原值读取、写入、账本更新和持久化。过期诊断值不会被用作新的回滚原值；无法读取账本时阻止新写入。此保证不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：已应用的改动会被记录；部分回滚失败时绝不丢弃其余参数的原始值。
-- **无自主 root**：ktuner 非 root 运行时一律报错。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+- **无自主 root**：应用或回滚变更需要 root。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
 
 ---
 

@@ -24,9 +24,29 @@ import hashlib
 import json
 import os
 import re
+import sys
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
+
+
+def valid_end_time(value: object) -> bool:
+    # Keep in sync with reportgen/l4.py. Check the hour and offset
+    # before fromisoformat normalizes 24:00 (Python 3.14+) or offset minutes.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ](?:[01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?",
+        value,
+    ):
+        return False
+    try:
+        # Only the calendar and clock need parsing. This also works before
+        # Python 3.11, which rejects Z and some fractional precisions.
+        datetime.fromisoformat(value[:19])
+    except ValueError:
+        return False
+    return True
 
 
 def selected_tasks(run_dir):
@@ -44,7 +64,7 @@ def selected_tasks(run_dir):
                 finished = (
                     evidence.get("attempt_complete") is True
                     if os.path.basename(path) == "selection.json"
-                    else bool(evidence.get("ended_at"))
+                    else valid_end_time(evidence.get("ended_at"))
                 )
             ids = evidence.get("instance_ids")
             if (
@@ -54,6 +74,38 @@ def selected_tasks(run_dir):
             ):
                 return set(ids), finished
     return None, False
+
+
+def submitted_task_ids(run_dir):
+    preds_path = os.path.join(run_dir, "preds.json")
+    if not os.path.isfile(preds_path):
+        return None
+    try:
+        with open(preds_path, encoding="utf-8") as predictions:
+            preds = json.load(predictions)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(preds, dict):
+        ids = set()
+        for key, value in preds.items():
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("instance_id"), str)
+                and value["instance_id"]
+            ):
+                ids.add(value["instance_id"])
+            elif isinstance(key, str) and key:
+                ids.add(key)
+        return ids
+    if isinstance(preds, list):
+        return {
+            item["instance_id"]
+            for item in preds
+            if isinstance(item, dict)
+            and isinstance(item.get("instance_id"), str)
+            and item["instance_id"]
+        }
+    return None
 
 
 def unscored_cells(evals, runs, seen_runs):
@@ -101,6 +153,7 @@ def unscored_cells(evals, runs, seen_runs):
         no_predictions = finished and submitted == 0
         host_dir = os.path.dirname(os.path.dirname(os.path.dirname(arm_dir)))
         yield {
+            "_source": arm_dir,
             "host": os.path.basename(host_dir),
             "repeat": int(match.group(1)),
             "arm": arm_match.group(1),
@@ -123,7 +176,15 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     """Read every per-arm SWE-bench report under a collected eval tree.
 
     Layout: ``<evals>/<host>/repeat-<n>-arm-<x>/evaluate/<model>.<run-id>.json``.
+    Only exact cell names count. Warn and skip suffixed copies such as
+    repeat-1-arm-a.backup so they cannot complete a pending evaluation.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
+
+    Per-cell ``evaluation_status`` values:
+    - ``"scored"``: SHA-bound report covers all submitted selected tasks.
+    - ``"incomplete"``: SHA-bound report exists, but submitted tasks lack verdicts.
+    - ``"unscored"``: no current evaluation report yet (or attempt unfinished).
+    - ``"no_predictions"``: finished attempt with zero submitted predictions.
     """
     out = []
     seen_runs = set()
@@ -137,8 +198,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
-        m = re.search(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
+        m = re.fullmatch(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
         if not m:
+            print(f"skipping noncanonical evaluation: {cell_root}", file=sys.stderr)
             continue
         marker = ""
         if os.path.exists(marker_path):
@@ -185,14 +247,44 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
-        if selected is not None and not resolved <= selected:
+        error = set(doc.get("error_ids") or [])
+        empty_patch = set(doc.get("empty_patch_ids") or [])
+        reported_unresolved = set(doc.get("unresolved_ids") or [])
+        if selected is not None:
+            for field, ids in (
+                ("resolved", resolved),
+                ("error", error),
+                ("empty_patch", empty_patch),
+                ("unresolved", reported_unresolved),
+            ):
+                if not ids <= selected:
+                    raise SystemExit(
+                        f"evaluation {field} IDs are outside the selected task set: "
+                        f"{sorted(ids - selected)} in {path}"
+                    )
+        if resolved & error:
             raise SystemExit(
-                f"evaluation resolved IDs are outside the selected task set: {path}"
+                "evaluation report marks the same ID as both resolved and error: "
+                f"{sorted(resolved & error)} in {path}"
             )
+        if selected is not None:
+            submitted_ids = submitted_task_ids(run_dir)
+            if submitted_ids is not None:
+                # Only submitted predictions can lack a harness verdict; unsubmitted
+                # timeouts remain unresolved model failures.
+                submitted_selected = submitted_ids & selected
+                verdicted = resolved | reported_unresolved | empty_patch
+                unscored = (error & submitted_selected) | (
+                    submitted_selected - verdicted
+                )
+            else:
+                unscored = set(error)
+        else:
+            unscored = set(error)
         unresolved = (
-            selected - resolved
+            selected - resolved - unscored
             if selected is not None
-            else set(doc.get("unresolved_ids") or [])
+            else reported_unresolved - unscored
         )
         run_key = os.path.abspath(run_dir)
         if run_key in seen_runs:
@@ -202,9 +294,10 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         seen_runs.add(run_key)
         out.append(
             {
+                "_source": cell_root,
                 "host": os.path.basename(host_dir),
-                "evaluation_status": "scored",
-                "unscored": [],
+                "evaluation_status": "incomplete" if unscored else "scored",
+                "unscored": sorted(unscored),
                 "selected": len(selected) if selected is not None else None,
                 "prediction_verification": "current"
                 if verified
@@ -215,8 +308,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "completed": doc.get("completed_instances"),
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
-                "empty_patch": sorted(doc.get("empty_patch_ids") or []),
-                "error": sorted(doc.get("error_ids") or []),
+                "empty_patch": sorted(empty_patch),
+                "error": sorted(error),
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
@@ -226,6 +319,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     for cell in out:
         name = cell["host"]
         slot = name.split("-", 1)[0]
+        # Keep numbered slots in sync with analyze_runs and analyze_reproducibility.
         if re.fullmatch(r"host[0-9]+", slot):
             machines[slot].add(name)
             cell["host"] = slot
@@ -237,6 +331,23 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 f"ambiguous fleet slot {slot}: {', '.join(sorted(names))}; "
                 "select a single fleet collection"
             )
+    task_hosts = {}
+    for r in out:
+        source = r.pop("_source")
+        if r["selected"] is None:
+            # Legacy outcomes alone cannot establish ownership of a shard.
+            continue
+        k = (r["repeat"], r["arm"])
+        # These three outcomes partition the selection, including pending shards.
+        for outcome in ("resolved", "unresolved", "unscored"):
+            for iid in r[outcome]:
+                key = (*k, iid)
+                if key in task_hosts:
+                    raise SystemExit(
+                        f"overlapping task {iid!r} in repeat {k[0]} arm {k[1]}: "
+                        f"{task_hosts[key]} and {source}"
+                    )
+                task_hosts[key] = source
     return out
 
 
@@ -353,7 +464,9 @@ def main():
         "prediction_verification": "legacy_unverified"
         if any(row["prediction_verification"] == "legacy_unverified" for row in reports)
         else "incomplete"
-        if any(row["evaluation_status"] == "unscored" for row in reports)
+        if any(
+            row["evaluation_status"] in {"unscored", "incomplete"} for row in reports
+        )
         else "current",
         "cells": reports,
         "per_repeat_arm": per_arm,

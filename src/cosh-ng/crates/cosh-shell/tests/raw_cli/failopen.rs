@@ -219,8 +219,21 @@ impl FailopenSession {
         self.text()
     }
 
+    fn finish_with_status(mut self) -> (String, Option<i32>) {
+        let status = Self::reap(&mut self.child);
+        // Final drain.
+        for _ in 0..20 {
+            self.pump_once();
+        }
+        (self.text(), status)
+    }
+
     fn finish_with_profile_hits(mut self) -> (String, usize) {
-        self.finish_output();
+        let _ = Self::reap(&mut self.child);
+        // Final drain.
+        for _ in 0..20 {
+            self.pump_once();
+        }
         let profile_hits = Self::read_hit_count(&self._root.path().join(".cosh_profile_hits"));
         (self.text(), profile_hits)
     }
@@ -246,7 +259,7 @@ impl FailopenSession {
     }
 
     fn finish_output(&mut self) {
-        Self::reap(&mut self.child);
+        let _ = Self::reap(&mut self.child);
         // Final drain.
         for _ in 0..20 {
             self.pump_once();
@@ -254,18 +267,18 @@ impl FailopenSession {
     }
 
     /// Kill and reap the child so a failed assertion cannot leak a process.
-    fn reap(child: &mut Child) {
+    fn reap(child: &mut Child) -> Option<i32> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             match child.wait_timeout(Duration::from_millis(50)) {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => return status.code(),
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    return None;
                 }
             }
         }
@@ -276,7 +289,7 @@ impl Drop for FailopenSession {
     fn drop(&mut self) {
         // A panicking assertion drops the session with the child still live;
         // reap it so the test binary never leaks a shell or a zombie.
-        Self::reap(&mut self.child);
+        let _ = Self::reap(&mut self.child);
     }
 }
 
@@ -397,6 +410,26 @@ fn pre_spawn_error_falls_open_to_login_bash() {
     );
     session.send(b"exit\n");
     session.finish();
+}
+
+#[test]
+fn invalid_shell_is_rejected_before_allocation_fail_open() {
+    let mut session = FailopenSession::spawn_with_fixture(
+        &[("TMPDIR", "/proc/1/cosh-unwritable")],
+        "echo FO_LOGIN_PROFILE\nPS1='fo$ '\n",
+        "fish",
+        None,
+        false,
+    );
+    assert!(
+        session.wait_for("unsupported raw shell: fish"),
+        "expected shell usage diagnostic; got:\n{}",
+        session.text()
+    );
+    let (transcript, status) = session.finish_with_status();
+    assert_eq!(status, Some(2), "transcript:\n{transcript}");
+    assert!(!transcript.contains("falling back to bash"), "{transcript}");
+    assert!(!transcript.contains("FO_LOGIN_PROFILE"), "{transcript}");
 }
 
 /// Bash discovers PATH from the managed shell, so a relay error before it

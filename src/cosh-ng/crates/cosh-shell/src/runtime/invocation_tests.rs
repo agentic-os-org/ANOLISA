@@ -86,6 +86,7 @@ fn exec_args(invocation: Invocation) -> Vec<OsString> {
     match invocation {
         Invocation::ExecShell(plan) => plan.args,
         Invocation::Help => panic!("unexpected root help"),
+        Invocation::Version => panic!("unexpected root version"),
         Invocation::Tui(entry) => panic!("expected ExecShell, got Tui({entry:?})"),
         Invocation::UsageError(error) => panic!("unexpected usage error: {error}"),
         Invocation::Guide(args) => panic!("unexpected guide command: {args:?}"),

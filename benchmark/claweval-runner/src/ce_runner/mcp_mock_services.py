@@ -27,7 +27,10 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import ipaddress
 import json
+import keyword
+import math
 import os
 import shlex
 import subprocess
@@ -35,17 +38,36 @@ import sys
 import time
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable, List
+from typing import Any, Awaitable, Callable, List, TypeVar
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
 import httpx
 
+if __package__:
+    from .worker_paths import has_control_chars, validate_file_path
+else:  # Direct CLI or a sibling import from session_trace_converter.py.
+    from worker_paths import has_control_chars, validate_file_path
+
 try:
     import yaml
+
+    if __package__:
+        from .yaml_validation import load_yaml_unique
+    else:
+        from yaml_validation import load_yaml_unique
 except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
+
+
+def _validate_mock_task_yaml(value: object, *, label: str = "task_yaml_path") -> Path:
+    """Validate and expand a mock-service task YAML path before opening it."""
+    if isinstance(value, (str, os.PathLike)) and has_control_chars(
+        os.fsdecode(os.fspath(value))
+    ):
+        raise ValueError(f"{label} must not contain control characters")
+    return validate_file_path(value, label=label, must_exist=True)
 
 
 _JSON_TYPE_MAP = {
@@ -72,12 +94,15 @@ def _python_type_for(prop_info: dict | None) -> Any:
     return _JSON_TYPE_MAP.get(json_type, str)
 
 
+_Result = TypeVar("_Result")
+
+
 def build_tool_handler(
-    call_fn: Callable[..., Awaitable[str]],
+    call_fn: Callable[..., Awaitable[_Result]],
     tool_name: str,
     props: dict | None,
     req_fields: list | None,
-) -> Callable[..., Awaitable[str]]:
+) -> Callable[..., Awaitable[_Result]]:
     """Build a FastMCP handler whose signature reflects the task schema."""
     props = props if isinstance(props, dict) else {}
     req_fields = req_fields if isinstance(req_fields, list) else list(req_fields or [])
@@ -102,7 +127,7 @@ def build_tool_handler(
             )
         parameters.append(parameter)
 
-    async def handler(**kwargs: Any) -> str:
+    async def handler(**kwargs: Any) -> _Result:
         filtered_kwargs = {
             name: value
             for name, value in kwargs.items()
@@ -114,22 +139,245 @@ def build_tool_handler(
     return handler
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _probe_health(url: str, method: str, timeout: float) -> httpx.Response:
+    """Probe the configured endpoint with a valid read-only request."""
+    local = _is_loopback_url(url)
+    if method == "POST":
+        if local:
+            parts = urlsplit(url)
+            # The pinned mocks exempt health probes from error injection.
+            headers = {"X-Health-Check": "1"}
+            if parts.path == "/calendar/events":
+                # Omitting the body selects the default date. {} requires one.
+                return httpx.post(url, headers=headers, timeout=timeout, trust_env=False)
+            if parts.path in {"/contacts/search", "/kb/search"}:
+                return httpx.post(
+                    url,
+                    json={"query": "__ce_health_check__"},
+                    headers=headers,
+                    timeout=timeout,
+                    trust_env=False,
+                )
+        return httpx.post(url, json={}, timeout=timeout, trust_env=not local)
+    if method == "GET":
+        return httpx.get(url, timeout=timeout, trust_env=not local)
+    return httpx.request(method, url, timeout=timeout, trust_env=not local)
+
+
 def _shift_url(url: str | None, offset: int) -> str:
     """Offset the explicit port of a loopback authority, leaving the payload intact."""
     if not url or not offset:
         return url or ""
     try:
         parts = urlsplit(url)
-        if parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        if parts.hostname not in _LOOPBACK_HOSTS:
             return url
         port = parts.port
     except ValueError:
         return url
     if port is None:
         return url
+    shifted = port + offset
+    if not 1 <= shifted <= 65535:
+        raise ValueError(
+            f"shifted loopback URL port {shifted} is outside 1..65535: {url!r}"
+        )
     # Replace only the port, preserving user info, case and empty ?/# markers.
-    authority = f"{parts.netloc.rsplit(':', 1)[0]}:{port + offset}"
+    authority = f"{parts.netloc.rsplit(':', 1)[0]}:{shifted}"
     return url.replace("//" + parts.netloc, "//" + authority, 1)
+
+
+def _validate_port_offset(port_offset: Any) -> int:
+    if isinstance(port_offset, bool) or not isinstance(port_offset, int):
+        raise ValueError(f"port_offset must be an integer, got {port_offset!r}")
+    return port_offset
+
+
+def _validate_services_list(services: Any) -> list:
+    if services is None:
+        return []
+    if not isinstance(services, list):
+        kind = type(services).__name__
+        raise ValueError(f"task 'services' must be a list when provided, got {kind}")
+    return services
+
+
+def _validate_tool_definition(tool: object, index: int) -> None:
+    """Reject tool entries that would crash MCP tool registration later."""
+    if not isinstance(tool, dict):
+        raise ValueError(
+            f"tools[{index}] must be a mapping, got {type(tool).__name__}"
+        )
+    name = tool.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"tools[{index}] must declare a non-empty string name")
+    schema = tool.get("input_schema")
+    if not isinstance(schema, dict):
+        return
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for prop_name in properties:
+            if (
+                not isinstance(prop_name, str)
+                or not prop_name.isidentifier()
+                or keyword.iskeyword(prop_name)
+                or prop_name.startswith("_")
+                or prop_name == "model_config"
+            ):
+                raise ValueError(
+                    f"tool {name!r} input_schema property {prop_name!r} "
+                    "cannot be used as a mock tool parameter name"
+                )
+    required = schema.get("required")
+    if required is not None and not isinstance(required, list):
+        raise ValueError(f"tool {name!r} input_schema.required must be a list")
+
+
+def _validate_tools_list(tools: Any) -> list:
+    if tools is None:
+        return []
+    if not isinstance(tools, list):
+        kind = type(tools).__name__
+        raise ValueError(f"task 'tools' must be a list when provided, got {kind}")
+    for index, tool in enumerate(tools):
+        _validate_tool_definition(tool, index)
+    return tools
+
+
+def _validate_service_name(svc: dict) -> str:
+    name = svc.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(
+            f"mock service requires a non-empty string 'name', got {name!r}"
+        )
+    return name
+
+
+def _validate_shifted_port(svc: dict, name: str, port_offset: int) -> int:
+    raw_port = svc.get("port")
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        raise ValueError(
+            f"mock service '{name}' requires an integer 'port', got {raw_port!r}"
+        )
+    port = raw_port + port_offset
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"mock service '{name}' shifted port {port} is outside 1..65535"
+        )
+    return port
+
+
+def _validate_ready_timeout(svc: dict, name: str) -> float:
+    timeout_s = svc.get("ready_timeout")
+    if timeout_s is None:
+        return 15
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0
+    ):
+        raise ValueError(
+            f"mock service '{name}' ready_timeout must be a non-negative "
+            f"finite number, got {timeout_s!r}"
+        )
+    return timeout_s
+
+
+def _validate_optional_url(svc: dict, name: str, field: str) -> str:
+    raw = svc.get(field)
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        kind = type(raw).__name__
+        raise ValueError(
+            f"mock service '{name}' '{field}' must be a string when provided, "
+            f"got {kind}"
+        )
+    return raw
+
+
+def _validate_service_command(svc: dict, name: str) -> list[str]:
+    raw_command = svc.get("command")
+    if not isinstance(raw_command, (str, list)) or not raw_command:
+        raise ValueError(f"mock service '{name}' requires a non-empty 'command'")
+    cmd = _parse_command(raw_command)
+    if not cmd:
+        raise ValueError(f"mock service '{name}' has an empty command")
+    return cmd
+
+
+def _validate_service_env(svc: dict, name: str) -> dict:
+    raw_env = svc.get("env")
+    if raw_env is None:
+        return {}
+    if not isinstance(raw_env, dict):
+        kind = type(raw_env).__name__
+        raise ValueError(f"mock service '{name}' env must be a mapping, got {kind}")
+    return raw_env
+
+
+def _resolve_task_env_path(
+    project_root: str,
+    raw_value: str,
+    name: str,
+    key: str,
+    *,
+    task_dir: str | None = None,
+    task_id: str | None = None,
+    require_selected_input: bool = True,
+) -> str:
+    tasks_root = os.path.realpath(os.path.join(project_root, "tasks"))
+    candidate = os.path.realpath(os.path.join(project_root, raw_value))
+    selected = os.path.realpath(task_dir) if task_dir else None
+    if selected and isinstance(task_id, str) and task_id:
+        prefix = f"tasks/{task_id}"
+        if raw_value == prefix or raw_value.startswith(prefix + "/"):
+            rest = raw_value[len(prefix):].lstrip("/")
+            target = os.path.realpath(
+                os.path.join(selected, rest) if rest else selected
+            )
+            try:
+                in_task = os.path.commonpath([selected, target]) == selected
+            except ValueError:
+                in_task = False
+            if in_task:
+                try:
+                    inside = os.path.commonpath([tasks_root, target]) == tasks_root
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise ValueError(
+                        f"mock service '{name}' env '{key}' escapes tasks directory: "
+                        f"{raw_value!r}"
+                    )
+                if require_selected_input and not os.path.exists(target):
+                    raise ValueError(
+                        f"mock service '{name}' env '{key}' configured input is "
+                        f"unavailable: {raw_value!r}"
+                    )
+                return target
+    try:
+        inside = os.path.commonpath([tasks_root, candidate]) == tasks_root
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(
+            f"mock service '{name}' env '{key}' escapes tasks directory: {raw_value!r}"
+        )
+    return candidate
 
 
 def _parse_command(command: str | list | tuple) -> list[str]:
@@ -153,32 +401,42 @@ class MockServiceManager:
     """Manages claw-eval mock service processes + exposes them via HTTP and MCP."""
 
     def __init__(self, task_yaml_path: str | Path, port_offset: int = 0) -> None:
-        self.task_yaml_path = Path(task_yaml_path).resolve()
+        validated_yaml = _validate_mock_task_yaml(task_yaml_path, label="task_yaml_path")
+        self.task_yaml_path = validated_yaml.resolve()
         self.task_dir = self.task_yaml_path.parent
         # task YAML is at: claw-eval/tasks/<ID>/task.yaml
         # project root (claw-eval/) is parent.parent.parent
         self.project_root = self.task_yaml_path.parent.parent.parent
-        self.port_offset = port_offset
+        self.port_offset = _validate_port_offset(port_offset)
+        if self.port_offset < 0:
+            raise ValueError(f"port_offset must be non-negative, got {self.port_offset!r}")
 
-        with open(self.task_yaml_path, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
+        try:
+            with open(self.task_yaml_path, encoding="utf-8-sig") as f:
+                loaded = load_yaml_unique(f)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            raise ValueError(
+                f"Failed to read --task-yaml {self.task_yaml_path}: {exc}"
+            ) from exc
+        except RecursionError as exc:
+            raise ValueError(
+                f"Failed to read --task-yaml {self.task_yaml_path}: YAML nesting is too deep"
+            ) from exc
         self.task = loaded if isinstance(loaded, dict) else {}
 
-        self.services = self.task.get("services") or []
+        self.services = _validate_services_list(self.task.get("services"))
         self.processes: list[subprocess.Popen] = []
         self._audit_log: list[dict] = []
 
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
-        tools = self.task.get("tools") or []
+        tools = _validate_tools_list(self.task.get("tools"))
         endpoints: dict[str, dict] = {}
         for ep in self.task.get("tool_endpoints") or []:
             if isinstance(ep, dict) and ep.get("tool_name"):
                 endpoints.setdefault(ep["tool_name"], ep)
         self.tool_endpoints = []
         for tool in tools:
-            if not isinstance(tool, dict):
-                continue
-            name = tool.get("name", "")
+            name = tool["name"]
             ep = endpoints.get(name)
             entry = dict(tool)
             if ep:
@@ -199,29 +457,40 @@ class MockServiceManager:
             raise
 
     def _start_service(self, svc: dict) -> None:
-        name = svc["name"]
-        port = svc["port"] + self.port_offset
-        health_check = _shift_url(svc.get("health_check") or "", self.port_offset)
+        name = _validate_service_name(svc)
+        port = _validate_shifted_port(svc, name, self.port_offset)
+        raw_health = _validate_optional_url(svc, name, "health_check")
+        raw_reset = _validate_optional_url(svc, name, "reset_endpoint")
+        health_check = _shift_url(raw_health, self.port_offset)
+        _shift_url(raw_reset, self.port_offset)
         health_method = str(svc.get("health_check_method") or "POST").upper()
 
-        if health_check and self._is_healthy(health_check, health_method):
-            print(f"[mcp-mock] '{name}' already running on :{port}", file=sys.stderr)
-            return
-
-        cmd = _parse_command(svc["command"])
-        if not cmd:
-            raise ValueError(f"mock service '{name}' has an empty command")
+        cmd = _validate_service_command(svc, name)
+        raw_env = _validate_service_env(svc, name)
+        timeout = _validate_ready_timeout(svc, name)
         env = os.environ.copy()
-        env["no_proxy"] = "localhost,127.0.0.1"
-        env["NO_PROXY"] = "localhost,127.0.0.1"
-        env["PORT"] = str(port)
-        for k, v in (svc.get("env") or {}).items():
+        for k, v in raw_env.items():
             if v is None:
                 continue
             v_str = str(v)
             if v_str.startswith("tasks/"):
-                v_str = str(self.project_root / v_str)
+                task_id = self.task.get("task_id")
+                v_str = _resolve_task_env_path(
+                    str(self.project_root),
+                    v_str,
+                    name,
+                    str(k),
+                    task_dir=str(self.task_dir),
+                    task_id=task_id if isinstance(task_id, str) else None,
+                )
             env[str(k)] = v_str
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        env["PORT"] = str(port)
+
+        if health_check and self._is_healthy(health_check, health_method):
+            print(f"[mcp-mock] '{name}' already running on :{port}", file=sys.stderr)
+            return
 
         print(f"[mcp-mock] Starting '{name}': {' '.join(cmd)} (port {port})", file=sys.stderr)
         proc = subprocess.Popen(
@@ -231,23 +500,32 @@ class MockServiceManager:
         self.processes.append(proc)
 
         if not health_check:
+            rc = proc.poll()
+            if isinstance(rc, int) and rc != 0:
+                raise RuntimeError(
+                    f"mock service '{name}' exited prematurely with code {rc} "
+                    f"(port {port})"
+                )
             return
 
         # Give it a moment to start unless it already exited
         if not isinstance(proc.poll(), int):
             time.sleep(1)
 
-        timeout = svc.get("ready_timeout")
-        if timeout is None:
-            timeout = 15
         if self._wait_health(health_check, health_method, timeout, proc=proc):
             print(f"[mcp-mock] '{name}' ready on :{port}", file=sys.stderr)
-        else:
-            # Check if process is still alive
-            if proc.poll() is not None:
-                print(f"[mcp-mock] ERROR: '{name}' exited with code {proc.returncode}", file=sys.stderr)
-            else:
-                print(f"[mcp-mock] WARN: '{name}' health check timed out (but process alive)", file=sys.stderr)
+            return
+
+        rc = proc.poll()
+        if isinstance(rc, int):
+            raise RuntimeError(
+                f"mock service '{name}' exited prematurely with code {rc} "
+                f"(port {port}, health check {health_check})"
+            )
+        raise RuntimeError(
+            f"mock service '{name}' failed to become healthy within "
+            f"{timeout}s (port {port}, health check {health_check})"
+        )
 
     def stop_all(self) -> None:
         for proc in reversed(self.processes):
@@ -285,21 +563,66 @@ class MockServiceManager:
                     pass
         return ports
 
+    def _prune_audit_ports(self, ports: set[int]) -> None:
+        if not ports:
+            return
+        kept: list[dict] = []
+        for entry in self._audit_log:
+            url = entry.get("url") or ""
+            try:
+                entry_port = urlsplit(url).port
+            except ValueError:
+                entry_port = None
+            if entry_port not in ports:
+                kept.append(entry)
+        self._audit_log = kept
+
+    def _reset_single_endpoint(self, svc_name: str, url: str) -> None:
+        try:
+            resp = httpx.post(url, json={}, timeout=5, trust_env=False)
+        except Exception as exc:
+            raise RuntimeError(
+                f"reset '{svc_name}' failed ({type(exc).__name__}: {exc})"
+            ) from exc
+        if not 200 <= resp.status_code < 300:
+            raise RuntimeError(
+                f"reset '{svc_name}' returned HTTP {resp.status_code}"
+            )
+
     def reset_all(self) -> None:
-        """Reset all mock services and clear audit log."""
-        self._audit_log.clear()
+        """Reset all mock services and prune audit entries only for succeeded resets."""
+        validated: list[tuple[dict, str, str]] = []
         for svc in self.services:
             if not isinstance(svc, dict):
                 continue
-            ep = svc.get("reset_endpoint")
-            if ep:
+            svc_name = _validate_service_name(svc)
+            raw_reset_ep = _validate_optional_url(svc, svc_name, "reset_endpoint")
+            reset_url = _shift_url(raw_reset_ep, self.port_offset)
+            validated.append((svc, svc_name, reset_url))
+
+        reset_ports: set[int] = set()
+        failed_ports: set[int] = set()
+        errors: list[str] = []
+        for svc, svc_name, reset_url in validated:
+            svc_ports = self._service_ports(svc)
+            if reset_url:
                 try:
-                    httpx.post(_shift_url(ep, self.port_offset), json={}, timeout=5)
-                except Exception:
-                    pass
+                    self._reset_single_endpoint(svc_name, reset_url)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+                    failed_ports.update(svc_ports)
+                    continue
+            reset_ports.update(svc_ports)
+
+        if not errors:
+            self._audit_log.clear()
+            return
+
+        self._prune_audit_ports(reset_ports - failed_ports)
+        raise RuntimeError("; ".join(errors))
 
     def reset_service(self, svc_name: str) -> bool:
-        """Reset a single mock service and prune only its audit log entries."""
+        """Reset a single mock service and prune only its audit log entries on success."""
         matched = [
             svc for svc in self.services
             if isinstance(svc, dict) and svc.get("name") == svc_name
@@ -307,31 +630,29 @@ class MockServiceManager:
         if not matched:
             return False
 
-        target_ports: set[int] = set()
+        validated: list[tuple[dict, str]] = []
         for svc in matched:
-            target_ports.update(self._service_ports(svc))
-            reset_ep = svc.get("reset_endpoint")
-            if reset_ep:
-                try:
-                    httpx.post(
-                        _shift_url(reset_ep, self.port_offset),
-                        json={},
-                        timeout=5,
-                    )
-                except Exception:
-                    pass
+            raw_reset_ep = _validate_optional_url(svc, svc_name, "reset_endpoint")
+            reset_url = _shift_url(raw_reset_ep, self.port_offset)
+            validated.append((svc, reset_url))
 
-        if target_ports:
-            kept: list[dict] = []
-            for entry in self._audit_log:
-                url = entry.get("url") or ""
+        reset_ports: set[int] = set()
+        failed_ports: set[int] = set()
+        errors: list[str] = []
+        for svc, reset_url in validated:
+            svc_ports = self._service_ports(svc)
+            if reset_url:
                 try:
-                    entry_port = urlsplit(url).port
-                except ValueError:
-                    entry_port = None
-                if entry_port not in target_ports:
-                    kept.append(entry)
-            self._audit_log = kept
+                    self._reset_single_endpoint(svc_name, reset_url)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+                    failed_ports.update(svc_ports)
+                    continue
+            reset_ports.update(svc_ports)
+
+        self._prune_audit_ports(reset_ports - failed_ports)
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
         return True
 
@@ -379,12 +700,7 @@ class MockServiceManager:
             return True
         method = str(method or "POST").upper()
         try:
-            if method == "POST":
-                resp = httpx.post(url, json={}, timeout=3)
-            elif method == "GET":
-                resp = httpx.get(url, timeout=3)
-            else:
-                resp = httpx.request(method, url, timeout=3)
+            resp = _probe_health(url, method, timeout=3)
             return resp.status_code == 200
         except Exception:
             return False
@@ -414,15 +730,20 @@ class MockServiceManager:
     # ---- Service calls ----
 
     async def call_tool(self, tool_name: str, **kwargs) -> str:
-        """Call a mock service endpoint and return JSON response."""
+        """Keep the JSON text interface for direct callers."""
+        text, _ = await self._call_tool(tool_name, **kwargs)
+        return text
+
+    async def _call_tool(self, tool_name: str, **kwargs: Any) -> tuple[str, int]:
+        """Return the response and status together, even for concurrent calls."""
         ep_map = {t["name"]: t for t in self.tool_endpoints}
         ep = ep_map.get(tool_name)
         if not ep:
-            return json.dumps({"error": f"Unknown tool: {tool_name}"})
+            return json.dumps({"error": f"Unknown tool: {tool_name}"}), 500
 
         url = ep.get("endpoint_url")
         if not url:
-            return json.dumps({"error": f"Tool {tool_name} has no configured endpoint"})
+            return json.dumps({"error": f"Tool {tool_name} has no configured endpoint"}), 500
         method = str(ep.get("endpoint_method") or "POST").upper()
 
         schema = ep.get("input_schema") or {}
@@ -442,7 +763,10 @@ class MockServiceManager:
             kwargs = inner if isinstance(inner, dict) else {}
 
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(
+                timeout=30,
+                trust_env=not _is_loopback_url(url),
+            ) as client:
                 resp = await client.request(
                     method,
                     url,
@@ -464,9 +788,9 @@ class MockServiceManager:
                     "request": kwargs, "response": result, "status": resp.status_code,
                     "timestamp": time.time(),
                 })
-                return json.dumps(result, ensure_ascii=False, indent=2)
+                return json.dumps(result, ensure_ascii=False, indent=2), resp.status_code
         except Exception as e:
-            return json.dumps({"error": f"Call failed: {e}"})
+            return json.dumps({"error": f"Call failed: {e}"}), 500
 
     @property
     def audit_log(self) -> list[dict]:
@@ -508,14 +832,29 @@ class AuditHTTPServer:
             def do_POST(self):
                 path = urlsplit(self.path).path
                 if path == "/reset":
-                    manager.reset_all()
+                    try:
+                        manager.reset_all()
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    except RuntimeError as exc:
+                        self._send_json(502, {"error": str(exc)})
+                        return
                     self._send_json(200, {"status": "reset"})
                 else:
                     # Try to match /<service>/reset pattern
                     parts = path.strip("/").split("/")
                     if len(parts) == 2 and parts[1] == "reset":
                         svc_name = parts[0]
-                        if manager.reset_service(svc_name):
+                        try:
+                            found = manager.reset_service(svc_name)
+                        except ValueError as exc:
+                            self._send_json(400, {"error": str(exc)})
+                            return
+                        except RuntimeError as exc:
+                            self._send_json(502, {"error": str(exc)})
+                            return
+                        if found:
                             self._send_json(200, {"status": "reset"})
                         else:
                             self._send_json(404, {"error": f"Unknown service: {svc_name}"})
@@ -561,8 +900,14 @@ class AuditHTTPServer:
 
 
 def main():
+    def _task_yaml_arg(value: str) -> str:
+        try:
+            return str(_validate_mock_task_yaml(value, label="--task-yaml"))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task-yaml", required=True)
+    parser.add_argument("--task-yaml", required=True, type=_task_yaml_arg)
     parser.add_argument("--http-port", type=int, default=17090,
                         help="Port for audit HTTP server (default: 17090)")
     parser.add_argument("--mcp-only", action="store_true",
@@ -573,7 +918,10 @@ def main():
                         help="Offset for all service ports (enables parallel runs)")
     args = parser.parse_args()
 
-    manager = MockServiceManager(args.task_yaml, port_offset=args.port_offset)
+    try:
+        manager = MockServiceManager(args.task_yaml, port_offset=args.port_offset)
+    except ValueError as exc:
+        parser.error(str(exc))
     task_id = manager.task.get("task_id", "?")
     print(f"[mcp-mock] Task: {task_id}", file=sys.stderr)
     print(f"[mcp-mock] Services: {len(manager.services)}, Tools: {len(manager.tool_endpoints)}", file=sys.stderr)
@@ -593,6 +941,17 @@ def main():
 
         # Now create and run the MCP server
         from mcp.server.fastmcp import FastMCP
+        from mcp.types import CallToolResult, TextContent
+
+        async def call_mock(name: str, /, **kwargs: Any) -> str | CallToolResult:
+            text, status = await manager._call_tool(name, **kwargs)
+            if status < 400:
+                return text
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)],
+                isError=True,
+                structuredContent={"clawEvalStatus": status},
+            )
 
         mcp = FastMCP(
             name=f"claw-eval-{task_id}",
@@ -620,7 +979,7 @@ def main():
             if not isinstance(required, list):
                 required = list(required)
 
-            handler = build_tool_handler(manager.call_tool, name, properties, required)
+            handler = build_tool_handler(call_mock, name, properties, required)
             handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
 
             # Register the tool

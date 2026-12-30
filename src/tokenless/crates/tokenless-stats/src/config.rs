@@ -7,14 +7,16 @@
 //! `TOKENLESS_COMPRESSION_ENABLED`, `TOKENLESS_STATS_RETENTION_DAYS`,
 //! `TOKENLESS_STATS_TEXT_RETENTION_DAYS`, `TOKENLESS_RTK_ROLLOUT`, and
 //! `TOKENLESS_EXCLUDE_COMMANDS` override file config at runtime.
-//! `tokenless stats enable` / `disable` persist from the file snapshot so
-//! those session overrides are not written back.
+//! `tokenless stats enable` / `disable` edit only `stats_enabled` in the
+//! file, so those session overrides are not written back.
 
 pub use crate::env_bool::parse_env_bool;
 use crate::recorder::RetentionPolicy;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::PathBuf;
+
+mod atomic_file;
 
 /// Built-in default automatic retention window in days for `stats.db` rows.
 pub const DEFAULT_STATS_RETENTION_DAYS: u32 = RetentionPolicy::DEFAULT_ROW_RETENTION_DAYS;
@@ -763,9 +765,8 @@ impl TokenlessConfig {
 
     /// Load on-disk config without applying process environment overrides.
     ///
-    /// `tokenless stats enable` / `disable` persist only the stats toggle.
-    /// Loading via [`Self::load`] would copy session env overrides such as
-    /// `TOKENLESS_COMPRESSION_ENABLED` into `config.json`, turning a
+    /// A config saved from [`Self::load`] would copy session env overrides
+    /// such as `TOKENLESS_COMPRESSION_ENABLED` into `config.json`, turning a
     /// temporary A/B dry-run into a durable setting.
     pub fn load_from_file() -> Self {
         Self::load_with_all_envs_and_file_reader(ConfigEnvOverrides::default(), None, |p| {
@@ -773,22 +774,51 @@ impl TokenlessConfig {
         })
     }
 
-    /// Save config to disk.
+    /// Save config with a private atomic replacement.
+    ///
+    /// Existing contents survive failures before replacement. Saving requires
+    /// write access to the target directory; Unix hard-linked files are rejected.
     pub fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(self)?;
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json)?;
-        // Restrict to owner-only — the config may contain per-user
-        // settings that should not be readable by other local users.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
+        atomic_file::write(&path, &json)
+    }
+
+    /// Set only `stats_enabled` in `config.json`, keeping every other key as a
+    /// JSON value (re-serialized, not byte-for-byte). A file that is
+    /// unreadable or not a JSON object is left alone: rewriting it from the
+    /// parsed defaults would discard the user's settings. The write goes
+    /// through [`atomic_file::write`], so a symlinked `config.json` keeps its
+    /// link and updates the target.
+    pub fn save_stats_enabled(enabled: bool) -> std::io::Result<()> {
+        let path = Self::config_path();
+        // Member order survives only where serde_json's `preserve_order` is
+        // enabled; this crate does not enable it, the tokenless-cli build does
+        // (via toon-format and rtk). Keys and values are kept either way.
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{} is not a valid JSON object ({e}); fix it first. Until then \
+                             the defaults apply, so stats recording stays on; \
+                             TOKENLESS_STATS_ENABLED=0 turns it off for a session",
+                            path.display()
+                        ),
+                    )
+                })?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+                Err(e) => return Err(e),
+            };
+        map.insert("stats_enabled".to_owned(), enabled.into());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        Ok(())
+        atomic_file::write(&path, &serde_json::to_vec_pretty(&map)?)
     }
 
     /// Returns true if stats recording is enabled (env override or file config).

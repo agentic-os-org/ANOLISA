@@ -272,7 +272,11 @@ def test_each_destination_can_fail_without_suppressing_the_other_two(process_dae
 def test_rejected_requests_never_enter_lifecycle(process_daemon):
     daemon = process_daemon
     for method, params, error in [
-        ("action.code_scan", {}, "invalid_request"),
+        (
+            "action.code_scan",
+            {"code": "echo hi", "language": "bash", "extra": True},
+            "invalid_request",
+        ),
         ("action.unknown", {}, "unknown_method"),
     ]:
         assert (

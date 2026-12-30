@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -14,24 +15,7 @@ from test_campaign_matrix_evidence import complete_formal_evidence
 BENCHMARK = Path(__file__).parents[1]
 
 
-@pytest.mark.parametrize(
-    "qps_shape",
-    [
-        "valid",
-        "missing",
-        "null",
-        "text",
-        "object",
-        "infinite",
-        "fractional",
-        "boolean",
-        "zero",
-        "negative",
-    ],
-)
-def test_matrix_report_cli_preserves_incomplete_evidence(
-    tmp_path: Path, qps_shape: str
-) -> None:
+def write_matrix_artifacts(tmp_path: Path, qps_shape: str) -> None:
     settings, items, capacities, _, _, regression = complete_formal_evidence(1)
     config = json.loads((BENCHMARK / "campaign/campaign.example.json").read_text())
     for section, values in settings.items():
@@ -86,12 +70,15 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
                     "negative": -100,
                 }[qps_shape]
         path.write_text(json.dumps(run))
+
+
+def run_matrix_report(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
             str(BENCHMARK / "campaign/aggregate_report.py"),
             "--campaign",
-            str(config_path),
+            str(tmp_path / "campaign.json"),
             "--results",
             str(tmp_path),
         ],
@@ -100,6 +87,28 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "qps_shape",
+    [
+        "valid",
+        "missing",
+        "null",
+        "text",
+        "object",
+        "infinite",
+        "fractional",
+        "boolean",
+        "zero",
+        "negative",
+    ],
+)
+def test_matrix_report_cli_preserves_incomplete_evidence(
+    tmp_path: Path, qps_shape: str
+) -> None:
+    write_matrix_artifacts(tmp_path, qps_shape)
+    run_matrix_report(tmp_path)
     final = json.loads((tmp_path / "final-summary.json").read_text())
     verdict = "PASS" if qps_shape == "valid" else "INCONCLUSIVE"
     assert final["verdict"] == verdict
@@ -116,6 +125,121 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         assert not any(
             row["version"] == "baseline" and row["qps"] == "100" for row in rows
         )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"repetition": 2},
+        {"repetition": True},
+        {"label": "earlier"},
+        {"version": "other"},
+        {"label": "qps-800", "qps": 800},
+    ],
+)
+def test_unplanned_matrix_run_stays_in_inventory_only(
+    tmp_path: Path, changes: dict
+) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    run_matrix_report(tmp_path)
+    csv_path = tmp_path / "performance-comparison.csv"
+    expected = csv_path.read_text()
+    run = json.loads((tmp_path / "runs/run-0/run-result.json").read_text())
+    run.update(changes)
+    run["summary"].setdefault("latency_ms", {})["p99"] = 2
+    extra = tmp_path / "runs/earlier/run-result.json"
+    extra.parent.mkdir()
+    extra.write_text(json.dumps(run))
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert not final["optimization_claim_allowed"]
+    assert any("unplanned matrix" in issue for issue in final["issues"])
+    assert (
+        "runs/earlier/run-result.json" in (tmp_path / "run-inventory.csv").read_text()
+    )
+    assert csv_path.read_text() == expected
+
+
+@pytest.mark.parametrize("frozen_window", [2, 5])
+def test_matrix_report_checks_frozen_campaign(
+    tmp_path: Path, frozen_window: int
+) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    config_path = tmp_path / "campaign.json"
+    config = json.loads(config_path.read_text())
+    config_path.write_text(json.dumps(config, indent=2))
+    config["recovery"]["recovery_window_seconds"] = frozen_window
+    frozen_path = tmp_path / "frozen.json"
+    frozen_path.write_text(json.dumps(config, indent=2))
+    digest = hashlib.sha256(frozen_path.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"frozen": {"campaign_sha256": digest}}))
+
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    if frozen_window == 2:
+        assert final["verdict"] == "PASS"
+        assert final["optimization_claim_allowed"] is True
+    else:
+        assert final["verdict"] == "INCONCLUSIVE"
+        assert final["optimization_claim_allowed"] is False
+        issue = "campaign SHA-256 does not match the frozen manifest"
+        assert issue in final["issues"]
+        assert issue in (tmp_path / "final-report.md").read_text()
+
+
+@pytest.mark.parametrize("last", [500, 800])
+def test_matrix_report_checks_frozen_levels(tmp_path: Path, last: int) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    (tmp_path / "campaign-resolution.json").write_text(
+        json.dumps({"schema_version": 1, "matrix_qps": [100, 200, 300, 400, last]})
+    )
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert final["optimization_claim_allowed"] is (last == 500)
+
+
+@pytest.mark.parametrize("schema", [None, True, "1", 2])
+def test_invalid_matrix_resolution_blocks_claims(
+    tmp_path: Path, schema: object
+) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    resolution = {"matrix_qps": [100, 200, 300, 400, 500]}
+    if schema is not None:
+        resolution["schema_version"] = schema
+    (tmp_path / "campaign-resolution.json").write_text(json.dumps(resolution))
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert not final["optimization_claim_allowed"]
+    assert "invalid frozen campaign matrix" in final["issues"]
+
+
+def test_frozen_levels_filter_runs_without_capacity(tmp_path: Path) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    (tmp_path / "capacity-baseline.json").unlink()
+    (tmp_path / "campaign-resolution.json").write_text(
+        json.dumps({"schema_version": 1, "matrix_qps": [100, 200, 300, 400, 800]})
+    )
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert not final["optimization_claim_allowed"]
+    assert final["comparison"]["highest_common_qps"] == 400
+    assert "qps-500" in (tmp_path / "run-inventory.csv").read_text()
+
+
+def test_duplicate_matrix_slot_has_no_median(tmp_path: Path) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    extra = tmp_path / "runs/duplicate/run-result.json"
+    extra.parent.mkdir()
+    extra.write_bytes((tmp_path / "runs/run-0/run-result.json").read_bytes())
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert not final["optimization_claim_allowed"]
+    with (tmp_path / "performance-comparison.csv").open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 9
+    assert not any(row["qps"] == "100" and row["version"] == "baseline" for row in rows)
 
 
 def test_report_writers_tolerate_partial_run_records(tmp_path: Path) -> None:

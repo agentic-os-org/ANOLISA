@@ -6,7 +6,7 @@ use crate::{
 };
 use aw_core::admission::{AdapterCapabilities, AdmittedStep, StepExecution};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+use std::{fs, path::PathBuf, sync::atomic::AtomicBool};
 
 struct Prepared {
     input: LaunchInput,
@@ -110,10 +110,11 @@ impl PreparedLaunch for Prepared {
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
         let (events, hooks) =
             super::sdk_tools::routes(&self.input.document, context.steps, "claude-sdk")?;
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let ready = context.files.directory().join("claude-sdk-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("claude-sdk-ready.json"),
+            "claude-sdk",
+            hooks.len(),
+        )?;
         let bridge = context.files.write(
             "claude-typescript-bridge.mjs",
             include_bytes!("../../native/claude-sdk/typescript-bridge.mjs"),
@@ -133,7 +134,7 @@ impl PreparedLaunch for Prepared {
             "claude-sdk-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "hooks": hooks,
+                "ready_path": readiness.path, "ready_token": readiness.token, "hooks": hooks,
                 "final_profile": final_profile, "final_enforcing": super::claude_final::enforcing(&hooks),
                 "typescript": self.sdk,
             }))?,
@@ -149,13 +150,7 @@ impl PreparedLaunch for Prepared {
             provider_environment: command.environment.clone(),
             command,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "claude-sdk".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

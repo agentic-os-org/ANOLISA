@@ -5,10 +5,17 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-openclaw}"
 COMPONENT="${ANOLISA_COMPONENT:-agent-memory}"
 PLUGIN_ID="memory-anolisa"
-OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
-OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
+if [ -z "${OPENCLAW_STATE_DIR:-}" ]; then
+    if [ -n "${OPENCLAW_HOME:-}" ]; then
+        OPENCLAW_STATE_DIR="$OPENCLAW_HOME"
+    elif [ -n "${HOME:-}" ]; then
+        OPENCLAW_STATE_DIR="$HOME/.openclaw"
+    else
+        echo "[${COMPONENT}] ERROR: HOME is unset and neither OPENCLAW_STATE_DIR nor OPENCLAW_HOME was provided." >&2
+        exit 1
+    fi
+fi
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
-OPENCLAW_HOME="${OPENCLAW_HOME%/}"
 OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 
 # Earlier installers recorded an explicit memory-core disable. Keep that record

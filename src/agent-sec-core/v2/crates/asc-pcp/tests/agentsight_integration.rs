@@ -123,8 +123,11 @@ fn cedar_file_protections_flow_through_pap_sqlite_reconciler_and_http() {
                 None,
             )
             .unwrap();
-        pap.sync_instances(&scope.scope_id, &[spec(7).scope.process])
-            .unwrap();
+        pap.sync_instances(
+            &scope.scope_id,
+            &[spec(7).scope.instance.process().unwrap().clone()],
+        )
+        .unwrap();
         let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
         assert_eq!(binding.spec.policy, policy);
         let id = binding.spec.binding_id.clone();

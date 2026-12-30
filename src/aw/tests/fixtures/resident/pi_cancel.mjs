@@ -61,7 +61,7 @@ async function cancel({ createSession, root, evidence }, after, direct = false) 
   }
 }
 
-async function executing({ createSession, root, evidence, config }, timeout) {
+async function executing({ createSession, recover, root, evidence, config }, timeout) {
   const name = timeout ? "cancel-tool-timeout" : "cancel-executing-tool";
   const cwd = join(root, name);
   mkdirSync(cwd);
@@ -98,7 +98,11 @@ async function executing({ createSession, root, evidence, config }, timeout) {
     if (timeout) {
       await assert.rejects(bounded(closing, 16000), /SDK teardown deadline exceeded/);
       assert(!finished);
-      await assert.rejects(createSession({ cwd, index: 1 }), /requires restart/);
+      await bounded(close());
+      assert.throws(() => session.agent.streamFunction(), /closed/);
+      // Run a protected prompt in a fresh directory while the old tool is still paused.
+      await bounded(recover());
+      assert(!finished);
       assert.equal(status().bindings, 1);
     }
     resume();

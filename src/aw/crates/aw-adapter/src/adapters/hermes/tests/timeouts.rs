@@ -1,43 +1,16 @@
 use super::*;
-use aw_core::admission::StepExecution;
 
 fn prepared(profile: &Profile, mode: &str) -> Prepared {
-    Prepared {
-        revision: "a".repeat(40),
-        gateway: false,
-        input: LaunchInput {
-            document: json!({"spec":{"agents":{"hermes":{"evidence":{"mode":mode}}},
-                "execution":{"default_event_budget_ms":1001},"events":{}}}),
-            target: "hermes".into(),
-            options: crate::NativeOptions::default(),
-            command: aw_exec::CommandSpec {
-                program: "hermes".into(),
-                args: vec!["chat".into()],
-                cwd: profile.0.clone(),
-                environment: BTreeMap::new(),
-            },
-        },
-        profile: profile.0.clone(),
-        python: "/usr/bin/python3".into(),
-        callback_timeout: 6.0,
-    }
+    let mut prepared = profile.chat(
+        json!({"spec":{"agents":{"hermes":{"evidence":{"mode":mode}}},
+        "execution":{"default_event_budget_ms":1001},"events":{}}}),
+    );
+    prepared.callback_timeout = 6.0;
+    prepared
 }
 
 fn action(event: &str) -> AdmittedStep {
-    AdmittedStep {
-        assurance: None,
-        post_permission: false,
-        event: event.into(),
-        step_id: "record".into(),
-        provider: "fixture".into(),
-        event_tools: vec!["*".into()],
-        step_tools: vec!["*".into()],
-        on_error: "report".into(),
-        execution: StepExecution::Provider {
-            operation: "record".into(),
-            effects: vec!["observe".into()],
-        },
-    }
+    crate::test_support::recording_step(event, "record", "fixture", "observe")
 }
 
 #[test]
@@ -82,9 +55,7 @@ fn strict_result_requires_the_verified_history_commit() {
             ["withhold_result"]
         );
     }
-    let directory = profile.0.join("strict");
-    fs::create_dir(&directory).unwrap();
-    let files = crate::test_support::Artifacts(directory);
+    let files = crate::test_support::Artifacts::create(profile.0.join("strict"));
     let mut after = action("tool.after");
     after.on_error = "withhold_result".into();
     prepared
@@ -95,8 +66,7 @@ fn strict_result_requires_the_verified_history_commit() {
             steps: &[after],
         })
         .unwrap();
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     assert_eq!(launch["final_result"], true);
 }
 
@@ -120,20 +90,10 @@ fn observation_only_timeout_admission_matches_registered_budget() {
     }
     prepared.callback_timeout = 6.0;
     prepared.validate_steps(&[]).unwrap();
-    let directory = profile.0.join("launch");
-    fs::create_dir(&directory).unwrap();
-    let files = crate::test_support::Artifacts(directory);
-    let plan = prepared
-        .configure(&LaunchContext {
-            files: &files,
-            binding_path: &profile.0.join("binding"),
-            executable: std::path::Path::new("/usr/bin/aw"),
-            steps: &[],
-        })
-        .unwrap();
+    let files = crate::test_support::Artifacts::create(profile.0.join("launch"));
+    let plan = profile.configure_chat(&mut prepared, &files);
     assert_eq!(plan.readiness.unwrap().hooks, 2);
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     for hook in launch["hooks"].as_array().unwrap() {
         assert_eq!(hook["step"], adapter::OBSERVE_STEP);
         assert_eq!(hook["timeout"], 6);
@@ -176,14 +136,7 @@ fn disabled_observation_leaves_only_action_timeouts_to_validate() {
 fn reloadable_routes_preserve_the_full_hermes_budget() {
     let profile = Profile::new("unknown: keep\n");
     let mut prepared = prepared(&profile, "off");
-    let validator = aw_config::Validator::new().unwrap();
-    prepared.input.document = validator
-        .parse(include_bytes!(
-            "../../../../../aw-config/examples/aw.minimal.yaml"
-        ))
-        .unwrap()
-        .as_value()
-        .clone();
+    prepared.input.document = crate::test_support::minimal_document();
     prepared.input.document["spec"]["agents"] = json!({"hermes": {
         "adapter":"hermes", "argv":["hermes","chat"]}});
     prepared.input.document["spec"]["execution"]["default_event_budget_ms"] = json!(55000);
@@ -197,20 +150,10 @@ fn reloadable_routes_preserve_the_full_hermes_budget() {
         }
     }
     prepared.callback_timeout = 60.0;
-    let directory = profile.0.join("launch");
-    fs::create_dir(&directory).unwrap();
-    let files = crate::test_support::Artifacts(directory);
-    let plan = prepared
-        .configure(&LaunchContext {
-            files: &files,
-            binding_path: &profile.0.join("binding"),
-            executable: std::path::Path::new("/usr/bin/aw"),
-            steps: &[],
-        })
-        .unwrap();
+    let files = crate::test_support::Artifacts::create(profile.0.join("launch"));
+    let plan = profile.configure_chat(&mut prepared, &files);
     assert_eq!(plan.readiness.unwrap().hooks, 2);
-    let launch: Value =
-        serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    let launch: Value = files.json("hermes-launch.json");
     for hook in launch["hooks"].as_array().unwrap() {
         assert_eq!(hook["timeout"], 59);
     }
@@ -220,14 +163,7 @@ fn reloadable_routes_preserve_the_full_hermes_budget() {
 
 #[test]
 fn hermes_gateway_refuses_skill_check_for_each_failure_action() {
-    let validator = aw_config::Validator::new().unwrap();
-    let mut config = validator
-        .parse(include_bytes!(
-            "../../../../../aw-config/examples/aw.minimal.yaml"
-        ))
-        .unwrap()
-        .as_value()
-        .clone();
+    let mut config = crate::test_support::minimal_document();
     config["spec"]["agents"]["hermes"] = json!({"adapter":"hermes","argv":["hermes","chat"]});
     config["spec"]["providers"]["security"] = json!({
         "protocol":"aw-provider/v1alpha2",

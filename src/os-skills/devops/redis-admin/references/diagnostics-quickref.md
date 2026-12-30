@@ -33,7 +33,7 @@ run `MONITOR`.
 
 | Command | Purpose |
 |---------|---------|
-| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Whether the slowlog is on and its capacity (0 = off) |
+| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Threshold in microseconds (negative = off, 0 = log every eligible command) and capacity in entries |
 | `redis-cli --raw SLOWLOG GET 10` | Last 10 slow commands with full argument vectors |
 | `redis-cli --raw SLOWLOG LEN` | Entry count (`SLOWLOG RESET` clears evidence - it is a write, confirm first, see checklist) |
 | `CONFIG RESETSTAT` (not runnable as listed - write, see checklist) | Zeroes the `INFO stats`/`commandstats` counters - gated the same way as `SLOWLOG RESET`: capture current values first, then only on explicit confirmation |
@@ -61,11 +61,12 @@ run `MONITOR`.
 
 | Command | Purpose |
 |---------|---------|
-| `redis-cli --raw INFO persistence \| grep -E 'rdb_last_bgsave_status\|rdb_changes_since_last_save\|rdb_last_save_time\|aof_enabled\|aof_last_write_status\|aof_last_bgrewrite_status'` | RDB/AOF health in one view |
-| `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline, and fsync stalls |
+| `redis-cli --raw INFO persistence` | Check `rdb_last_bgsave_status` for snapshots and `aof_last_bgrewrite_status` for rewrites. Read `aof_last_write_status` separately for active AOF writes |
+| `redis-cli --raw CONFIG GET save stop-writes-on-bgsave-error` | A failed background save can block writes when `save` is non-empty and the guard is enabled |
+| `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline and cumulative delayed fsync count |
 | `redis-cli --raw INFO stats \| grep -E 'latest_fork_usec\|total_forks'` | Fork cost and frequency |
 | `redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync` | Persistence file locations from the server, not a guessed path |
-| `dir="$(redis-cli --raw CONFIG GET dir \| tail -1)"; case "$dir" in /*) df -h "$dir" ;; *) echo "CONFIG unavailable" ;; esac` | Free space on the persistence filesystem - validate before shell substitution (auth/permission errors leave stdout empty or an error string) |
+| `dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"` | Free space on the persistence filesystem; the helper prints an absolute dir for a local connection and exits non-zero with a specific diagnostic for a relative dir (2), auth failure (3), CONFIG denied/unknown (4), CLI/connection/reply validation failure (5), a remote host (6 - run `df -h` there), or usage error (64) |
 | `redis-cli --raw CONFIG GET logfile` | Server log location for error follow-up |
 | `redis-cli --raw LASTSAVE` | Epoch of the last successful RDB save |
 
@@ -74,7 +75,7 @@ run `MONITOR`.
 | Command | Purpose |
 |---------|---------|
 | `redis-cli --raw INFO replication` | Role, connected replicas with offset/lag (on primary) or master link status (on replica) |
-| `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago'` | Quick replica-side link check |
+| `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago\|master_link_down_since_seconds\|master_sync_in_progress'` | Replica link and sync state. When down, use a nonnegative `master_link_down_since_seconds` for duration. Last I/O can stay at `-1`. |
 | `redis-cli -p 26379 --raw SENTINEL masters \| head -40` | Sentinel's view of monitored masters (observation only) |
 | `redis-cli -p 26379 --raw SENTINEL replicas <name> \| head -40` | Sentinel's view of replicas under a master |
 | `redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name <name>` | Current promoted master address per Sentinel |

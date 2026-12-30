@@ -669,7 +669,10 @@ fn raw_cli_natural_language_omits_unbound_recent_failed_command_context() {
 
 #[test]
 fn raw_cli_natural_language_after_failure_does_not_bind_generic_failure() {
-    let output = run_raw_cli_with_args_env_and_delayed_input(
+    // Type the follow-up only once the routing gate is up again after the failed
+    // command: on a loaded runner the prompt redraw lags behind the error, and
+    // a fixed delay lets the line reach bash instead of the agent.
+    let output = run_raw_cli_with_args_env_and_input_steps(
         "fake",
         &[],
         &[
@@ -677,12 +680,13 @@ fn raw_cli_natural_language_after_failure_does_not_bind_generic_failure() {
             ("COSH_SHELL_ANALYSIS_MODE", "auto"),
         ],
         vec![
-            (b"ls /path/that/does/not/exist\n".to_vec(), Duration::ZERO),
-            (
-                "\u{4f60}\u{597d}\n".as_bytes().to_vec(),
-                Duration::from_millis(400),
-            ),
-            (b"exit 0\n".to_vec(), Duration::from_millis(400)),
+            RawCliInputStep::Bytes(b"ls /path/that/does/not/exist\n".to_vec()),
+            RawCliInputStep::WaitForInputReady,
+            RawCliInputStep::Delay(Duration::from_millis(400)),
+            RawCliInputStep::Bytes("\u{4f60}\u{597d}\n".as_bytes().to_vec()),
+            RawCliInputStep::WaitForInputReady,
+            RawCliInputStep::Delay(Duration::from_millis(400)),
+            RawCliInputStep::Bytes(b"exit 0\n".to_vec()),
         ],
     );
 

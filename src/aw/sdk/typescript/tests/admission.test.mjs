@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Admission } from "../src/admission.mjs";
-import { AwError } from "../src/transport.mjs";
+import { diagnostics, AwError } from "../src/transport.mjs";
 import { TaskScope } from "../src/task-scope.mjs";
 
 const deferred = () => Promise.withResolvers();
@@ -153,7 +153,7 @@ test("optional input fallback leaves subsequent discovery to the controller", as
 });
 
 test("deployment errors degrade a side attachment without masking transport loss", async t => {
-  const reports = t.mock.method(process.stderr, "write", () => true);
+  const reports = t.mock.method(diagnostics, "write", () => true);
   for (const error of [
     new AwError("sdk_protocol_version"),
     new AwError("sdk_not_ready"),
@@ -189,7 +189,7 @@ test("deployment errors degrade a side attachment without masking transport loss
 });
 
 test("background deployment errors supersede an earlier outage and are reported once", async t => {
-  const reports = t.mock.method(process.stderr, "write", () => true);
+  const reports = t.mock.method(diagnostics, "write", () => true);
   const { instance } = fixture();
   instance.attachmentUnavailable = true;
   const error = instance.lastError = new AwError("sdk_protocol_version");

@@ -1,5 +1,8 @@
 //! Index accepted packages and classify entries in their root views.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::OsStr;
 use std::io;
@@ -16,12 +19,22 @@ pub struct PackageStore {
     packages: BTreeMap<String, LoadedPackage>,
     projections: BTreeMap<String, String>,
     roots: BTreeMap<PathBuf, String>,
+    offline: bool,
 }
 
 impl PackageStore {
     /// Create an empty package registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Collect projections for a one-shot report without retaining Skill
+    /// directory handles. Mounted views must use [Self::new].
+    pub fn for_inspection() -> Self {
+        Self {
+            offline: true,
+            ..Self::default()
+        }
     }
 
     /// Register an accepted package without replacing an existing entry.
@@ -72,6 +85,9 @@ impl PackageStore {
                 }
                 for skill in &mut package.skills {
                     skill.canonical_dir = canonical_root.join("skills").join(&skill.name);
+                    if self.offline {
+                        continue;
+                    }
                     // A deleted directory's inode can be reused immediately.
                     // Keep only its handle, without the whole ancestor chain.
                     let pin = skill

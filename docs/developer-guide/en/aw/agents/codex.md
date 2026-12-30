@@ -93,10 +93,13 @@ aw service stop --config aw.yaml
   rejects other native `PreToolUse` Hooks at launch so peer Hooks cannot rewrite
   arguments after AW inspects them (without `required`, AW attests only to
   original input). Verified `scan_tool_output` (`pii.output_mode: replace_result`)
-  replaces detected PII in ordinary model text with a fixed message (failed
-  replacement returns `AW result withheld` under both `report` and
-  `withhold_result`; `withhold_result` also withholds selected results lacking a
-  supported text projection). `PostToolUse` accepts up to 4 MiB to identify
+  replaces detected PII in ordinary model text with a fixed message.
+  A failed replacement returns `AW result withheld` under `withhold_result`
+  or under `report` without `best_effort`. With `withhold_result`, AW also
+  withholds a matching result that lacks a supported text projection.
+  A later step cannot release a withheld result. If the final step skips
+  the tool, Codex still receives the last checked replacement.
+  `PostToolUse` accepts up to 4 MiB to identify
   unselected tools (passed through); selected results keep the 1 MiB limit;
   unidentified results or callbacks over 4 MiB are withheld. Admission rejects
   Code Mode and peer `PostToolUse` Hooks when replacement is active. Replacement
@@ -175,6 +178,41 @@ Gateway contract rules:
   shell `aggregatedOutput`, MCP `item/completed.result`, transcripts, or
   notifications separately. A peer credential `PreToolUse` is rejected when AW
   input checks are `required`.
+
+### Check Responses before dispatch
+
+Use `createCodexResponsesSender` for a gateway that controls every direct
+Responses POST. The default CLI and gateway worker profiles do not provide
+this check. Configure a separate [SDK model policy](../deployment/native-sdk.md#check-each-model-send)
+with `availability: "required"`. Bind the SDK session ID to the authenticated
+Codex thread ID. Reject requests without a trusted thread and task binding.
+
+Create one sender before the retry loop. Supply the native `turnId` only when
+known. Pass the final model and explicit input in `payload`. Use the selected
+Responses URL and the current cancellation signal for the transport.
+
+```js
+import { createCodexResponsesSender } from "@anolisa/aw-sdk/codex-gateway";
+
+const send = createCodexResponsesSender(session, { turnId, signal });
+const attempt = (payload, url, threadId) => send(
+  payload, text => redactor.text(text),
+  body => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body, redirect: "error", signal,
+  }),
+  { threadId },
+);
+```
+
+Call `attempt` for each retry or fallback. Create a new sender for a tool
+continuation. The sender runs the existing credential filter, serializes the
+result once and calls `beforeModelRequest` with `api: "responses"`. Only a
+checked `continue` releases the same UTF-8 string. A filter or check failure
+stops this sender. An explicit policy denial raises `SourceDenied` from
+`@anolisa/aw-sdk/sources` and stops the sender. Disable automatic retries and protocol conversion in the
+transport. Direct CLI connections and other upstream routes remain outside
+this check.
 
 ## Attach after app-server initialization
 

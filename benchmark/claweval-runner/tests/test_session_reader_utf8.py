@@ -56,6 +56,9 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, sys.argv[5])
+import session_order
+
 source_path = Path(sys.argv[1])
 scenario = sys.argv[2]
 session_file = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -72,7 +75,7 @@ body = [node for node in source.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted]
 assert len(body) == len(wanted), \
     "definitions missing from {}: {}".format(source_path, sorted(wanted))
-scope = {"json": json, "log": lambda *args, **kwargs: None}
+scope = {"session_order": session_order, "json": json, "log": lambda *args, **kwargs: None}
 exec(compile(ast.Module(body=body, type_ignores=[]), str(source_path), "exec"),
      scope)
 
@@ -216,6 +219,7 @@ class ReaderUtf8TestCase(unittest.TestCase):
                 scenario,
                 str(session_file or self.session),
                 str(trace_file or self.trace),
+                str(REPO_ROOT / "src" / "ce_runner"),
             ],
             cwd=self.root,
             env=self.child_environment(utf8_mode),
@@ -230,6 +234,93 @@ class ReaderUtf8TestCase(unittest.TestCase):
             result.stderr.decode("utf-8", errors="replace"),
         )
         return json.loads(result.stdout.decode("utf-8"))["result"]
+
+
+class TestDialogueOrder(ReaderUtf8TestCase):
+    def test_prompt_and_history_follow_instants(self):
+        early = "2026-12-21T13:00:00.0000001+01:00"
+        late = "2026-12-21T12:00:00.0000002Z"
+        for timestamp, expected in [
+            (early, ["draft", "final"]),
+            (late, ["final", "draft"]),
+            ("invalid", ["final", "draft"]),
+            (None, ["final", "draft"]),
+        ]:
+            with self.subTest(timestamp=timestamp):
+                events = [
+                    {"type": "message", "timestamp": late,
+                     "message": {"role": "assistant", "content": "final"}},
+                    {"type": "message", "message": {
+                        "timestamp": timestamp, "role": "assistant", "content": "draft"}},
+                ]
+                self.session.write_text(
+                    "\n".join(map(json.dumps, events)), encoding="utf-8-sig"
+                )
+                self.assertEqual(self.run_reader(AGENT, "conversation"), [
+                    {"role": "assistant", "text": text} for text in expected
+                ])
+                self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), expected[-1])
+
+    def test_untimed_turn_keeps_file_order_for_the_whole_dialogue(self):
+        events = [
+            {"type": "message", "timestamp": "2026-12-21T12:02:00Z",
+             "message": {"role": "assistant", "content": "first"}},
+            {"type": "message", "timestamp": "2026-12-21T12:01:00Z",
+             "message": {"role": "assistant", "content": [
+                 {"type": "text", "text": "last"}, {"type": "toolCall"}]}},
+            {"type": "message", "message": {"role": "assistant", "content": None}},
+        ]
+        self.session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        self.assertTrue(self.run_reader(AGENT, "has_tool_calls"))
+        self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), "last")
+        self.assertEqual(self.run_reader(AGENT, "conversation"), [
+            {"role": "assistant", "text": "first"},
+            {"role": "assistant", "text": "last"},
+        ])
+
+    def test_read_error_preserves_already_read_reply(self):
+        self.write_session(escaped=False, with_tool_calls=True)
+        with self.session.open("ab") as stream:
+            stream.write(b"\n" * 65536 + b"\xff")
+        self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), FINAL_TEXT)
+        self.assertTrue(self.run_reader(AGENT, "has_tool_calls"))
+
+    def test_late_arriving_old_reply_does_not_answer_new_prompt(self):
+        self.session.write_text(
+            '{"type":"message","timestamp":"2026-12-21T12:02:00Z",'
+            '"message":{"role":"user","content":"new question"}}\n'
+            '{"type":"message","timestamp":"2026-12-21T12:01:00Z",'
+            '"message":{"role":"assistant","content":"old answer"}}',
+            encoding="utf-8",
+        )
+        self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), "")
+
+
+class TestSessionSignature(ReaderUtf8TestCase):
+    def test_first_assistant_reply_and_tool_call(self):
+        message = {"role": "assistant", "content": [
+            {"type": "text", "text": FINAL_TEXT},
+            {"type": "toolCall", "id": "call_1", "name": "lookup", "arguments": {}},
+        ]}
+        self.session.write_text(
+            json.dumps({"type": "message", "message": message}, ensure_ascii=False),
+            encoding="utf-8-sig",
+        )
+        self.assertEqual(self.run_reader(PROMPT_TASK, "parse_final_reply"), FINAL_TEXT)
+        self.assertTrue(self.run_reader(AGENT, "has_tool_calls"))
+
+    def test_only_the_file_signature_is_removed(self):
+        def turn(text):
+            return json.dumps({"type": "message", "message": {"role": "user", "content": text}})
+
+        self.session.write_text(
+            turn(USER_TEXT) + "\n\ufeff" + turn("invalid line") + "\n" + turn("next"),
+            encoding="utf-8-sig",
+        )
+        self.assertEqual(self.run_reader(AGENT, "conversation"), [
+            {"role": "user", "text": USER_TEXT},
+            {"role": "user", "text": "next"},
+        ])
 
 
 class TestParseAssistantResponseUtf8(ReaderUtf8TestCase):

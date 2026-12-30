@@ -315,7 +315,8 @@ sudo touch /etc/anolisa/.telemetry_disabled
 | `COSH_SHELL_INTEGRATION` | 下一次会话使用 `native` 或 `enhanced` Shell 集成 |
 | `COSH_SHELL_LOGIN_IDENTITY` | 下一次 Enhanced 登录 shell 是否启用真实 login 身份，`on`/`off`（默认 on） |
 | `COSH_SHELL_BOOTSTRAP_PATH` | 设为 `0` 可关闭启动 PATH 探测和 Bash login PATH 交接 |
-| `COSH_SHELL_LANG`、`COSH_SHELL_AI`、`COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS` | Shell 语言、AI 开关和输入等待超时 |
+| `COSH_SHELL_LANG`、`COSH_SHELL_AI` | Shell 语言和 AI 开关 |
+| `COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS` | 已批准的命令[等待终端输入](shell/approval.md#配置)的超时时间（秒）。设为 `0` 可关闭自动中断。 |
 | `COSH_SHELL_UPGRADE_CHECK` | 登录升级提示检查；默认开启，设为 `off`、`0`、`false` 或 `no` 可禁用 |
 | `COSH_SHELL_UPGRADE_CHECK_CACHE` | 覆盖登录升级提示缓存路径（默认 `~/.copilot-shell/cosh/upgrade-check.json`） |
 | `COSH_RECOMMENDATIONS_BASH_HISTORY` | 允许使用 Bash history 生成建议 |

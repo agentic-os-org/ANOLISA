@@ -25,6 +25,39 @@ from ce_runner.session_trace_converter import convert_session_to_trace
     ("command", "parameters"),
     [
         (
+            (
+                "mcporter --config run.json call 'claw-eval-demo.lookup("
+                """query: "a, b: (c)", ids: ["007", "008"], ok: true)' --output json"""
+            ),
+            {"query": "a, b: (c)", "ids": ["007", "008"], "ok": True},
+        ),
+        (
+            """mcporter 'claw-eval-demo.lookup({"query":"x","limit":2})'""",
+            {"query": "x", "limit": 2},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "first")' query:last""",
+            {"query": "last"},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "x")' --args '{"query":"y","n":2}'""",
+            {"query": "x", "n": 2},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "x")' --query y""",
+            {"query": "x"},
+        ),
+        (
+            '''mcporter call "claw-eval-demo.lookup(query: 'a, b')"''',
+            {"query": "a, b"},
+        ),
+        (
+            """mcporter call lookup --query y --args '{"query":"x"}'""",
+            {"query": "x"},
+        ),
+        ("mcporter call lookup query:x --query y", {"query": "x"}),
+        ("mcporter call 'claw-eval-demo.lookup()'", {}),
+        (
             'mcporter call lookup query:"two words" limit:10',
             {"query": "two words", "limit": "10"},
         ),
@@ -40,6 +73,26 @@ from ce_runner.session_trace_converter import convert_session_to_trace
             'mcporter call --config "/tmp/my config.json" lookup query:"two words"',
             {"query": "two words"},
         ),
+        (
+            'mcporter --config "/tmp/my config.json" call lookup query:"two words"',
+            {"query": "two words"},
+        ),
+        (
+            (
+                "/bin/mcporter --root=. --log-level warn call --config=run.json "
+                "claw-eval-demo.lookup --oauth-timeout 60 query:test"
+            ),
+            {"query": "test"},
+        ),
+        (
+            'mcporter call lookup --config "env=local.json" query:plain',
+            {"query": "plain"},
+        ),
+        ("mcporter --root . call lookup -- --config", {}),
+        ("mcporter call --config --team.json lookup q:test", {"q": "test"}),
+        ("mcporter --config --team.json call lookup q:test", {"q": "test"}),
+        ("mcporter --root --team/dir call lookup q:test", {"q": "test"}),
+        ("mcporter --config=--team call lookup q:test", {"q": "test"}),
         ('mcporter call "lookup" query:"two words"', {"query": "two words"}),
         (r"mcporter call lookup query:two\ words", {"query": "two words"}),
         (
@@ -47,6 +100,56 @@ from ce_runner.session_trace_converter import convert_session_to_trace
             {"url": "https://example.test/a?x=1&y=2", "note": "one;two"},
         ),
         ("mcporter call lookup query:first && echo leaked:later", {"query": "first"}),
+        ("mcporter claw-eval-demo.lookup query:help", {"query": "help"}),
+        ("mcporter call claw-eval-demo.lookup --query help", {"query": "help"}),
+        ("mcporter claw-eval-demo.lookup --query=help", {"query": "help"}),
+        ("mcporter call lookup --name help query:ok", {"query": "ok"}),
+        ("mcporter call lookup query:ok -- --help", {"query": "ok"}),
+        ("mcporter claw-eval-demo.lookup -- help -h", {}),
+        (
+            'mcporter --config "my config.json" claw-eval-demo.lookup query:"a -h"',
+            {"query": "a -h"},
+        ),
+        (
+            "mcporter call lookup --help && mcporter call lookup query:real",
+            {"query": "real"},
+        ),
+        ("mcporter --config help call lookup query:x", {"query": "x"}),
+        ("mcporter call lookup job_id=JOB-002 --output json", {"job_id": "JOB-002"}),
+        ("mcporter call lookup job_id: JOB-002", {"job_id": "JOB-002"}),
+        (
+            'mcporter call lookup url="https://example.test/a?x=1" note:="a=b:c"',
+            {"url": "https://example.test/a?x=1", "note": "a=b:c"},
+        ),
+        (
+            """mcporter call lookup --args '{"id":"001","tags":["a:b"],"n":2}'""",
+            {"id": "001", "tags": ["a:b"], "n": 2},
+        ),
+        (
+            """mcporter call lookup topic=now --params='{"topic":"old","ok":true}'""",
+            {"topic": "now", "ok": True},
+        ),
+        ("""mcporter call lookup --args '[{"query":"wrong"}]'""", {}),
+        ("""mcporter call lookup --args '{"query":'""", {}),
+        ("mcporter call lookup -- query=positional", {}),
+        (
+            "mcporter call --server claw-eval-demo --tool lookup query:test",
+            {"query": "test"},
+        ),
+        (
+            "mcporter call --tool=lookup --query help --mcp=claw-eval-demo",
+            {"query": "help"},
+        ),
+        (
+            """mcporter call --args '{"id":3}' --server claw-eval-demo lookup""",
+            {"id": 3},
+        ),
+        (
+            "mcporter call claw-eval-demo --tool lookup --query 'two words'",
+            {"query": "two words"},
+        ),
+        ("mcporter call --output json claw-eval-demo.lookup query:x", {"query": "x"}),
+        ("mcporter call --raw claw-eval-demo --timeout 30 lookup", {}),
         (
             "/usr/bin/mcporter call --config /tmp/config.json lookup query:plain limit:2",
             {"query": "plain", "limit": "2"},
@@ -54,7 +157,7 @@ from ce_runner.session_trace_converter import convert_session_to_trace
     ],
 )
 def test_virtual_request_keeps_shell_parameters(
-    tmp_path: Path, command: str, parameters: dict[str, str]
+    tmp_path: Path, command: str, parameters: dict[str, object]
 ) -> None:
     dispatches = _dispatches(tmp_path, command)
     virtual = [event for event in dispatches if event["tool_name"] == "lookup"]
@@ -66,13 +169,101 @@ def test_virtual_request_keeps_shell_parameters(
 
 
 @pytest.mark.parametrize(
+    "arguments",
+    [
+        """'recipients:["Li Ming", "007"]'""",
+        """--recipients '["Li Ming", "007"]'""",
+        """--args '{"recipients":["old"]}' recipients='["Li Ming", "007"]'""",
+        r"""--args '{"recipients":"[\"Li Ming\",\"007\"]"}'""",
+        """--args '{"recipients":["Li Ming","007"]}'""",
+    ],
+)
+def test_mcporter_preserves_string_lists(tmp_path: Path, arguments: str) -> None:
+    command = f"""mcporter call lookup {arguments} 'title:["007"]'"""
+    raw, virtual = _dispatches(tmp_path, command)
+
+    assert raw["request_body"] == {"command": command}
+    assert virtual["request_body"] == {
+        "recipients": ["Li Ming", "007"],
+        "title": '["007"]',
+    }
+
+
+@pytest.mark.parametrize(
+    "value", ["[bad]", "null", '{"id":"A"}', '["A",1]', '[["A"]]', r'["\ud800"]']
+)
+def test_mcporter_keeps_invalid_string_lists_as_text(
+    tmp_path: Path, value: str
+) -> None:
+    command = f"mcporter call lookup 'recipients:{value}'"
+    _, virtual = _dispatches(tmp_path, command)
+    assert virtual["request_body"]["recipients"] == value
+
+
+@pytest.mark.parametrize("field", ["unknown", "ids", "numbers"])
+def test_mcporter_requires_a_string_list_schema(tmp_path: Path, field: str) -> None:
+    command = f"""mcporter call lookup '{field}:["007"]'"""
+    _, virtual = _dispatches(tmp_path, command)
+    assert virtual["request_body"][field] == '["007"]'
+
+
+@pytest.mark.parametrize(
     "command",
     [
         'echo "mcporter call lookup query:invented"',
-        'echo data > mcporter call lookup query:invented',
+        "echo data > mcporter call lookup query:invented",
         'mcporter call lookup query:"unterminated',
         "mcporter call missing query:ignored",
+        "mcporter call --server other --tool lookup",
+        "mcporter call lookup --server other",
+        "mcporter call --tool lookup",
+        "mcporter call --server claw-eval-demo --tool missing",
+        "mcporter call --server claw-eval-demo --tool lookup --help",
+        "mcporter call --query claw-eval-demo.lookup",
+        "mcporter call --server claw-eval-demo --query lookup",
+        "mcporter call --server claw-eval-demo -- --tool lookup",
+        "mcporter call --mcp=claw-eval-demo --tool=",
+        "mcporter call --server --tool lookup",
+        "mcporter call --server claw-eval-demo --query --tool lookup",
+        "mcporter call lookup --help",
+        "mcporter call claw-eval-demo.lookup -h",
+        "mcporter call claw-eval-demo lookup help",
+        "mcporter call lookup query:x --help",
+        "mcporter call lookup --query help --help",
+        "mcporter call lookup --query --help",
+        "mcporter call lookup --query=ok help",
+        "mcporter call lookup --raw help",
+        "mcporter call lookup --no-coerce help",
+        "mcporter claw-eval-demo.lookup --help",
+        "mcporter claw-eval-demo lookup",
+        "mcporter list claw-eval-demo.lookup",
+        "mcporter call 'claw-eval-demo.lookup(query: missing)'",
+        "mcporter call 'claw-eval-demo.lookup(query: 1, broken)'",
+        "mcporter call 'claw-eval-demo.lookup(query: fn())'",
+        """mcporter 'claw-eval-demo.lookup("positional")'""",
+        "mcporter 'claw-eval-demo.lookup()' --help",
+        "mcporter 'claw-eval-demo.unknown()'",
+        "mcporter call 'claw-eval-demo.lookup()' --tool missing",
+        "mcporter call 'claw-eval-demo.lookup()' --server other",
+        "mcporter call 'lookup()'",
+        "mcporter call 'other.lookup()'",
+        "mcporter call 'claw-eval-demo.lookup(query: NaN)'",
+        r"""mcporter call 'claw-eval-demo.lookup(query: "\ud800")'""",
+        "mcporter other.lookup",
+        "mcporter claw-eval-demo.unknown",
+        "mcporter lookup",
+        "echo mcporter claw-eval-demo.lookup",
         "mcporter call --config",
+        "mcporter --config x list lookup",
+        "mcporter --config= call lookup",
+        "mcporter --root --config x call lookup",
+        "mcporter --config -- call lookup",
+        "mcporter --config --team call lookup",
+        "mcporter call --config --team=x lookup",
+        "mcporter call --config -v=1 lookup",
+        "mcporter --unknown x call lookup",
+        "mcporter --config run.json && call lookup",
+        "echo mcporter --config run.json call lookup",
         "printf lookup",
     ],
 )
@@ -84,7 +275,198 @@ def test_unrecognized_commands_keep_only_original_exec_dispatch(
     assert dispatches[0]["tool_name"] == "exec"
 
 
-def _dispatches(tmp_path: Path, command: str) -> list[dict]:
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mcporter call \\\n  claw-eval-demo.lookup query:abc",
+        "mcporter call claw-eval-demo.look\\\nup query:abc",
+        'mcporter call lookup query:"a\\\nbc"',
+        "mcporter call lookup query:a\\\nbc",
+    ],
+)
+@pytest.mark.parametrize("exit_code, status", [(0, 200), (1, 500)])
+def test_continued_call_preserves_request_and_exit_code(
+    tmp_path, command, exit_code, status
+):
+    details = {"status": "completed", "exitCode": exit_code}
+    transport, call = _dispatches(tmp_path, command, details=details)
+    assert transport["request_body"]["command"] == command
+    assert call["tool_name"] == "lookup"
+    assert call["request_body"] == {"query": "abc"}
+    assert call["response_status"] == status
+
+
+def test_single_quoted_continuation_is_data(tmp_path):
+    value = "a\\\nb"
+    _, call = _dispatches(tmp_path, f"mcporter call lookup query:'{value}'")
+    assert call["request_body"] == {"query": value}
+
+
+def test_escaped_backslash_does_not_join_commands(tmp_path):
+    details = {"status": "completed", "exitCode": 1}
+    command = "mcporter call lookup query:x\\\\\nfalse"
+    _, call = _dispatches(tmp_path, command, details=details)
+    assert call["request_body"] == {"query": "x\\"}
+    assert call["response_status"] == 200
+
+
+@pytest.mark.parametrize(
+    ("command", "details", "expected"),
+    [
+        (
+            "mcporter --config=run.json call lookup",
+            {"status": "completed", "exitCode": 1},
+            500,
+        ),
+        ("mcporter call 'claw-eval-demo.lookup()'", {"status": "failed"}, 500),
+        ("mcporter claw-eval-demo.lookup", {"status": "failed"}, 500),
+        ("mcporter call lookup;", {"status": "completed", "exitCode": 1}, 500),
+        ('mcporter call lookup query:"two\nlines"', {"status": "failed"}, 500),
+        ("mcporter call lookup&&(exit 1)", {"status": "completed", "exitCode": 1}, 200),
+        ("mcporter call lookup;(exit 1)", {"status": "completed", "exitCode": 1}, 200),
+        (
+            "mcporter call lookup 2>/dev/null",
+            {"status": "completed", "exitCode": 1},
+            500,
+        ),
+        (
+            "/bin/mcporter call --config config.json lookup",
+            {"status": "failed", "exitCode": 127},
+            500,
+        ),
+        ("mcporter call lookup", {"status": "failed", "exitCode": None}, 500),
+        ("mcporter call lookup", {"status": "completed", "exitCode": 0}, 200),
+        ("mcporter call lookup", {"status": "completed", "exitCode": True}, 200),
+        ("mcporter call lookup", None, 200),
+        ("mcporter call lookup && false", {"status": "completed", "exitCode": 1}, 200),
+        ("false && mcporter call lookup", {"status": "completed", "exitCode": 1}, 200),
+        ("mcporter call lookup\nfalse", {"status": "completed", "exitCode": 1}, 200),
+    ],
+)
+def test_only_standalone_calls_inherit_exec_failure(tmp_path, command, details, expected):
+    events = _dispatches(tmp_path, command, details=details)
+    assert {event["tool_name"]: event["response_status"] for event in events} == {
+        "exec": 200,
+        "lookup": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ('{"status_code":404,"content":"not found"}', 200),
+        ('{"status_code":200,"content":"article"}', 200),
+        ('{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}', 422),
+    ],
+)
+def test_foreground_warning_keeps_tool_output(tmp_path, output, expected):
+    display = "Warning: background execution is disabled\n\n" + output
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert raw["response_status"] == 200
+    assert tool["response_body"] == output
+    assert tool["response_status"] == expected
+
+
+@pytest.mark.parametrize(
+    "output, display, expected",
+    [
+        ("ok", "Error: no reply", 500),
+        ("Error: no reply", "truncated", 500),
+        ("   ", "original", 200),
+        (None, "original", 200),
+        ({"unexpected": True}, "original", 200),
+    ],
+)
+def test_foreground_error_and_fallback(tmp_path, output, display, expected):
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert tool["response_status"] == expected
+    if expected == 200:
+        assert tool["response_body"] == display
+
+
+def test_compound_exec_keeps_display_text(tmp_path):
+    details = {"status": "completed", "exitCode": 0, "aggregated": "other output"}
+    _, tool = _dispatches(
+        tmp_path, "mcporter call lookup && echo done", details=details
+    )
+    assert tool["response_body"] == "found"
+
+
+@pytest.mark.parametrize(
+    "command, details",
+    [
+        ("mcporter call lookup", None),
+        ("mcporter call lookup | cat", {"status": "completed", "exitCode": 0}),
+    ],
+)
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ('{\n  "clawEvalStatus": 404\n}', 404),
+        ('{"clawEvalStatus":503}', 503),
+        ('{"clawEvalStatus":200}', 200),
+        ('{"clawEvalStatus":"404"}', 200),
+        ('{"clawEvalStatus":404,"record":"ok"}', 200),
+        ('{"clawEvalStatus":200,"clawEvalStatus":404}', 200),
+        ('{"data":{"clawEvalStatus":404}}', 200),
+        ('{"clawEvalStatus":404}\n{}', 200),
+    ],
+)
+def test_bridge_status_without_a_tool_exit(
+    tmp_path: Path, command: str, details: dict | None, output: str, expected: int
+) -> None:
+    raw, tool = _dispatches(tmp_path, command, details=details, text=output)
+    assert raw["response_body"] == tool["response_body"] == output
+    assert raw["response_status"] == 200
+    assert tool["response_status"] == expected
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("claw-eval-demo.lookup outlook", {"query": "outlook"}),
+        ("claw-eval-demo lookup --output json 'new mail'", {"query": "new mail"}),
+        (
+            "--server claw-eval-demo --tool lookup -- https://a.test/?q=x",
+            {"query": "https://a.test/?q=x"},
+        ),
+        (
+            "claw-eval-demo.lookup --query fixed second",
+            {"query": "fixed", "folder": "second"},
+        ),
+        (
+            "claw-eval-demo.lookup first folder:sent",
+            {"query": "first", "folder": "sent"},
+        ),
+        (
+            "claw-eval-demo.lookup -- help query:literal",
+            {"query": "help", "folder": "query:literal"},
+        ),
+        ("claw-eval-demo.lookup query:fixed extra fields", {"query": "fixed"}),
+        ("--server claw-eval-demo lookup --timeout 3", {}),
+    ],
+)
+def test_mcporter_positional_requests(
+    tmp_path: Path, args: str, expected: dict[str, str]
+) -> None:
+    command = f"mcporter call {args}"
+    fields = {"query": {"type": "string"}, "folder": {"type": "string"}}
+    raw, virtual = _dispatches(tmp_path, command, fields=fields)
+    assert raw["request_body"] == {"command": command}
+    assert virtual["request_body"] == expected
+
+
+def _dispatches(
+    tmp_path: Path, command: str, *, details=None, text="found", fields=None
+) -> list[dict]:
     session = tmp_path / "session.jsonl"
     events = [
         {
@@ -108,7 +490,8 @@ def _dispatches(tmp_path: Path, command: str) -> list[dict]:
             "message": {
                 "role": "toolResult",
                 "toolCallId": "exec-1",
-                "content": [{"type": "text", "text": "found"}],
+                "details": details,
+                "content": [{"type": "text", "text": text}],
             },
         },
     ]
@@ -118,7 +501,21 @@ def _dispatches(tmp_path: Path, command: str) -> list[dict]:
     output = tmp_path / "trace.jsonl"
     task = {
         "task_id": "T001",
-        "tools": [{"name": "lookup"}],
+        "tools": [
+            {
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": fields
+                    or {
+                        "recipients": {"type": "array", "items": {"type": "string"}},
+                        "title": {"type": "string"},
+                        "ids": {"type": "array"},
+                        "numbers": {"type": "array", "items": {"type": "integer"}},
+                    },
+                },
+            }
+        ],
         "tool_endpoints": [
             {"tool_name": "lookup", "url": "http://localhost:9000/lookup"}
         ],

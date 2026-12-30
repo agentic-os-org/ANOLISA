@@ -93,12 +93,28 @@ impl Failure {
     /// The pinned file policy has been replaced; only withdrawal is allowed.
     pub const FILE_REVISION_SUPERSEDED: &str = "FILE_REVISION_SUPERSEDED";
 
+    /// The enforcer could not verify the target instance during this attempt.
+    pub const AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE: &str =
+        "AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE";
+
     /// The queue declined the notification before a backend attempt started.
     #[must_use]
     pub fn is_queue_rejection(&self) -> bool {
         matches!(
             self.code.as_str(),
             "RECONCILE_QUEUE_FULL" | "RECONCILE_QUEUE_STOPPED"
+        )
+    }
+
+    /// A competing installation may be gone at the next verified observation.
+    /// Unlike a general retry, this never authorizes withdrawal of an older revision.
+    #[must_use]
+    pub fn is_target_conflict(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "AGENTSIGHT_BINDING_CONFLICT"
+                | "AGENTSIGHT_CGROUP_BINDING_CONFLICT"
+                | "AGENTSIGHT_REGISTRATION_CONFLICT"
         )
     }
 

@@ -167,7 +167,7 @@ export { register };
 // Re-export components for external consumers
 export { BtrfsManager } from "./btrfs-manager.js";
 export { CommandExecutor } from "./commands.js";
-export { CrontabManager } from "./cron.js";
+export { CrontabManager, type CronLockError, type CronSyncDiagnostics, type CronSyncOptions } from "./cron.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export { PluginConfigManager, DEFAULT_CONFIG } from "./config.js";
 export { loadPersistedConfig, persistConfig } from "./persist.js";

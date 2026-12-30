@@ -49,9 +49,31 @@ and return to read-only diagnostics.
 - [ ] `latest_fork_usec` checked - a fork cost near or above the
       latency budget means the event loop will stall; state the expected
       stall from the last observed fork
-- [ ] Disk space under `CONFIG GET dir` checked (`df -h`) against
-      dataset size (RDB) or current AOF size (rewrite can transiently
-      need up to 2x: old + new file)
+- [ ] Confirm the target of `CONFIG GET dir`. Pass the instance's connection
+      options in their original order after `--for-df` when calling
+      `scripts/redis_persistence_dir.py`.
+      - For TCP, check the last explicit host in `-h` or `-u`. A later
+        `-u redis:///2` selects database 2 on that same host. Use `-p` or
+        a URI with an explicit host to change the port: a port-only URI
+        such as `redis://:6380/2` has an empty host, fails name resolution
+        and exits `5`. An earlier
+        `-u rediss://cache.example:6380` followed by `-u rediss:///2`
+        still targets `cache.example`.
+      - For a Unix socket (`-s`), verify the socket belongs to the intended
+        local instance.
+- [ ] Check the helper's exit status before using the directory.
+      - `0` — Run `df -h "$dir"` locally. Confirm the path is on the same
+        filesystem Redis sees, especially for a container or forwarded port.
+      - `6` — The printed directory belongs to the remote server. Run the
+        check on the host named on stderr. A matching path on the client
+        gives no evidence of free space on that server.
+      - Any other status — Stop and resolve the reported path, authentication,
+        ACL, connection, reply or argument error before proceeding.
+- [ ] Compare available space on the verified filesystem with the dataset
+      size for RDB or the current AOF size for a rewrite. The old and new
+      AOF files can temporarily occupy up to twice the current size.
+- [ ] Record `rdb_saves` or `aof_rewrites` from `INFO persistence` as a
+      baseline for the requested job
 - [ ] `rdb_last_bgsave_status` / `aof_last_bgrewrite_status` from the
       last run shown - a previous failure has a cause to fix first
       (disk full, permissions), or the new run fails the same way
@@ -175,8 +197,14 @@ and return to read-only diagnostics.
 
 ## After execution
 
-- [ ] `INFO persistence` re-checked (`rdb_last_bgsave_status`,
-      `aof_last_write_status` now clean)
+- [ ] Re-check `INFO persistence` for the requested job. Confirm a new
+      run against the baseline or log before interpreting its last status.
+      Report a queued or running operation as pending.
+      - `BGSAVE` — check `rdb_bgsave_in_progress:0`, then
+        `rdb_last_bgsave_status`
+      - `BGREWRITEAOF` — check `aof_rewrite_scheduled:0` and
+        `aof_rewrite_in_progress:0`, then `aof_last_bgrewrite_status`.
+        Report `aof_last_write_status` separately for ongoing writes
 - [ ] `INFO replication` re-checked if replication was involved
 - [ ] Disk space re-checked (AOF rewrite leaves `.old` artifacts
       transiently)
@@ -208,7 +236,8 @@ and return to read-only diagnostics.
 - `SAVE` on production - synchronous full-dump block
 - Any `DEBUG` subcommand - undocumented, unsafe (`DEBUG SLEEP` stalls the
   server, `DEBUG SET-ACTIVE-EXPIRE` changes expiry semantics)
-- Passing `-a <password>` on the redis-cli command line - visible in
+- Passing `-a <password>` on the redis-cli command line, or embedding a
+  password in a `-u` URI (including percent-encoded or bare userinfo) - visible in
   process lists and shell history; use `REDISCLI_AUTH` supplied by the
   user
 - `FLUSHALL` / `FLUSHDB` outside the confirmation gate above - an

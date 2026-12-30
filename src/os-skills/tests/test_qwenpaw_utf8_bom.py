@@ -114,6 +114,22 @@ class QwenPawUtf8BomTestCase(unittest.TestCase):
             res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
 
+    def test_bom_template_rejects_lone_surrogate_and_accepts_valid_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            skill_copy, home, stubs = Path(td) / "install-qwenpaw", Path(td) / "home", Path(td) / "stubs"
+            shutil.copytree(SKILL_DIR, skill_copy)
+            home.mkdir()
+            _create_stubs(stubs)
+            tpl = skill_copy / "reference" / "active_model.json"
+            tpl.write_bytes(b'\xef\xbb\xbf{"model": "{MODEL_NAME}", "bad": "\\ud800"}\n')
+            bad = self._run_setup(skill_copy / "scripts" / "setup.sh", home, stubs)
+            self.assertTrue(bad.returncode != 0 and "Traceback (most recent call last)" not in bad.stderr and "active_model.json" in bad.stderr)
+            tpl.write_bytes(b'\xef\xbb\xbf{"model": "{MODEL_NAME}", "ok": "\\ud83d\\ude00"}\n')
+            good = self._run_setup(skill_copy / "scripts" / "setup.sh", home, stubs)
+            self.assertEqual(good.returncode, 0, msg=good.stdout + good.stderr)
+            rendered = json.loads((home / ".qwenpaw.secret" / "providers" / "active_model.json").read_text(encoding="utf-8"))
+            self.assertEqual(rendered["ok"], "\U0001f600")
+
 
 if __name__ == "__main__":
     unittest.main()

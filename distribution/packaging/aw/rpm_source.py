@@ -153,9 +153,7 @@ def resolve_version_from_tree(
     sdk_packages: Sequence[tuple[str, str, str]],
     requested: str | None,
 ) -> str:
-    """Resolve explicit version override or verify unified version in archived tree."""
-    if requested:
-        return validate_rpm_version(requested)
+    """Verify the archived release version before applying any RPM version override."""
     crate_manifests = sorted((extracted_root / "src/aw/crates").glob("*/Cargo.toml"))
     if not crate_manifests:
         raise ValueError("archived candidate is missing src/aw/crates/*/Cargo.toml")
@@ -164,6 +162,9 @@ def resolve_version_from_tree(
         m.relative_to(extracted_root).as_posix(): _toml_section_field(m, "package", "version")
         for m in [*crate_manifests, *provider_manifests]
     }
+    for component in components[1:]:
+        manifest = f"{component}/capabilities.json"
+        versions[manifest] = json.loads((extracted_root / manifest).read_text("utf-8"))["version"]
     for kind, _, directory in sdk_packages:
         manifest = extracted_root / directory / (
             "package.json" if kind == "npm" else "pyproject.toml"
@@ -177,7 +178,7 @@ def resolve_version_from_tree(
     primary = versions.get("src/aw/crates/aw-cli/Cargo.toml")
     if not primary or any(value != primary for value in versions.values()):
         raise ValueError(f"inconsistent AW release versions in candidate: {versions}")
-    return validate_rpm_version(primary)
+    return validate_rpm_version(requested or primary)
 
 
 def resolve_release_tag(

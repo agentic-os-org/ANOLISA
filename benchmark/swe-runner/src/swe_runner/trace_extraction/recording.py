@@ -21,12 +21,15 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, trace_directory_name
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
     iter_openclaw_jsonl_traces,
+    reconstruct_openclaw_jsonl_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,28 +78,38 @@ def _publish_trace(staged: Path, target: Path) -> None:
         reservation.rmdir()
 
 
-def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
-    """Write one session trace under the instance trace directory."""
-    from swe_runner.trace_extraction.helpers import sanitize_path_component
-
-    issue_dir = Path(trace_root) / sanitize_path_component(instance_id)
+def _stage_trace(stack: ExitStack, issue_dir: Path, session_data: dict[str, Any]) -> Path:
     issue_dir.mkdir(parents=True, exist_ok=True)
     # An analyzer may enumerate trace*.json while serialization is in flight.
     # Close the complete document before it acquires a numbered name.
-    with tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-") as scratch:
-        staged = Path(scratch) / "session"
-        with open(staged, "x", encoding="utf-8") as handle:
-            json.dump(session_data, handle, indent=2, ensure_ascii=False)
-        trace_file = _next_trace_file(issue_dir)
-        index = int(trace_file.stem.removeprefix("trace"))
-        while True:
-            try:
-                _publish_trace(staged, trace_file)
-            except FileExistsError:
-                index += 1
-                trace_file = issue_dir / f"trace{index}.json"
-                continue
-            return trace_file
+    scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-"))
+    staged = Path(scratch) / "session"
+    with open(staged, "x", encoding="utf-8") as handle:
+        json.dump(session_data, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return staged
+
+
+def _publish_numbered_trace(issue_dir: Path, staged: Path) -> Path:
+    trace_file = _next_trace_file(issue_dir)
+    index = int(trace_file.stem.removeprefix("trace"))
+    while True:
+        try:
+            _publish_trace(staged, trace_file)
+        except FileExistsError:
+            index += 1
+            trace_file = issue_dir / f"trace{index}.json"
+            continue
+        return trace_file
+
+
+def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
+    """Write one session trace under the instance trace directory."""
+    resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+    issue_dir = resolved_root / trace_directory_name(instance_id)
+    with ExitStack() as stack:
+        return _publish_numbered_trace(issue_dir, _stage_trace(stack, issue_dir, session_data))
 
 
 # ---------------------------------------------------------------------------
@@ -127,25 +140,70 @@ class OpenClawJsonlTraceRecorder:
         session_instances: dict[str, str] | None = None,
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
-        recorded: list[Path] = []
-        for trace_data in iter_openclaw_jsonl_traces(
+        resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+        traces = iter_openclaw_jsonl_traces(
             profiles_root=self._profiles_root,
             profile_dirs=self._profile_dirs,
             start_ns=start_ns,
             end_ns=end_ns,
             instance_ids=instance_ids,
             session_ids=session_ids,
-        ):
+            summary_only=True,
+        )
+        # Check the whole selection before publishing even the first numbered
+        # trace. A copied transcript can have its own inode and the same ID.
+        bound_files: dict[str, str] = {}
+        for trace_data in traces:
             # Local agent IDs can lose punctuation or be truncated. Prefer the
             # original task name when the runner recorded a session binding.
             session_id = trace_data.get("session_id")
             if session_instances and isinstance(session_id, str) and session_id in session_instances:
-                trace_data["issue_id"] = session_instances[session_id]
-            instance_id = trace_data.get("issue_id")
-            if not isinstance(instance_id, str) or not instance_id:
-                continue
-            recorded.append(_write_trace_file(instance_id, trace_root, trace_data))
-        return recorded
+                bound_instance = session_instances[session_id]
+                if isinstance(bound_instance, str) and bound_instance.strip():
+                    if session_id in bound_files:
+                        raise ExtractionError(
+                            f"Multiple transcripts for session {session_id!r} bound to {bound_instance!r}: "
+                            f"{bound_files[session_id]} and {trace_data['session_file']}. "
+                            "Keep one transcript for this session and retry."
+                        )
+                    bound_files[session_id] = trace_data["session_file"]
+                    trace_data["issue_id"] = bound_instance
+
+        def reconstruct(summary: dict[str, Any]) -> dict[str, Any]:
+            if not summary.get("_recording_summary"):
+                return summary
+            session_file = summary.get("session_file")
+            if not isinstance(session_file, str):
+                raise ExtractionError("OpenClaw session reference is missing its session_file")
+            data = reconstruct_openclaw_jsonl_session(
+                Path(session_file),
+                session_ids=session_ids,
+                instance_ids=instance_ids,
+                window=(start_ns, end_ns),
+            )
+            # A replacement file can still match the selection under a sibling's ID.
+            session_id = summary.get("session_id")
+            if data is None or data.get("session_id") != session_id:
+                raise ExtractionError(f"OpenClaw session changed while recording: {session_file}")
+            if isinstance(session_id, str) and session_id in bound_files:
+                data["issue_id"] = summary["issue_id"]
+            return data
+
+        # A time-window scan can also lose a session on the second read.
+        # Publishing a prefix would leave duplicate traces for a later
+        # directory scan after the user retries.
+        pending: list[tuple[Path, Path]] = []
+        with ExitStack() as stack:
+            for summary in traces:
+                data = reconstruct(summary)
+                instance_id = data.get("issue_id")
+                if not isinstance(instance_id, str) or not instance_id.strip():
+                    continue
+                if len(traces) == 1:
+                    return [_write_trace_file(instance_id, resolved_trace_root, data)]
+                issue_dir = resolved_trace_root / trace_directory_name(instance_id)
+                pending.append((issue_dir, _stage_trace(stack, issue_dir, data)))
+            return [_publish_numbered_trace(directory, path) for directory, path in pending]
 
 
 def record_openclaw_jsonl_traces_in_window(

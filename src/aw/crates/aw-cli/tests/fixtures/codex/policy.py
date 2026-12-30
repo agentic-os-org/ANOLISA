@@ -15,6 +15,7 @@ if request["method"] == "describe":
         {"name": "scan", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "slow", "events": ["tool.before"], "effects": ["observe", "block"]},
         {"name": "retry", "events": ["tool.before"], "effects": ["observe", "block"]},
+        {"name": "compact", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
         {"name": "record", "events": ["tool.after"], "effects": ["observe", "replace_result"]},
     ]
 elif request["method"] == "invoke":
@@ -46,4 +47,7 @@ elif request["method"] == "invoke":
         reply["effects"] = [{"type": "block", "reason_code": "tokenless_retry", "text": "Retry with rtk candidate"}]
     elif op == "record" and mode in ("replace", "replace-mcp"):
         reply["effects"] = [{"type": "replace_result", "text": "AW_REDACTED_RESULT"}]
+    elif op == "compact":
+        text = event["tool"].get("result_projection", {}).get("text", "fallback")
+        reply["effects"] = [{"type": "replace_result", "text": f"COMPACTED:{text}"}]
 print(json.dumps(reply))

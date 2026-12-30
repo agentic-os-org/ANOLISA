@@ -127,7 +127,14 @@ Runtime counts remain source-reported, not proof of output identity. The
 it is `null` for synthetic inputs. Shared `content_type` values must parse as
 the production `ContentType` enum; unknown aliases and wrong types abort loading.
 Rust regex syntax is required (no lookaround or backreferences); row-level fact failures remain invalid-evidence
-and do not discard other valid measurements. The optional Headroom worker uses
+and do not discard other valid measurements.
+
+The optional Headroom worker reports a missing component as `no-entry`.
+If a component fails to import a dependency, the row is `unavailable`
+and its error identifies the import failure. Neither outcome contributes
+a compression rate.
+
+The worker uses the local Rust fact checker
 `target/release/component_cases --check-facts-stdin` for the same Rust regex
 semantics, or a binary supplied with `--fact-checker`. Requests travel through
 private stdin; stdout contains only the fact score. Without a usable checker,

@@ -1,8 +1,12 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+mod cgroup_mount;
 
 #[cfg(test)]
 mod java_application_argument_regressions {
@@ -72,6 +76,20 @@ mod java_application_argument_regressions {
     }
 
     #[test]
+    fn empty_class_path_still_occupies_one_java_argument() {
+        for option in ["-cp", "-classpath", "--class-path"] {
+            let client = format!("/usr/bin/java\0{option}\0\0Report\0kafka\0");
+            let broker = format!("java\0{option}\0\0kafka.Kafka\0elasticsearch\0");
+            assert_eq!(runtime_service_from_cmdline(&client), None, "{client:?}");
+            assert_eq!(
+                runtime_service_from_cmdline(&broker),
+                Some("kafka"),
+                "{broker:?}"
+            );
+        }
+    }
+
+    #[test]
     fn java_options_argument_file_does_not_hide_the_entrypoint() {
         for cmdline in [
             "java\0@/tmp/jvm-options.txt\0kafka.Kafka",
@@ -126,6 +144,7 @@ mod java_application_argument_regressions {
             numa_nodes: 1,
             memory_total_gb: 16,
             memory_gb_host: 16,
+            memtotal_kb: None,
             disks: vec![DiskInfo {
                 name: "fixture-java-client".into(),
                 disk_type: DiskType::HDD,
@@ -182,6 +201,10 @@ pub struct SystemInfo {
     /// apply. Equal to `memory_total_gb` unless a cgroup limit binds below
     /// it; the rules scale by `memory_total_gb`.
     pub memory_gb_host: u64,
+    /// The unrounded host MemTotal in kB, `Some` only when no cgroup limit
+    /// binds below it (`memory_total_gb` is then its floor). Rule tiers read
+    /// it through [`SystemInfo::memory_at_least_gb`]; reports keep the floor.
+    pub memtotal_kb: Option<u64>,
     pub disks: Vec<DiskInfo>,
     pub network: Vec<NetInfo>,
     pub sysctl: SysctlValues,
@@ -431,7 +454,7 @@ pub fn gather_system_info() -> Result<SystemInfo> {
     // — inside a cgroup CPU limit those rules would otherwise size their
     // recommendation for processors the workload can never run on — and the
     // host count travels with it, so the report says what was clamped.
-    let (memory_gb_host, memory_total_gb) = read_memory_total_gb()?;
+    let (memory_gb_host, memory_total_gb, memtotal_kb) = read_memory_total_gb()?;
     Ok(SystemInfo {
         kernel_version: read_kernel_version()?,
         os_distro: read_os_distro(),
@@ -441,6 +464,7 @@ pub fn gather_system_info() -> Result<SystemInfo> {
         numa_nodes: read_numa_nodes(),
         memory_total_gb,
         memory_gb_host,
+        memtotal_kb,
         disks: read_disk_info()?,
         network: read_network_info()?,
         sysctl: read_sysctl_values()?,
@@ -617,14 +641,11 @@ fn read_numa_nodes() -> usize {
 /// The host's memory and the effective value rules scale by, in whole GB,
 /// from one /proc/meminfo read: the host reading is [`effective_memory_gb`]
 /// with no limit to apply, so the two agree unless a cgroup limit binds
-/// below the host.
-fn read_memory_total_gb() -> Result<(u64, u64)> {
+/// below the host; with the unrounded MemTotal of [`memory_readings`].
+fn read_memory_total_gb() -> Result<(u64, u64, Option<u64>)> {
     let meminfo = fs::read_to_string("/proc/meminfo").context("failed to read /proc/meminfo")?;
     let host_kb = parse_meminfo_total_kb(&meminfo);
-    Ok((
-        effective_memory_gb(host_kb, 0),
-        effective_memory_gb(host_kb, read_cgroup_memory_limit_kb()),
-    ))
+    Ok(memory_readings(host_kb, read_cgroup_memory_limit_kb()))
 }
 
 /// Pure /proc/meminfo parsing: the numeric field of the MemTotal line, 0 when
@@ -660,6 +681,35 @@ fn parse_meminfo_hugepagesize_kb(content: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether an unrounded MemTotal reading belongs to the `class_gb` GiB tier
+/// a rule names. MemTotal falls short of the installed RAM by what the kernel
+/// never hands to the page allocator: the `struct page` array (64 bytes per
+/// 4 KiB page, 1.56%), firmware-reserved ranges, the kernel image and the
+/// crashkernel reservation. A 64 GiB x86-64 server reports
+/// `MemTotal: 65113764 kB` (97.0%), floored to 62, so every "≥64GB" tier
+/// compared against the floor skipped the 64 GiB hosts it was written for
+/// (likewise at 16, 32 and 128). A reading counts from 95% of the tier: that
+/// overhead stays inside it, while the common smaller sizes cannot reach it
+/// even before any overhead is taken (61 of 64 GiB, 122 of 128, 15.25 of 16
+/// are at most 95.3%; 60, 56, 120 and 30 lower still).
+pub fn memtotal_in_class(memtotal_kb: u64, class_gb: u64) -> bool {
+    memtotal_kb.saturating_mul(20) >= class_gb.saturating_mul(19 * 1024 * 1024)
+}
+
+/// The host and the effective memory in whole GB ([`effective_memory_gb`]),
+/// and the unrounded host MemTotal when it, not a cgroup limit, is what the
+/// rules scale by. A binding limit is an exact size the operator chose, so it
+/// carries no MemTotal for [`memtotal_in_class`] to measure, even when it
+/// floors to the same GB as the host.
+fn memory_readings(host_kb: u64, cgroup_kb: u64) -> (u64, u64, Option<u64>) {
+    let limited = cgroup_kb > 0 && cgroup_kb < host_kb;
+    (
+        effective_memory_gb(host_kb, 0),
+        effective_memory_gb(host_kb, cgroup_kb),
+        (!limited && host_kb > 0).then_some(host_kb),
+    )
+}
+
 /// Effective memory in whole GB: the cgroup limit only when it is a real
 /// limit that is smaller than the host; floored to GB; never 0 when any RAM
 /// exists (the sub-1GB clamp — a 0 here would mis-scale every memory rule,
@@ -693,8 +743,21 @@ fn read_cgroup_memory_limit_kb() -> u64 {
 /// answered from the mount-root approximation instead of the chain that
 /// binds the process.
 fn read_cgroup_memory_limit_kb_at(root: &Path, self_cgroup_path: &Path) -> u64 {
-    let self_cgroup = fs::read(self_cgroup_path).unwrap_or_default();
+    let self_cgroup = cgroup_mount::read_membership(root, self_cgroup_path);
     cgroup_memory_limit_kb_from(root, &self_cgroup)
+}
+
+/// The 0:: membership is relative to the cgroup2 mount. On hybrid systems
+/// that mount sits beside the v1 controller directories. Prefer a native
+/// mount at the root even when it contains a job named `unified`.
+fn cgroup_v2_mount(root: &Path) -> PathBuf {
+    if matches!(root.join("cgroup.controllers").try_exists(), Ok(false)) {
+        let unified = root.join("unified");
+        if unified.join("cgroup.controllers").is_file() {
+            return unified;
+        }
+    }
+    root.to_path_buf()
 }
 
 /// The memory limit that binds a process: the smallest real limit from its
@@ -719,20 +782,24 @@ fn read_cgroup_memory_limit_kb_at(root: &Path, self_cgroup_path: &Path) -> u64 {
 /// a directory that does not exist — the walk would fail on every level and
 /// the approximation below would silently answer instead.
 fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     // cgroup v2: the "0::<path>" line. Preferred over v1, mirroring the
     // root-file order, but only when the chain actually offers memory.max —
     // a hybrid host delegates the memory controller to v1, so the v2 walk
     // finds no file at all and must not answer "no limit" from that.
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
-        if let Some(kb) = chain_min_value(root, &rel, "memory.max", cgroup_v2_limit_kb) {
+        if let Some(kb) = chain_min_value(&v2, &rel, "memory.max", cgroup_v2_limit_kb) {
             return kb;
         }
     }
-    // cgroup v1: the line of the memory controller, walked under the
-    // controller's own mount (`/sys/fs/cgroup/memory`).
+    let memory_root = if is_v1_mount(root) {
+        root.to_path_buf()
+    } else {
+        root.join("memory")
+    };
     if let Some(rel) = cgroup_v1_relative_path(self_cgroup) {
         if let Some(kb) = chain_min_value(
-            &root.join("memory"),
+            &memory_root,
             &rel,
             "memory.limit_in_bytes",
             cgroup_v1_limit_kb_from_content,
@@ -743,16 +810,23 @@ fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
     // No navigable /proc/self/cgroup (unreadable, or a layout the walks
     // cannot follow): the root files remain the best approximation — the
     // pre-existing behaviour.
-    if let Some(kb) = chain_min_value(root, Path::new("/"), "memory.max", cgroup_v2_limit_kb) {
+    if let Some(kb) = chain_min_value(&v2, Path::new("/"), "memory.max", cgroup_v2_limit_kb) {
         return kb;
     }
     chain_min_value(
-        &root.join("memory"),
+        &memory_root,
         Path::new("/"),
         "memory.limit_in_bytes",
         cgroup_v1_limit_kb_from_content,
     )
     .unwrap_or(0)
+}
+
+/// A single v1 hierarchy can be mounted directly at /sys/fs/cgroup
+/// (cgroups(7), "Mounting v1 controllers"). Its root has the v1-only
+/// tasks file. Names like cpu or memory below it would be child cgroups.
+fn is_v1_mount(root: &Path) -> bool {
+    root.join("tasks").is_file()
 }
 
 /// `/proc/self/cgroup` lines as raw byte slices: split on '\n' with one
@@ -917,7 +991,7 @@ fn read_cgroup_cpu_limit_cores() -> u64 {
 /// and a strict read turned the whole membership file into the empty string,
 /// silently answering from the mount-root approximation.
 fn read_cgroup_cpu_limit_cores_at(root: &Path, self_cgroup_path: &Path) -> u64 {
-    let self_cgroup = fs::read(self_cgroup_path).unwrap_or_default();
+    let self_cgroup = cgroup_mount::read_membership(root, self_cgroup_path);
     cgroup_cpu_limit_cores_from(root, &self_cgroup)
 }
 
@@ -942,8 +1016,9 @@ fn cgroup_cpu_limit_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
 }
 
 fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
-        if let Some(cores) = cpu_chain_limit(root, &rel, true) {
+        if let Some(cores) = cpu_chain_limit(&v2, &rel, true) {
             return cores;
         }
     }
@@ -957,12 +1032,15 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
             .any(|c| c == b"cpu")
             .then(|| path_from_bytes(rel))
     });
-    // The common v1 layouts mount cpu alone or together with cpuacct.
-    let v1_roots = [
-        root.join("cpu"),
-        root.join("cpu,cpuacct"),
-        root.join("cpuacct,cpu"),
-    ];
+    let v1_roots = if is_v1_mount(root) {
+        vec![root.to_path_buf()]
+    } else {
+        vec![
+            root.join("cpu"),
+            root.join("cpu,cpuacct"),
+            root.join("cpuacct,cpu"),
+        ]
+    };
     if let Some(rel) = cpu_rel {
         for cpu_root in &v1_roots {
             if let Some(cores) = cpu_chain_limit(cpu_root, &rel, false) {
@@ -971,7 +1049,7 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
         }
     }
     // Preserve the root approximation when membership cannot be followed.
-    if let Some(cores) = cpu_chain_limit(root, Path::new("/"), true) {
+    if let Some(cores) = cpu_chain_limit(&v2, Path::new("/"), true) {
         return cores;
     }
     v1_roots
@@ -1005,25 +1083,31 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
 /// answered 8. The ancestor walk stays as the fallback for a cgroup whose own
 /// file is absent or empty (an empty mask means "inherit", not "no CPUs").
 fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
         // The membership path is absolute-looking and relative to the mount
         // (cgroup_membership_dir strips the leading separators); joining it
         // verbatim would read the host's root instead of the fixture's.
-        let own_dir = root.join(cgroup_membership_dir(&rel));
+        let own_dir = v2.join(cgroup_membership_dir(&rel));
         if let Some(cpus) = own_cpuset_mask(&own_dir, "cpuset.cpus.effective") {
             return cpus;
         }
-        if let Some(cpus) = chain_min_value(root, &rel, "cpuset.cpus.effective", cpuset_mask_cpus) {
+        if let Some(cpus) = chain_min_value(&v2, &rel, "cpuset.cpus.effective", cpuset_mask_cpus) {
             return cpus;
         }
     }
+    let cpuset_root = if is_v1_mount(root) {
+        root.to_path_buf()
+    } else {
+        root.join("cpuset")
+    };
     if let Some(rel) = cgroup_v1_controller_relative_path(self_cgroup, "cpuset") {
-        let own_dir = root.join("cpuset").join(cgroup_membership_dir(&rel));
+        let own_dir = cpuset_root.join(cgroup_membership_dir(&rel));
         if let Some(cpus) = own_cpuset_mask(&own_dir, "cpuset.effective_cpus") {
             return cpus;
         }
         if let Some(cpus) = chain_min_value(
-            &root.join("cpuset"),
+            &cpuset_root,
             &rel,
             "cpuset.effective_cpus",
             cpuset_mask_cpus,
@@ -1035,7 +1119,7 @@ fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
     // bounds what the process may use — the container root in the common
     // private-cgroup-namespace case.
     if let Some(cpus) = chain_min_value(
-        root,
+        &v2,
         Path::new("/"),
         "cpuset.cpus.effective",
         cpuset_mask_cpus,
@@ -1043,7 +1127,7 @@ fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
         return cpus;
     }
     chain_min_value(
-        &root.join("cpuset"),
+        &cpuset_root,
         Path::new("/"),
         "cpuset.effective_cpus",
         cpuset_mask_cpus,
@@ -1209,8 +1293,7 @@ pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
 
             let dir = entry.path();
             let disk_type = detect_disk_type(&dir, &name);
-            let scheduler = read_current_scheduler(&dir);
-            let available_schedulers = read_available_schedulers(&dir);
+            let (scheduler, available_schedulers) = read_scheduler_info(&dir);
             let nr_requests = read_nr_requests(&dir);
             let read_ahead_kb = read_read_ahead_kb(&dir);
             let rq_affinity = read_rq_affinity(&dir);
@@ -1256,26 +1339,50 @@ pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
 /// and was typed HDD while its disks read SSD. [`md_member_disk_names`] closes
 /// that gap from the array's own `slaves` directory.
 fn resolve_md_array_types(disks: &mut [DiskInfo], block_dir: &Path) {
-    for index in 0..disks.len() {
-        let name = disks[index].name.clone();
-        if !name.starts_with("md") || disks[index].disk_type != DiskType::HDD {
+    // A member may itself be an array. Snapshot the links once so resolving
+    // a stack never has to reread sysfs or reorder the inventory.
+    let mut pending = Vec::new();
+    for (index, disk) in disks.iter().enumerate() {
+        if !disk.name.starts_with("md") || disk.disk_type != DiskType::HDD {
             continue;
         }
 
-        let member_disks = md_member_disk_names(&block_dir.join(&name));
-        let mut members = 0usize;
-        let mut solid_state = true;
-        for member in disks.iter() {
-            if member.holders.iter().any(|holder| holder == &name)
-                || member_disks.iter().any(|disk| disk == &member.name)
-            {
-                members += 1;
-                solid_state &= matches!(member.disk_type, DiskType::SSD | DiskType::NVMe);
+        let Some(mut unaccounted) = md_member_disk_names(&block_dir.join(&disk.name)) else {
+            continue;
+        };
+        let mut members = Vec::new();
+        for (i, member) in disks.iter().enumerate() {
+            if unaccounted.remove(&member.name) || member.holders.contains(&disk.name) {
+                members.push(i);
             }
         }
+        // A device-mapper volume is excluded from the inventory. Its own
+        // queue can confirm non-rotational media. Otherwise a visible SSD
+        // alone cannot override the array's rotational flag.
+        let mapped_ssd = |name: &String| {
+            name.starts_with("dm-")
+                && read_sysfs_u64(&block_dir.join(name).join("queue/rotational")) == Some(0)
+        };
+        if !members.is_empty() && unaccounted.iter().all(mapped_ssd) {
+            pending.push((index, members));
+        }
+    }
 
-        if members > 0 && solid_state {
-            disks[index].disk_type = DiskType::SSD;
+    // Only a newly resolved child can change its parent's answer. Stop on
+    // a pass without progress, even if the links form a cycle.
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|(index, members)| {
+            let solid_state = members
+                .iter()
+                .all(|&i| matches!(disks[i].disk_type, DiskType::SSD | DiskType::NVMe));
+            if solid_state {
+                disks[*index].disk_type = DiskType::SSD;
+            }
+            !solid_state
+        });
+        if pending.len() == before {
+            break;
         }
     }
 }
@@ -1287,16 +1394,20 @@ fn resolve_md_array_types(disks: &mut [DiskInfo], block_dir: &Path) {
 /// — and its kobject then lives under the whole disk's, so the disk the
 /// inventory holds is the parent directory. The whole-disk member itself
 /// resolves to its own directory.
-fn md_member_disk_names(md_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(md_dir.join("slaves")) else {
-        return Vec::new();
+///
+/// Keep holder-only layouts working. If a listed link cannot be resolved,
+/// the remaining links provide only a partial view of the array.
+fn md_member_disk_names(md_dir: &Path) -> Option<HashSet<String>> {
+    let entries = match fs::read_dir(md_dir.join("slaves")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
     };
     entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let target = fs::canonicalize(entry.path()).ok()?;
+        .map(|entry| {
+            let target = fs::canonicalize(entry.ok()?.path()).ok()?;
             let name = target.file_name()?.to_string_lossy().to_string();
-            if target.join("partition").exists() {
+            if target.join("partition").try_exists().ok()? {
                 Some(target.parent()?.file_name()?.to_string_lossy().to_string())
             } else {
                 Some(name)
@@ -1377,13 +1488,20 @@ fn is_emulated_virtual_disk(dir: &Path) -> bool {
     IDENTITIES.contains(&(vendor.as_str(), model.as_str()))
 }
 
-fn read_current_scheduler(dir: &Path) -> String {
+fn read_scheduler_info(dir: &Path) -> (String, Vec<String>) {
     let path = dir.join("queue/scheduler");
     // Current scheduler is enclosed in brackets: "none [mq-deadline] bfq"
-    fs::read_to_string(&path).map_or_else(
-        |_| "unknown".to_string(),
-        |c| active_option(&c).unwrap_or_else(|| c.trim().to_string()),
-    )
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            let scheduler = active_option(&content).unwrap_or_else(|| content.trim().to_string());
+            let available_schedulers = content
+                .split_whitespace()
+                .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
+                .collect();
+            (scheduler, available_schedulers)
+        }
+        Err(_) => ("unknown".to_string(), Vec::new()),
+    }
 }
 
 /// The ACTIVE option of a sysfs list file: the token in brackets, wherever it
@@ -1399,16 +1517,14 @@ fn active_option(content: &str) -> Option<String> {
         .map(|t| t[1..t.len() - 1].to_string())
 }
 
+#[allow(dead_code)]
+fn read_current_scheduler(dir: &Path) -> String {
+    read_scheduler_info(dir).0
+}
+
+#[allow(dead_code)]
 fn read_available_schedulers(dir: &Path) -> Vec<String> {
-    let path = dir.join("queue/scheduler");
-    if let Ok(content) = fs::read_to_string(&path) {
-        content
-            .split_whitespace()
-            .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
-            .collect()
-    } else {
-        Vec::new()
-    }
+    read_scheduler_info(dir).1
 }
 
 fn read_nr_requests(dir: &Path) -> Option<u64> {
@@ -1490,8 +1606,14 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
     // that only forwards a piece of plumbing — a VLAN over a pair end, a
     // bridge whose only port is one — shows the same fixed rate, so the skip
     // below is transitive (see the propagation after the loop).
-    let mut plumbing: Vec<String> = Vec::new();
-    let mut kept: Vec<(String, u64, Vec<String>)> = Vec::new();
+    // Two distinct interface names can have the same lossy display
+    // string. Keep the kernel bytes for membership and sysfs lookups.
+    let mut plumbing: Vec<OsString> = Vec::new();
+    let report = |name: &OsStr, speed_mbps| NetInfo {
+        name: name.to_string_lossy().into_owned(),
+        speed_mbps,
+    };
+    let mut kept = Vec::new();
 
     if let Ok(entries) = fs::read_dir(net_dir) {
         let entries: Vec<fs::DirEntry> = entries.filter_map(|e| e.ok()).collect();
@@ -1501,7 +1623,8 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             .filter_map(|entry| read_sysfs_u64(&entry.path().join("ifindex")))
             .collect();
         for entry in &entries {
-            let name = entry.file_name().to_string_lossy().to_string();
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
             // The tun driver creates tun/tap devices and reports a fixed
             // SPEED_10000 for every one of them — `tun_setup()` seeds the link
             // ksettings with `tun_default_link_ksettings()` (v6.6
@@ -1545,13 +1668,13 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             // collide with a local one.
             let peer_is_external = link_peer_leaves_namespace(&entry.path(), &local_ifindexes);
             if name == "lo"
-                || name.starts_with("veth")
-                || name.starts_with("br-")
-                || name.starts_with("virbr")
+                || bytes.starts_with(b"veth")
+                || bytes.starts_with(b"br-")
+                || bytes.starts_with(b"virbr")
                 || name == "docker0"
                 || name == "bonding_masters"
-                || name.starts_with("tun")
-                || name.starts_with("tap")
+                || bytes.starts_with(b"tun")
+                || bytes.starts_with(b"tap")
                 || is_tun_device
                 || is_veth_end
                 || peer_is_external
@@ -1560,7 +1683,8 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
                 continue;
             }
 
-            kept.push((name, speed_mbps, lower_link_names(&entry.path())));
+            let lowers = lower_link_names(&entry.path());
+            kept.push((name, speed_mbps, lowers));
         }
 
         // The skip is transitive because the rate is. A VLAN and a bridge do
@@ -1584,28 +1708,79 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
         // in the list with its own rate. A genuinely faster bridge (25/40 G)
         // does not equal the veth default and keeps its reading.
         loop {
-            let mut survivors: Vec<(String, u64, Vec<String>)> = Vec::new();
-            let mut dropped = false;
-            for (name, speed_mbps, lowers) in kept {
-                let plumbing_reading = lowers.iter().any(|lower| plumbing.contains(lower));
-                if !lowers.is_empty()
-                    && (lowers.iter().all(|lower| plumbing.contains(lower))
-                        || (speed_mbps == VETH_SPEED_MBPS && plumbing_reading))
+            let mut dropped = Vec::new();
+            for (name, speed, lowers) in &kept {
+                if !lowers.iter().any(|lower| plumbing.contains(lower)) {
+                    continue;
+                }
+                let dir = net_dir.join(name);
+                let speed_mbps = *speed;
+                let is_bond = dir.join("bonding").is_dir();
+                // bond_ethtool_get_link_ksettings can SUM transmitting ports
+                // (Linux v6.6 drivers/net/bonding/bond_main.c:5337-5357).
+                // A 1 GbE port plus a veth can therefore report 11000. A
+                // standby veth need not contribute at all. Check whether the
+                // remaining ports could supply the reported aggregate. A
+                // bridge over that bond can inherit the same inflated speed
+                // even with another real port, but takes a maximum, not a sum.
+                let exceeds_ports = || {
+                    let limit = lowers
+                        .iter()
+                        .filter(|lower| !plumbing.contains(lower))
+                        .try_fold(0_u64, |sum, lower| {
+                            // A down member can stay attached with unreadable
+                            // speed. It cannot transmit, so it adds zero.
+                            if is_bond && bond_member_inactive(&net_dir.join(lower)) {
+                                return Some(sum);
+                            }
+                            let (_, port_speed, _) = kept.iter().find(|(p, ..)| p == lower)?;
+                            // An unknown rate on a possible contributor still
+                            // prevents us from bounding the aggregate.
+                            (*port_speed > 0).then(|| {
+                                if is_bond {
+                                    sum.saturating_add(*port_speed)
+                                } else {
+                                    sum.max(*port_speed)
+                                }
+                            })
+                        });
+                    limit.is_some_and(|max| speed_mbps > max)
+                };
+                // Two 5 GbE ports can also supply exactly 10000. When the
+                // virtual members are all down or on standby, none supplied
+                // that reading. Unknown state keeps the existing filter.
+                let fixed_virtual_rate = speed_mbps == VETH_SPEED_MBPS
+                    && (!is_bond
+                        || lowers.iter().any(|lower| {
+                            plumbing.contains(lower) && !bond_member_inactive(&net_dir.join(lower))
+                        }));
+                if lowers.iter().all(|lower| plumbing.contains(lower))
+                    || fixed_virtual_rate
+                    || (speed_mbps >= VETH_SPEED_MBPS
+                        && (is_bond || dir.join("bridge").is_dir())
+                        && exceeds_ports())
                 {
-                    plumbing.push(name);
-                    dropped = true;
-                } else {
-                    survivors.push((name, speed_mbps, lowers));
+                    // Hide the raw rate from upper links, but keep the part
+                    // verified on the bond itself for multi-port tuning.
+                    if is_bond && speed_mbps > VETH_SPEED_MBPS {
+                        if let Some(speed_mbps) =
+                            physical_bond_sum(&dir, lowers, &plumbing, speed_mbps)
+                        {
+                            nets.push(report(name, speed_mbps));
+                        }
+                    }
+                    dropped.push(name.clone());
                 }
             }
-            kept = survivors;
-            if !dropped {
+            if dropped.is_empty() {
                 break;
             }
+            kept.retain(|(name, ..)| !dropped.contains(name));
+            plumbing.extend(dropped);
         }
         nets.extend(
             kept.into_iter()
-                .map(|(name, speed_mbps, _)| NetInfo { name, speed_mbps }),
+                .map(|(name, speed, _)| report(&name, speed)),
         );
     }
 
@@ -1736,13 +1911,59 @@ fn has_lower_link(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|entries| {
         entries
             .filter_map(|e| e.ok())
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))
+            .any(|entry| entry.file_name().as_bytes().starts_with(b"lower_"))
     })
+}
+
+/// Recover a real aggregate only if the active members reproduce the kernel
+/// reading exactly. A single port already has its own inventory entry.
+fn physical_bond_sum(
+    bond: &Path,
+    lowers: &[OsString],
+    excluded: &[OsString],
+    reported: u64,
+) -> Option<u64> {
+    let mut physical = 0_u64;
+    let mut fastest = 0;
+    let mut total = 0_u64;
+    for name in lowers {
+        let mut link = OsString::from("lower_");
+        link.push(name);
+        let port = bond.join(link);
+        let status = port.join("bonding_slave");
+        let state = fs::read_to_string(status.join("state")).ok()?;
+        let link = fs::read_to_string(status.join("mii_status")).ok()?;
+        match (state.trim(), link.trim()) {
+            ("backup", _) | (_, "down") => continue,
+            ("active", "up") => {}
+            _ => return None,
+        }
+        let speed = read_speed_mbps(&port);
+        if speed == 0 {
+            return None;
+        }
+        total = total.checked_add(speed)?;
+        if !excluded.contains(name) {
+            if !port.join("device").exists() {
+                return None;
+            }
+            physical += speed;
+            fastest = fastest.max(speed);
+        }
+    }
+    (reported == total && physical > fastest).then_some(physical)
+}
+
+/// Linux excludes backup and down members from the sum (`bond_slave_can_tx`).
+fn bond_member_inactive(dir: &Path) -> bool {
+    let status = dir.join("bonding_slave");
+    fs::read_to_string(status.join("mii_status")).is_ok_and(|s| s.trim() == "down")
+        || fs::read_to_string(status.join("state")).is_ok_and(|s| s.trim() == "backup")
 }
 
 /// The names of the devices `dir`'s interface reports the link state of: its
 /// `lower_<name>` adjacency links ([`has_lower_link`]).
-fn lower_link_names(dir: &Path) -> Vec<String> {
+fn lower_link_names(dir: &Path) -> Vec<OsString> {
     fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -1750,9 +1971,9 @@ fn lower_link_names(dir: &Path) -> Vec<String> {
                 .filter_map(|entry| {
                     entry
                         .file_name()
-                        .to_string_lossy()
-                        .strip_prefix("lower_")
-                        .map(str::to_string)
+                        .as_bytes()
+                        .strip_prefix(b"lower_")
+                        .map(|name| OsStr::from_bytes(name).to_owned())
                 })
                 .collect()
         })
@@ -1974,11 +2195,7 @@ fn cmdline_names_helper<'a>(args: impl Iterator<Item = &'a str>) -> bool {
         // config.yaml` is the Prometheus JMX exporter's documented standalone
         // form — a collector whose jar carries no "exporter" token, which is
         // how a metrics-only host kept being detected as a Java workload.
-        return args
-            .iter()
-            .position(|a| *a == "-jar")
-            .and_then(|i| args.get(i + 1))
-            .is_some_and(|&jar| jvm_jar_names_helper(jar));
+        return java_launch_jar(&args[1..]).is_some_and(jvm_jar_names_helper);
     }
     false
 }
@@ -1991,25 +2208,48 @@ fn is_shell_program(program: &str) -> bool {
     )
 }
 
-/// The script argument of an interpreter command line, when the first argument
-/// after the interpreter names a file rather than an option or an inline
-/// payload.
-///
-/// A shebang exec is rewritten by the kernel to
-/// `[interpreter, (optional arg), script, ...]` (`fs/binfmt_script.c`), for
-/// every interpreter, not only shells. The script is the program being run, so
-/// the collector/tool filters have to look at it: `python3
-/// /opt/kafka_exporter.py` is a collector even though argv[0] is the
-/// interpreter. `-c`/`-m`/`-e` payloads and option values are not script
-/// paths, so a leading `-` answers `None`; the common direct form is covered
-/// without guessing which options take a value.
+/// Only Python options before the script count. In a cluster such as
+/// `-uWignore`, the rest of the word is the argument to `-W`.
+fn python_script<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "--" => return words.next(),
+            "-" => return None,
+            "--check-hash-based-pycs" => {
+                words.next()?;
+                continue;
+            }
+            _ if !word.starts_with('-') => return Some(word),
+            _ => {}
+        }
+        let mut options = word[1..].chars();
+        while let Some(option) = options.next() {
+            match option {
+                'c' | 'm' => return None,
+                'W' | 'X' => {
+                    if options.as_str().is_empty() {
+                        words.next()?;
+                    }
+                    break;
+                }
+                _ if "bBdEiIOPqRsSuvx".contains(option) => {}
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+/// Find the interpreter's script without inspecting arguments passed to it.
+/// For non-Python interpreters only handle the direct script form.
 fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<&'a str> {
     let basename = program.rsplit('/').next().unwrap_or(program);
-    let interpreter = is_shell_program(program)
-        || matches!(
-            basename,
-            "python" | "python3" | "node" | "nodejs" | "ruby" | "perl"
-        );
+    if matches!(basename, "python" | "python3") {
+        return python_script(args.get(1..)?);
+    }
+    let interpreter =
+        is_shell_program(program) || matches!(basename, "node" | "nodejs" | "ruby" | "perl");
     if !interpreter {
         return None;
     }
@@ -2154,10 +2394,17 @@ fn is_service_tool(pid: &str) -> bool {
 /// Pure core of [`is_service_tool`], assertable against a synthetic command
 /// line the way [`runtime_service_from_cmdline`] is.
 fn cmdline_names_service_tool(cmdline: &str) -> bool {
-    let args: Vec<&str> = cmdline.split('\0').filter(|arg| !arg.is_empty()).collect();
+    let mut args: Vec<&str> = cmdline
+        .split('\0')
+        .skip_while(|arg| arg.is_empty())
+        .collect();
     let Some(&program) = args.first() else {
         return false;
     };
+    // An empty argument may be the operand of a Python option.
+    if !matches!(program.rsplit('/').next(), Some("python" | "python3")) {
+        args.retain(|arg| !arg.is_empty());
+    }
     let next = args.get(1).copied();
     if program_names_service_tool(program) {
         return true;
@@ -2170,8 +2417,6 @@ fn cmdline_names_service_tool(cmdline: &str) -> bool {
         // host.
         return next != Some("server");
     }
-    // A script is run by an interpreter, and the kernel puts its path in the
-    // first argument after the interpreter for every shebang, not only `sh`.
     interpreter_script(program, &args).is_some_and(program_names_service_tool)
 }
 
@@ -2179,6 +2424,61 @@ fn cmdline_names_service_tool(cmdline: &str) -> bool {
 /// the server, the client tools and the keeper all share.
 fn program_is_clickhouse_multi_call(program: &str) -> bool {
     program.rsplit('/').next().unwrap_or(program) == "clickhouse"
+}
+
+// Both the collector filter and the service matcher must step over the
+// same option values before deciding which program the launcher runs.
+fn launcher_option_takes_value(arg: &str, java: bool) -> bool {
+    matches!(arg, "-cp" | "-classpath" | "--class-path")
+        || (java
+            && matches!(
+                arg,
+                "-p" | "--module-path"
+                    | "--upgrade-module-path"
+                    | "--add-modules"
+                    | "--limit-modules"
+                    | "--add-exports"
+                    | "--add-opens"
+                    | "--add-reads"
+                    | "--patch-module"
+                    | "--enable-native-access"
+                    | "--source"
+            ))
+}
+
+fn is_argument_file(value: &str) -> bool {
+    value.len() > 1 && value.starts_with('@') && !value.starts_with("@@")
+}
+
+// Once Java selects a class, source file or module, a later -jar belongs
+// to the application. Keep empty option values in their original slots.
+fn java_launch_jar<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut args = args.iter().copied();
+    let mut argument_files_enabled = true;
+    while let Some(arg) = args.next() {
+        if arg == "-jar" {
+            return args.next();
+        }
+        if matches!(arg, "-m" | "--module") || arg.starts_with("--module=") {
+            return None;
+        }
+        if arg == "--disable-@files" {
+            argument_files_enabled = false;
+            continue;
+        }
+        let takes_value = launcher_option_takes_value(arg, true);
+        let value = if takes_value { args.next()? } else { arg };
+        if argument_files_enabled && is_argument_file(value) {
+            // An unexpanded file can supply part of an option. Keep the
+            // previous scan when the launch boundary is unknown.
+            args.find(|&value| value == "-jar")?;
+            return args.next();
+        }
+        if !takes_value && !arg.starts_with('-') {
+            return None;
+        }
+    }
+    None
 }
 
 /// Whether the jar a JVM runs names a metrics collector. The Prometheus JMX
@@ -2387,19 +2687,24 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
     // Java exposes one entrypoint; retain the existing candidate scan for
     // other runtimes whose launch contracts differ.
     let mut candidates: Vec<&str> = Vec::new();
-    let nonempty: fn(&&str) -> bool = |value| !value.is_empty();
-    let mut args = cmdline.split('\0').filter(nonempty);
-    let is_java = args
-        .clone()
+    // An empty Java class path is still the operand of -cp. Dropping it
+    // consumes the main class instead and promotes an application argument
+    // to the entrypoint. Keep the legacy scan for other runtimes and @files.
+    let arguments = |keep_empty: bool| {
+        cmdline
+            .split_terminator('\0')
+            .skip_while(|arg| arg.is_empty())
+            .filter(move |arg| keep_empty || !arg.is_empty())
+    };
+    let is_java = arguments(false)
         .next()
         .is_some_and(|program| program.rsplit('/').next() == Some("java"));
+    let mut args = arguments(is_java);
     if is_java {
         let _ = args.next();
     }
     let mut bound_java_entrypoint = is_java;
     let mut argument_files_enabled = true;
-    let is_argument_file =
-        |value: &str| value.len() > 1 && value.starts_with('@') && !value.starts_with("@@");
     while let Some(arg) = args.next() {
         if bound_java_entrypoint && arg == "--disable-@files" {
             argument_files_enabled = false;
@@ -2409,7 +2714,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
             // on the command line. Preserve the old scan instead of guessing.
             bound_java_entrypoint = false;
             candidates.clear();
-            args = cmdline.split('\0').filter(nonempty);
+            args = arguments(false);
             continue;
         } else if bound_java_entrypoint && arg.starts_with("-D") {
             // An application started by a generic launcher carries its identity
@@ -2422,7 +2727,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(entrypoint) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = arguments(false);
                     continue;
                 }
                 candidates.push(entrypoint);
@@ -2433,31 +2738,14 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
         } else if bound_java_entrypoint && arg.starts_with("--module=") {
             candidates.push(&arg["--module=".len()..]);
             break;
-        } else if arg == "-cp"
-            || arg == "-classpath"
-            || arg == "--class-path"
-            || (bound_java_entrypoint
-                && matches!(
-                    arg,
-                    "-p" | "--module-path"
-                        | "--upgrade-module-path"
-                        | "--add-modules"
-                        | "--limit-modules"
-                        | "--add-exports"
-                        | "--add-opens"
-                        | "--add-reads"
-                        | "--patch-module"
-                        | "--enable-native-access"
-                        | "--source"
-                ))
-        {
+        } else if launcher_option_takes_value(arg, bound_java_entrypoint) {
             // Search paths and JVM option values describe the launch
             // environment, not the application entrypoint.
             if let Some(value) = args.next() {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(value) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = arguments(false);
                 }
             }
         } else if !arg.starts_with('-') {
@@ -2582,6 +2870,16 @@ fn token_run_contains(haystack: &[String], needle: &[String]) -> bool {
 }
 
 impl SystemInfo {
+    /// Whether the memory the rules scale by reaches the `gb` GiB tier a rule
+    /// names ("大内存机器（≥64GB）"). The floored reading decides as before; a
+    /// host MemTotal short of it is measured against the tier by
+    /// [`memtotal_in_class`]. A binding cgroup limit carries no MemTotal and
+    /// gets no allowance. This only picks the rule tier: it does not claim the
+    /// tier's size is available, and `memory_total_gb` is unchanged.
+    pub fn memory_at_least_gb(&self, gb: u64) -> bool {
+        self.memory_total_gb >= gb || self.memtotal_kb.is_some_and(|kb| memtotal_in_class(kb, gb))
+    }
+
     /// Whether the sampled process list contains `pattern` as a whole process
     /// name or as the role prefix of one.
     ///
@@ -2667,6 +2965,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 1,
             memory_gb_host: 1,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
@@ -2696,6 +2995,47 @@ mod tests {
         // reading clamped down to the cgroup limit, nothing else.
         assert!(info.cpu_cores_host >= info.cpu_cores);
         assert!(info.memory_gb_host >= info.memory_total_gb);
+    }
+
+    #[test]
+    fn md_needs_evidence_for_every_listed_member() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = device_tree(&[
+            ("md0/queue/", ""),
+            ("md0/queue/rotational", "1"),
+            ("md0/slaves/", ""),
+            ("vda/queue/", ""),
+            ("vda/queue/rotational", "1"),
+            ("dm-0/queue/", ""),
+        ]);
+        let slaves = root.join("md0/slaves");
+        for name in ["vda", "dm-0"] {
+            symlink(root.join(name), slaves.join(name))?;
+        }
+
+        // vda counts as solid-state despite its flag. Its mapped peer is
+        // absent from the inventory, so the peer's own queue must agree.
+        let flag = root.join("dm-0/queue/rotational");
+        let medium = || -> Result<DiskType> {
+            let disks = read_disk_info_from(&root)?;
+            assert!(!disks.iter().any(|d| d.name == "dm-0"));
+            Ok(disks
+                .into_iter()
+                .find(|d| d.name == "md0")
+                .unwrap()
+                .disk_type)
+        };
+        fs::write(&flag, "1\n")?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::write(&flag, "0\n")?;
+        assert_eq!(medium()?, DiskType::SSD);
+        fs::remove_file(flag)?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::remove_dir_all(root.join("dm-0"))?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     /// A virtual-disk member of an md array reports `rotational=1`, so the
@@ -2844,6 +3184,52 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nested_md_array_medium_is_independent_of_discovery_order() {
+        let dir = device_tree(&[]);
+        let member = |name: &str, disk_type: DiskType, holder: &str| DiskInfo {
+            name: name.into(),
+            disk_type,
+            scheduler: String::new(),
+            available_schedulers: vec![],
+            nr_requests: None,
+            read_ahead_kb: None,
+            rq_affinity: None,
+            hidden: false,
+            holders: vec![holder.into()],
+        };
+        // md0 spans two arrays. One branch has another md layer, so even
+        // two passes in parent-first order would miss the topmost device.
+        for children_first in [false, true] {
+            let mut disks = [
+                member("md0", DiskType::HDD, "dm-0"),
+                member("md1", DiskType::HDD, "md0"),
+                member("md2", DiskType::HDD, "md0"),
+                member("md3", DiskType::HDD, "md1"),
+                member("vda", DiskType::SSD, "md3"),
+                member("vdb", DiskType::SSD, "md2"),
+                member("md4", DiskType::HDD, "dm-1"),
+                member("vdc", DiskType::SSD, "md4"),
+                member("sda", DiskType::HDD, "md4"),
+                member("md5", DiskType::HDD, "md6"),
+                member("md6", DiskType::HDD, "md5"),
+            ];
+            if children_first {
+                disks.reverse();
+            }
+            resolve_md_array_types(&mut disks, &dir);
+            for disk in &disks {
+                match disk.name.as_str() {
+                    "md0" | "md1" | "md2" | "md3" => assert_eq!(disk.disk_type, DiskType::SSD),
+                    // A spinning member or an unresolved cycle prevents promotion.
+                    "md4" | "md5" | "md6" => assert_eq!(disk.disk_type, DiskType::HDD),
+                    _ => {}
+                }
+            }
+        }
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -3014,6 +3400,20 @@ mod tests {
     }
 
     #[test]
+    fn memory_readings_keep_memtotal_only_without_a_binding_limit() {
+        // No limit, or one above the host: the host's MemTotal drives the rules.
+        assert_eq!(memory_readings(65_113_764, 0), (62, 62, Some(65_113_764)));
+        assert_eq!(
+            memory_readings(65_113_764, u64::MAX / 1024),
+            (62, 62, Some(65_113_764))
+        );
+        // A binding limit is exact, even one that floors to the host's GB.
+        let limit = 62 * 1024 * 1024 + 50_000;
+        assert_eq!(memory_readings(65_113_764, limit), (62, 62, None));
+        assert_eq!(memory_readings(0, 0), (0, 0, None));
+    }
+
+    #[test]
     fn effective_memory_gb_prefers_smaller_cgroup_limit() {
         // 16 GB host, 2 GB cgroup limit -> 2.
         assert_eq!(effective_memory_gb(16 * 1024 * 1024, 2 * 1024 * 1024), 2);
@@ -3152,6 +3552,54 @@ mod tests {
     }
 
     #[test]
+    fn single_v1_mount_uses_the_job_instead_of_controller_named_siblings() {
+        let root = cgroup_tree(&[]);
+        let job = root.join("group/job");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(root.join("tasks"), "").unwrap();
+        fs::write(job.join("memory.limit_in_bytes"), "4294967296\n").unwrap();
+        fs::write(job.join("cpuset.effective_cpus"), "4-5\n").unwrap();
+        fs::write(job.join("cpu.cfs_quota_us"), "350000\n").unwrap();
+        fs::write(job.join("cpu.cfs_period_us"), "100000\n").unwrap();
+
+        // With one hierarchy these names belong to unrelated cgroups.
+        for name in ["memory", "cpu", "cpuset"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        fs::write(root.join("memory/memory.limit_in_bytes"), "1073741824\n").unwrap();
+        fs::write(root.join("cpu/cpu.cfs_quota_us"), "100000\n").unwrap();
+        fs::write(root.join("cpu/cpu.cfs_period_us"), "100000\n").unwrap();
+        fs::write(root.join("cpuset/cpuset.effective_cpus"), "0\n").unwrap();
+
+        let membership = b"1:cpuset,cpu,cpuacct,memory:/group/job\n";
+        assert_eq!(
+            cgroup_memory_limit_kb_from(&root, membership),
+            4 * 1024 * 1024
+        );
+        assert_eq!(cgroup_cpu_quota_cores_from(&root, membership), 4);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_v1_mount_applies_parent_quotas_and_root_fallback() {
+        let root = cgroup_tree(&[]);
+        let group = root.join("group");
+        fs::create_dir_all(group.join("job")).unwrap();
+        fs::write(root.join("tasks"), "").unwrap();
+        fs::write(group.join("cpu.cfs_quota_us"), "150000\n").unwrap();
+        fs::write(group.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        fs::write(root.join("cpuset.effective_cpus"), "0-7\n").unwrap();
+        fs::write(root.join("memory.limit_in_bytes"), "8589934592\n").unwrap();
+
+        let membership = b"1:cpuset,cpu,cpuacct,memory:/group/job\n";
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b""), 8);
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b""), 8 * 1024 * 1024);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn cgroup_limit_honours_a_nested_limit() {
         // A systemd unit with MemoryMax=4G on a host whose root and slice
         // set no limit: the root file reads "max", and only the unit's own
@@ -3170,6 +3618,57 @@ mod tests {
         // keeps seeing exactly the root's value (no limit here).
         assert_eq!(cgroup_memory_limit_kb_from(&root, b"0::/\n"), 0);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hybrid_v2_limits_follow_the_membership_under_unified() {
+        let root = cgroup_tree(&[
+            ("unified/team", "1073741824\n"),
+            ("unified/team/job", "max\n"),
+        ]);
+        let mount = root.join("unified");
+        fs::write(mount.join("cgroup.controllers"), "cpu memory cpuset\n").unwrap();
+        fs::write(mount.join("team/cpu.max"), "200000 100000\n").unwrap();
+        let membership = b"1:pids:/\n0::/team/job\n";
+        assert_eq!(cgroup_memory_limit_kb_from(&root, membership), 1024 * 1024);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+
+        fs::write(mount.join("team/job/cpuset.cpus.effective"), "3\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hybrid_v2_cpuset_and_v1_quota_can_both_bind() {
+        let root = cgroup_tree(&[("unified/job", "max\n")]);
+        fs::write(root.join("unified/cgroup.controllers"), "cpuset memory\n").unwrap();
+        let mask = root.join("unified/job/cpuset.cpus.effective");
+        let cpu = root.join("cpu/batch");
+        fs::create_dir_all(&cpu).unwrap();
+        fs::write(cpu.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        fs::write(cpu.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        let membership = b"3:cpu:/batch\n0::/job\n";
+        fs::write(&mask, "0-3\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        fs::write(&mask, "1\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hybrid_v2_mount_is_distinct_from_a_child_named_unified() {
+        let root = cgroup_tree(&[("unified", "1073741824\n")]);
+        let mount = root.join("unified");
+        fs::write(mount.join("cgroup.controllers"), "memory cpu\n").unwrap();
+        fs::write(mount.join("cpu.max"), "100000 100000\n").unwrap();
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b""), 1024 * 1024);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b""), 1);
+
+        // A native v2 tree can contain an unrelated job with the same name.
+        fs::write(root.join("cgroup.controllers"), "memory cpu\n").unwrap();
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b"0::/\n"), 0);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b"0::/\n"), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3498,6 +3997,43 @@ mod tests {
         } else {
             assert_eq!(read_thp_enabled(), "unknown");
         }
+    }
+
+    #[test]
+    fn scheduler_and_choices_come_from_one_read() -> Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        // A pipe supplies a complete scheduler line exactly once. Reopening
+        // the path sees EOF, like a queue that disappeared between reads.
+        let (reader, mut writer) = std::io::pipe()?;
+        writer.write_all(b"[mq-deadline] kyber bfq none\n")?;
+        drop(writer);
+
+        let root = std::env::temp_dir().join(format!(
+            "ktuner_scheduler_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root)?;
+        let queue = root.join("nvme0n1/queue");
+        fs::create_dir_all(&queue)?;
+        symlink(
+            format!("/proc/self/fd/{}", reader.as_raw_fd()),
+            queue.join("scheduler"),
+        )?;
+        let disks = read_disk_info_from(&root);
+        fs::remove_dir_all(&root)?;
+
+        let disks = disks?;
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].scheduler, "mq-deadline");
+        assert_eq!(
+            disks[0].available_schedulers,
+            ["mq-deadline", "kyber", "bfq", "none"]
+        );
+        Ok(())
     }
 
     #[test]
@@ -4441,6 +4977,222 @@ mod tests {
     }
 
     #[test]
+    fn mixed_bond_rejects_a_virtual_rate_but_keeps_a_real_aggregate() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_mixed_bond_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let link = |name: &str, speed: u64| {
+            let path = dir.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("speed"), speed.to_string()).unwrap();
+            path
+        };
+        let eth0 = link("eth0", 1000);
+        let veth = link("veth0", 10000);
+        let bond = link("uplink", 11000);
+        fs::create_dir(bond.join("bonding")).unwrap();
+        symlink(&eth0, bond.join("lower_eth0")).unwrap();
+        symlink(&veth, bond.join("lower_veth0")).unwrap();
+        let vlan = link("uplink.42", 11000);
+        symlink(&bond, vlan.join("lower_uplink")).unwrap();
+
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 1000);
+        assert_eq!(info.network.len(), 1);
+        assert_eq!(info.network[0].name, "eth0");
+
+        // A standby virtual port need not contribute to the reading. Keep
+        // the sum of both real members, even when it exceeds either one.
+        let eth1 = link("eth1", 25000);
+        symlink(&eth1, bond.join("lower_eth1")).unwrap();
+        for path in [&bond, &vlan] {
+            fs::write(path.join("speed"), "26000").unwrap();
+        }
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 26000);
+        assert_eq!(info.network.len(), 4);
+
+        // An unreadable member speed leaves the upper bound unknown.
+        fs::remove_file(eth1.join("speed")).unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 26000);
+        assert_eq!(info.network.len(), 4);
+
+        // A port that stays enslaved after "ip link set eth1 down" no
+        // longer contributes, even though sysfs cannot report its speed.
+        for path in [&bond, &vlan] {
+            fs::write(path.join("speed"), "11000").unwrap();
+        }
+        let status = eth1.join("bonding_slave");
+        fs::create_dir(&status).unwrap();
+        for (link, state, expected) in [
+            ("down", "active", 1000),
+            ("up", "backup", 1000),
+            ("up", "active", 11000),
+        ] {
+            fs::write(status.join("mii_status"), link).unwrap();
+            fs::write(status.join("state"), state).unwrap();
+            info.network = read_network_info_from(&dir).unwrap();
+            assert_eq!(info.max_net_speed(), expected, "{link} {state}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_keeps_ten_gigabits_when_the_virtual_member_is_down() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_state_{}", std::process::id()));
+        let bond = dir.join("agg");
+        fs::create_dir_all(bond.join("bonding")).unwrap();
+        fs::write(bond.join("speed"), "10000").unwrap();
+        for (name, speed) in [("eth0", "5000"), ("eth1", "5000"), ("veth0", "10000")] {
+            let port = dir.join(name);
+            fs::create_dir_all(port.join("bonding_slave")).unwrap();
+            fs::write(port.join("speed"), speed).unwrap();
+            symlink(&port, bond.join(format!("lower_{name}"))).unwrap();
+        }
+
+        let status = dir.join("veth0/bonding_slave");
+        let mut info = info_with_processes(&[]);
+        for (link, state, expected) in [
+            ("down", "active", 10000),
+            ("up", "backup", 10000),
+            ("up", "active", 5000),
+            ("unknown", "unknown", 5000),
+        ] {
+            fs::write(status.join("mii_status"), link).unwrap();
+            fs::write(status.join("state"), state).unwrap();
+            info.network = read_network_info_from(&dir).unwrap();
+            assert_eq!(info.max_net_speed(), expected, "{link} {state}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_rejects_an_inherited_rate_on_a_second_bridge_port() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_bridge_{}", std::process::id()));
+        let link = |name: &str, rate: &str, lowers: &[&str]| {
+            let path = dir.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("speed"), rate).unwrap();
+            for lower in lowers {
+                symlink(dir.join(lower), path.join(format!("lower_{lower}"))).unwrap();
+            }
+            path
+        };
+        link("eth0", "1000", &[]);
+        let other = link("eth1", "1000", &[]);
+        link("veth0", "10000", &[]);
+        let bond = link("agg", "11000", &["eth0", "veth0"]);
+        fs::create_dir(bond.join("bonding")).unwrap();
+        link("agg.7", "11000", &["agg"]);
+        let bridge = link("uplinks", "11000", &["agg.7", "eth1"]);
+        fs::create_dir(bridge.join("bridge")).unwrap();
+        let upper = link("uplinks.9", "11000", &["uplinks"]);
+
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 1000);
+        assert_eq!(info.network.len(), 2);
+
+        // A faster port can supply the bridge's actual maximum.
+        for path in [other, bridge, upper] {
+            fs::write(path.join("speed"), "25000").unwrap();
+        }
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 25000);
+        assert_eq!(info.network.len(), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_bond_preserves_the_verified_active_sum() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_sum_{}", std::process::id()));
+        let bond = dir.join("agg");
+        fs::create_dir_all(bond.join("bonding")).unwrap();
+        fs::write(bond.join("speed"), "20000").unwrap();
+        for (name, speed) in [("eth0", "5000"), ("eth1", "5000"), ("veth0", "10000")] {
+            let port = dir.join(name);
+            let state = port.join("bonding_slave");
+            fs::create_dir_all(&state).unwrap();
+            if name != "veth0" {
+                fs::create_dir(port.join("device")).unwrap();
+            }
+            fs::write(port.join("speed"), speed).unwrap();
+            fs::write(state.join("state"), "active").unwrap();
+            fs::write(state.join("mii_status"), "up").unwrap();
+            symlink(&port, bond.join(format!("lower_{name}"))).unwrap();
+        }
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 10000);
+
+        // A kernel interface name need not be UTF-8. The aggregate must
+        // survive both a rename and the renamed veth going on standby.
+        let raw = dir.join(OsStr::from_bytes(b"veth\xff"));
+        fs::rename(dir.join("veth0"), &raw).unwrap();
+        fs::remove_file(bond.join("lower_veth0")).unwrap();
+        symlink(&raw, bond.join(OsStr::from_bytes(b"lower_veth\xff"))).unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 10000);
+        fs::write(raw.join("bonding_slave/state"), "backup").unwrap();
+        fs::write(bond.join("speed"), "10000").unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 10000);
+        fs::write(raw.join("bonding_slave/state"), "active").unwrap();
+
+        // A stale rate or uncertain member state cannot certify the sum.
+        fs::write(bond.join("speed"), "19000").unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 5000);
+        fs::write(bond.join("speed"), "20000").unwrap();
+        fs::write(dir.join("eth1/bonding_slave/state"), "backup").unwrap();
+        info.network = read_network_info_from(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 5000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unrelated_veth_cannot_shadow_a_physical_bond_member() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ktuner_bond_names_{}", std::process::id()));
+        let bond = dir.join("agg");
+        fs::create_dir_all(bond.join("bonding")).unwrap();
+        fs::write(bond.join("speed"), "10000").unwrap();
+        for name in [OsStr::from_bytes(b"port\xff"), OsStr::new("eth1")] {
+            let port = dir.join(name);
+            fs::create_dir_all(port.join("device")).unwrap();
+            fs::write(port.join("speed"), "5000").unwrap();
+            let mut lower = OsString::from("lower_");
+            lower.push(name);
+            symlink(&port, bond.join(lower)).unwrap();
+        }
+
+        // The veth displays like the first port but is not a bond member.
+        let other = dir.join("port\u{fffd}");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("speed"), "10000").unwrap();
+        fs::write(other.join("uevent"), "INTERFACE=port\u{fffd}\n").unwrap();
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(info.max_net_speed(), 10000);
+        assert_eq!(info.network.len(), 3);
+        assert!(info
+            .network
+            .iter()
+            .any(|n| n.name == "agg" && n.speed_mbps == 10000));
+    }
+
+    #[test]
     fn test_has_process() {
         let info = SystemInfo {
             kernel_version: String::new(),
@@ -4451,6 +5203,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 1,
             memory_gb_host: 1,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
@@ -5772,6 +6525,50 @@ mod tests {
         assert!(!cmdline_names_helper("".split('\0')));
     }
 
+    #[test]
+    fn python_options_leave_the_script_as_the_program() {
+        for options in [
+            "-u",
+            "-B",
+            "-IBu",
+            "-W\0ignore",
+            "-X\0dev",
+            "-B\0-Wignore\0-u",
+            "-uXdev",
+            "--",
+            "-W\0\0-u",
+            "--check-hash-based-pycs\0default",
+        ] {
+            let collector =
+                format!("/usr/bin/python3\0{options}\0/opt/flink_exporter.py\0--verbose");
+            let tool = format!("python\0{options}\0/opt/spark-submit.py\0app.py");
+            assert!(cmdline_names_helper(collector.split('\0')), "{collector:?}");
+            assert!(cmdline_names_service_tool(&tool), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn python_option_operands_and_script_arguments_are_not_scripts() {
+        for args in [
+            "-c\0flink_exporter.py",
+            "-um\0flink_exporter.py",
+            "-W\0flink_exporter.py\0main.py",
+            "-Xflink_exporter.py\0main.py",
+            "-u\0main.py\0flink_exporter.py",
+            "-\0flink_exporter.py",
+            "-unknown\0flink_exporter.py",
+            "-W",
+            "--",
+        ] {
+            let line = format!("python3\0{args}");
+            assert!(!cmdline_names_helper(line.split('\0')), "{line:?}");
+            assert!(
+                !cmdline_names_service_tool(&line.replace("flink_exporter", "spark-submit")),
+                "{line:?}"
+            );
+        }
+    }
+
     /// The tool-side twin of the collector filter: the same kernel shape, and
     /// the same documented rule that the program decides.
     #[test]
@@ -5816,6 +6613,39 @@ mod tests {
         assert!(cmdline_names_helper(
             "java\0-jar\0/opt/cassandra_exporter-2.3.8.jar".split('\0')
         ));
+    }
+
+    #[test]
+    fn collector_jar_arguments_do_not_hide_java_applications() {
+        for launch in [
+            "java\0-cp\0.\0kafka.Kafka\0Report",
+            "/usr/bin/java\0kafka.Kafka",
+            "java\0--source\x0021\0Report.java",
+            "java\0--module-path\0mods\0-m\0app/Main",
+            "java\0--module=app/Main",
+            "java\0-jar\0app.jar",
+            "java\0-cp\0-jar\0kafka_exporter.jar",
+            "java\0--disable-@files\0@Report.java",
+        ] {
+            for jar in ["jmx_prometheus_httpserver-1.2.1.jar", "kafka_exporter.jar"] {
+                let cmdline = format!("{launch}\0-jar\0{jar}\0");
+                assert!(!cmdline_names_helper(cmdline.split('\0')), "{cmdline:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn collector_jar_after_launcher_options_is_still_excluded() {
+        for options in [
+            "-cp\0.",
+            "--class-path\0",
+            "--add-opens\0java.base/java.lang=ALL-UNNAMED",
+            "@options.txt",
+            "-cp\0@classpath.txt\0/opt/lib",
+        ] {
+            let cmdline = format!("java\0{options}\0-jar\0/opt/kafka_exporter.jar\0");
+            assert!(cmdline_names_helper(cmdline.split('\0')), "{cmdline:?}");
+        }
     }
 
     #[test]

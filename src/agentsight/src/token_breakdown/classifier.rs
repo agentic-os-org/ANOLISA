@@ -12,6 +12,7 @@ use super::types::{
 /// Classify conversation blocks into typed messages.
 ///
 /// - Skips system blocks
+/// - explicit tool, function or observation role -> ToolResponse
 /// - assistant with `<tool_call>` -> ToolCall
 /// - assistant without `<tool_call>` -> AssistantText
 /// - user with `<tool_response>` -> ToolResponse
@@ -21,11 +22,13 @@ pub fn classify_conversation(blocks: &[ChatMLBlock]) -> Vec<ConversationTurn> {
     let mut turns: Vec<ConversationTurn> = Vec::new();
 
     for block in blocks {
-        if block.role == "system" {
+        if is_instruction_role(&block.role) {
             continue;
         }
 
-        let turn_type = if block.role == "assistant" {
+        let turn_type = if matches!(block.role.as_str(), "tool" | "function" | "observation") {
+            ConversationTurnType::ToolResponse
+        } else if block.role == "assistant" {
             if block.raw_content.contains("<tool_call>") {
                 ConversationTurnType::ToolCall
             } else {
@@ -71,7 +74,7 @@ pub fn classify_document(
     // into one word also changes the token count.
     let system_content = blocks
         .iter()
-        .filter(|b| b.role == "system")
+        .filter(|b| is_instruction_role(&b.role))
         .map(|b| b.raw_content.as_str())
         .fold(String::new(), |mut content, block| {
             if !content.is_empty() && !content.ends_with('\n') && !block.starts_with('\n') {
@@ -88,6 +91,13 @@ pub fn classify_document(
         messages,
         response,
     }
+}
+
+/// System and developer messages both supply instructions to the model.
+/// Keep them in the prompt total instead of misreporting a developer message
+/// as user input.
+fn is_instruction_role(role: &str) -> bool {
+    matches!(role, "system" | "developer")
 }
 
 #[cfg(test)]
@@ -141,6 +151,38 @@ mod tests {
     }
 
     #[test]
+    fn explicit_tool_role_keeps_the_real_user_query_current() {
+        let document = crate::token_breakdown::parse_chatml(concat!(
+            "<|im_start|>user\nfirst question<|im_end|>\n",
+            "<|im_start|>assistant\nfirst answer<|im_end|>\n",
+            "<|im_start|>user\ncurrent question<|im_end|>\n",
+            "<|im_start|>user\n<tool_response>legacy data</tool_response><|im_end|>\n",
+            "<|im_start|>tool\nexplicit data<|im_end|>\n",
+            "<|im_start|>function\nfunction data<|im_end|>\n",
+            "<|im_start|>observation\nobservation data<|im_end|>",
+        ))
+        .unwrap();
+        let turns = classify_conversation(&document.blocks);
+        let kinds: Vec<_> = turns
+            .iter()
+            .map(|turn| (&turn.turn_type, turn.is_history))
+            .collect();
+        use ConversationTurnType::{AssistantText, ToolResponse, UserMessage};
+        assert_eq!(
+            kinds,
+            [
+                (&UserMessage, true),
+                (&AssistantText, true),
+                (&UserMessage, false),
+                (&ToolResponse, true),
+                (&ToolResponse, true),
+                (&ToolResponse, true),
+                (&ToolResponse, true),
+            ]
+        );
+    }
+
+    #[test]
     fn test_is_history_marking() {
         let blocks = vec![
             make_block("system", "sys"),
@@ -163,6 +205,36 @@ mod tests {
         let blocks = vec![make_block("system", "sys prompt")];
         let turns = classify_conversation(&blocks);
         assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn developer_blocks_are_prompt_content_not_user_turns() {
+        let blocks = vec![
+            make_block("system", "system instruction"),
+            make_block("developer", "developer instruction"),
+            make_block("user", "actual request"),
+        ];
+
+        let doc = classify_document(&blocks, None);
+
+        assert_eq!(
+            doc.system_content,
+            "system instruction\ndeveloper instruction"
+        );
+        assert_eq!(doc.messages.len(), 1);
+        assert_eq!(doc.messages[0].content, "actual request");
+        assert_eq!(doc.messages[0].turn_type, ConversationTurnType::UserMessage);
+        assert!(!doc.messages[0].is_history);
+    }
+
+    #[test]
+    fn developer_only_instruction_is_not_marked_as_current_user_input() {
+        let blocks = vec![make_block("developer", "follow this policy")];
+
+        let doc = classify_document(&blocks, None);
+
+        assert_eq!(doc.system_content, "follow this policy");
+        assert!(doc.messages.is_empty());
     }
 
     // === Full document classification ===

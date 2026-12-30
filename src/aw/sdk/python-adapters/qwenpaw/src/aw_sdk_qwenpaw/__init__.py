@@ -1,6 +1,31 @@
 """Optional native App integration; import only in applications using QwenPaw."""
 
-__all__ = ["AfterOnlyPlugin", "QwenPawApprovalPlugin", "QwenPawPlugin", "prepare_runtime"]
+from typing import TYPE_CHECKING, Unpack
+
+if TYPE_CHECKING:
+    from aw_sdk.deployment import SightDeployment
+    from aw_sdk_qwenpaw.sight import SightCarrier
+
+__all__ = [
+    "AfterOnlyPlugin",
+    "QwenPawApprovalPlugin",
+    "QwenPawPlugin",
+    "open_optional_sight_carrier",
+    "prepare_runtime",
+]
+
+
+def open_optional_sight_carrier(
+    **options: Unpack["SightDeployment"],
+) -> "SightCarrier | None":
+    """Load the native writer only when the deployment selects Sight."""
+    from aw_sdk.deployment import sight_enabled
+
+    if not sight_enabled(options):
+        return None
+    from aw_sdk_qwenpaw.sight import SightCarrier
+
+    return SightCarrier.from_deployment(**options)
 
 
 def prepare_runtime() -> bool:

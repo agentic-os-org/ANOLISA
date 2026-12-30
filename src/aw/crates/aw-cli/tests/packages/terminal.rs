@@ -53,6 +53,39 @@ fn quiet_keeps_work_and_errors_while_verbose_separates_scope_details() {
 }
 
 #[test]
+fn quiet_uninstall_reports_only_preserved_paths() {
+    for changed in [false, true] {
+        let f = Fixture::new();
+        assert!(invoke(&f.install()).status.success());
+        let path = f.prefix.join("bin/provider");
+        if changed {
+            fs::write(&path, b"user changes").unwrap();
+        }
+        let output = invoke(
+            f.command()
+                .args(["uninstall", "--prefix"])
+                .arg(&f.prefix)
+                .args(["--yes", "--keep-changed", "--quiet"]),
+        );
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        if changed {
+            assert_eq!(fs::read(&path).unwrap(), b"user changes");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "KEPT PATH bin/provider: package file checksum mismatch: {}\n",
+                    path.display()
+                )
+            );
+        } else {
+            assert!(!path.exists());
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
 fn output_options_are_strict_local_and_never_approval_flags() {
     let f = Fixture::new();
     for options in [

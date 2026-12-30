@@ -155,7 +155,7 @@ AI Agent 通过加载 Skill（结构化指令 + 辅助脚本）扩展能力。Sk
 - `targetVersionId`：仅 `rollback` 必填，记录回退来源版本
 - `reason`：可选的人类可读原因
 
-`allow` 只允许当前版本；`always_allow` 允许当前版本并继承到后续新版本，直到用户改为其它决策或清除；`block` 只作用于当前最新版本，不继承到未来版本；`rollback` 会把目标 snapshot 恢复到 skill 根目录，扫描生成新版本，并在新版本记录回退决策。`userDecision = null` 表示没有用户决策，此时回到全局 activation 行为。旧 `policy` 字段仅为兼容保留，新逻辑不读取。
+`userDecision` 属于具体签名版本，不是全局开关。`allow` 只允许当前版本；`always_allow` 允许当前版本，并仅在满足下方继承条件时由后续新版本继承，直到用户改为其它决策或清除；`block` 只作用于当前最新版本，不继承到未来版本；`rollback` 会把目标 snapshot 恢复到 skill 根目录，扫描生成新版本，并在新版本记录回退决策。`userDecision = null` 表示该版本没有用户决策，此时 activation 会按下方规则重新选择仍有效的旧决策或全局策略。旧 `policy` 字段仅为兼容保留，新逻辑不读取。
 
 `userDecision` 参与 `manifestHash` 与签名计算，这是为了防止用户决策被离线篡改。带 `userDecision` 字段的 manifest 属于本版本 schema；混合部署时，旧版 `agent-sec-cli` 可能无法按新字段重算相同 manifest hash，从而把该 manifest 判为 tampered。生产环境应将写入与读取 Skill Ledger manifest 的组件一起升级。
 
@@ -379,7 +379,9 @@ GPG 仍是**分发签名**（sign-skill.sh → trusted-keys → verifier.py）�
 
 `scan --all` 和默认 `init` baseline 对 raw 用户默认根 `$XDG_DATA_HOME/anolisa/skills/`（回退为 `~/.local/share/anolisa/skills/`）的直接子目录也应用批量跳过：仅当来源为 host、未被 `managedSkillDirs` 覆盖且实际账本写入目标不可写时，返回 `status=skipped`、`reasonCode=readonly_default_skill`、`persisted=false`，不运行 scanner、不写账本或自动纳管。已纳管的用户 Skill、显式扫描、SkillFS backing 和 resolver 错误仍保持原有错误语义；可写目录正常扫描。已有 `.skill-meta` 时检查该目录的写入权限，否则检查 Skill 根目录。
 
-新版本只会链接历史中最近的完整可信 artifact：候选的 schema、`versionId`/文件名、`skillName`、manifestHash、签名与 snapshot 必须全部匹配。版本号从该可信父版本之后选择首个未被版本 JSON 或 snapshot 占用的编号；没有可信父版本时从 `v000001` 起选择首个空槽。这样既不覆盖损坏或部分写入的证据，也不允许无效 latest 或孤立的超大编号控制恢复可用性。无可信父版本时两个 previous 字段均为 `null`；只有可信父版本的 `always_allow` 决策可以继承。
+新版本只会链接历史中最近的完整可信 artifact：候选的 schema、`versionId`/文件名、`skillName`、manifestHash、签名与 snapshot 必须全部匹配。版本号从该可信父版本之后选择首个未被版本 JSON 或 snapshot 占用的编号；没有可信父版本时从 `v000001` 起选择首个空槽。这样既不覆盖损坏或部分写入的证据，也不允许无效 latest 或孤立的超大编号控制恢复可用性。无可信父版本时两个 previous 字段均为 `null`；仅当本次更新属于已验真的干净 `drifted` 变更且该可信父版本为磁盘上最高版本 artifact 时，才会继承其 `always_allow` 决策（`tampered` 恢复或跨过更新的未验真/缺失版本工件时均清空 `userDecision`）。
+
+`decide --clear` 与这条恢复路径不同：它不创建新版本，只清除 latest 版本自己的 `userDecision`，不会修改较早版本的签名决策；较早可信版本上的有效授权仍可由 resolver 选中（见下节）。而 #12904 的损坏或删除恢复遇到 `tampered`、无效或缺失版本产物时不会继承 `always_allow`，新版本清空 `userDecision`，resolver 也不会跨过无效版本复用更早的授权。
 
 **`skill-ledger certify <skill_dir> --findings <findings.json> [--scanner <name>] [--scanner-version <ver>] [--delete-findings]`** — 导入外部 findings
 
@@ -425,6 +427,8 @@ resolver 状态规则：
 | 无用户决策且 latest 为 `deny` / `none` / `drifted` / `tampered`，存在上一个可信 `pass` / `warn` | 指向 fallback snapshot | 说明 latest 风险状态和当前 active 版本 |
 | 无用户决策且 latest 风险状态没有可信 fallback | 指向 `.skill-meta/versions/__pending_decision__.snapshot` | 说明当前暴露安全占位并提示 `show` / `export` / `decide` |
 
+表中的 `userDecision` 指 resolver 从最新向最旧选中的可信版本的决策，不是 latest 版本自身字段。resolver 会跳过没有用户决策的新版本，继续检查较早的可信版本；若较早版本仍有有效决策，其 snapshot 仍可生效，且 latest 内容不会因此获准。例如 `v000001` 为 `always_allow`，`v000002` 干净更新后继承了该决策；对 `v000002` 执行 `--clear` 后，`latestVersionId` 仍为 `v000002` 且 `latest.userDecision` 为 `null`，但 `v000001` 的授权仍使 `activeVersionId` 为 `v000001`、`target` 指向 `v000001.snapshot`，`show` 顶层 `userDecision` 反映 `v000001` 的 `always_allow`，`consistencyReason` 说明旧决策将 active 固定在 `v000001`。若版本链中存在无效或缺失版本产物（如 #12904 的损坏或删除恢复），resolver 不会跨过该无效版本复用更早版本的决策，而是回到下面的 `pass_warn_only` 策略行为。
+
 pending decision stub 不是 ledger 版本，不对应 `v000001.json` manifest，也不能作为 rollback 默认目标。它只包含安全 `SKILL.md` 占位内容，使 Agent 仍能通过普通 SkillFS discovery 发现该 skill，但真实风险内容不暴露。用户通过 `decide allow` / `decide rollback` / `decide block` 做出决策后，resolver 会切换到真实 snapshot 或 `target:null`，并清理 stale pending stub。
 
 `pass_warn_only` 是当前唯一运行态行为：只允许签名、manifest hash、snapshot 完整且 `scanStatus in {"pass","warn"}` 的 snapshot 由全局策略直接暴露。resolver 始终只激活 snapshot，不激活 source/current 工作区。daemon 在收到 SkillFS 变更通知、扫描完成、用户决策或重启 reconcile 时调用该 resolver。
@@ -441,7 +445,7 @@ agent-sec-cli skill-ledger decide <skill_dir> --action rollback [--version v0000
 agent-sec-cli skill-ledger decide <skill_dir> --clear
 ```
 
-`--clear` 将 latest manifest 的 `userDecision` 置空，恢复全局 activation 行为。`rollback` 未指定 `--version` 时，默认选择当前用户决策或 `pass_warn_only` 策略下的真实 active version；若当前只有 pending stub 或 hidden，没有真实 active version，则报错。
+`--clear` 只清除 latest manifest 自己的 `userDecision` 并重新选择生效快照；它不创建新版本，也不修改较早版本的签名决策。较早可信版本上的有效授权仍可能使该旧 snapshot 生效，latest 的内容并未因此获准；只有没有仍有效的旧决策时才回到全局 activation 行为。例如 `v000001` 为 `always_allow`、`v000002` 继承后执行 `--clear`，`latestVersionId` 仍为 `v000002`，`activeVersionId` 可以是 `v000001`。这与 #12904 的损坏或删除恢复不同：恢复路径不继承 `always_allow`，新版本清空 `userDecision`，且 resolver 不跨过无效或缺失版本复用更早授权。`rollback` 未指定 `--version` 时，默认选择当前用户决策或 `pass_warn_only` 策略下的真实 active version；若当前只有 pending stub 或 hidden，没有真实 active version，则报错。
 
 **`skill-ledger show <skill_dir>`** — 展示统一暴露摘要和诊断信息
 

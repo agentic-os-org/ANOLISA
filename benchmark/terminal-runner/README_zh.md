@@ -94,15 +94,23 @@ terminal-runner/
 ```bash
 git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/terminal-runner
+./scripts/setup.sh -h
 ./scripts/setup.sh
 ```
 
+`-h`/`--help` 会打印支持的参数和环境变量，不会触碰文件系统。
+未知参数（包括 `--help --bogus` 这类混合形式）会以状态码 2 退出。
+
 `setup.sh` 做了什么：
-1. 检查 Python 版本 — 若 < 3.12，自动检测 conda（Miniconda/Anaconda）并创建 3.12 环境（环境名可通过 `CONDA_ENV_NAME` 配置，默认 `terminal-runner-py312`）
+1. 检查 Python 版本 — 若 < 3.12，自动检测并初始化 conda（优先使用已加载的 `conda` shell 函数、`PATH` 中的 `conda` 或 `CONDA_EXE`，通过 `conda info --base` / `conda shell.bash hook` 加载，回退探测 Miniconda/Anaconda/Miniforge/Mambaforge 及 `/opt/conda` 等常见安装目录），按需创建 3.12 环境（环境名可通过 `CONDA_ENV_NAME` 配置，默认 `terminal-runner-py312`）
 2. 创建 Python 虚拟环境 `.venv/`
 3. 按需克隆 harbor 上游 → `harbor/`，并选择 `HARBOR_REF`（默认 `v0.15.0`）
 4. 按需通过 Git LFS 从 HuggingFace 克隆数据集 → `dataset/`，并选择 `DATASET_REF`（默认 `main`）
-5. 两个 checkout 均成功后，在 venv 中通过 `pip install -e` 安装 harbor
+5. 两个 checkout 均成功后，通过 `.venv/bin/python -m pip install -e` 安装 Harbor
+
+setup 在操作两个仓库前检查虚拟环境中的 pip。已有的 `.venv` 如果缺少 pip，
+可运行 `.venv/bin/python -m ensurepip --upgrade` 修复，或重建环境后再运行 setup。
+脚本不会调用 `PATH` 中其他环境的 pip。
 
 重新执行 setup 也会为已有仓库选择这两个 ref。已有 clone 会在 origin 可访问时
 fetch tags；fetch 失败时仍可使用本地缓存的 ref。ref 不存在或本地修改阻止 checkout
@@ -143,9 +151,33 @@ External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机�
 `agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
 `fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
 
-External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
+Provider 覆盖会从 `--agent-env`（或宿主机环境）读取 `<PROVIDER>_BASE_URL`
+与 `<PROVIDER>_API_KEY`。仅提供 `<PROVIDER>_API_KEY` 而未设置
+`<PROVIDER>_BASE_URL` 时，如果宿主机 `openclaw.json` 已为该 provider 定义了非空
+`baseUrl`，运行器会保留或恢复该条目、写入试验密钥并补齐目标模型声明；若宿主机
+`openclaw.json` 未定义该内置 provider，则不会合成缺少 `baseUrl` 的配置，直接由
+试验环境变量传入密钥。复制宿主机 `models.json` 时，运行器会将被覆盖的 provider
+与试验 `openclaw.json` 保持同步，或移除不再对应的陈旧缓存条目，防止宿主机旧配置
+覆盖本次试验设置。
+
+External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 设置
+下一次调用的 `--session-id`，并按该会话统计每轮 token 用量。如果后续回复更换
+了 ID，只统计新会话的用量。回复缺少 ID 时沿用上次的选择。Harbor 中的
+`openclaw.session_id` 仍反映最后一条回复本身提供的 ID。已知会话 ID 时，
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
-OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
+如果所有轮次都未返回 ID，运行器读取本次试验配置目录中最新的会话 JSONL
+普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。如果选中的
+会话没有可用轮次，运行器会省略用量，不会借用旧会话的统计。
+
+运行器统计助手消息的 token 用量，同时兼容缺少 `message.role` 字段的旧记录。
+损坏的记录和其他角色的消息不影响总量和输入增量。如果同一 JSON 对象中
+用于识别轮次或统计 token 的字段重复出现，运行器会跳过该条记录。
+后续具有相同事件 ID 的有效记录仍可计入统计。重复的非空白事件 ID 只计一次。
+如果 ID 缺失、为空或仅含空白字符，运行器会把每条有效记录单独计为一轮。
+每轮的
+`totalTokens` 须为正整数，`input` 和 `output` 须为非负整数，缺省按零计算。
+总量为所有有效轮次的输入和输出之和，输入增量按相邻有效轮次计算。
+没有有效轮次时，试验元数据中不写入 `session_tokens`。
 
 ### Installed mode（harbor 内置）
 
@@ -172,13 +204,81 @@ harbor run \
 5. 将结果反馈给 OpenClaw 进入下一轮迭代
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
+当一段 shell 命令分散在多个回复块中时，运行器会保留命令内的空行和仅含空白字符的行。
+例如，使用 here-document 生成邮件时，邮件头与正文之间的空行会保留。
+
+对于 shell 代码块和 `exec` 调用，运行器会跳过全空白命令，保留传给 Harbor 的命令首尾空白。
+例如，文件名末尾经过转义的空格仍属于最后一个 shell 参数。
+
+如果用双波浪线划掉完成标记（`~~TASK_COMPLETE~~`），试验会继续。
+后续未划掉的 `TASK_COMPLETE` 仍可结束试验。
+
+状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
+零值后跟英文句号时，试验也会继续，例如 `TASK_COMPLETE: 0. Still testing.`。
+执行过命令后，如果 Agent 在同一行先解释此前无法确认完成，再明确给出完成标记，试验会结束。
+例如 `I could not report TASK_COMPLETE earlier. Tests passed. TASK_COMPLETE`。
+
+对于 `I cannot report TASK_COMPLETE yet` 这样的否定表述，在同一段内
+的 `report` 前后换行不会让试验提前结束。后续段落仍可明确确认完成。
+
+外部 Agent 会忽略 HTML 注释中的 `TASK_COMPLETE` 和 shell 示例代码块。
+注释可以紧跟在同一行的正文后面，直到遇到 `-->` 或回复结束。
+在 shell 代码块内，`<!--` 和 `-->` 会作为命令内容保留，包括 here-document 中的标记。
+
+如果 CLI 正常退出，但标准输出和标准错误都没有返回 JSON 回复，试验会报错并停止。
+若日志对象或数组含有尾随逗号，或整数位数、嵌套深度超出 JSON 解码器限制，运行器会跳过整条记录。
+即使日志跨越多行，其中的历史回复也不会提前结束当前轮次。
+触发无输出超时时，只有两个输出流均未收到代理回复才允许重试一次。
+若标准错误流已收到回复后再超时，试验会失败并保留回复供排查。
+运行器不会重新提交该轮提示，也不会执行其中的命令。
+正常退出时收到不含命令的有效回复，运行器仍可继续下一轮。
+
+只有空白文本或空内容列表的消息不算有效回复。例如，标准输出中的空白文本不会掩盖标准错误中的中止信号。即使正文为空，只要消息、`meta.toolCalls` 或 `meta.tool_calls` 中的工具调用提供了非空白的 `name` 或 `function.name`，仍算有效回复。只有调用 ID 或参数的记录不算回复。
+
+解析 shell 代码块和完成标记时，运行器先读取 `meta.finalAssistantVisibleText`，
+再读取消息中的可见文本或文本块。只有两者均为空或缺失时才使用
+`meta.finalAssistantRawText`，避免原始草稿覆盖可见回复和 Harbor 记录的最终消息。
+
+当 OpenClaw 输出多个 JSON 对象时，运行器先检查标准输出，再检查标准错误，采用遇到的第一个明确失败信号或可用回复。如果某个响应只包含标记为 `isError: true` 的消息，即使元数据重复了诊断内容，也不会掩盖后续的中止信号或可用回复。如果本轮只收到带文本的 `isError: true` 消息，无输出超时机制仍将其视为已收到回复，不会重发同一个提示。
+
+如果同一条消息中多次出现 `isError`，只要有一次为 `true`，运行器就将这条消息视为诊断信息。同一响应中的其他消息仍可提供命令或确认任务完成。
+
+即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error`、`aborted` 或 `length`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。`length` 表示模型已达到输出上限，即使 JSON 结构完整，回答也可能被截断。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
+
+同一条 JSON 回复重复给出状态字段时，只要其中有明确的失败信号，试验就会停止。
+例如，第二个 `stopReason` 的值为 `stop` 时，先前的 `length` 仍然有效。
+Harbor 会记录导致失败的停止原因，并保留 CLI 原始输出以供排查。
+
 OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout 和 stderr 均到达 EOF，并始终检查原有超时和 stdout 大小守卫。因此，后代进程保持管道打开时，等待仍受限制；限制允许范围内的尾部输出会被保留。总超时守卫为 `max(OPENCLAW_TIMEOUT, 600)` 秒；无输出守卫仅在从未收到 stdout 时生效。
 
-守卫触发时，runner 停止收集输出、关闭自身的管道读端，并在直接子进程仍运行时终止它；它不会终止整个后代进程组。守卫会记录到 runner 日志中；直接子进程若已经退出，即使剩余输出被截断，也保留其原有退出码。
+守卫触发时，运行器会记录原因、停止收集输出并关闭管道读端。运行器会终止仍在运行的 OpenClaw 进程，在 POSIX 系统上还会尝试终止它的独立进程组。达到总超时或超过输出上限时，即使直接子进程已成功退出，本轮也会失败。运行器会保留已收集的输出供排查，跳过本轮命令，并保留原有的非零退出码。
+
+如果 Harbor 在 OpenClaw 首次调用或重试期间取消试验，外部代理会终止本次调用，等工作线程完成清理后再向调用方返回取消状态。仍在排队等待工作线程的调用会被跳过。
+
+### 命令反馈长度限制
+
+运行器用一个 `--message` 参数发送命令结果，最多 131,071 个 UTF-8 字节。如果 OpenClaw
+在 `meta.finalPromptText` 中回传提示词，运行器会计算 JSON 转义后的长度，并根据回复
+所在的输出流使用 `OPENCLAW_MAX_STDOUT_BYTES` 或 `OPENCLAW_MAX_STDERR_BYTES`
+作为限额。运行器先扣除上一轮回复中提示词以外的字节数，再将剩余空间的至多八分之七
+用于反馈，为下一轮回复增长留出余量。回复增长过多时仍可能触发输出上限。
+
+下一轮每条命令最多收到 2,000 个字符的标准输出和 500 个字符的标准错误，包含省略标记。
+运行器直接从原始输出截取首尾。即使最后的诊断超出 `harbor_executions` 保存的前缀，
+代理仍有机会看到它。
+
+对于 `find . -print0` 等使用 NUL 分隔记录的输出，下一轮提示词会把每个 NUL
+显示为 `␀`（U+2400），以区分相邻文件名。`harbor_executions` 保存的标准输出和
+标准错误前缀会保留原始 NUL 字符。
+
+运行器会保留缩短字段的首尾，用 `[truncated]` 标记省略部分。若命令数量过多，连标签都
+难以容纳，则保留整批结果的首尾。`harbor_executions` 中的执行记录沿用原有限制。
 
 ### 每次试验隔离
 
 每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
+
+运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，并在调用环境未显式指定时清除继承的 `OPENCLAW_HOME` 和 `OPENCLAW_CONFIG`，确保重试使用同一份试验文件。
 
 ### 自动 skill 提示
 
@@ -188,7 +288,15 @@ Skill 提示按优先级从高到低加载：
 2. **`dataset/<task>/solution/solve.sh`** — 自动解析为分步提示。**默认禁用**，设置 `SKILL_FROM_SOLUTION=1` 启用。
 
 数据集目录通过 `DATASET_DIR` 环境变量解析（默认 `dataset`，相对于 `harbor run` 的工作目录）。
+
+通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。
+
 设置 `SKILL_FROM_SOLUTION=1` 时，自动解析会移除未加引号的行尾 shell 注释，并保留引号内或转义命令文本中的 `#`。
+对于 `size=$((1 << bits))` 和 `(( size = 1 << bits ))` 这样的单行 Bash 算术表达式，
+提示会保留左移运算，并将后续命令列为单独的步骤。表达式之后仍可使用 heredoc。
+仅当整行与结束标记完全匹配时，heredoc 才会结束。使用 `<<-` 时，解析器会移除正文和结束标记行开头的制表符，保留空格。
+简单覆盖写入（`cat > file` 或 `tee file`）时，生成的 Approach 步骤可以用简短的写入提示。
+追加写入（`cat >> file`、`tee -a file`）或转换内容（`sort -u > file`）时，步骤会保留接收输入的命令，说明如何处理 heredoc 正文。
 
 ---
 
@@ -206,6 +314,10 @@ Skill 提示按优先级从高到低加载：
 | `DOCKER_EXEC_TIMEOUT` | `600` | 单条命令 `environment.exec()` 超时（秒）。 |
 | `DATASET_DIR` | `dataset` | 任务数据集目录路径（用于定位 `skill.md` / `solution/solve.sh`）。 |
 | `SKILL_FROM_SOLUTION` | `0` | 设为 `1` 启用从 `solution/solve.sh` 自动生成 skill 提示。 |
+
+Harbor 的 `--agent-env` 可覆盖宿主机的 `OPENCLAW_AGENT_ID` 和 `OPENCLAW_THINKING`。代理 ID 不区分大小写，以字母或数字开头，最多包含 64 个 ASCII 字母、数字、下划线或连字符。
+
+数值限制优先使用 Harbor 通过 `--agent-env` 传入的有效值，仅影响当前试验。无效值会回退到宿主机设置。
 
 ---
 

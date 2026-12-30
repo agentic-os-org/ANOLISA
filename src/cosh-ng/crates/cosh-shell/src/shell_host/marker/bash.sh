@@ -407,8 +407,9 @@ _cosh_command_has_secret() {
   canonical_assignment_key+='password|passphrase|passwd|api[_-]?key|apikey|token|secret|'
   canonical_assignment_key+='authorization)'
   local assignment_value="['\"]?[^[:space:]]"
-  # Match canonical suffixes across complete shell assignment identifiers.
-  local canonical_assignment_pattern="(^|[^a-z0-9_-])['\"]?([a-z_][a-z0-9_]*)?${canonical_assignment_key}['\"]?[[:space:]]*(=|:)[[:space:]]*${assignment_value}"
+  # Match canonical suffixes across complete shell assignment identifiers,
+  # including the append operator (KEY+=value).
+  local canonical_assignment_pattern="(^|[^a-z0-9_-])['\"]?([a-z_][a-z0-9_]*)?${canonical_assignment_key}['\"]?[[:space:]]*\+?(=|:)[[:space:]]*${assignment_value}"
   local canonical_flag_pattern="(^|[^a-z0-9_-])--${canonical_assignment_key}([[:space:]]+|=)[[:space:]]*${assignment_value}"
   local cookie_key='(cookie|set[_-]?cookie)'
   local cookie_flag_pattern="(^|[^a-z0-9_-])--${cookie_key}([[:space:]]+|=)[[:space:]]*[^[:space:]]"

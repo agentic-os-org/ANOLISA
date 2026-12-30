@@ -62,42 +62,16 @@ print(json.dumps(reply))
                 );
         }
         let service = Service::start(&fixture, &document);
-        let binding: Binding = serde_json::from_value(
-            service
-                .client
-                .call(
-                    Operation::Bind {
-                        target: "claude".into(),
-                        capabilities: Capabilities {
-                            post_permission: false,
-                            failure_actions: Default::default(),
-                            adapter: "claude-sdk".into(),
-                            version: "0.2.88".into(),
-                            entrypoint: "sdk-worker".into(),
-                            events: BTreeMap::from([(
-                                "turn.stop".into(),
-                                vec!["observe".into(), "block".into()],
-                            )]),
-                        },
-                        cwd: fixture.root.to_str().unwrap().into(),
-                        environment: Default::default(),
-                    },
-                    Instant::now() + TIMEOUT,
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        let binding_path = fixture.root.join("binding.json");
-        fs::write(
-            &binding_path,
-            json!({"adapter":"claude-sdk","binding":binding,
-            "socket":fixture.root.join("state/aw.sock"),"cwd":fixture.root,"events":{
+        let hooks = claude_hooks(
+            &fixture,
+            &service,
+            "0.2.88",
+            BTreeMap::from([("turn.stop".into(), vec!["observe".into(), "block".into()])]),
+            Default::default(),
+            json!({
                 "turn.stop":{"budget_ms":5000,"steps":{"check":action}}
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&binding_path, fs::Permissions::from_mode(0o600)).unwrap();
+            }),
+        );
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut command = Command::new(&fixture.python);
@@ -106,7 +80,7 @@ print(json.dumps(reply))
             .arg(root.join("tests/fixtures/claude-sdk/stop_replay.py"))
             .arg(root.join("../aw-adapter/native/claude-sdk"))
             .arg(env!("CARGO_BIN_EXE_aw"))
-            .arg(binding_path)
+            .arg(&hooks.path)
             .arg(&fixture.root)
             .arg(action);
         let output =
@@ -127,15 +101,7 @@ print(json.dumps(reply))
                 1
             );
         }
-        service
-            .client
-            .call(
-                Operation::ReleaseInstance {
-                    instance_id: binding.instance_id,
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap();
+        hooks.release(&service);
         service.released(&fixture);
     }
 }

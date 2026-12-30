@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import json
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -66,6 +70,49 @@ def test_run_invalid_agent():
         result = runner.invoke(app, ["run", "--agent", "nonexistent", "--subset", "lite"])
         assert result.exit_code == 1
         assert "nonexistent" in result.output
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["[", "a{4294967296}", "(" * 2000 + ")" * 2000],
+    ids=["unterminated", "repeat-overflow", "deeply-nested"],
+)
+def test_run_rejects_invalid_filter_before_setup(pattern):
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--filter", pattern])
+
+    logging.assert_not_called()
+    session.assert_not_called()
+    assert result.exit_code == 1
+    assert "Invalid --filter" in result.output
+
+
+@pytest.mark.parametrize("ids", ["", "  ", ",", "a,", ",b", "a,  ,b"])
+def test_run_rejects_empty_instance_ids_before_setup(ids: str) -> None:
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--instance-id", ids])
+
+    logging.assert_not_called()
+    session.assert_not_called()
+    assert result.exit_code == 1
+    assert "--instance-id" in result.output
+    assert "empty" in result.output
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], None), (["-i", "a, b"], ["a", "b"])])
+def test_run_distinguishes_omitted_and_explicit_ids(args, expected):
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        session.return_value.execute.return_value = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+        result = runner.invoke(app, ["run", "--agent", "cosh", *args])
+
+    assert result.exit_code == 0, result.output
+    assert session.call_args.args[0].dataset.instance_ids == expected
 
 
 def test_run_rejects_skill_and_per_case_prompt_together():
@@ -333,6 +380,7 @@ def test_analyze_traces_can_collect_from_openclaw_jsonl(tmp_path):
     profiles_dir = tmp_path / "openclaw-profiles"
     fake_plan = SimpleNamespace(
         should_collect=True,
+        input_files=lambda trace_root: (),
         collect=lambda trace_root: [tmp_path / "traces" / "inst" / "trace1.json"],
     )
 
@@ -370,6 +418,7 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
     metadata_path = tmp_path / "run_metadata.json"
     fake_plan = SimpleNamespace(
         should_collect=True,
+        input_files=lambda trace_root: (),
         collect=lambda trace_root: [tmp_path / "traces" / "inst" / "trace1.json"],
     )
 
@@ -399,6 +448,96 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
         run_metadata_path=metadata_path,
         openclaw_profiles_dir=None,
     )
+
+
+def test_analyze_traces_exports_only_collected_trace_files(tmp_path):
+    output = tmp_path / "output"
+    trace_root = output / "analyze-traces" / "traces"
+    old_file = trace_root / "old__case-1" / "trace1.json"
+    current_file = trace_root / "current__case-2" / "trace1.json"
+    for path, session, tokens in (
+        (old_file, "old-session", 99),
+        (current_file, "current-session", 5),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "session_id": session,
+                    "total_input_tokens": tokens,
+                    "total_output_tokens": 0,
+                    "total_steps": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [current_file])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    with summary_csv.open(encoding="utf-8", newline="") as summary:
+        rows = list(csv.DictReader(summary))
+    assert [row["用例ID"] for row in rows] == ["current__case-2"]
+    detail_dir = output / "analyze-traces" / "trace_details"
+    assert not (detail_dir / "old__case-1.csv").exists()
+    assert (detail_dir / "current__case-2.csv").exists()
+
+
+def test_analyze_traces_empty_collection_ignores_existing_trace_root(tmp_path):
+    output = tmp_path / "output"
+    old_file = output / "analyze-traces" / "traces" / "old__case-1" / "trace1.json"
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    old_file.write_text(
+        json.dumps(
+            {
+                "session_id": "old-session",
+                "total_input_tokens": 99,
+                "total_output_tokens": 0,
+                "total_steps": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    assert summary_csv.read_text(encoding="utf-8").splitlines() == [
+        "用例ID,执行次数,平均执行步骤数,最小执行步骤数,最大执行步骤数,平均输入Token数,平均输出Token数,平均总Token数,截尾平均输入Token数,截尾平均输出Token数,截尾平均总Token数,最小总Token数,最大总Token数"
+    ]
+    assert list((output / "analyze-traces" / "trace_details").glob("*.csv")) == []
 
 
 def _forbid_side_effects():
@@ -451,6 +590,7 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "detail_dir": str(output / "analyze-traces" / "trace_details"),
         "summary_csv": str(output / "analyze-traces" / "trace_summary.csv"),
         "trace_metrics_csv": str(output / "analyze-traces" / "trace_metrics" / "trace_metrics.csv"),
+        "model_summary_csv": str(output / "analyze-traces" / "trace_model_summary.csv"),
     }
     assert preview["collection_plan"] == {
         "should_collect": False,
@@ -463,6 +603,31 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "source_name": None,
     }
     assert not (output / "analyze-traces").exists()
+
+
+@pytest.mark.parametrize("name", ["run[small]", "case[/bold]", "run:rocket:1", "long path with spaces"])
+def test_analyze_traces_prints_literal_planned_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    if ":" in name and sys.platform == "win32":
+        pytest.skip("colons are not valid in Windows directory names")
+    monkeypatch.chdir(tmp_path)
+    case = Path("traces/case")
+    case.mkdir(parents=True)
+    (case / "trace1.json").write_text('{"model":"demo","total_input_tokens":9}', encoding="utf-8")
+    args = ["analyze-traces", "--trace-root", "traces", "--output", name]
+
+    preview = runner.invoke(app, [*args, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert not Path(name).exists()
+    planned = json.loads(preview.output)["planned_report_paths"]
+
+    with patch("swe_runner.cli.console", Console(width=24)):
+        result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    for path in planned.values():
+        assert Path(path).exists()
+        assert path in result.output
 
 
 def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
@@ -515,6 +680,104 @@ def test_analyze_traces_dry_run_previews_explicit_window_and_profiles_dir(tmp_pa
     assert plan["profiles_root"] == str(profiles_dir)
     assert plan["source_name"] == "openclaw_jsonl"
     assert not (output / "analyze-traces").exists()
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["trace_details/retired.csv", "trace_metrics/trace_metrics.csv", "trace_summary.csv", "trace_model_summary.csv"],
+)
+def test_analyze_traces_protects_metadata_from_publication(tmp_path, target):
+    source = tmp_path / "analyze-traces" / target
+    source.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    source.write_bytes(original)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.symlink_to(source)
+    args = ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)]
+    assert runner.invoke(app, [*args, "--dry-run"]).exit_code == 0
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1
+        assert "--run-metadata" in result.output
+        collect.assert_not_called()
+    assert metadata.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["trace_summary.csv", "trace_model_summary.csv", "trace_metrics/trace_metrics.csv", "trace_details/retired.csv"],
+)
+def test_analyze_traces_checks_case_aliases_on_the_output_volume(tmp_path, target):
+    report = tmp_path / "analyze-traces" / target
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"previous report")
+    metadata = report.parent / report.name.upper()
+    aliases_report = metadata.exists()
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+        if aliases_report:
+            assert result.exit_code == 1
+            assert "--run-metadata" in result.output
+            collect.assert_not_called()
+        else:
+            assert result.exit_code == 0, result.output
+            collect.assert_called_once()
+    assert metadata.read_bytes() == original
+
+
+def test_analyze_traces_protects_generated_detail_alias(tmp_path):
+    output = tmp_path / "analyze-traces"
+    metadata = output / "trace_details" / "case.CSV"
+    metadata.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    generated = metadata.with_suffix(".csv")
+    aliases_report = generated.exists()
+    summary = output / "trace_summary.csv"
+    summary.write_bytes(b"previous summary")
+    trace = tmp_path / "case" / "trace.json"
+    trace.parent.mkdir()
+    trace.write_text('{"session_id":"s","total_input_tokens":5}', encoding="utf-8")
+
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[trace]):
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+    if aliases_report:
+        assert result.exit_code == 1, result.output
+        assert "--output" in result.output
+        assert summary.read_bytes() == b"previous summary"
+    else:
+        assert result.exit_code == 0, result.output
+        assert generated.is_file()
+    assert metadata.read_bytes() == original
+
+
+def test_analyze_traces_rejects_hard_link_to_fixed_csv(tmp_path):
+    report = tmp_path / "analyze-traces" / "trace_summary.csv"
+    report.parent.mkdir()
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    report.write_bytes(original)
+    metadata = tmp_path / "run_metadata.json"
+    metadata.hardlink_to(report)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]) as collect:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+        assert result.exit_code == 1
+        assert "--run-metadata" in result.output
+        collect.assert_not_called()
+    assert report.read_bytes() == original
+
+
+def test_analyze_traces_keeps_non_csv_metadata_in_details(tmp_path):
+    metadata = tmp_path / "analyze-traces" / "trace_details" / "run_metadata.json"
+    metadata.parent.mkdir(parents=True)
+    original = b'{"started_at_ns":1000,"ended_at_ns":2000,"session_ids":{"case":"s"}}'
+    metadata.write_bytes(original)
+    with patch("swe_runner.cli_commands.TraceCollectionPlan.collect", return_value=[]):
+        result = runner.invoke(app, ["analyze-traces", "--output", str(tmp_path), "--run-metadata", str(metadata)])
+    assert result.exit_code == 0, result.output
+    assert metadata.read_bytes() == original
+    assert (tmp_path / "analyze-traces" / "trace_summary.csv").is_file()
 
 
 def test_analyze_traces_dry_run_previews_metadata_window_with_time_padding(tmp_path):
@@ -646,6 +909,37 @@ def test_analyze_traces_dry_run_rejects_invalid_and_end_only_windows(tmp_path):
     assert "--end requires --start or --run-metadata" in end_only.output
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("bindings", "field"),
+    [
+        ('"session_ids":{"case":"first"},"session_ids":{"case":"second"}', "session_ids"),
+        (r'"session_ids":{"case":"first","c\u0061se":"second"}', "case"),
+    ],
+)
+def test_analyze_traces_rejects_duplicate_metadata_before_collection(
+    tmp_path: Path, bindings: str, field: str, dry_run: bool
+) -> None:
+    metadata = tmp_path / "run_metadata.json"
+    metadata.write_text('{"started_at_ns":1,"ended_at_ns":2,' + bindings + "}", encoding="utf-8-sig")
+    output = tmp_path / "out"
+    summary = output / "analyze-traces" / "trace_summary.csv"
+    summary.parent.mkdir(parents=True)
+    summary.write_bytes(b"previous report\n")
+    args = ["analyze-traces", "--run-metadata", str(metadata), "--output", str(output)]
+    if dry_run:
+        args.append("--dry-run")
+
+    with patch("swe_runner.cli.console", Console(width=24)):
+        result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    assert str(metadata) in result.output
+    assert f"duplicate run metadata field {field!r}" in result.output
+    assert list(summary.parent.iterdir()) == [summary]
+    assert summary.read_bytes() == b"previous report\n"
+
+
 def test_analyze_traces_dry_run_rejects_malformed_metadata_without_output_dirs(tmp_path):
     metadata_path = tmp_path / "run_metadata.json"
     metadata_path.write_text("{not valid json", encoding="utf-8")
@@ -660,6 +954,69 @@ def test_analyze_traces_dry_run_rejects_malformed_metadata_without_output_dirs(t
 
     assert result.exit_code == 1
     assert "Failed to load run metadata" in result.output
+    assert not (output / "analyze-traces").exists()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_profiles_dir_without_start_or_metadata(tmp_path: Path, dry_run: bool) -> None:
+    output = tmp_path / "out"
+    analyze_dir = output / "analyze-traces"
+    stale_trace = analyze_dir / "traces" / "stale__case-1" / "trace1.json"
+    stale_trace.parent.mkdir(parents=True, exist_ok=True)
+    stale_trace.write_text(
+        json.dumps({"session_id": "stale-sess", "total_input_tokens": 99, "total_output_tokens": 1, "total_steps": 1}),
+        encoding="utf-8",
+    )
+    existing_log = analyze_dir / "swe-runner.analyze-traces.log"
+    existing_log.write_text("prior analyze log\n", encoding="utf-8")
+
+    args = [
+        "analyze-traces",
+        "--openclaw-profiles-dir",
+        str(tmp_path / "openclaw-profiles"),
+        "--output",
+        str(output),
+    ]
+    if dry_run:
+        args.append("--dry-run")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    assert "--openclaw-profiles-dir requires --start or --run-metadata" in result.output
+    assert not (analyze_dir / "trace_summary.csv").exists()
+    assert existing_log.read_text(encoding="utf-8") == "prior analyze log\n"
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_error"),
+    [
+        (["--openclaw-profiles-dir", "{profiles}"], "--openclaw-profiles-dir requires --start or --run-metadata"),
+        (["--end", "1700000000"], "--end requires --start or --run-metadata"),
+        (["--start", "not-a-timestamp"], "Invalid timestamp value"),
+        (["--start", "1700000010", "--end", "1700000000"], "Trace window end must be greater than or equal to start"),
+        (["--run-metadata", "{bad_metadata}"], "Failed to load run metadata"),
+    ],
+)
+def test_analyze_traces_rejects_invalid_collection_options_before_logging(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_error: str,
+) -> None:
+    bad_metadata = tmp_path / "bad_metadata.json"
+    bad_metadata.write_text("{not valid json", encoding="utf-8")
+    profiles = tmp_path / "openclaw-profiles"
+    output = tmp_path / "out"
+    resolved_args = [
+        arg.format(profiles=str(profiles), bad_metadata=str(bad_metadata)) for arg in extra_args
+    ]
+
+    patches = _forbid_side_effects()
+    with patches[0], patches[1], patches[2]:
+        result = runner.invoke(app, ["analyze-traces", "--output", str(output), *resolved_args])
+
+    assert result.exit_code == 1
+    assert expected_error in result.output
     assert not (output / "analyze-traces").exists()
 
 
@@ -790,7 +1147,7 @@ def _write_token_store(profiles_root: Path, instance_id: str, *, aggregate_input
                 (
                     "s1",
                     seq,
-                    json_mod.dumps({"message": {"usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
+                    json_mod.dumps({"message": {"role": "assistant", "usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
                 ),
             )
         connection.execute(
@@ -826,6 +1183,66 @@ def test_token_report_writes_totals_and_the_metric_definition(tmp_path: Path) ->
     assert report["totals"]["prompt_tokens"] == 1100
     assert "requests" in report["metric_definition"]["note"]
     assert "requests" in result.output, "prompt volume must never be printed without the round count"
+
+
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+def test_token_report_preserves_input_stores(tmp_path: Path, alias: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "first", aggregate_input=100)
+    _write_token_store(profiles, "second", aggregate_input=100)
+    store = next((profiles / "second").rglob("openclaw-agent.sqlite"))
+    previous = store.read_bytes()
+    output = tmp_path / "report.json"
+    if alias == "direct":
+        output = store
+    elif alias == "hardlink":
+        output.hardlink_to(store)
+    else:
+        try:
+            output.symlink_to(store)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "input SQLite store" in result.output
+    assert store.read_bytes() == previous
+    assert output.samefile(store)
+
+
+@pytest.mark.parametrize("failure", ["serialize", "flush", "replace"])
+def test_token_report_preserves_previous_report_on_io_error(tmp_path: Path, failure: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    output = reports / "report.json"
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    target = {"serialize": "json.dump", "flush": "os.fsync", "replace": "os.replace"}[failure]
+    with patch(target, side_effect=OSError("simulated I/O failure")):
+        result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "simulated I/O failure" in result.output
+    assert output.read_bytes() == previous
+    assert list(reports.iterdir()) == [output]
+
+
+def test_token_report_replaces_existing_report(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    output.write_text("old report", encoding="utf-8")
+    previous_mode = output.stat().st_mode
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["totals"]["requests"] == 2
+    assert output.stat().st_mode == previous_mode
 
 
 def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> None:
@@ -904,3 +1321,260 @@ def test_token_report_refuses_missing_billing_fields(tmp_path: Path, field: str,
     assert result.exit_code == 1
     assert "billing field" in result.output
     assert not output.exists()
+
+
+@pytest.mark.parametrize("bad_arm", ["", "   ", "\t", "a\nb", "a\x00b", "a\x7fb", "a\u0085b", "a\u009fb"])
+def test_token_report_rejects_invalid_arm_before_scanning(tmp_path: Path, bad_arm: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    previous = b'{"keep": true}\n'
+    output.write_bytes(previous)
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", bad_arm, "--output", str(output)]
+        )
+    assert result.exit_code == 1
+    assert "Invalid --arm:" in result.output
+    mock_build.assert_not_called()
+    assert output.read_bytes() == previous
+
+
+@pytest.mark.parametrize("arm_label", ["实验-A", "café-β", "arm-🚀"])
+def test_token_report_preserves_printable_unicode_arm(tmp_path: Path, arm_label: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", str(profiles), "--arm", arm_label, "--output", str(output)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["arm"] == arm_label
+
+
+@pytest.mark.parametrize(
+    ("profiles_arg", "output_arg", "expected_flag"),
+    [
+        ("", "report.json", "--profiles-dir"),
+        ("   ", "report.json", "--profiles-dir"),
+        ("profiles\x00bad", "report.json", "--profiles-dir"),
+        ("profiles", "", "--output"),
+        ("profiles", "   ", "--output"),
+        ("profiles", "report\x00.json", "--output"),
+    ],
+)
+def test_token_report_rejects_blank_or_nul_paths_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_arg: str, output_arg: str, expected_flag: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_token_store(tmp_path / "profiles", "case", aggregate_input=100)
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", profiles_arg, "--arm", "a-baseline", "--output", output_arg]
+        )
+    assert result.exit_code == 1
+    assert f"Invalid {expected_flag}:" in result.output
+    mock_build.assert_not_called()
+
+
+def test_token_report_rejects_directory_output_before_scanning(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output_dir = tmp_path / "existing-dir"
+    output_dir.mkdir()
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a-baseline", "--output", str(output_dir)]
+        )
+    assert result.exit_code == 1
+    assert "not a regular file" in result.output
+    mock_build.assert_not_called()
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+def test_token_report_rejects_tilde_paths_when_home_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_home: str, platform_name: str
+) -> None:
+    import swe_runner.cli_commands as cli_commands
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_commands.os, "name", platform_name)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    for args, flag in [
+        (["--profiles-dir", "~/profiles", "--arm", "a", "--output", str(tmp_path / "out.json")], "--profiles-dir"),
+        (["--profiles-dir", str(tmp_path / "profiles"), "--arm", "a", "--output", "~/out.json"], "--output"),
+    ]:
+        with patch("swe_runner.cli.build_usage_report") as mock_build:
+            result = runner.invoke(app, ["token-report", *args])
+        assert result.exit_code == 1
+        assert f"Invalid {flag}:" in result.output
+        assert "cannot expand home directory" in result.output
+        mock_build.assert_not_called()
+
+
+def test_token_report_preserves_dot_slash_tilde_and_literal_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as json_mod
+
+    from swe_runner.cli_commands import validate_token_report_inputs
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write_token_store(tmp_path / "~" / "profiles", "case-a", aggregate_input=100)
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", "./~/profiles", "--arm", "a-baseline", "--output", "./~/report.json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "~" / "report.json").is_file() and not (home / "report.json").exists()
+    assert json_mod.loads((tmp_path / "~" / "report.json").read_text(encoding="utf-8"))["arm"] == "a-baseline"
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("USERPROFILE", "")
+    blank_res = runner.invoke(
+        app, ["token-report", "--profiles-dir", "./~/profiles", "--arm", "a-baseline", "--output", "./~/report2.json"]
+    )
+    assert blank_res.exit_code == 0, blank_res.output
+    assert (tmp_path / "~" / "report2.json").is_file()
+
+    spaced_profiles, _, spaced_output = validate_token_report_inputs(
+        profiles_dir=" profiles ", arm="a-baseline", output=" report .json "
+    )
+    assert (spaced_profiles, spaced_output) == (Path(" profiles "), Path(" report .json "))
+
+
+def test_token_report_prints_markup_brackets_literally_in_errors(tmp_path: Path) -> None:
+    missing = tmp_path / "run[bold]1"
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", str(missing), "--arm", "a-baseline", "--output", str(tmp_path / "r.json")]
+    )
+    assert result.exit_code == 1
+    assert "run[bold]1" in result.output
+
+
+def _invoke_analyze_no_side_effects(args: list[str]) -> Any:
+    with (
+        patch("swe_runner.cli_commands.setup_logging", side_effect=AssertionError("unexpected setup_logging")),
+        patch("swe_runner.trace_extraction.plan.TraceCollectionPlan.collect", side_effect=AssertionError("unexpected collect")),
+        patch("swe_runner.cli_commands.write_trace_analysis_csvs", side_effect=AssertionError("unexpected export")),
+    ):
+        return runner.invoke(app, ["analyze-traces", *args])
+
+
+def _write_openclaw_jsonl(root: Path, case_id: str, session_id: str, input_tokens: int, *, issue_prompt: str) -> None:
+    session = root / case_id / "agents" / case_id / "sessions" / f"{session_id}.jsonl"
+    session.parent.mkdir(parents=True)
+    rows = [
+        {"type": "session", "id": session_id, "timestamp": 1000},
+        {"role": "user", "content": issue_prompt, "timestamp": 1000},
+        {"role": "assistant", "model": "demo", "usage": {"input": input_tokens, "output": 3}, "timestamp": 1001},
+    ]
+    session.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_value", ["", "   ", "bad\x00path", "bad\npath", "bad\x7fpath", "bad\u0085path"])
+@pytest.mark.parametrize("flag", ["--output", "--trace-root", "--openclaw-profiles-dir", "--run-metadata"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_blank_or_control_paths_before_side_effects(
+    tmp_path: Path, bad_value: str, flag: str, dry_run: bool
+) -> None:
+    extra = ["--start", "1000"] if flag == "--openclaw-profiles-dir" else []
+    base = ["--output", bad_value] if flag == "--output" else ["--output", str(tmp_path / "out"), *extra, flag, bad_value]
+    res = _invoke_analyze_no_side_effects([*base, *(["--dry-run"] if dry_run else [])])
+    assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_non_directory_targets_and_ancestors_before_logging(tmp_path: Path, dry_run: bool) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    out_file_traces = tmp_path / "out-file-traces"
+    (out_file_traces / "analyze-traces").mkdir(parents=True)
+    (out_file_traces / "analyze-traces" / "traces").write_text("file", encoding="utf-8")
+    cases = [
+        (["--output", str(blocker)], "--output"),
+        (["--output", str(blocker / "nested")], "--output"),
+        (["--output", str(out_file_traces)], "--output"),
+        (["--output", str(tmp_path / "o1"), "--trace-root", str(blocker)], "--trace-root"),
+        (["--output", str(tmp_path / "o2"), "--trace-root", str(blocker / "sub")], "--trace-root"),
+        (["--output", str(tmp_path / "o3"), "--start", "1000", "--openclaw-profiles-dir", str(blocker)], "--openclaw-profiles-dir"),
+    ]
+    for extra, flag in cases:
+        res = _invoke_analyze_no_side_effects([*extra, *(["--dry-run"] if dry_run else [])])
+        assert res.exit_code == 1 and f"Invalid {flag}:" in res.output
+    assert not (out_file_traces / "analyze-traces" / "swe-runner.analyze-traces.log").exists()
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_tilde_paths_when_home_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_home: str, platform_name: str, dry_run: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "name", platform_name)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    out = str(tmp_path / "out")
+    for extra, flag in [
+        (["--output", "~/out"], "--output"),
+        (["--output", out, "--trace-root", "~/traces"], "--trace-root"),
+        (["--output", out, "--start", "1000", "--openclaw-profiles-dir", "~/profiles"], "--openclaw-profiles-dir"),
+        (["--output", out, "--run-metadata", "~/run_metadata.json"], "--run-metadata"),
+    ]:
+        res = _invoke_analyze_no_side_effects([*extra, *(["--dry-run"] if dry_run else [])])
+        assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and "cannot expand home directory" in res.output
+
+
+def test_analyze_traces_preserves_dot_slash_tilde_spaces_and_validates_collection_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swe_runner.trace_extraction import ExtractionError
+    from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write_openclaw_jsonl(tmp_path / "~" / "profiles", "case-1", "s1", 11, issue_prompt="Issue ID: repo__case-1")
+    args = ["analyze-traces", "--start", "900", "--end", "1100", "--openclaw-profiles-dir", "./~/profiles", "--trace-root", "./~/traces", "--output", "./~/out"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert (tmp_path / "~" / "out" / "analyze-traces" / "trace_summary.csv").is_file()
+    assert not (home / "out").exists() and not (home / "traces").exists()
+
+    meta = tmp_path / "run_metadata.json"
+    meta.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "instance_ids": ["case-1"], "session_ids": {"case-1": "s1"}, "openclaw_profile_dirs": {"case-1": "./~/profiles/case-1"}}), encoding="utf-8")
+    assert runner.invoke(app, ["analyze-traces", "--run-metadata", str(meta), "--output", str(tmp_path / "ok-out")]).exit_code == 0
+    assert ",11," in (tmp_path / "ok-out" / "analyze-traces" / "trace_details" / "case-1.csv").read_text(encoding="utf-8")
+
+    spaced = json.loads(runner.invoke(app, ["analyze-traces", "--dry-run", "--output", " spaced out ", "--trace-root", " spaced traces "]).output)
+    assert spaced["trace_root"] == str(Path(" spaced traces "))
+    assert spaced["planned_report_paths"]["summary_csv"] == str(Path(" spaced out ") / "analyze-traces" / "trace_summary.csv")
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("USERPROFILE", "")
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    preview = json.loads(runner.invoke(app, [*args, "--dry-run"]).output)
+    assert preview["trace_root"] == str(tmp_path / "~" / "traces")
+    assert preview["collection_plan"]["profiles_root"] == str(tmp_path / "~" / "profiles")
+
+    for bad_dir in ("~/profiles/case-1", "", "   ", "bad\u0085dir"):
+        meta.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "instance_ids": ["case-1"], "session_ids": {"case-1": "s1"}, "openclaw_profile_dirs": {"case-1": bad_dir}}), encoding="utf-8")
+        for extra in ([], ["--dry-run"]):
+            bad_res = _invoke_analyze_no_side_effects(["--run-metadata", str(meta), "--output", str(tmp_path / "bad-out"), *extra])
+            assert bad_res.exit_code == 1 and "openclaw_profile_dirs" in bad_res.output
+    assert not (tmp_path / "bad-out").exists()
+
+    for root_arg, dirs_arg in [("", None), ("bad\u0085root", None), ("~/missing-home", None), (None, [""]), (None, ["~/missing-home"])]:
+        with pytest.raises(ExtractionError):
+            iter_openclaw_jsonl_traces(profiles_root=root_arg, profile_dirs=dirs_arg, start_ns=0, end_ns=10)
+    direct = iter_openclaw_jsonl_traces(profiles_root="./~/profiles", start_ns=0, end_ns=10**20, session_ids={"s1"})
+    assert len(direct) == 1 and direct[0]["session_id"] == "s1"

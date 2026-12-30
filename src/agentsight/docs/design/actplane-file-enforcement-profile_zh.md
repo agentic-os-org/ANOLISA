@@ -83,6 +83,54 @@ full v9、agent-file-guard v10），旧 pin 会被重新安装，而不是按新
 以及在 bind 别名、下层挂载、排除项和已持有 FD 条件下下发真实目录树策略的 enforcer 测试。
 面向 `bpf_d_path` 内核的 full 对象和两个 aarch64 对象已重新编译，但未在真实内核上加载。
 
+## ACS cgroup v1 组件验证版
+
+适用`feature/sight/cgroup-file-guard`分支、使用新的嵌套能力结构，cgroup请求无内部version，需启用`cgroup-file-guard` feature。支持v1_memory和v2_unified，同一实例不混用。旧PID命令、HTTP路由及ActPlane发布构建不变，非正式ACS发布。
+
+### 已实现功能
+
+| 功能 | 当前行为 |
+| --- | --- |
+| 普通文件读写 | 核对cgroup.read/write及cgroup.coverage_modes中的file_syscalls；显式coverage_mode=file_syscalls，拦截读取、写入、追加和截断，包括安装前已打开的FD；目录枚举及无关属性允许 |
+| 删除与目录 | cgroup.delete及删除细分能力，coverage_modes不限制仅删除full策略；精确文件及同挂载目录删除；覆盖新文件/子目录，支持精确名称和已有子树排除；重叠规则禁止优先 |
+| Binding生命周期 | 每容器一份活动Binding；新版本原子替换、失败保旧、旧解绑隔离、查询、显式解绑与释放 |
+| 容器重建 | 原子更新可信配置，再登记新身份，无需重启Sight；删除配置项不会解绑旧实例 |
+| 工作进程重启 | Sight持有者存活时保留对象、规则、代际及历史，重启enforcer worker |
+| 拒绝审计 | 内核真实事件关联Binding版本；16KiB ring、128项历史、每页1–64项，返回history_lost/kernel_dropped/malformed_events；丢失使audit_ready=false但不撤销规则 |
+
+### 能力边界
+
+- 完整读写准入未实现，cgroup.coverage_modes仅包含file_syscalls，full读写请求拒绝。已有映射仍可能访问；全部异步、未列出的ioctl/特殊文件系统操作及已授权在途操作不在完整保证内。
+- 整个持有者/sidecar退出连续性、自动安全回收及永久无丢失审计不保证。只有pin不足以完整恢复；不兼容pins拒绝接管且不清场。
+- 跨挂载、符号链接、特殊文件和目录既有硬链接拒绝。目录祖先最多64层，超深/未知身份保守拒绝；精确对象被替换或身份变化后须重新apply，不自动跟踪。
+- 根及历史代际占用有界容量：8根、256条Binding记录、4096规则/边界、4096持有引用、512KiB策略元数据；满容量拒绝，不自动驱逐或无限更新。
+- 只保护登记根及后代；迁出根、外部服务代执行和同进程多Session不自动覆盖。
+- 控制鉴权使用私有Socket权限和显式trusted_uid，不额外识别调用方进程或提供按租户划分的 Binding 授权；业务不能取得控制资源。
+- 不承诺零开销或未验证的生产性能。本机Linux5.10 v1/v2验证不能代替实际ACS部署验收。
+
+### 接入与验证
+
+业务和Sight须同内核，BPF-LSM已启用、BTF可读，Sight具备BPF/PERFMON及经验证足够的memlock。可信接入方提供真实容器cgroup目录和业务文件视图，只有ID或sidecar同名文件不够。不要求共享PID、privileged、SYS_ADMIN/SYS_PTRACE或调用方长期持有 FD。
+
+AGENTSIGHT_CGROUP_CONFIG通过现有UDS及外层protocol_version=5，cgroup仅传operation启动Sight持有者及worker，不使用HTTP/serve。只有实例、Binding、coverage_mode和generation匹配且enforced/coverage_ready时才标READY；结果未知先查询，不先解绑。
+
+配置、请求、字段和错误见[接口契约](cgroup-file-protection-interface_zh.md)。从`src/agentsight/`构建和测试：
+
+```bash
+cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features cgroup-file-guard --locked
+cargo test -p agentsight-enforcer -p agentsight-enforcement-protocol --test cgroup_control --features cgroup-file-guard --locked
+```
+
+隔离真机测试前重建feature产物，不与无此feature的构建并行覆盖。原生普通读写/删除/目录夹具只操作隔离合成目标，不用于替换现有服务。
+
+## PID 进程树隔离
+
+使用 `ACTPLANE_PINNED_PROFILE=pid-tree-file-guard`，可为最多八棵互不重叠的 PID 进程树独立下发结构化文件策略。每棵树只能有一份活动绑定。解绑 A 不影响 B；A 的根进程仍存活时，可以用新的绑定 ID 重新下发。解绑和重新下发之间 A 没有活动策略，这不是原子替换。
+
+内核分别保存进程树归属和当前活动策略。进程身份包含 PID 和内核启动时间，子进程运行前继承所属树。策略暂存成功后才发布活动域，撤销时先取消发布、再清理。精确文件读写快路径的同一个 inode 只能有一个所有者；另一个绑定命中同一 inode 时会被拒绝，不会覆盖已有防护。
+
+此配置需显式启用，要求 BPF LSM 和内核 BTF，仅接受结构化文件策略。旧 DSL 和凭据规则仍用原有配置，默认选择不变。PID 多树配置使用独立的 pin 布局；切换前需停止当前持有者，启动后重新下发所需策略。切换配置不保证守护进程重启期间防护连续。
+
 ## 构建约定
 
 `make build-enforcer` 会调用 `scripts/build-enforcer.sh`。该脚本：

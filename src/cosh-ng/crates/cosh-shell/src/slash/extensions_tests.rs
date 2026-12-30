@@ -261,6 +261,103 @@ esac"#,
 }
 
 #[test]
+fn extensions_doctor_lists_each_diagnostic_entry() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"doctor"'*)
+    printf '%s\n' '{"success":true,"data":{"diagnostics":[{"code":"extension_manifest_invalid","message":"manifest is not valid JSON"},{"code":"extension_manifest_missing","message":"manifest field agents is required"}],"agent_diagnostics":[{"code":"agent_executable_missing","message":"agent entry has no executable"}],"runtime_diagnostics":[{"code":"runtime_hook_unresolved","message":"hook script is missing"}]}}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = en_state();
+    let mut buf = Vec::new();
+    render_extensions_command("doctor", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(output.contains("4 diagnostic(s)"), "{output}");
+    assert!(
+        output.contains("[extension_manifest_invalid] manifest is not valid JSON"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[extension_manifest_missing] manifest field agents is required"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[agent_executable_missing] agent entry has no executable"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[runtime_hook_unresolved] hook script is missing"),
+        "{output}"
+    );
+}
+
+#[test]
+fn extensions_doctor_passes_name_and_keeps_zero_summary() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"doctor"'*'"name":"badpkg"'*)
+    printf '%s\n' '{"success":true,"data":{"diagnostics":[],"agent_diagnostics":[],"runtime_diagnostics":[]}}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = zh_state();
+    let mut buf = Vec::new();
+    render_extensions_command("doctor badpkg", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(output.contains("共 0 条诊断"), "{output}");
+    assert!(!output.contains("•"), "{output}");
+}
+
+#[test]
+fn extensions_cancel_surfaces_registry_error_for_committed_operation() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"cancel"'*)
+    printf '%s\n' '{"success":false,"error":"extension_operation_already_committed: operation has already completed and cannot be cancelled"}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = en_state();
+    let mut buf = Vec::new();
+    render_extensions_command("cancel op-1", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(
+        output.contains("extension_operation_already_committed"),
+        "{output}"
+    );
+    assert!(!output.contains("Operation cancelled"), "{output}");
+}
+
+#[test]
+fn extensions_cancel_reports_success_for_pending_operation() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"cancel"'*'"operation_id":"op-1"'*)
+    printf '%s\n' '{"success":true,"data":{"operation_id":"op-1","cancelled":true}}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = en_state();
+    let mut buf = Vec::new();
+    render_extensions_command("cancel op-1", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(output.contains("Operation cancelled."), "{output}");
+}
+
+#[test]
 fn extensions_settings_redacts_sensitive_registry_values() {
     let (_executable_guard, adapter, script) = mock_core(
         r#"read REQUEST
