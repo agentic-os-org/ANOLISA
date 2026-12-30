@@ -68,6 +68,10 @@ Environment variables
    * - ``DOCKER_EXEC_TIMEOUT``
      - ``"600"``
      - Per-command ``environment.exec()`` timeout in seconds.
+   * - ``DOCKER_INSPECT_TIMEOUT``
+     - ``"30"``
+     - Per-call timeout (seconds) for host ``docker ps`` and
+       ``docker inspect`` subprocesses during ``setup()``.
    * - ``DATASET_DIR``
      - ``"dataset"``
      - Path to the task dataset directory (used to locate ``skill.md`` /
@@ -111,6 +115,7 @@ __all__ = ["OpenClawExternalAgent"]
 _log = logging.getLogger(__name__)
 _LOG_PREFIX = "OpenClaw"
 _STDLIB_POPEN = subprocess.Popen
+_STDLIB_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
 _JSON_CONTAINER_RE = re.compile(r"[\[{]")
 
 _NEGATION = (
@@ -1033,6 +1038,7 @@ class OpenClawExternalAgent(BaseAgent):
     _OPENCLAW_TIMEOUT_SEC: int = 600
     _OPENCLAW_NO_OUTPUT_SEC: int = 500
     _DEFAULT_DOCKER_EXEC_TIMEOUT: int = 600
+    _DEFAULT_DOCKER_INSPECT_TIMEOUT: int = 30
     _HEARTBEAT_INTERVAL_SEC: int = 30
     _SLOW_EXEC_THRESHOLD_SEC: int = 60
 
@@ -2331,6 +2337,150 @@ class OpenClawExternalAgent(BaseAgent):
     # Container detection and setup
     # ==================================================================
 
+    def _docker_inspect_timeout(self) -> int:
+        return _parse_env_int(
+            "DOCKER_INSPECT_TIMEOUT",
+            self._DEFAULT_DOCKER_INSPECT_TIMEOUT,
+            extra_env=self._extra_env,
+        )
+
+    @staticmethod
+    async def _cleanup_docker_subprocess(
+        proc: Any, *, owned_pgid: int | None = None, grace_sec: float = 0.5
+    ) -> None:
+        """Terminate/kill and reap a timed-out or cancelled Docker subprocess."""
+        valid_pgid = (
+            owned_pgid
+            if (
+                os.name == "posix"
+                and owned_pgid is not None
+                and owned_pgid > 0
+                and owned_pgid != os.getpgrp()
+            )
+            else None
+        )
+
+        def _signal_proc(method: str, posix_sig_name: str) -> None:
+            if valid_pgid is not None:
+                try:
+                    os.killpg(valid_pgid, getattr(signal, posix_sig_name))
+                except OSError:
+                    pass
+            fn = getattr(proc, method, None)
+            if callable(fn):
+                try:
+                    fn()
+                except OSError:
+                    pass
+
+        cancelled: asyncio.CancelledError | None = None
+        wait = getattr(proc, "wait", None)
+        wait_task: asyncio.Future[Any] | None = (
+            asyncio.ensure_future(wait()) if callable(wait) else None
+        )
+        try:
+            if getattr(proc, "returncode", None) is None:
+                _signal_proc("terminate", "SIGTERM")
+                if wait_task is not None and not wait_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(wait_task), timeout=grace_sec)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                    except TimeoutError:
+                        pass
+
+            still_running = getattr(proc, "returncode", None) is None
+            group_alive = False
+            if valid_pgid is not None:
+                try:
+                    os.killpg(valid_pgid, 0)
+                    group_alive = True
+                except ProcessLookupError:
+                    group_alive = False
+                except OSError:
+                    group_alive = still_running
+
+            if still_running or group_alive:
+                _signal_proc("kill", "SIGKILL")
+
+            if wait_task is not None and not wait_task.done():
+                deadline = time.monotonic() + 5.0
+                while not wait_task.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(asyncio.shield(wait_task), timeout=remaining)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                    except TimeoutError:
+                        break
+        finally:
+            if wait_task is not None:
+                if not wait_task.done():
+                    wait_task.cancel()
+                try:
+                    await wait_task
+                except asyncio.CancelledError as exc:
+                    if not wait_task.cancelled():
+                        cancelled = exc
+                except BaseException:
+                    pass
+            transport = getattr(proc, "_transport", None)
+            if transport is not None and not transport.is_closing():
+                transport.close()
+        if cancelled is not None:
+            raise cancelled
+
+    async def _run_docker_subprocess(
+        self,
+        *args: str,
+        stdout_pipe: bool = True,
+        stderr_pipe: bool = True,
+        timeout: int | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Run a host ``docker`` CLI subprocess with bounded timeout and cleanup."""
+        effective_timeout = self._docker_inspect_timeout() if timeout is None else timeout
+        exec_kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE if stdout_pipe else asyncio.subprocess.DEVNULL,
+            "stderr": asyncio.subprocess.PIPE if stderr_pipe else asyncio.subprocess.DEVNULL,
+        }
+        started_new_session = (
+            os.name == "posix"
+            and asyncio.create_subprocess_exec is _STDLIB_CREATE_SUBPROCESS_EXEC
+        )
+        if started_new_session:
+            exec_kwargs["start_new_session"] = True
+
+        proc = await asyncio.create_subprocess_exec("docker", *args, **exec_kwargs)
+
+        owned_pgid: int | None = None
+        if os.name == "posix":
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0 and pid != os.getpgrp():
+                if started_new_session:
+                    owned_pgid = pid
+                else:
+                    try:
+                        if os.getpgid(pid) == pid:
+                            owned_pgid = pid
+                    except OSError:
+                        pass
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=effective_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            await self._cleanup_docker_subprocess(proc, owned_pgid=owned_pgid)
+            label = f"docker {args[0]}" if args else "docker"
+            raise TimeoutError(f"{label} timed out after {effective_timeout}s") from exc
+        except BaseException:
+            await self._cleanup_docker_subprocess(proc, owned_pgid=owned_pgid)
+            raise
+
+        return proc.returncode if proc.returncode is not None else -1, stdout or b"", stderr or b""
+
     async def _detect_harbor_container(
         self, environment: BaseEnvironment,
     ) -> str | None:
@@ -2351,15 +2501,12 @@ class OpenClawExternalAgent(BaseAgent):
                 else ""
             )
 
-            proc = await asyncio.create_subprocess_exec(
-                "docker", "ps", "--format", "{{.ID}} {{.Names}}",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            returncode, stdout, _ = await self._run_docker_subprocess(
+                "ps", "--format", "{{.ID}} {{.Names}}",
             )
-            stdout, _ = await proc.communicate()
             # Partial output cannot establish that a match is unique.
-            if proc.returncode != 0:
-                self.logger.warning("%s: docker ps exited with %s", _LOG_PREFIX, proc.returncode)
+            if returncode != 0:
+                self.logger.warning("%s: docker ps exited with %s", _LOG_PREFIX, returncode)
                 return None
             rows = [
                 parts
@@ -2404,14 +2551,16 @@ class OpenClawExternalAgent(BaseAgent):
                 candidates.append(candidate_id)
             if len(candidates) != 1:
                 return None
-            chk = await asyncio.create_subprocess_exec(
-                "docker", "inspect", candidates[0],
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+            returncode, _, _ = await self._run_docker_subprocess(
+                "inspect", candidates[0], stdout_pipe=False, stderr_pipe=False,
             )
-            await chk.communicate()
-            if chk.returncode == 0:
+            if returncode == 0:
                 return candidates[0]
+        except TimeoutError as exc:
+            _log.warning(
+                "%s: timed out detecting Harbor container: %s",
+                _LOG_PREFIX, exc,
+            )
         except Exception:
             _log.warning(
                 "%s: failed to detect Harbor container",
@@ -2420,13 +2569,17 @@ class OpenClawExternalAgent(BaseAgent):
         return None
 
     async def _validate_docker_container(self, container_id: str) -> None:
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "inspect", container_id,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
+        timeout = self._docker_inspect_timeout()
+        try:
+            returncode, _, stderr = await self._run_docker_subprocess(
+                "inspect", container_id, timeout=timeout,
+            )
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"Timed out validating Docker container {container_id} "
+                f"after {timeout}s"
+            ) from exc
+        if returncode != 0:
             raise RuntimeError(
                 f"Cannot access Docker container {container_id}\n"
                 f"stderr={stderr.decode(errors='replace')}"
@@ -2434,28 +2587,38 @@ class OpenClawExternalAgent(BaseAgent):
 
     async def _setup_container_info(self, container_id: str) -> None:
         # Image name.
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "inspect", "--format",
-            "{{.Config.Image}}", container_id,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
-        self._harbor_image = (
-            stdout.decode().strip() if proc.returncode == 0 else None
-        )
+        try:
+            returncode, stdout, _ = await self._run_docker_subprocess(
+                "inspect", "--format", "{{.Config.Image}}", container_id,
+            )
+            self._harbor_image = (
+                stdout.decode(errors="replace").strip()
+                if returncode == 0
+                else None
+            )
+        except TimeoutError as exc:
+            _log.warning(
+                "%s: timed out inspecting image for container %s: %s",
+                _LOG_PREFIX, container_id, exc,
+            )
+            self._harbor_image = None
 
         # Working directory.
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "inspect", "--format",
-            "{{.Config.WorkingDir}}", container_id,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
-        self._harbor_workdir = (
-            stdout.decode().strip() if proc.returncode == 0 else "/app"
-        )
+        try:
+            returncode, stdout, _ = await self._run_docker_subprocess(
+                "inspect", "--format", "{{.Config.WorkingDir}}", container_id,
+            )
+            self._harbor_workdir = (
+                stdout.decode(errors="replace").strip()
+                if returncode == 0
+                else "/app"
+            )
+        except TimeoutError as exc:
+            _log.warning(
+                "%s: timed out inspecting working directory for container %s: %s",
+                _LOG_PREFIX, container_id, exc,
+            )
+            self._harbor_workdir = "/app"
         if not self._harbor_workdir:
             self._harbor_workdir = "/app"
 
