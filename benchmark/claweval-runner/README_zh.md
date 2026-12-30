@@ -292,7 +292,11 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 
 若模拟用户的回复因 `length` 或 `content_filter` 中断，ClawEval 会报告
 `user_agent_llm_incomplete` 并跳过评分。残缺的回复不会发送给 Agent，
-其中的 `[DONE]` 也不会被当作对话完成信号。续跑时可用 `--retry-failed` 重试。
+其中的 `[DONE]` 也不会被当作对话完成信号。每次 UserAgent LLM 请求均受单次超时
+（`CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S`，默认 `60` 秒）约束并关闭 SDK 内部重试
+（`max_retries=0`），仅由运行器外层重试循环控制；若响应缺少或返回空 `choices`
+或 `message`，将立即报告 `user_agent_llm_empty_response` 而不再重试。续跑时可用
+`--retry-failed` 重试。
 
 旧会话记录包含 `message` 对象但缺少顶层 `type` 时，对话读取、轨迹转换和
 Token 审计都会把这条记录当作消息。若最后一轮回复失败或用户追问尚未得到回答，
@@ -393,7 +397,9 @@ Unicode `Cc` 控制字符、断链、非常规文件与 `ELOOP` 符号链接循�
 
 运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
 `1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）、
-`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）和
+`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）、
+`CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S`（默认 `60`，有限正数秒，上限 `1000000`，
+用于约束每次 UserAgent LLM 请求超时并关闭 SDK 内部重试）和
 `CE_RUNNER_GRADE_TIMEOUT`（默认 `600`，有限正数秒，上限 `1000000`，用于约束
 `phase_grade()` 评分器子进程超时，与 `phase_convert()` 的 `120` 秒超时对应）在未设置
 或为空白时静默使用默认值；非数字、非正数、非有限值或超出范围的值会记录警告并回退到默认值。

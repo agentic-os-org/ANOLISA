@@ -378,7 +378,12 @@ still checks the transcript for changes.
 If the simulated user's response ends with `finish_reason` set to
 `length` or `content_filter`, ClawEval reports `user_agent_llm_incomplete`
 and skips grading. It neither forwards the partial reply nor accepts a
-`[DONE]` marker in that reply. Use `--retry-failed` when resuming the batch.
+`[DONE]` marker in that reply. Each UserAgent LLM request uses a bounded
+per-request timeout (`CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S`, default `60`s)
+with SDK-level retries disabled (`max_retries=0`) so only the runner's
+outer retry loop governs retries; an empty or missing `choices` or
+`message` payload fails immediately with `user_agent_llm_empty_response`
+without retrying. Use `--retry-failed` when resuming the batch.
 
 When an older session record contains a message object without a top-level
 `type`, the dialogue reader and trace converter treat it as a message, just
@@ -511,11 +516,13 @@ directory, and validate `OPENCLAW_CONFIG` before creating a trace directory.
 Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
 finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default
 `5`, integer `>= 0`), `CE_RUNNER_SWEEP_INTERVAL` (default `60`, finite
-positive seconds up to `1000000`), and `CE_RUNNER_GRADE_TIMEOUT` (default
-`600`, finite positive seconds up to `1000000`, bounding `phase_grade()`
-alongside the `120`s `phase_convert()` timeout) use their defaults when unset
-or blank; non-numeric, non-positive, non-finite, or out-of-range values log a
-warning and fall back to the default.
+positive seconds up to `1000000`), `CE_RUNNER_USER_AGENT_LLM_TIMEOUT_S`
+(default `60`, finite positive seconds up to `1000000`, bounding each
+UserAgent LLM request with SDK `max_retries=0`), and `CE_RUNNER_GRADE_TIMEOUT`
+(default `600`, finite positive seconds up to `1000000`, bounding
+`phase_grade()` alongside the `120`s `phase_convert()` timeout) use their
+defaults when unset or blank; non-numeric, non-positive, non-finite, or
+out-of-range values log a warning and fall back to the default.
 
 ## Output
 
