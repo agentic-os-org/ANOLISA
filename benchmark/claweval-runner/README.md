@@ -806,6 +806,12 @@ entries before retry filtering or deduplication. On a mismatch, restore
 the original checkpoint before resuming to avoid repeating completed work.
 Older checkpoints without the count remain usable.
 
+Resume uses legacy `batch_results.json` only when `batch_checkpoint.json`
+is absent. A link to a regular checkpoint file is supported. A broken link,
+directory or other non-file entry stops resume before any work or result
+updates. Restore the original checkpoint or repair its link before retrying.
+The results file may be older than the checkpoint.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for

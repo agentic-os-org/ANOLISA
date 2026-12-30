@@ -380,6 +380,24 @@ def _read_json_file(path: Path) -> Any:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
 
 
+def _has_checkpoint(path: Path) -> bool:
+    """Only an absent directory entry permits fallback to older results."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect checkpoint {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve checkpoint {path}: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path}: expected a regular checkpoint file")
+    return True
+
+
 def _read_optional_json(path: Path) -> Any:
     """Read a companion JSON file, returning None when it is unusable.
 
@@ -496,7 +514,7 @@ def load_resume_state(
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
-    Prefers ``batch_checkpoint.json`` and falls back to legacy ``batch_results.json``.
+    Uses legacy ``batch_results.json`` only if ``batch_checkpoint.json`` is absent.
     Raises ``ValueError`` if the directory has no state files, has corrupt JSON,
     has a mismatched ``--trials`` count, or contains recorded tasks omitted by
     *selected_task_ids* (preventing accidental truncation of a broader campaign).
@@ -523,7 +541,7 @@ def load_resume_state(
     saved_services = None
     recorded_dir = None
     legacy_warnings = {}
-    if checkpoint_path.is_file():
+    if _has_checkpoint(checkpoint_path):
         source_path = checkpoint_path
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
