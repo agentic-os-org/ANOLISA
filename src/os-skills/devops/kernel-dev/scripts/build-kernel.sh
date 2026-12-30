@@ -86,9 +86,20 @@ validate_path_overrides() {
 }
 
 # Check root privileges
+# Non-root installs run through sudo; report a missing sudo before any work.
+require_sudo() {
+    if ! command -v sudo >/dev/null 2>&1; then
+        error "Root privileges are required for installation, but sudo is not available in PATH"
+        error "Run this script as root, or install sudo and re-run."
+        return 1
+    fi
+    warn "Root privileges recommended for full functionality"
+    return 0
+}
+
 check_root() {
     if [ "$EUID" -ne 0 ]; then
-        warn "Root privileges recommended for full functionality"
+        require_sudo || exit 1
         SUDO_CMD="sudo"
     else
         SUDO_CMD=""
