@@ -1942,8 +1942,14 @@ def convert_session_to_trace(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = -1
-            for event in output_events:
-                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            for index, event in enumerate(output_events, 1):
+                try:
+                    line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Cannot serialize trace event {index}: {exc}"
+                    ) from exc
+                f.write(line + "\n")
             f.flush()
             if mode is not None:
                 os.chmod(tmp_name, mode)
@@ -2024,7 +2030,7 @@ def main():
         user_agent_done=args.user_agent_done,
         env_snapshot_id=args.env_snapshot_id,
     )
-    print(json.dumps(meta, indent=2))
+    print(json.dumps(meta, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

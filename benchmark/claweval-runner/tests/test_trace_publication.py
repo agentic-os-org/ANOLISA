@@ -275,3 +275,69 @@ def test_standalone_audit_contacts_the_worker_directly(inputs, tmp_path, status)
         snapshot, = [e for e in events if e["type"] == "audit_snapshot"]
         assert snapshot["audit_url"] == f"http://127.0.0.1:{port}/todo/audit"
         assert snapshot["audit_data"] == {"updates": 2}
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("literal", ["1e400", "-1e400"])
+def test_overflow_in_session_arguments_preserves_original_trace(
+    tmp_path, existing, literal
+):
+    session = tmp_path / "overflow.jsonl"
+    session.write_text(
+        '{"type":"session","id":"overflow-session"}\n'
+        '{"type":"message","message":{"role":"assistant","content":['
+        '{"type":"toolCall","id":"t1","name":"query","arguments":{"delta":'
+        + literal
+        + "}}]}}\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "trace.jsonl"
+    if existing:
+        output.write_bytes(b'{"type":"trace_start","trace_id":"prior"}\n')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    with pytest.raises(ValueError, match=r"Cannot serialize trace event \d+"):
+        converter.convert_session_to_trace(
+            str(session), {"task_id": "T001"}, str(output), preloaded_audit_data={}
+        )
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert not list(tmp_path.glob(".ce-trace-*.tmp"))
+
+
+def test_cli_rejects_overflow_in_audit_data_and_preserves_original_trace(
+    tmp_path, inputs
+):
+    session, task, audit = inputs
+    audit.write_text('{"calendar":{"calls":[{"limit":1e400}]}}', encoding="utf-8")
+    output = tmp_path / "trace.jsonl"
+    original = b'{"type":"trace_start","trace_id":"prior"}\n'
+    output.write_bytes(original)
+
+    result = convert((session, task, audit), output)
+
+    assert result.returncode != 0
+    assert "Cannot serialize trace event" in result.stderr
+    assert output.read_bytes() == original
+    assert not list(tmp_path.glob(".ce-trace-*.tmp"))
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_preloaded_audit_preserves_original_trace(
+    tmp_path, inputs, bad_value
+):
+    session, _, _ = inputs
+    output = tmp_path / "trace.jsonl"
+    original = b'{"type":"trace_start","trace_id":"prior"}\n'
+    output.write_bytes(original)
+
+    with pytest.raises(ValueError, match=r"Cannot serialize trace event \d+"):
+        converter.convert_session_to_trace(
+            str(session),
+            {"task_id": "T001"},
+            str(output),
+            preloaded_audit_data={"calendar": {"score": bad_value}},
+        )
+
+    assert output.read_bytes() == original
+    assert not list(tmp_path.glob(".ce-trace-*.tmp"))
