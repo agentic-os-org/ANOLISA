@@ -115,11 +115,23 @@ esac
 validate_term_grace || exit $?
 
 publish_dump() {
-    local archive=$1 destination=$2 bytes
+    local archive=$1 destination=$2 bytes count="$pipe_dir/bytes" rc=0
 
     # A successful export can still produce a valid gzip of an empty stream.
-    # Drain it so pipefail also catches a damaged trailer after valid data.
-    if ! bytes=$(gzip -dc -- "$archive" | wc -c); then
+    # A foreground command substitution would defer signal traps for the
+    # entire readback. Give the verifier its own group, keeping both children
+    # in it so the existing cleanup can stop them together.
+    set -m
+    (
+        set +m
+        # Drain the stream so pipefail also catches a damaged trailer.
+        gzip -dc -- "$archive" | wc -c
+    ) > "$count" &
+    gzip_pid=$!
+    set +m
+    wait "$gzip_pid" || rc=$?
+    gzip_pid=""
+    if (( rc != 0 )) || ! read -r bytes < "$count"; then
         echo 'dump_sql_gzip: cannot verify compressed dump' >&2
         return 1
     fi

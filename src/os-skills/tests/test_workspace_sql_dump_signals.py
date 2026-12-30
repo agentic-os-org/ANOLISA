@@ -121,6 +121,30 @@ class DumpSqlGzipSignalTests(unittest.TestCase):
             self.assertTrue({"dump_done", "gzip_stopped"}.issubset(events), events)
             self.assertEqual((list(out_dir.iterdir()), list(tmp_dir.iterdir())), ([], []))
 
+    def test_signal_stops_readback_before_publication(self) -> None:
+        # Only delay the second gzip invocation. The first consumes the dump.
+        verifier = (
+            'if [ "$#" -eq 0 ]; then exec cat; fi\n'
+            'trap \'echo verify_stopped >> "$LOG_FILE"; exit 143\' TERM\n'
+            'sleep 3 >/dev/null 2>&1 &\n'
+            'worker=$!\n'
+            'echo "$worker" > "$CHILD_PID_FILE"\n'
+            ': > "$GZIP_READY"\n'
+            'wait "$worker"\n'
+            'echo verify_finished >> "$LOG_FILE"\n'
+            'echo "SELECT 1;"\n'
+        )
+        for sig, expected in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                rc, stdout, stderr, events, out, tmp = self._run_and_signal(
+                    root, sig, dump_body='echo "SELECT 1;"\n', gzip_body=verifier, wait_for=("gzip_ready",),
+                )
+                self.assertEqual(rc, expected, stdout + stderr)
+                self.assertEqual(events, ["verify_stopped"])
+                self.assertFalse(_pid_alive(int((root / "child.pid").read_text(encoding="utf-8"))))
+                self.assertEqual((list(out.iterdir()), list(tmp.iterdir())), ([], []))
+
     def test_sigterm_preserves_existing_archive_and_cleans_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
