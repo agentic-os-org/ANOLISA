@@ -18,7 +18,9 @@ query_datadir() {
     # the pipe so mysql never gets SIGPIPE before wait/PIPESTATUS.
     {
         local rc=0
-        "${client[@]}" "$@" --batch --skip-vertical --skip-auto-vertical-output --raw -N -e 'SELECT @@datadir;' || rc=$?
+        # Run the client in a subshell so a mysql shell function calling exec
+        # or exit cannot skip the trailing NUL sentinel.
+        ( "${client[@]}" "$@" --batch --skip-vertical --skip-auto-vertical-output --raw -N -e 'SELECT @@datadir;' ) || rc=$?
         printf '\0'
         exit "$rc"
     } | (
