@@ -119,6 +119,19 @@ exec "$real" "$@\"""")
                     self.assertEqual(old.read_text(), "echo old\n")
                     self.assertEqual(self.leftovers(), [])
 
+    def test_inherited_exclusion_stops_before_extraction(self):
+        for example in EXAMPLES:
+            with self.subTest(example=example):
+                member, old = self.existing(example)
+                # Another member still passes the nonempty archive check.
+                self.archive(member, extra=1)
+                result = self.restore(example, TAR_OPTIONS="--exclude=.bashrc")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("TAR_OPTIONS", result.stderr)
+                self.assertFalse((self.root / "count").exists())
+                self.assertEqual(old.read_text(), "echo old\n")
+                self.assertEqual(self.leftovers(), [])
+
     def test_no_members_stops_before_extraction(self):
         saved = self.root / "saved.tar.gz"
         with tarfile.open(saved, "w:gz"):

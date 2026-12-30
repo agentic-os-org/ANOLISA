@@ -40,6 +40,10 @@ sudo yum install -y rsync gnupg2
 
 ```bash
 set -euo pipefail
+if [[ -n "${TAR_OPTIONS:-}" ]]; then
+    echo "请先核对 TAR_OPTIONS，再为本次备份清空该变量" >&2
+    exit 2
+fi
 HOME_DIR="$HOME"
 while [[ "$HOME_DIR" == */ ]]; do
     HOME_DIR=${HOME_DIR%/}
@@ -83,6 +87,10 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 ```bash
 (
     set -euo pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次备份清空该变量" >&2
+        exit 2
+    fi
     umask 077
     cd -- "${HOME:?请先核对家目录}" || exit 1
 
@@ -265,6 +273,10 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
 ```bash
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
     RESTORE_TO="/backups/restore"
     stage=""
@@ -291,6 +303,10 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
 ```bash
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
     [ -s "$BACKUP" ] && tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
         echo "归档校验失败或没有可恢复的条目，未改动现有文件" >&2
@@ -313,6 +329,10 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
 ```bash
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     BACKUP="/backups/dotfiles/dotfiles_20240315_143022.tar.gz"
     stage=""
     trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT

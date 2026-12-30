@@ -25,6 +25,10 @@ sudo yum install -y rsync mysql git
 ```bash
 #!/bin/bash
 set -euo pipefail
+if [[ -n "${TAR_OPTIONS:-}" ]]; then
+    echo "请先核对 TAR_OPTIONS，再为本次备份清空该变量" >&2
+    exit 2
+fi
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 SOURCE="/path/to/project"
@@ -215,6 +219,10 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 ```bash
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     BACKUP="/backups/workspace_20240315_143022.tar.gz"
     RESTORE_TO="/path/to/restore"
     stage=""

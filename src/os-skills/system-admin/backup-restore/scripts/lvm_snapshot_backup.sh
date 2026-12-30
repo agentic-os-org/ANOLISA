@@ -22,6 +22,7 @@ usage() {
         'Usage: ./lvm_snapshot_backup.sh [-h|--help]' \
         '' \
         'Run without arguments to back up. Use -h or --help alone to show this help.' \
+    'Review and clear TAR_OPTIONS for this backup before running.' \
         'Create a read-only LVM snapshot, archive it with tar, and always clean up' \
         'the mount and snapshot on exit or HUP/INT/TERM. Failure and signal statuses are preserved.'
 }
@@ -244,6 +245,11 @@ main() {
     if (( $# > 0 )); then
         printf 'Error: unexpected argument: %q\n' "$1" >&2
         usage >&2
+        return 2
+    fi
+    # An inherited exclusion can leave a readable but incomplete snapshot.
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "Review TAR_OPTIONS and clear it for this backup before retrying." >&2
         return 2
     fi
     trap cleanup_snapshot EXIT

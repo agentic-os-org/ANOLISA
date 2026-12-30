@@ -174,6 +174,16 @@ class BackupRestoreLvmSnapshotTests(unittest.TestCase):
             self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
             self.assertEqual([line.split()[0] for line in lines], ["lvcreate"])
 
+    def test_inherited_tar_options_stop_before_snapshot_setup(self) -> None:
+        for sudo in ("", "sudo"):
+            with self.subTest(sudo=sudo), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines = self._run_script(tmpdir, SUDO=sudo, TAR_OPTIONS="--no-recursion")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("TAR_OPTIONS", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(lines, [])
+                self.assertFalse((Path(tmpdir) / "backups").exists())
+
     def test_help_does_not_touch_lvm(self) -> None:
         for flag in ("-h", "--help"):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmpdir:

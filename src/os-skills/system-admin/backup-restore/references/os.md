@@ -156,6 +156,10 @@ sudo restic -r /backups/system-repo \
 ```bash
 #!/bin/bash
 set -euo pipefail
+if [[ -n "${TAR_OPTIONS:-}" ]]; then
+    echo "请先核对 TAR_OPTIONS，再为本次备份清空该变量" >&2
+    exit 2
+fi
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/system"
@@ -204,6 +208,10 @@ tar -tzf "$BACKUP_FILE" | tail -5
 # sudo mount /dev/vda1 /mnt/newroot
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     BACKUP="/backups/system/system_20240315_143022.tar.gz"
     TARGET="/mnt/newroot"
     mountpoint -q -- "$TARGET" || { echo "目标盘未挂载：$TARGET" >&2; exit 1; }
@@ -336,6 +344,10 @@ sudo bash scripts/lvm_snapshot_backup.sh
 ```bash
 #!/bin/bash
 set -euo pipefail
+if [[ -n "${TAR_OPTIONS:-}" ]]; then
+    echo "请先核对 TAR_OPTIONS，再为本次备份清空该变量" >&2
+    exit 2
+fi
 
 DEST="/backups/etc"
 KEEP_DAYS=60
@@ -375,6 +387,10 @@ find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 ```bash
 (
     set -o pipefail
+    if [[ -n "${TAR_OPTIONS:-}" ]]; then
+        echo "请先核对 TAR_OPTIONS，再为本次恢复清空该变量" >&2
+        exit 2
+    fi
     mountpoint -q /mnt || { echo "请先核对并挂载目标分区到 /mnt" >&2; exit 1; }
     BACKUP="/backups/system/system_20240315_143022.tar.gz"
     sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" | LC_ALL=C awk 'END { if (!NR) exit 1 }' || {
