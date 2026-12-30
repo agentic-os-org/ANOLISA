@@ -228,7 +228,7 @@ KTuner 跳过这项比较。
 | 命令 | Root | 作用 |
 |------|------|------|
 | `diff` | 否 | 仅读取指定的两份报告 |
-| `check`、`why` | 否 | 只读诊断；绝不写内核 |
+| `check`、`why`、`pressure` | 否 | 只读诊断；绝不写内核 |
 | `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
 
@@ -267,6 +267,16 @@ ktuner diff before.json after.json
 三个对象都为空时返回 `0`，有任何差异时返回 `1`。请使用完整的 `check` 输出。
 文件不可读、缺少必需的报告或建议字段、参数名为空或同一份报告中参数重名时，
 命令返回 `2`，仅在标准错误中输出 JSON 错误。
+
+---
+
+## 采样资源压力
+
+运行 `ktuner pressure --interval-ms 500`，在同一个等待窗口测量系统级 CPU、内存和 I/O 停顿。
+省略选项时默认等待一秒。每项的 `some_us` 与该项的实测间隔 `elapsed_us` 对照，
+其中已包含 `full_us`。系统级 CPU 的 `full_us` 始终为 `null`。
+整项为 `null` 表示缺少可比较的读数，零表示计数没有增加。容器中可能看到宿主机的压力。
+命令不会修改设置。全部读数不可用时，以 JSON 返回错误，退出码为 2。
 
 ---
 

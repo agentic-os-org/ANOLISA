@@ -258,6 +258,31 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 能读取块设备目录但没有符合条件的设备时，命令输出 `{"disks":[]}` 并以退出码 0 结束。
 无法完整列出目录时，命令将 JSON 错误写入 stderr 并以退出码 2 结束。
 
+### pressure 输出
+
+无需 root 即可测量 CPU、内存和 I/O 的等待时间。命令只读，不调整内核参数。
+
+```bash
+ktuner pressure
+ktuner pressure --interval-ms 500
+```
+
+命令读取两次 Linux [压力停顿信息](https://docs.kernel.org/accounting/psi.html)（PSI），
+中间统一等待一次。`interval_ms` 单位为毫秒，默认 1000，最小值为 1。
+统计范围为 `/proc/pressure` 可见的整个系统，容器中可能看到宿主机的压力。
+采样不影响 `check` 评分。
+
+例如，I/O 读数为 `{"elapsed_us":500120,"some_us":8200,"full_us":1300}` 时，
+在实测的 500,120 微秒中，有 8,200 微秒至少一个任务等待 I/O。
+其中有 1,300 微秒所有活跃任务都在等待，这段时间已包含在前一个数值中。
+
+JSON 含 `scope`（`system`）、`interval_ms` 和 `cpu`、`memory`、`io` 三项读数。
+每项按单调时钟分别计算实际间隔，并报告累计等待微秒数的增量。
+`some` 计数缺失或回退时，整项为 `null`。`full` 计数缺失或回退时，
+仅 `full_us` 为 `null`。系统级 CPU 未定义全体等待时间，其 `full_us` 始终为 `null`。
+零表示计数没有增加。至少一项有效时退出码为 0。没有有效读数时，
+命令在标准错误流输出 JSON 错误，退出码为 2。
+
 ### why 输出
 
 `ktuner why <param>` 解释一个参数。规则给出推荐的参数携带 `check` 对同一参数发布的
