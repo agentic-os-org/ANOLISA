@@ -30,11 +30,13 @@ Usage:
 
 import argparse
 import json
+import math
 import os
+import re
 import stat
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 
@@ -66,6 +68,72 @@ DEFAULT_PROMPT = "查看邮件列表"
 DEFAULT_TIMEOUT = 300
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+_VISIBLE_ASCII_TOKEN_RE = re.compile(r"^[!-~]+$")
+
+
+def _validate_prompt_task_id(task_id: object) -> str:
+    """Validate a single-segment, path-safe task_id before container/agent use."""
+    import ce_runner._common as _common_mod
+
+    validator = getattr(_common_mod, "validate_task_id", None)
+    if callable(validator):
+        return validator(task_id)
+    if not isinstance(task_id, str):
+        raise ValueError("expected a nonempty string task_id")
+    if _has_control_chars(task_id):
+        raise ValueError(f"Invalid task_id {task_id!r}: control characters are not allowed")
+    if not task_id.strip():
+        raise ValueError("expected a nonempty string task_id")
+    if task_id != task_id.strip():
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: leading or trailing whitespace is not allowed"
+        )
+    if "/" in task_id or "\\" in task_id:
+        raise ValueError(f"Invalid task_id {task_id!r}: path separators are not allowed")
+    win_path = PureWindowsPath(task_id)
+    posix_path = PurePosixPath(task_id)
+    if (
+        task_id.startswith(".")
+        or ":" in task_id
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(f"Invalid task_id {task_id!r}: must be a single path-safe identifier")
+    return task_id
+
+
+def _load_gateway_credentials(resolved_config: Path) -> tuple[int, str]:
+    """Read and validate gateway port and auth token from openclaw.json."""
+    try:
+        with open(resolved_config, encoding="utf-8-sig") as f:
+            oc_config = json.load(f)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"cannot read OpenClaw config ({type(exc).__name__})") from exc
+
+    if not isinstance(oc_config, dict):
+        raise ValueError("OpenClaw config root must be a JSON object")
+    gateway = oc_config.get("gateway")
+    if not isinstance(gateway, dict):
+        raise ValueError("OpenClaw gateway must be a JSON object")
+    gateway_port = gateway.get("port")
+    if (
+        isinstance(gateway_port, bool)
+        or not isinstance(gateway_port, int)
+        or not 1 <= gateway_port <= 65535
+    ):
+        raise ValueError("gateway.port must be an integer between 1 and 65535")
+    auth = gateway.get("auth")
+    if not isinstance(auth, dict):
+        raise ValueError("OpenClaw gateway.auth must be a JSON object")
+    auth_token = auth.get("token")
+    if not isinstance(auth_token, str) or not _VISIBLE_ASCII_TOKEN_RE.fullmatch(auth_token):
+        raise ValueError("gateway.auth.token must be a nonempty visible ASCII token")
+    return gateway_port, auth_token
 
 
 def _configure_stdio_safe() -> None:
@@ -207,15 +275,24 @@ def _send_prompt(
 
     from ce_runner.session_files import SessionSnapshot
 
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        log(f"  [ERROR] timeout must be a positive finite number, got {timeout!r}")
+        return ""
+
     resolved_config = resolve_openclaw_config_path(config_path)
     sessions_directory = _resolve_sessions_dir(agent_id, config_path, resolved_config)
     before = SessionSnapshot(sessions_directory)
 
-    with open(resolved_config, encoding="utf-8-sig") as f:
-        oc_config = json.load(f)
-
-    gateway_port = oc_config["gateway"]["port"]
-    auth_token = oc_config["gateway"]["auth"]["token"]
+    try:
+        gateway_port, auth_token = _load_gateway_credentials(resolved_config)
+    except ValueError as exc:
+        log(f"  [ERROR] Invalid OpenClaw gateway config: {exc}")
+        return ""
 
     model = f"openclaw/{agent_id}"
     body = {
@@ -305,9 +382,9 @@ def main():
 
     try:
         task = load_task_yaml(task_yaml)
-        task_id = task.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError("task.yaml must declare a non-empty task_id")
+        if not isinstance(task, dict):
+            raise ValueError("task.yaml root must be a mapping")
+        task_id = _validate_prompt_task_id(task.get("task_id"))
     except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
         log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
         sys.exit(1)
