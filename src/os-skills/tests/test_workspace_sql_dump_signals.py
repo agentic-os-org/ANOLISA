@@ -236,6 +236,42 @@ class DumpSqlGzipSignalTests(unittest.TestCase):
                     os.kill(child_pid, signal.SIGKILL)
             self.assertEqual((list(out_dir.iterdir()), list(tmp_dir.iterdir())), ([], []))
 
+    def test_sigterm_stops_dump_group_while_waiting_for_gzip(self) -> None:
+        # The wrapper exits normally. Its worker still holds the FIFO open.
+        dump = (
+            'trap "" TERM\n'
+            "sleep 30 2>/dev/null &\n"
+            'echo $! > "$CHILD_PID_FILE"\n'
+            'echo $$ > "$DUMP_READY"\n'
+        )
+        gzip_stage = (
+            'while [ ! -s "$DUMP_READY" ]; do sleep 0.02; done\n'
+            'read -r leader < "$DUMP_READY"\n'
+            'while kill -0 "$leader" 2>/dev/null; do sleep 0.02; done\n' + BLOCKING_GZIP
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            try:
+                rc, stdout, stderr, events, out_dir, tmp_dir = self._run_and_signal(
+                    root,
+                    signal.SIGTERM,
+                    dump_body=dump,
+                    gzip_body=gzip_stage,
+                )
+                self.assertEqual(rc, 143, stdout + stderr)
+                self.assertIn("gzip_stopped", events)
+                self.assertEqual((list(out_dir.iterdir()), list(tmp_dir.iterdir())), ([], []))
+                child = int((root / "child.pid").read_text(encoding="utf-8"))
+                deadline = time.monotonic() + 1
+                while _pid_alive(child) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(_pid_alive(child), "dump worker survived cancellation")
+            finally:
+                if (root / "child.pid").exists():
+                    child = int((root / "child.pid").read_text(encoding="utf-8"))
+                    if _pid_alive(child):
+                        os.kill(child, signal.SIGKILL)
+
     def test_sigterm_during_setsid_startup_does_not_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
