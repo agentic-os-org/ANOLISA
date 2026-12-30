@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +44,7 @@ from ._common import (MAX_ENV_TIMEOUT_S, OPENCLAW_CONFIG, SESSIONS_DIR,
 from .session_files import SessionSnapshot, read_session_id
 from . import session_order
 from .user_agent_config import load_user_agent_settings
-from .worker_paths import validate_file_path
+from .worker_paths import has_control_chars, validate_file_path
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 _INITIAL_SESSIONS_DIR = SESSIONS_DIR
@@ -153,10 +153,33 @@ def _completion_payload_error(payload: Any) -> str:
     return ""
 
 
-def _completion_error(response: httpx.Response) -> str:
-    """Check the gateway's terminal evidence before looking up its transcript."""
-    body = response.read()
-    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+def _close_response(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _has_explicit_iter_bytes(response: Any) -> bool:
+    if isinstance(response, httpx.Response):
+        return True
+    if hasattr(type(response), "iter_bytes") and callable(
+        getattr(response, "iter_bytes", None)
+    ):
+        return True
+    return "iter_bytes" in getattr(response, "__dict__", {}) and callable(
+        response.iter_bytes
+    )
+
+
+def _parse_completion_body(
+    body: bytes,
+    media_type: str,
+    *,
+    require_sse_boundary: bool = False,
+) -> str:
     if media_type == "application/json":
         try:
             payload = json.loads(body)
@@ -175,6 +198,10 @@ def _completion_error(response: httpx.Response) -> str:
     except UnicodeDecodeError:
         return "http_stream_incomplete"
     data = data.replace("\r\n", "\n").replace("\r", "\n")
+    if require_sse_boundary:
+        data, sep, _ = data.rpartition("\n\n")
+        if not sep:
+            return "http_stream_incomplete"
     for event in data.split("\n\n"):
         fields = [line[5:].lstrip(" ") for line in event.split("\n") if line.startswith("data:")]
         if not fields:
@@ -189,6 +216,102 @@ def _completion_error(response: httpx.Response) -> str:
         if error := _completion_payload_error(payload):
             return error
     return "http_stream_incomplete"
+
+
+def _completion_error(
+    response: httpx.Response,
+    *,
+    deadline: float | None = None,
+) -> str:
+    """Check the gateway's terminal evidence before looking up its transcript."""
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if deadline is not None and time.monotonic() >= deadline:
+        _close_response(response)
+        return "http_wall_clock_timeout"
+    if deadline is None or not _has_explicit_iter_bytes(response):
+        return _parse_completion_body(response.read(), media_type)
+
+    chunks: list[bytes] = []
+    iterator = iter(response.iter_bytes())
+    while True:
+        if time.monotonic() >= deadline:
+            _close_response(response)
+            if chunks:
+                partial = _parse_completion_body(
+                    b"".join(chunks), media_type, require_sse_boundary=True
+                )
+                if partial != "http_stream_incomplete":
+                    return partial
+            return "http_wall_clock_timeout"
+        try:
+            chunk = next(iterator)
+        except StopIteration:
+            break
+        chunks.append(chunk)
+    return _parse_completion_body(b"".join(chunks), media_type)
+
+
+def _validate_http_timeout(timeout: object) -> float:
+    """Validate *timeout* as a finite non-boolean number of seconds."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"timeout must be a finite number, got {timeout!r}")
+    try:
+        value = float(timeout)
+    except OverflowError as exc:
+        raise ValueError(f"timeout must be a finite number, got {timeout!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"timeout must be a finite number, got {timeout!r}")
+    return value
+
+
+def _normalize_attachments(raw: Any) -> list[Any]:
+    """Normalize ``prompt.attachments`` into a list without splitting strings."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    log(
+        "  [WARNING] invalid prompt.attachments "
+        f"(expected list or string, got {type(raw).__name__}), ignoring"
+    )
+    return []
+
+
+def _resolve_attachment_path(attachment: Any, task_dir: str) -> Path | None:
+    """Validate and resolve a single attachment file path, or return None."""
+    if isinstance(attachment, os.PathLike):
+        attachment = os.fspath(attachment)
+    if not isinstance(attachment, str):
+        log(f"  [WARNING] invalid attachment entry ({type(attachment).__name__}), skipping")
+        return None
+    if not attachment.strip():
+        log("  [WARNING] blank attachment path, skipping")
+        return None
+    if has_control_chars(attachment):
+        log("  [WARNING] attachment path contains control characters, skipping")
+        return None
+    try:
+        raw_path = Path(attachment)
+        if raw_path.is_absolute():
+            att_path = raw_path.resolve()
+        else:
+            task_root = Path(task_dir).resolve()
+            att_path = (task_root / raw_path).resolve()
+            if not att_path.is_relative_to(task_root):
+                log(f"  [WARNING] attachment escapes task directory, skipping: {attachment!r}")
+                return None
+        if not att_path.exists():
+            log(f"  [WARNING] attachment not found, skipping: {att_path}")
+            return None
+        if att_path.is_dir() or not att_path.is_file():
+            log(f"  [WARNING] attachment is not a regular file, skipping: {att_path}")
+            return None
+    except (OSError, ValueError, RuntimeError) as exc:
+        log(f"  [WARNING] invalid attachment path {attachment!r}, skipping: {exc}")
+        return None
+    return att_path
 
 
 def _gateway_credentials(
@@ -253,6 +376,7 @@ def _run_first_turn_via_api(text: str,
 
     Returns the session file path or empty string on failure.
     """
+    timeout_s = _validate_http_timeout(timeout)
     try:
         gateway_port, auth_token = (
             _gateway_credentials(config_path)
@@ -265,15 +389,17 @@ def _run_first_turn_via_api(text: str,
         log(f"  [ERROR] {reason}")
         return ""
 
+    image_entries = _normalize_attachments(image_attachments)
+    text_entries = _normalize_attachments(text_attachments)
+    resolved_attachments: list[Path] = []
+
     # Build multimodal content array
     content: list[dict] = [{"type": "text", "text": text}]
-    for attachment in image_attachments:
-        img_path = Path(attachment)
-        if not img_path.is_absolute():
-            img_path = (Path(task_dir) / attachment).resolve()
-        if not img_path.exists():
-            log(f"  [WARNING] attachment not found, skipping: {img_path}")
+    for attachment in image_entries:
+        img_path = _resolve_attachment_path(attachment, task_dir)
+        if img_path is None:
             continue
+        resolved_attachments.append(img_path)
         mime_type = mimetypes.guess_type(str(img_path))[0]
         if not mime_type or not mime_type.startswith("image/"):
             log(f"  [WARNING] unrecognised image MIME, skipping: {img_path}")
@@ -289,13 +415,11 @@ def _run_first_turn_via_api(text: str,
             "image_url": {"url": f"data:{mime_type};base64,{b64}"},
         })
 
-    for attachment in text_attachments:
-        txt_path = Path(attachment)
-        if not txt_path.is_absolute():
-            txt_path = (Path(task_dir) / attachment).resolve()
-        if not txt_path.exists():
-            log(f"  [WARNING] attachment not found, skipping: {txt_path}")
+    for attachment in text_entries:
+        txt_path = _resolve_attachment_path(attachment, task_dir)
+        if txt_path is None:
             continue
+        resolved_attachments.append(txt_path)
         try:
             body = txt_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -321,11 +445,10 @@ def _run_first_turn_via_api(text: str,
     inactivity_s = parse_positive_float_env("CE_RUNNER_HTTP_INACTIVITY_S", 120.0)
     max_retries = parse_nonnegative_int_env("CE_RUNNER_HTTP_MAX_RETRIES", 5)
     payload_bytes = len(json.dumps(body))
-    n_images = len(image_attachments)
-    n_text = len(text_attachments)
+    n_images = len(image_entries)
+    n_text = len(text_entries)
     attachment_sizes: list[int] = []
-    for att in list(image_attachments) + list(text_attachments):
-        ap = Path(att) if Path(att).is_absolute() else (Path(task_dir) / att).resolve()
+    for ap in resolved_attachments:
         try:
             attachment_sizes.append(ap.stat().st_size)
         except OSError:
@@ -344,37 +467,42 @@ def _run_first_turn_via_api(text: str,
     last_exc: BaseException | None = None
     succeeded = False
     t0 = time.monotonic()
-    deadline = t0 + timeout
+    deadline = t0 + timeout_s
     for attempt in range(1, max_retries + 2):  # max_retries+1 total attempts
         if attempt > 1:
             backoff = 2 ** min(attempt - 1, 30)
-            if time.monotonic() + backoff > deadline:
+            if time.monotonic() + backoff >= deadline:
                 log(f"  [WARNING] Wall-clock timeout ({timeout}s) reached, "
                     f"aborting before attempt {attempt}")
                 break
             log(f"  [RETRY] attempt {attempt}/{max_retries + 1} after {backoff}s backoff")
             time.sleep(backoff)
 
+        if deadline - time.monotonic() <= 0:
+            log(f"  [WARNING] Wall-clock timeout ({timeout}s) exceeded")
+            break
         # Each retry must exclude transcripts left by a timed-out attempt.
         max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
         before = SessionSnapshot(Path(sessions_dir))
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             log(f"  [WARNING] Wall-clock timeout ({timeout}s) exceeded")
             break
 
         # Read timeout: fixed for the first 3 attempts (quick probe of
         # transient stalls), then doubles from attempt 4 onward to accommodate
-        # genuinely slow upstream paths.  With inactivity_s=120:
-        #   attempts 1-3: 120s, attempt 4: 240s, 5: 480s, 6: 960s
+        # genuinely slow upstream paths.  Every component is capped by remaining
+        # wall-clock budget.
         read_s = min(
             inactivity_s * (2 ** min(max(attempt - 3, 0), 10)),
             MAX_ENV_TIMEOUT_S,
+            remaining,
         )
         http_timeout = httpx.Timeout(
-            connect=30.0,
+            connect=min(30.0, remaining),
             read=read_s,
-            write=120.0,
-            pool=5.0,
+            write=min(120.0, remaining),
+            pool=min(5.0, remaining),
         )
         t_attempt = time.monotonic()
         try:
@@ -391,7 +519,7 @@ def _run_first_turn_via_api(text: str,
                 ) as resp,
             ):
                 resp.raise_for_status()
-                failure = _completion_error(resp)
+                failure = _completion_error(resp, deadline=deadline)
                 if failure:
                     _set_agent_error(failure)
                     log(f"  [ERROR] Multimodal gateway failed: {failure}")
@@ -874,6 +1002,45 @@ def _pinned_cli_entry() -> Path | None:
     return entry if manifest.get("version") == "2026.4.22" else None
 
 
+def _agent_temp_paths(
+    session_id: str,
+    *,
+    continuation: bool = False,
+) -> tuple[str, str]:
+    """Return validated ``(result_path, err_log)`` paths under ``tempfile.gettempdir()``."""
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id != session_id.strip()
+        or session_id in (".", "..")
+        or has_control_chars(session_id)
+        or not session_id.isprintable()
+        or any(ch in session_id for ch in '/\\:<>"|?*')
+    ):
+        raise ValueError(f"Invalid session_id for agent temp files: {session_id!r}")
+    temp_dir = Path(tempfile.gettempdir())
+    suffix = "_cont" if continuation else ""
+    result_path = temp_dir / f"openclaw_agent_result_{session_id}{suffix}.json"
+    err_log = temp_dir / f"openclaw_agent_{session_id}{suffix}.err"
+    return str(result_path), str(err_log)
+
+
+def _remove_temp_files(*paths: str) -> None:
+    """Best-effort cleanup of temp files created before a failed CLI launch."""
+    for path in paths:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _opened_path(stream: Any, fallback: str) -> str:
+    name = getattr(stream, "name", None)
+    if isinstance(name, (str, os.PathLike)):
+        return os.fspath(name)
+    return fallback
+
+
 @contextmanager
 def _agent_cli(
     session_id: str,
@@ -891,7 +1058,14 @@ def _agent_cli(
     target = ["agent", "--session-id", session_id]
     cmd = ["openclaw", *target, "--message", message, *flags]
     env = _agent_cli_env(config_path) if config_path is not None else _agent_cli_env()
-    with open(result_path, "w") as out, open(err_log, "w") as err:
+    opened: list[str] = []
+    launched = False
+    with ExitStack() as stack:
+        stack.callback(lambda: None if launched else _remove_temp_files(*opened))
+        out = stack.enter_context(open(result_path, "w"))
+        opened.append(_opened_path(out, result_path))
+        err = stack.enter_context(open(err_log, "w"))
+        opened.append(_opened_path(err, err_log))
         try:
             proc = subprocess.Popen(
                 cmd, stdout=out, stderr=err, start_new_session=True, env=env
@@ -900,6 +1074,7 @@ def _agent_cli(
             if exc.errno != errno.E2BIG:
                 raise
         else:
+            launched = True
             yield proc
             return
 
@@ -923,6 +1098,7 @@ def _agent_cli(
                 _set_agent_error("cli_argument_list_too_long")
                 yield None
                 return
+            launched = True
             yield proc
 
 
@@ -944,23 +1120,26 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     text = prompt if isinstance(prompt, str) else (
         prompt.get("text") or "" if isinstance(prompt, dict) else ""
     )
-    attachments = (prompt.get("attachments") or []) if isinstance(prompt, dict) else []
+    attachments = (
+        _normalize_attachments(prompt.get("attachments"))
+        if isinstance(prompt, dict)
+        else []
+    )
 
     task_dir = str(Path(task_yaml).parent)
-    image_attachments: list = []
-    text_attachments: list = []
+    image_attachments: list[str] = []
+    text_attachments: list[str] = []
+    resolved_text_paths: list[Path] = []
     for attachment in attachments:
-        att_path = Path(attachment)
-        if not att_path.is_absolute():
-            att_path = (Path(task_dir) / attachment).resolve()
-        if not att_path.exists():
-            log(f"  [WARNING] attachment not found, skipping: {att_path}")
+        att_path = _resolve_attachment_path(attachment, task_dir)
+        if att_path is None:
             continue
         mime_type, _ = mimetypes.guess_type(str(att_path))
         if (mime_type or "").startswith("image/"):
             image_attachments.append(attachment)
         else:
             text_attachments.append(attachment)
+            resolved_text_paths.append(att_path)
 
     _clear_agent_error()
 
@@ -977,10 +1156,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     # ── Text-only path (CLI behaviour, with inlined text attachments) ──────
     message = text
-    for attachment in text_attachments:
-        att_path = Path(attachment)
-        if not att_path.is_absolute():
-            att_path = (Path(task_dir) / attachment).resolve()
+    for att_path in resolved_text_paths:
         try:
             body = att_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -989,8 +1165,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
         message = (
             f"{message}\n\n--- attachment: {att_path.name} ---\n{body}"
         )
-    result_path = f"/tmp/openclaw_agent_result_{session_id}.json"
-    err_log = f"/tmp/openclaw_agent_{session_id}.err"
+    result_path, err_log = _agent_temp_paths(session_id)
 
     # Process timeout = agent timeout + 60s grace for gateway response + cleanup
     proc_timeout = timeout + 60
@@ -1354,8 +1529,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
 
     Returns session file path or empty string on failure.
     """
-    result_path = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
-    err_log = f"/tmp/openclaw_agent_{session_id}_cont.err"
+    result_path, err_log = _agent_temp_paths(session_id, continuation=True)
 
     # The gateway may choose its own session ID. Keep the trial ID for log cleanup.
     target_id = transcript_id or session_id

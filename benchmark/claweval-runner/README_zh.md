@@ -1168,6 +1168,16 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 运行器按 UTF-8 读取 `sessions.json` 并跳过无效时间戳。索引不可读时，
 运行器查找本次请求期间新建或更新的会话记录。
 
+多模态 HTTP 首轮调用中，`ce_runner.agent._run_first_turn_via_api()` 会校验
+`timeout` 为有限且非布尔的数值，在重试全程将 `httpx.Timeout` 的四项超时
+（`connect`、`read`、`write`、`pool`）全部限制在剩余墙钟预算内（预算耗尽时直接返回
+`http_wall_clock_timeout`），并在 `_completion_error()` 流式读取响应时持续检查该
+截止时间。`run_agent()` 与 `_run_agent_continue()` 会将裸字符串形式的
+`prompt.attachments` 规范为单元素列表，对非字符串、空白、控制字符、目录或越界相对路径
+发出警告并安全跳过；CLI 结果与 stderr 临时文件在校验 `session_id` 后写入
+`tempfile.gettempdir()` 下的 `openclaw_agent_result_<sid>[_cont].json` 与 `.err`，
+并在子进程尚未成功启动的早期错误时自动清理。
+
 并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
 工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
 远程主机、路径、查询参数和片段保持不变。例如，偏移为 50 时，配置在

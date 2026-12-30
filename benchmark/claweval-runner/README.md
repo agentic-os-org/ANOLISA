@@ -1507,6 +1507,19 @@ before sending. It reads `sessions.json` as UTF-8 and skips invalid timestamps.
 If the index is unreadable, it looks for a transcript created or updated
 during the request.
 
+On multimodal HTTP turns, `ce_runner.agent._run_first_turn_via_api()` validates
+that `timeout` is a finite non-boolean number, caps every `httpx.Timeout`
+component (`connect`, `read`, `write`, `pool`) to the remaining wall-clock
+deadline across retries (failing immediately with `http_wall_clock_timeout` when
+no budget remains), and enforces the same deadline while reading streamed
+responses in `_completion_error()`. In `run_agent()` and `_run_agent_continue()`,
+bare-string `prompt.attachments` values are treated as single-item lists while
+malformed, blank, control-character, non-file, or directory-escaping entries warn
+and skip cleanly; CLI result and stderr temp files are placed under
+`tempfile.gettempdir()` (`openclaw_agent_result_<sid>[_cont].json` and `.err`)
+after validating `session_id` and are removed automatically if launch fails
+before the subprocess starts.
+
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
