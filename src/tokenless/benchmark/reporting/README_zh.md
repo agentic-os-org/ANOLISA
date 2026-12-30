@@ -54,6 +54,11 @@ L2 行含有 `input_ref` 或 `output_ref` 时，省略对应的行内字段或�
 生产端版本。读取汇总无需未合分支或外部转换器，缺失的逐行信息保持未测。
 L3 大于 100% 的节省率被拒绝；负节省率表示合法的输出膨胀。
 
+`l3_compare --tokenless-only` 将 L3 主报告的 `summary.comparison_status` 标为
+`not_executed`，对比报告会省略该次运行的两种 Headroom 配置。
+如果场景同时记录了非空的 Headroom 节省率、实测时延或重要信息检查计数，
+生成器会提示冲突并停止。目标时延 `headroom_target_ms` 仍可保留。
+
 统计汇总按产品、模式和实际处理条件对相同输入字节只计一次，即使它有多个样本别名。
 别名仍用于逐行追踪；同输入不同输出不参与稳定结果汇总。L3 的 `headroom_pure_ms`
 记录基础流程（PureStage）时延，`headroom_ms` 记录内容分派流程（Router）时延。
