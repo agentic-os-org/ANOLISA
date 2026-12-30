@@ -178,13 +178,13 @@ fn context_switch_result(elapsed: std::time::Duration, iterations: u64) -> Bench
 
 fn bench_mem_bandwidth() -> Result<BenchResult> {
     let size = 64 * 1024 * 1024; // 64MB
-    let mut buf: Vec<u8> = vec![0u8; size];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .context("reserve memory bandwidth buffer")?;
     let iterations = 10;
 
-    // Warm up
-    for b in buf.iter_mut() {
-        *b = 1;
-    }
+    // Touch every byte before timing the scan.
+    buf.resize(size, 1u8);
 
     let start = Instant::now();
     for _ in 0..iterations {
@@ -208,15 +208,19 @@ fn bench_mem_bandwidth() -> Result<BenchResult> {
 
 /// A Fisher-Yates shuffle of `0..size` from a fixed seed, so the pointer
 /// chain below is random but reproducible.
-fn shuffled_order(size: usize, seed: u64) -> Vec<usize> {
-    let mut chain: Vec<usize> = (0..size).collect();
+fn shuffled_order(size: usize, seed: u64) -> Result<Vec<usize>> {
+    let mut chain = Vec::new();
+    chain
+        .try_reserve_exact(size)
+        .context("reserve memory latency shuffle order")?;
+    chain.extend(0..size);
     let mut seed = seed;
     for i in (1..size).rev() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let j = (seed as usize) % (i + 1);
         chain.swap(i, j);
     }
-    chain
+    Ok(chain)
 }
 
 /// The index chain [`bench_mem_latency`] chases: the whole `chain` order as
@@ -231,22 +235,26 @@ fn shuffled_order(size: usize, seed: u64) -> Vec<usize> {
 /// and the walk reports ns per access over that fragment: at the production
 /// seed the `0` lands at slot 7224, so 7224 of the 4194304 entries are never
 /// touched while the benchmark still reports the latency of a 32 MB structure.
-fn pointer_chain(chain: &[usize]) -> Vec<usize> {
-    let mut indices = vec![0usize; chain.len()];
+fn pointer_chain(chain: &[usize]) -> Result<Vec<usize>> {
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(chain.len())
+        .context("reserve memory latency pointer chain")?;
+    indices.resize(chain.len(), 0);
     let Some(last) = chain.len().checked_sub(1) else {
-        return indices;
+        return Ok(indices);
     };
     for (i, &node) in chain.iter().enumerate() {
         indices[node] = chain[if i == last { 0 } else { i + 1 }];
     }
-    indices
+    Ok(indices)
 }
 
 fn bench_mem_latency() -> Result<BenchResult> {
     let size = 4 * 1024 * 1024; // 4M entries = 32MB on 64-bit
 
     // Build linked list via index chain
-    let indices = pointer_chain(&shuffled_order(size, 42));
+    let indices = pointer_chain(&shuffled_order(size, 42)?)?;
 
     // Chase pointers
     let iterations = 2_000_000;
@@ -421,7 +429,7 @@ mod tests {
         // ns per access over the chain it walks, so a node the walk cannot
         // reach shortens the measured footprint without changing the count.
         let size = 16;
-        let order = shuffled_order(size, 42);
+        let order = shuffled_order(size, 42).unwrap();
         let zero_at = order.iter().position(|&node| node == 0).unwrap();
         assert!(
             zero_at != size - 1,
@@ -429,7 +437,7 @@ mod tests {
              fixture cannot exercise the split: {order:?}"
         );
 
-        let indices = pointer_chain(&order);
+        let indices = pointer_chain(&order).unwrap();
         let mut seen = vec![false; size];
         let mut idx = 0usize;
         for _ in 0..size {
@@ -449,8 +457,8 @@ mod tests {
         // `size - 1` would underflow on the empty case's guard, so the one-node
         // ring is pinned separately: the walk must stay on 0 rather than read
         // an out-of-range slot.
-        assert_eq!(pointer_chain(&[0]), vec![0]);
-        assert!(pointer_chain(&[]).is_empty());
+        assert_eq!(pointer_chain(&[0]).unwrap(), vec![0]);
+        assert!(pointer_chain(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -461,7 +469,7 @@ mod tests {
         for zero_at in 0..6usize {
             let mut order: Vec<usize> = (1..=6).collect();
             order.insert(zero_at, 0);
-            let indices = pointer_chain(&order);
+            let indices = pointer_chain(&order).unwrap();
             let mut seen = vec![false; order.len()];
             let mut idx = 0usize;
             for _ in 0..order.len() {

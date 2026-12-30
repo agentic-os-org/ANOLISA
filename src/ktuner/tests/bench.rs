@@ -65,3 +65,36 @@ fn a_failed_measurement_discards_earlier_samples() {
     let body: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert!(body["error"].as_str().unwrap().contains("io-latency"));
 }
+
+#[test]
+fn refused_memory_buffers_report_the_failed_metric_only() {
+    // Restrict only the CLI process. At 24 MiB the two metrics cannot
+    // hold their working sets. On 64-bit, 48 MiB admits the shuffle
+    // buffer but leaves insufficient space for the second index array.
+    for (metric, kib) in [
+        ("memory-bandwidth", "24576"),
+        ("memory-latency", "24576"),
+        #[cfg(target_pointer_width = "64")]
+        ("memory-latency", "49152"),
+    ] {
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"ulimit -c 0 && ulimit -v "$1" && shift && exec "$@""#,
+                "bench",
+                kib,
+            ])
+            .arg(env!("CARGO_BIN_EXE_ktuner"))
+            .args(["bench", "syscall", metric])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{metric} at {kib} KiB: {output:?}"
+        );
+        assert!(output.stdout.is_empty());
+        let body: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert!(body["error"].as_str().unwrap().contains(metric), "{body}");
+    }
+}
