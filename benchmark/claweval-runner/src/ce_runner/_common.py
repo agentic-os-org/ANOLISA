@@ -482,56 +482,143 @@ _log_file = None  # type: ignore[var-annotated]
 _log_lock = threading.Lock()
 
 
-def attach_log_file(path: str) -> None:
+def _validate_log_file_target(path: str | Path) -> Path:
+    """Validate *path* for ``attach_log_file``, rejecting symlinks and non-files."""
+    expanded = _expand_common_path(path, label="log_path")
+    target = Path(expanded)
+    try:
+        if stat.S_ISLNK(os.lstat(target).st_mode):
+            raise ValueError(f"log_path must not be a symlink: {target}")
+    except FileNotFoundError:
+        pass
+    except NotADirectoryError as exc:
+        raise ValueError(f"log_path has a non-directory ancestor: {target}") from exc
+    except OSError as exc:
+        raise ValueError(f"invalid log_path {target}: {exc}") from exc
+    return _validate_config_file_target(target, label="log_path", raw=path, must_exist=False)
+
+
+def _open_log_file(target: Path):
+    """Open *target* in UTF-8 line-buffered append mode without following symlinks."""
+    import errno
+
+    if hasattr(os, "O_NOFOLLOW"):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        try:
+            fd = os.open(str(target), flags, 0o666)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"log_path must not be a symlink: {target}") from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"log_path must be a regular file: {target}")
+            return os.fdopen(fd, "a", buffering=1, encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    return open(target, "a", buffering=1, encoding="utf-8")
+
+
+def _close_log_sink(sink: Any) -> None:
+    """Write the closing banner and always close *sink*."""
+    try:
+        try:
+            sink.write(
+                f"=== batch.log closed at "
+                f"{datetime.now().isoformat(timespec='seconds')} ===\n"
+            )
+            sink.flush()
+        finally:
+            sink.close()
+    except Exception:
+        pass
+
+
+def attach_log_file(path: str | Path) -> None:
     """Mirror every subsequent :func:`log` call to ``path`` (append mode).
 
     Each line gets a wall-clock timestamp prefix so log replays line up with
-    the trace events. Calling this when a sink is already attached transparently
-    rotates to the new file.
+    the trace events. Calling this when a sink is already attached atomically
+    rotates to the new file under ``_log_lock``.
+
+    Raises ``ValueError`` for invalid, blank, control-character, directory,
+    symlink, or non-regular targets before modifying filesystem state or
+    detaching an existing sink.
     """
     global _log_file
-    detach_log_file()
-    try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        f = open(path, "a", buffering=1, encoding="utf-8")
-        f.write(
-            f"\n=== batch.log opened at "
-            f"{datetime.now().isoformat(timespec='seconds')} ===\n"
-        )
-        _log_file = f
-    except Exception as exc:
-        print(f"[WARNING] attach_log_file({path}) failed: {exc}", flush=True)
+    target = _validate_log_file_target(path)
+    with _log_lock:
+        old_sink = _log_file
         _log_file = None
+        if old_sink is not None:
+            _close_log_sink(old_sink)
+        try:
+            parent = target.parent
+            if str(parent):
+                os.makedirs(parent, exist_ok=True)
+            new_sink = _open_log_file(target)
+            try:
+                new_sink.write(
+                    f"\n=== batch.log opened at "
+                    f"{datetime.now().isoformat(timespec='seconds')} ===\n"
+                )
+                new_sink.flush()
+            except BaseException:
+                try:
+                    new_sink.close()
+                except Exception:
+                    pass
+                raise
+            _log_file = new_sink
+        except ValueError:
+            raise
+        except OSError as exc:
+            print(f"[WARNING] attach_log_file({target}) failed: {exc}", flush=True)
+            _log_file = None
 
 
 def detach_log_file() -> None:
     """Stop mirroring ``log`` to file and close the current sink (if any)."""
     global _log_file
-    if _log_file is None:
-        return
-    try:
-        _log_file.write(
-            f"=== batch.log closed at "
-            f"{datetime.now().isoformat(timespec='seconds')} ===\n"
-        )
-        _log_file.close()
-    except Exception:
-        pass
-    _log_file = None
+    with _log_lock:
+        sink = _log_file
+        _log_file = None
+        if sink is not None:
+            _close_log_sink(sink)
 
 
-def log(msg: str):
+def log(msg: str) -> None:
     ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    print(f"[{ts}] {msg}", flush=True)
-    if _log_file is not None:
-        with _log_lock:
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    with _log_lock:
+        sink = _log_file
+        if sink is not None:
             try:
-                _log_file.write(f"[{ts}] {msg}\n")
+                sink.write(f"{line}\n")
             except Exception:
                 pass
 
 
 _CONFIG_INIT_TIMEOUT = 60
+
+
+def _validate_positive_timeout(timeout: object, *, label: str = "timeout") -> int | float:
+    """Validate that *timeout* is a finite positive non-bool number within bounds."""
+    err = f"{label} must be a finite number > 0 and <= {MAX_ENV_TIMEOUT_S:g}, got {timeout!r}"
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(err)
+    try:
+        numeric = float(timeout)
+    except OverflowError as exc:
+        raise ValueError(err) from exc
+    if not math.isfinite(numeric) or numeric <= 0 or numeric > MAX_ENV_TIMEOUT_S:
+        raise ValueError(err)
+    return timeout
 
 
 def init_config_defaults(config_path: str | Path | None = None, *, timeout: float = _CONFIG_INIT_TIMEOUT):
@@ -545,6 +632,7 @@ def init_config_defaults(config_path: str | Path | None = None, *, timeout: floa
     via ``--config`` so defaults are written to that file instead of falling
     back to ``$OPENCLAW_CONFIG`` or ``~/.openclaw/openclaw.json``.
     """
+    validated_timeout = _validate_positive_timeout(timeout, label="timeout")
     if config_path is not None:
         target_str = _expand_common_path(config_path, label="config_path")
         _validate_config_file_target(
@@ -566,10 +654,10 @@ def init_config_defaults(config_path: str | Path | None = None, *, timeout: floa
         result = subprocess.run(
             [_PYTHON, script, f"--config={target_str}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout,
+            timeout=validated_timeout,
         )
     except subprocess.TimeoutExpired:
-        log(f"[WARNING] OpenClaw defaults init timed out after {timeout}s")
+        log(f"[WARNING] OpenClaw defaults init timed out after {validated_timeout}s")
         return
     if result.returncode != 0:
         reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]
@@ -900,6 +988,48 @@ def load_config_for_update(config_path: str | Path) -> Any:
             raise ValueError(f"cannot update OpenClaw config {config_path}: {exc}") from None
 
 
+def _stage_config_temp(
+    config_dir: str,
+    payload: bytes,
+    *,
+    suffix: str,
+    mode: int | None = None,
+    strict_mode: bool = False,
+) -> str:
+    """Write and fsync *payload* into a sibling temp file, returning its path."""
+    import tempfile
+
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".openclaw-cfg-", suffix=suffix, dir=config_dir
+    )
+    try:
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                if strict_mode:
+                    raise
+        return tmp_path
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def atomic_write_config(config_path: str | Path, config: dict) -> None:
     """Atomically write *config* as JSON to *config_path*.
 
@@ -907,14 +1037,13 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     never observes a half-written file (which would trigger last-known-good
     recovery and clobber our changes).
 
-    Preserves symlinks and existing permission bits, and atomically refreshes
+    Preserves symlinks and existing permission bits, commits the primary file
+    first, and only after primary replacement succeeds atomically refreshes
     ``.last-good`` and ``.bak`` at ``0o600`` to prevent stale backup recovery.
 
-    Raises ValueError for NaN, Infinity, or nesting too deep to serialize
-    before touching any of the files.
+    Raises ValueError for NaN, Infinity, lone UTF-8 surrogates, or nesting too
+    deep to serialize before creating directories or temp files.
     """
-    import tempfile
-
     link_path = _validate_config_file_target(
         Path(_expand_common_path(config_path, label="config_path")),
         label="config_path",
@@ -927,6 +1056,13 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
         raise ValueError(
             f"cannot write OpenClaw config {config_path}: it is nested too deeply to serialize"
         ) from None
+    try:
+        payload = (data + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(
+            f"cannot write OpenClaw config {config_path}: payload contains invalid UTF-8 surrogates"
+        ) from None
+
     target = link_path.resolve()
     target_str = str(target)
     config_dir = str(target.parent)
@@ -937,48 +1073,41 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     except OSError:
         pass
 
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".openclaw-cfg-", suffix=".tmp", dir=config_dir
+    tmp_path: str | None = _stage_config_temp(
+        config_dir,
+        payload,
+        suffix=".tmp",
+        mode=existing_mode,
+        strict_mode=False,
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-
-        for suffix in (".last-good", ".bak"):
-            backup_path = target_str + suffix
-            bak_tmp: str | None = None
+        os.replace(tmp_path, target_str)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
             try:
-                bak_fd, bak_tmp = tempfile.mkstemp(
-                    prefix=".openclaw-cfg-", suffix=".bak.tmp", dir=config_dir
-                )
-                with os.fdopen(bak_fd, "w", encoding="utf-8") as bf:
-                    bf.write(data)
-                    bf.write("\n")
-                    bf.flush()
-                    os.fsync(bf.fileno())
-                os.chmod(bak_tmp, 0o600)
-                os.replace(bak_tmp, backup_path)
-                bak_tmp = None
-            except OSError:
-                if bak_tmp is not None:
-                    try:
-                        os.unlink(bak_tmp)
-                    except OSError:
-                        pass
-
-        if existing_mode is not None:
-            try:
-                os.chmod(tmp_path, existing_mode)
+                os.unlink(tmp_path)
             except OSError:
                 pass
 
-        os.replace(tmp_path, target_str)
-    except BaseException:
+    for suffix in (".last-good", ".bak"):
+        backup_path = target_str + suffix
+        bak_tmp: str | None = None
         try:
-            os.unlink(tmp_path)
+            bak_tmp = _stage_config_temp(
+                config_dir,
+                payload,
+                suffix=".bak.tmp",
+                mode=0o600,
+                strict_mode=True,
+            )
+            os.replace(bak_tmp, backup_path)
+            bak_tmp = None
         except OSError:
             pass
-        raise
+        finally:
+            if bak_tmp is not None:
+                try:
+                    os.unlink(bak_tmp)
+                except OSError:
+                    pass

@@ -901,6 +901,15 @@ JSON 分数。`"NaN"`、`"Infinity"` 或 `1e400` 等非有限分数不能覆盖�
 重试评分，同时保留既有权限和符号链接目标。这保证本地文件系统上读者看到
 完整的旧文件或新文件，不保证断电持久性，也不协调多个评分进程同时写入。
 
+运行时写入 OpenClaw 配置（`ce_runner._common.atomic_write_config`）会在创建目录或
+临时文件前先完成 JSON 序列化与 UTF-8 编码（提前拒绝非有限数值、过深嵌套与孤立
+UTF-8 代理项），先通过原子替换提交主配置文件，提交成功后再以 `0o600` 原子刷新
+`.last-good` 与 `.bak`，确保主文件替换失败时原有备份保持不变。批量日志镜像
+（`attach_log_file`、`detach_log_file` 与 `log`）在 `_log_lock` 下同步读写、轮转
+与关闭，拒绝空白、控制字符、目录、符号链接与非普通文件目标，并在写入开关头失败时
+关闭已打开的文件句柄。`init_config_defaults` 在调用 `scripts/configure_openclaw.py`
+前同样校验 `timeout` 为不超过 `MAX_ENV_TIMEOUT_S` 的有限正非布尔数值。
+
 ### 对比已记录的批量结果
 
 ```bash
