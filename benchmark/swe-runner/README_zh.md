@@ -646,10 +646,14 @@ OpenClaw 退出码为零时，当前轮次仍可能失败。若标准输出是�
 `plugins.deny`，并从中移除本次指定的插件。
 
 Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完全一致的记录。
-代理、实例与时间戳使用生成列时，也按普通列的规则校验。SQLite `TEXT` 列中的
-非 UTF-8 字节不会中断查询：无法解码的 `event_json` 行会将 SQLite 观测标记为
-`partial` 并继续统计其余有效行，非 UTF-8 的身份或时间戳单元格仅按行排除或
-跳过，不会清空整段会话证据。
+代理、实例与时间戳使用生成列时，也按普通列的规则校验。SQLite 回退优先读取
+非 NULL 的 `event_json`，并在带有标准库模块 `compression.zstd` 的 Python
+3.14+ 上解码压缩的 `event_zstd` 行（核对 `event_utf8_bytes`，压缩帧与解压后
+内容均限制在 4 MiB 以内），并对解压后的事件应用相同的会话/身份与时间窗口
+过滤。SQLite `TEXT` 列中的非 UTF-8 字节不会中断查询：无法解码的 `event_json`
+行以及损坏、超限或无法解码的压缩行（包括 Python <3.14 缺少 `compression.zstd`
+时）会将 SQLite 观测标记为 `partial` 并继续统计其余有效行，非 UTF-8 的身份或
+时间戳单元格仅按行排除或跳过，不会清空整段会话证据。
 
 基础 OpenClaw 配置路径解析顺序：
 
