@@ -238,8 +238,10 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     system = ["docker system prune"]
     if all_images:
         system.append("-a")
-    if until and volumes:
-        system.extend(["--filter", "until=" + until])
+    split_volumes = bool((until or all_images) and volumes)
+    if split_volumes:
+        if until:
+            system.extend(["--filter", "until=" + until])
         steps.append(" ".join(system))
         steps.append("docker volume prune")
     elif until:
@@ -260,7 +262,7 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
         "steps": steps,
         "until": until,
         "volumes": volumes,
-        "split_volumes": bool(until and volumes),
+        "split_volumes": split_volumes,
         "network_review": _network_review_notes(until),
     }
 

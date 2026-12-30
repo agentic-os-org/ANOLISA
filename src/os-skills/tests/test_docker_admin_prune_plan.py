@@ -67,6 +67,40 @@ class PrunePlanUnitTests(unittest.TestCase):
             ["docker system prune -a --filter until=24h", "docker volume prune"],
         )
 
+    def test_all_images_and_volumes_without_until_splits_volumes(self) -> None:
+        plan = self.planner.build_plan(all_images=True, volumes=True)
+        self.assertTrue(plan["split_volumes"])
+        self.assertEqual(
+            plan["steps"],
+            ["docker system prune -a", "docker volume prune"],
+        )
+        for step in plan["steps"]:
+            self.assertFalse("-a" in step and "--volumes" in step, step)
+        lines = self.planner.render_plan(plan).splitlines()
+        start = lines.index("docker system prune -a")
+        end = lines.index("docker volume prune")
+        checks = [
+            line for line in lines if line.startswith("docker volume ls --filter dangling=true")
+        ]
+        self.assertEqual(len(checks), 2)
+        self.assertIn(checks[0], lines[:start])
+        self.assertIn(checks[1], lines[start + 1 : end])
+        self.assertIn("confirm", "\n".join(lines[start + 1 : end]).lower())
+
+    def test_all_images_volumes_and_build_cache_keeps_builder_last(self) -> None:
+        plan = self.planner.build_plan(
+            all_images=True, volumes=True, build_cache=True
+        )
+        self.assertTrue(plan["split_volumes"])
+        self.assertEqual(
+            plan["steps"],
+            [
+                "docker system prune -a",
+                "docker volume prune",
+                "docker builder prune",
+            ],
+        )
+
     def test_build_cache_uses_until_filter(self) -> None:
         plan = self.planner.build_plan(until="24h", build_cache=True)
         self.assertEqual(
@@ -254,6 +288,20 @@ class PrunePlanCliTests(unittest.TestCase):
         for line in result.stdout.splitlines():
             if line.startswith("docker "):
                 self.assertFalse("until=" in line and "--volumes" in line, line)
+
+    def test_cli_all_and_volumes_prints_two_steps(self) -> None:
+        result = self.run_cli("--all", "--volumes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docker_lines = [
+            line
+            for line in result.stdout.splitlines()
+            if " prune" in line and line.startswith("docker ")
+        ]
+        self.assertEqual(
+            docker_lines,
+            ["docker system prune -a", "docker volume prune"],
+        )
+        self.assertNotIn("docker system prune -a --volumes", result.stdout)
 
     def test_cli_help_exits_zero(self) -> None:
         result = self.run_cli("--help")
