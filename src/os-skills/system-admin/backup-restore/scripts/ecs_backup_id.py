@@ -14,7 +14,7 @@ def main() -> None:
         sys.exit("Usage: ecs_backup_id.py CreateImage|CopySnapshot")
     action = sys.argv[1]
     field, prefix = FIELDS[action]
-    stream = getattr(sys.stdin, "buffer", None)
+    stream = getattr(sys.stdin, "buffer", None) or sys.stdin
     if stream is None:
         sys.exit(f"Cannot read the {action} response")
     try:
