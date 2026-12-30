@@ -54,6 +54,8 @@ These must be installed **before** running `setup_env.py`:
 | 12 | Download + extract task fixtures from Hugging Face (videos, etc.; `--skip-fixtures` to skip) |
 | 13 | Verify: `ce-runner --help`, `claw-eval --help`, `openclaw gateway status`, Docker, env cleanliness |
 
+When `setup_env.py` prints a command in verbose or failure output, embedded URL userinfo and recognized credential query/fragment values are masked (for example, `https://***@api.example.com/v1?token=***`). The child process still receives the original arguments.
+
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
 `scripts/configure_openclaw.py` exits with an error and leaves `openclaw.json`
