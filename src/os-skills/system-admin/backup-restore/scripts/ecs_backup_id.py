@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Print the resource ID in an ECS CreateImage or CopySnapshot response."""
 
+import io
 import re
 import sys
 
@@ -9,16 +10,37 @@ from json_get import load_json
 FIELDS = {"CreateImage": ("ImageId", "m"), "CopySnapshot": ("SnapshotId", "s")}
 
 
+def read_response(stream=None):
+    """Read the raw JSON payload from a binary or text stdin stream."""
+    if stream is None:
+        stream = sys.stdin
+    try:
+        if stream is None:
+            raise OSError("stdin is unavailable")
+        buffer = getattr(stream, "buffer", None)
+        raw = buffer.read() if buffer is not None else stream.read()
+    except (OSError, ValueError, AttributeError):
+        raise ValueError("stdin is unreadable") from None
+    if isinstance(raw, bytes):
+        return raw
+    if not isinstance(raw, str):
+        raise ValueError("stdin is not text or bytes")
+    # Text streams can still surface a UTF-8 BOM that binary stdin strips.
+    return raw.lstrip("\ufeff")
+
+
 def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in FIELDS:
         sys.exit("Usage: ecs_backup_id.py CreateImage|CopySnapshot")
     action = sys.argv[1]
     field, prefix = FIELDS[action]
-    stream = getattr(sys.stdin, "buffer", None)
-    if stream is None:
-        sys.exit(f"Cannot read the {action} response")
     try:
-        response = load_json(stream)
+        raw = read_response(sys.stdin)
+    except ValueError:
+        sys.exit(f"Cannot read the {action} response")
+    payload = io.BytesIO(raw) if isinstance(raw, bytes) else io.StringIO(raw)
+    try:
+        response = load_json(payload)
     except (OSError, ValueError, RecursionError):
         sys.exit(f"Cannot parse the {action} response")
     value = response.get(field) if isinstance(response, dict) else None

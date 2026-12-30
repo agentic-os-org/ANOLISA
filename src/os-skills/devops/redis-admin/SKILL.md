@@ -446,6 +446,12 @@ or a replica link error first. Check `flagged` and `omitted` against the
 total. If any rows were omitted, report partial coverage. If either step
 fails, report the diagnostic and leave the topology unknown.
 
+`redis_sentinel.py` accepts the reply from a binary or text stdin stream
+and ignores a leading UTF-8 BOM. When stdin is missing or unreadable, or
+the reply is not a JSON list of RESP2 instance arrays, it prints
+`Expected a Sentinel list from redis-cli -2 --json` to stderr and exits
+non-zero without a traceback.
+
 Never run `SENTINEL FAILOVER`, `SENTINEL RESET`, `SENTINEL REMOVE`,
 `SENTINEL MONITOR`, or `SENTINEL SET` - failover and monitor changes
 are topology changes with client-visible impact, owned by the on-call
