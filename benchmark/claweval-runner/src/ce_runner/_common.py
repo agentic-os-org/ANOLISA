@@ -35,8 +35,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-import yaml
-
 from .mcp_names import mock_mcp_name, sandbox_mcp_name  # noqa: F401 (re-export)
 
 # ── Proxy bypass ─────────────────────────────────────────────────────────────
@@ -579,9 +577,13 @@ def init_config_defaults(config_path: str | Path | None = None, *, timeout: floa
 
 
 def _load_yaml_mapping(path: str, *, allow_empty: bool = False) -> dict:
+    from .yaml_validation import DuplicateKeyError, load_yaml_unique
+
     with open(path, encoding="utf-8") as f:
         try:
-            value = yaml.safe_load(f)
+            value = load_yaml_unique(f)
+        except DuplicateKeyError as exc:
+            raise DuplicateKeyError(f"YAML file {path}: {exc}") from None
         except RecursionError:
             raise ValueError(f"YAML file {path} is nested too deeply to load") from None
     if value is None and allow_empty:
