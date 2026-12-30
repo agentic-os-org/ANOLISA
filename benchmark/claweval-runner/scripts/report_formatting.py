@@ -361,6 +361,28 @@ def pass_count_bounds(
     return minimum, maximum
 
 
+def validate_task_grade(task: dict[str, Any]) -> None:
+    """Check reported grades for one task using the runner's scored attempts."""
+    trials = [] if task.get("error") else task.get("trials", [])
+    scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
+    if any(type(score) not in (int, float) for score in scores):
+        return  # Other tasks may still have complete evidence.
+    # aggregate_trials uses zero when every trial errored and otherwise
+    # applies the pass threshold to the rounded mean.
+    try:
+        expected = round(math.fsum(scores) / len(scores), 4) if scores else 0.0
+    except OverflowError as exc:
+        raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
+    average = task.get("avg_score")
+    if average is not None and (
+        type(average) not in (int, float) or average != expected
+    ):
+        raise ValueError(f"avg_score disagrees with trials for task {task['task_id']!r}")
+    passed = task.get("avg_passed")
+    if passed is not None and passed != (expected >= 0.75):
+        raise ValueError(f"avg_passed disagrees with trials for task {task['task_id']!r}")
+
+
 def validate_batch_average(
     summary: dict[str, Any], groups: list[list[dict[str, Any]]], attempts: int
 ) -> bool:

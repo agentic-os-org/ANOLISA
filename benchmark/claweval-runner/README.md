@@ -1556,6 +1556,12 @@ It averages the unrounded task means, excluding errored attempts and tasks
 with no valid trials. It skips this comparison if a non-error score is
 missing or the results include unrequested tasks.
 
+With `trial_score_sum` set to `fsum`, Phase 2 also checks each requested
+ce-runner task's `avg_score` and `avg_passed` when present. It rounds the
+mean of the non-error scores to four decimals before applying the `0.75`
+threshold. An all-error task scores zero. A missing score skips only that
+task's grade check, even when the batch omits its average.
+
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
 `trials_per_task` must match `--trials`.

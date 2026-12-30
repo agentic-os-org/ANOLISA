@@ -75,6 +75,7 @@ from report_formatting import (
     validate_pass_flags,
     validate_pass_rate,
     validate_sum_markers,
+    validate_task_grade,
 )
 from run_task_compare import (
     CLAW_EVAL_DIR,
@@ -446,6 +447,10 @@ def _check_batch_artifacts(
                     raise ValueError(
                         f"{key}={count} contradicts recorded trials (expected {low}..{high})"
                     )
+        if ok and not native and data.get("trial_score_sum") == "fsum":
+            # A correct batch mean can hide grades swapped between tasks.
+            for row in by_id.values():
+                validate_task_grade(row)
         if any_key in data:
             # A mixed task contributes to pass_at only, even when other
             # tasks have unknown outcomes. A single attempt cannot be mixed.
