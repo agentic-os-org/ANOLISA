@@ -163,6 +163,57 @@ class OpenClawConfigWriteOSErrorTest(unittest.TestCase):
             apply_config({"plugins": {"allow": ["recovered"]}}, self.config_path)
         self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8"))["plugins"]["allow"], ["recovered"])
 
+    def test_final_replace_failure_preserves_the_previous_backup(self) -> None:
+        mod = self._load_module()
+        self.config_path.write_bytes(EXISTING_CONFIG)
+        self.backup_path.write_bytes(EXISTING_BACKUP)
+        err = PermissionError(errno.EACCES, "Config busy", str(self.config_path))
+        replace = os.replace
+
+        def fail_config(src, dst):
+            if Path(dst) == self.config_path:
+                self.assertEqual(self.backup_path.read_bytes(), EXISTING_CONFIG)
+                raise err
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=fail_config):
+            exc = self._run_main_expect_system_exit(mod, self.config_path)
+        self._assert_write_system_exit(exc, err, "Config busy")
+        self._assert_config_and_backup_intact()
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod["apply_config"]({"plugins": {"allow": ["retry"]}}, self.config_path)
+        self.assertEqual(self.backup_path.read_bytes(), EXISTING_CONFIG)
+        self.assertEqual(json.loads(self.config_path.read_bytes())["plugins"]["allow"], ["retry"])
+
+    def test_rollback_failure_keeps_a_recoverable_copy(self) -> None:
+        mod = self._load_module()
+        self.config_path.write_bytes(EXISTING_CONFIG)
+        self.backup_path.write_bytes(EXISTING_BACKUP)
+        err = PermissionError(errno.EACCES, "Config busy", str(self.config_path))
+        replace = os.replace
+
+        def fail_both(src, dst):
+            if Path(dst) == self.config_path:
+                raise err
+            if Path(dst) == self.backup_path and self.backup_path.read_bytes() == EXISTING_CONFIG:
+                raise OSError("Rollback failed")
+            return replace(src, dst)
+
+        stderr = io.StringIO()
+        with mock.patch.object(os, "replace", side_effect=fail_both):
+            with contextlib.redirect_stderr(stderr):
+                exc = self._run_main_expect_system_exit(mod, self.config_path)
+        self._assert_write_system_exit(exc, err, "Config busy")
+        self.assertEqual(self.config_path.read_bytes(), EXISTING_CONFIG)
+        self.assertEqual(self.backup_path.read_bytes(), EXISTING_CONFIG)
+        files = {p for p in self.root.rglob("*") if p.is_file()}
+        extras = files - {self.config_path, self.backup_path}
+        self.assertEqual(len(extras), 1)
+        saved = extras.pop()
+        self.assertEqual(saved.read_bytes(), EXISTING_BACKUP)
+        self.assertIn(str(saved), stderr.getvalue())
+        self.assertNotIn("18789", stderr.getvalue())
+
     def test_initial_create_write_oserror_exits_cleanly_and_releases_lock(self) -> None:
         mod = self._load_module()
         apply_config = mod["apply_config"]

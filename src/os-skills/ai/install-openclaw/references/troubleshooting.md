@@ -26,7 +26,11 @@ copy the desired settings to a separate private file, and use that file with
 `--config`. Check the path with `--dry-run` before installing.
 
 If the installer reports `Cannot write OpenClaw config`, check write permissions
-on the config directory and verify `openclaw.json.bak` is not a directory, then retry.
+on the config directory and verify `openclaw.json.bak` is not a directory.
+If the final config replacement fails, the installer tries to restore the
+previous backup. If a warning says `Previous backup kept at`, check that
+private copy and the current `.bak` before retrying. Both can contain API keys.
+A first backup stays in place when there was no previous copy.
 
 If the installer reports `Cannot safely update OpenClaw config`, the existing
 file repeats a key within one object or contains a number that cannot be saved
