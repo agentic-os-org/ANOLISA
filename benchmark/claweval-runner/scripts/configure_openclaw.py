@@ -30,7 +30,9 @@ Sets:
 
 import argparse
 from contextlib import suppress
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from io import BytesIO, TextIOWrapper
 import json
 import math
 import os
@@ -185,11 +187,51 @@ def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
-def _load_config(config_path: Path) -> object:
-    """Read openclaw.json, reporting nesting that cannot be rewritten."""
+@dataclass(frozen=True)
+class _ConfigTarget:
+    """Keep the selected path and the file that supplied the staged update."""
+
+    path: Path
+    resolved: Path
+    previous: os.stat_result | None
+    contents: bytes | None = field(default=None, repr=False)
+
+    def unchanged(self) -> bool:
+        try:
+            current = self.path.stat()
+        except FileNotFoundError:
+            return (
+                self.previous is None
+                and not self.path.is_symlink()
+                and self.path.resolve() == self.resolved
+            )
+
+        # Two hard links can name the same inode, but replace affects just one.
+        if (
+            self.previous is None
+            or not os.path.samestat(self.previous, current)
+            or self.path.resolve(strict=True) != self.resolved
+            or self.previous.st_mode != current.st_mode
+            or self.previous.st_size != current.st_size
+            or self.previous.st_mtime_ns != current.st_mtime_ns
+        ):
+            return False
+        if self.contents is None:
+            # Direct writes need no read access to the existing file.
+            return self.previous.st_ctime_ns == current.st_ctime_ns
+        # An editor can preserve timestamps across a same-size edit.
+        return self.resolved.read_bytes() == self.contents
+
+
+def _load_config(config_path: Path) -> tuple[object, _ConfigTarget]:
+    """Parse the exact bytes against which publication will be checked."""
+    target = config_path.resolve(strict=True)
+    with target.open("rb") as source:
+        previous = os.fstat(source.fileno())
+        contents = source.read()
     try:
-        with open(config_path, encoding="utf-8-sig") as f:
-            return json.load(
+        with TextIOWrapper(BytesIO(contents), encoding="utf-8-sig") as f:
+            config = json.load(
                 f,
                 object_pairs_hook=_reject_repeated_keys,
                 parse_float=_parse_exact_float,
@@ -197,15 +239,34 @@ def _load_config(config_path: Path) -> object:
             )
     except RecursionError as exc:
         raise ValueError("it is nested too deeply to rewrite") from exc
+    return config, _ConfigTarget(config_path, target, previous, contents)
 
 
-def write_config_atomically(config: dict, config_path: Path | str) -> None:
-    """Publish a complete config without truncating the current file first."""
+def _write_target(config_path: Path | str | _ConfigTarget) -> _ConfigTarget:
+    """Keep the read snapshot or capture metadata for a standalone write."""
+    if isinstance(config_path, _ConfigTarget):
+        return config_path
     expanded = _expand_path(config_path)
     _validate_file_target(expanded, raw=config_path, label="config path")
     target = expanded.resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    return _ConfigTarget(expanded, target, previous)
+
+
+def write_config_atomically(
+    config: dict, config_path: Path | str | _ConfigTarget
+) -> None:
+    """Publish a complete config unless an intervening edit is detected."""
+    source = _write_target(config_path)
+    target = source.resolved
+    if source.previous is None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        mode = 0o600
+    else:
+        mode = stat.S_IMODE(source.previous.st_mode)
     fd, temporary_path = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
@@ -218,6 +279,8 @@ def write_config_atomically(config: dict, config_path: Path | str) -> None:
             os.fsync(temporary_file.fileno())
         with suppress(OSError):
             os.chmod(temporary_path, mode)
+        if not source.unchanged():
+            raise OSError("config changed during setup. Review the file and retry")
         os.replace(temporary_path, target)
     except BaseException:
         with suppress(OSError):
@@ -252,7 +315,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
-        config = _load_config(config_path)
+        config, source = _load_config(config_path)
     except (OSError, ValueError) as exc:
         # ValueError also covers bad UTF-8, bad JSON and oversized integers.
         print(f"Error: failed to load {config_path}: {exc}", file=sys.stderr)
@@ -379,7 +442,7 @@ def main(argv: list[str] | None = None) -> None:
     # Publish only after the full serialization succeeds; OpenClaw may read
     # this file while the gateway is running.
     try:
-        write_config_atomically(config, config_path)
+        write_config_atomically(config, source)
     except OSError as exc:
         print(f"Error: failed to write {config_path}: {exc}", file=sys.stderr)
         sys.exit(1)
