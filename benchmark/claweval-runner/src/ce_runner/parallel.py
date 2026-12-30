@@ -99,6 +99,13 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
     task = load_task_yaml(normalized_yaml) or {}
     project_root = os.path.abspath(os.path.join(str(resolved_task_dir), "..", ".."))
     services = _validate_services_list(task.get("services"))
+    if port_offset < 0:
+        for svc in services:
+            if not isinstance(svc, dict):
+                continue
+            name = _validate_service_name(svc)
+            _validate_shifted_port(svc, name, port_offset)
+        raise ValueError(f"port_offset must be non-negative, got {port_offset!r}")
     spawned: list = []
 
     try:
