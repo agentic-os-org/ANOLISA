@@ -36,6 +36,7 @@ _CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def _validate_prompt_inputs(
+    instance: SWEInstance,
     work_dir: Path,
     container_name: str,
     *,
@@ -58,6 +59,35 @@ def _validate_prompt_inputs(
     ):
         raise ValueError(f"work_dir must be a clean absolute path: {work_dir!r}")
 
+    # Rewriting a repository or revision could point to a different checkout.
+    # The resource validator already rejects control characters in instance_id.
+    for field, value in (
+        ("repo", instance.repo),
+        ("base_commit", instance.base_commit),
+    ):
+        if "\x00" in value:
+            raise ValueError(f"{field} must not contain NUL bytes")
+
+
+def _render_prompt_text(text: str, *, field: str) -> str:
+    """Make NULs in free text visible in the single positional cosh argument."""
+    if "\x00" not in text:
+        return text
+
+    # A NUL can be part of a reproducer but cannot cross the argv boundary.
+    # Keep the original data for the manifest and leave literal escapes alone.
+    logger.warning("PROMPT_NUL_ESCAPED field=%s", field)
+    return text.replace("\x00", r"\x00")
+
+
+def _custom_instructions(instance_id: str, prompts_dir: str | Path | None) -> str:
+    """Render optional guidance here so the shared loader keeps its original text."""
+    custom_prompt = load_custom_prompt(instance_id, prompts_dir=prompts_dir)
+    if not custom_prompt:
+        return ""
+    guidance = _render_prompt_text(custom_prompt, field="custom_prompt")
+    return f"<custom_instructions>\n\n{guidance}\n\n</custom_instructions>\n\n"
+
 
 def build_prompt(
     instance: SWEInstance,
@@ -70,9 +100,14 @@ def build_prompt(
     use_per_case_prompt: bool = False,
     prompts_dir: str | Path | None = None,
 ) -> str:
-    """Build a prompt for Docker-backed agents with problem context and instructions."""
+    """Build a prompt for Docker-backed agents with problem context and instructions.
+
+    Embedded NULs in the problem and per-case guidance become printable
+    escapes. A NUL in a repository name or base commit raises ValueError.
+    """
     del agent_name
     _validate_prompt_inputs(
+        instance,
         work_dir,
         container_name,
         use_skill=use_skill,
@@ -86,23 +121,25 @@ def build_prompt(
         prompts_dir=prompts_dir,
     )
 
-    custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir) if use_per_case_prompt else None
-    skill_instruction = ""
-    if use_skill:
+    prefix = ""
+    if use_per_case_prompt:
+        prefix = _custom_instructions(instance.instance_id, prompts_dir)
+    elif use_skill:
         if builtin_skill_available(skills_dir=skills_dir):
-            skill_instruction = "Use the `swe-bench-patch-generation` skill for this task.\n\n"
+            prefix = "Use the `swe-bench-patch-generation` skill for this task.\n\n"
         else:
             logger.warning("SKILL_GUIDANCE_SKIPPED reason=builtin_skill_missing")
-    custom_section = f"<custom_instructions>\n\n{custom_prompt}\n\n</custom_instructions>\n\n" if custom_prompt else ""
+
+    problem = _render_prompt_text(instance.problem_statement, field="problem_statement")
     docker_exec = f"docker exec -w {shlex.quote(str(work_dir))} {container_name} bash -c"
     activate_testbed = "source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed"
-    return f"""{custom_section}{skill_instruction}<pr_description>
+    return f"""{prefix}<pr_description>
 
 Repository: {instance.repo}
 Issue ID: {instance.instance_id}
 Base Commit: {instance.base_commit}
 
-{instance.problem_statement}
+{problem}
 </pr_description>
 
 <instructions>
