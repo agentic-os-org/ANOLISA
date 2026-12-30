@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import inspect
 import ipaddress
 import json
@@ -33,6 +34,7 @@ import keyword
 import math
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -441,6 +443,10 @@ def _parse_command(command: str | list | tuple) -> list[str]:
 class MockServiceManager:
     """Manages claw-eval mock service processes + exposes them via HTTP and MCP."""
 
+    _POPEN_CLASS = subprocess.Popen
+    _SIGTERM: int | None = getattr(signal, "SIGTERM", None)
+    _SIGKILL: int | None = getattr(signal, "SIGKILL", None)
+
     def __init__(self, task_yaml_path: str | Path, port_offset: int = 0) -> None:
         validated_yaml = _validate_mock_task_yaml(task_yaml_path, label="task_yaml_path")
         self.task_yaml_path = validated_yaml.resolve()
@@ -467,6 +473,7 @@ class MockServiceManager:
 
         self.services = _validate_services_list(self.task.get("services"))
         self.processes: list[subprocess.Popen] = []
+        self._process_pgids: dict[int, int] = {}
         self._audit_log: list[dict] = []
 
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
@@ -534,11 +541,27 @@ class MockServiceManager:
             return
 
         print(f"[mcp-mock] Starting '{name}': {' '.join(cmd)} (port {port})", file=sys.stderr)
-        proc = subprocess.Popen(
-            cmd, env=env, cwd=str(self.project_root),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "env": env,
+            "cwd": str(self.project_root),
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        else:
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if creationflags:
+                popen_kwargs["creationflags"] = creationflags
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         self.processes.append(proc)
+        pgids = getattr(self, "_process_pgids", None)
+        if isinstance(pgids, dict):
+            owned_pgid = self._isolated_pgid(proc)
+            if owned_pgid is not None:
+                pgids[id(proc)] = owned_pgid
+            else:
+                pgids.pop(id(proc), None)
 
         if not health_check:
             rc = proc.poll()
@@ -568,24 +591,238 @@ class MockServiceManager:
             f"{timeout}s (port {port}, health check {health_check})"
         )
 
-    def stop_all(self) -> None:
-        for proc in reversed(self.processes):
+    @staticmethod
+    def _is_valid_pgid(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value > 1
+
+    @staticmethod
+    def _safe_getpgrp() -> int | None:
+        getpgrp = getattr(os, "getpgrp", None)
+        if not callable(getpgrp):
+            return None
+        try:
+            pgid = getpgrp()
+        except OSError:
+            return None
+        return pgid if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0 else None
+
+    @classmethod
+    def _isolated_pgid(cls, proc: object) -> int | None:
+        if os.name == "nt":
+            return None
+        getpgid = getattr(os, "getpgid", None)
+        pid = getattr(proc, "pid", None)
+        caller_pgid = cls._safe_getpgrp()
+        if not callable(getpgid) or not cls._is_valid_pgid(pid) or caller_pgid is None:
+            return None
+        try:
+            pgid = getpgid(pid)
+        except (ProcessLookupError, OSError, TypeError):
+            return None
+        return pgid if cls._is_valid_pgid(pgid) and pgid == pid and pgid != caller_pgid else None
+
+    @classmethod
+    def _wait_unreaped(cls, proc: subprocess.Popen, timeout: float) -> bool | None:
+        if not isinstance(proc, cls._POPEN_CLASS) or proc.returncode is not None:
+            return None
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        waitid = getattr(os, "waitid", None)
+        consts = tuple(getattr(os, n, None) for n in ("P_PID", "WEXITED", "WNOWAIT", "WNOHANG"))
+        if not callable(waitid) or not all(isinstance(c, int) for c in consts):
+            return None
+        flags = consts[1] | consts[2] | consts[3]
+        deadline, delay = time.monotonic() + max(0.0, timeout), 0.005
+        while True:
             try:
-                proc.terminate()
-            except Exception:
-                pass
+                res = waitid(consts[0], pid, flags)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                return True
+            except OSError as exc:
+                return None if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL) else True
+            if res is not None and getattr(res, "si_pid", 1) != 0:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+    @staticmethod
+    def _wait_pgid_gone(killpg: Any, pgid: int, timeout: float) -> bool:
+        deadline, delay = time.monotonic() + max(0.0, timeout), 0.005
+        while True:
             try:
-                proc.wait(timeout=3)
-            except Exception:
+                killpg(pgid, 0)
+            except (ProcessLookupError, OSError):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+    @classmethod
+    def _killpg_and_reap(
+        cls,
+        killpg: Any,
+        pgid: int,
+        proc: Any,
+        *,
+        wait_pgid: bool,
+        ignore_base_exc: bool = False,
+    ) -> None:
+        def _send_kill() -> None:
+            if cls._SIGKILL is not None:
                 try:
-                    proc.kill()
+                    killpg(pgid, cls._SIGKILL)
                 except Exception:
                     pass
+
+        def _reap() -> None:
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+        steps: list[Callable[[], Any]] = [_send_kill, _reap]
+        if wait_pgid:
+            steps.append(lambda: cls._wait_pgid_gone(killpg, pgid, 1.0))
+        for step in steps:
+            if ignore_base_exc:
+                try:
+                    step()
+                except BaseException:
+                    pass
+            else:
+                step()
+
+    @classmethod
+    def _terminate_service_process(cls, proc: Any, pgid: int | None = None) -> None:
+        killpg = getattr(os, "killpg", None)
+        caller_pgid = cls._safe_getpgrp()
+        pid = getattr(proc, "pid", None)
+        has_int_pid = isinstance(pid, int) and not isinstance(pid, bool)
+        target_pgid: int | None = (
+            pgid
+            if (
+                os.name != "nt"
+                and callable(killpg)
+                and cls._SIGTERM is not None
+                and isinstance(pgid, int)
+                and not isinstance(pgid, bool)
+                and pgid > 1
+                and caller_pgid is not None
+                and pgid != caller_pgid
+                and (not has_int_pid or pgid == pid)
+            )
+            else None
+        )
+        is_real_popen = isinstance(proc, cls._POPEN_CLASS) and (
+            proc.returncode is None or isinstance(proc.returncode, int)
+        )
+        if target_pgid is not None:
+            try:
+                killpg(target_pgid, cls._SIGTERM)
+            except ProcessLookupError:
                 try:
                     proc.wait(timeout=2)
                 except Exception:
                     pass
-        self.processes.clear()
+                return
+            except OSError:
+                target_pgid = None
+            except BaseException:
+                cls._killpg_and_reap(
+                    killpg, target_pgid, proc, wait_pgid=is_real_popen, ignore_base_exc=True
+                )
+                raise
+
+        if target_pgid is not None:
+            if is_real_popen:
+                try:
+                    if proc.returncode is None and cls._wait_unreaped(proc, 3.0) is not None:
+                        cls._killpg_and_reap(killpg, target_pgid, proc, wait_pgid=True)
+                        return
+                    if proc.returncode is None:
+                        try:
+                            proc.wait(timeout=3)
+                        except Exception:
+                            cls._killpg_and_reap(killpg, target_pgid, proc, wait_pgid=True)
+                            return
+                    if not cls._wait_pgid_gone(killpg, target_pgid, 0.5):
+                        cls._killpg_and_reap(killpg, target_pgid, proc, wait_pgid=True)
+                    return
+                except BaseException:
+                    cls._killpg_and_reap(
+                        killpg, target_pgid, proc, wait_pgid=True, ignore_base_exc=True
+                    )
+                    raise
+
+            try:
+                proc.wait(timeout=3)
+                return
+            except Exception:
+                cls._killpg_and_reap(killpg, target_pgid, proc, wait_pgid=False)
+                return
+            except BaseException:
+                cls._killpg_and_reap(
+                    killpg, target_pgid, proc, wait_pgid=False, ignore_base_exc=True
+                )
+                raise
+
+        interrupted: BaseException | None = None
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        except BaseException as exc:
+            interrupted = exc
+
+        if interrupted is None:
+            try:
+                proc.wait(timeout=3)
+                return
+            except Exception:
+                pass
+            except BaseException as exc:
+                interrupted = exc
+
+        for step in (lambda: proc.kill(), lambda: proc.wait(timeout=2)):
+            try:
+                step()
+            except Exception:
+                pass
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+        if interrupted is not None:
+            raise interrupted
+
+    def stop_all(self) -> None:
+        pgids = getattr(self, "_process_pgids", None)
+        saved_exc: BaseException | None = None
+        try:
+            for proc in reversed(list(self.processes)):
+                try:
+                    pgid = pgids.get(id(proc)) if isinstance(pgids, dict) else None
+                    if pgid is None:
+                        pgid = self._isolated_pgid(proc)
+                    self._terminate_service_process(proc, pgid)
+                except Exception:
+                    pass
+                except BaseException as exc:
+                    if saved_exc is None:
+                        saved_exc = exc
+        finally:
+            self.processes.clear()
+            if isinstance(pgids, dict):
+                pgids.clear()
+        if saved_exc is not None:
+            raise saved_exc
 
     def _service_ports(self, svc: dict) -> set[int]:
         """Return all shifted ports associated with a service definition."""

@@ -1254,6 +1254,18 @@ keyword, does not start with `_`, and is not `model_config`, and
 exit with status 2 and name the offending entry or property instead of failing
 later with a traceback while FastMCP tools are registered.
 
+`MockServiceManager` starts each mock service in its own isolated session and
+process group on POSIX (`start_new_session=True`, or
+`CREATE_NEW_PROCESS_GROUP` on Windows) and records verified owned process
+groups (`pgid == pid > 1` and distinct from the caller's PGID). On teardown or
+startup rollback, `stop_all()` signals each owned process group (`SIGTERM`,
+bounded wait keeping unreaped `Popen` leaders pinned via `waitid(WNOWAIT)` when
+available, then `SIGKILL` sweep and reap) so worker grandchildren cannot
+survive as orphans while always sparing the caller's process group and PGID
+`<= 1`. `stop_all()` is also `BaseException`-safe: if `KeyboardInterrupt`
+arrives mid-teardown, it still terminates and reaps every remaining service
+process group, clears tracked handles, and re-raises the first interrupt.
+
 The sandbox bridge retries connection setup failures. If the connection
 resets or the HTTP response breaks after delivery, it only retries `Read`,
 `ReadMedia`, `Glob`, `Grep` and `Download` automatically. For `Bash`, `Edit`,
