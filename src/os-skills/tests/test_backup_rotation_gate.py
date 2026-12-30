@@ -83,6 +83,8 @@ class BackupRotationTests(unittest.TestCase):
             if name == "workspace":
                 (root / "project").mkdir()
                 script = script.replace("/path/to/project", "$TARGET/project")
+            else:
+                (root / user).mkdir()
             if payload is not None:
                 (root / "payload").write_bytes(payload)
             expected = str(root / f"{prefix}20260101_120000.tar.gz")

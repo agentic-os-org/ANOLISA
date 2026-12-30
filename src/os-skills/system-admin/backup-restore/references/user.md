@@ -31,8 +31,20 @@ sudo yum install -y rsync gnupg2
 
 ### 方法一：完整家目录归档
 
+本示例和自动化用户备份脚本使用 GNU tar，按字面路径排除家目录顶层的缓存、回收站和下载目录。
+若 `HOME` 本身是符号链接，直接归档只会保存链接。请先核对目标目录和恢复路径，
+再为本次备份指定实际目录。家目录内部的符号链接仍按链接保存。
+
 ```bash
 set -euo pipefail
+HOME_DIR="$HOME"
+while [[ "$HOME_DIR" == */ ]]; do
+    HOME_DIR=${HOME_DIR%/}
+done
+if [[ ! -d "$HOME_DIR" || -L "$HOME_DIR" ]]; then
+    echo "[FAIL] 请将 HOME 设为实际家目录" >&2
+    exit 1
+fi
 USER="${USER:-$(id -un)}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/user"
@@ -46,10 +58,11 @@ trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # 排除缓存、回收站、下载目录（按需调整）
 tar -czf "$TMP_BACKUP" \
-    --exclude="$HOME/.cache" \
-    --exclude="$HOME/.local/share/Trash" \
-    --exclude="$HOME/Downloads" \
-    "$HOME"
+    --no-unquote --anchored --no-wildcards \
+    --exclude="$HOME_DIR/.cache" \
+    --exclude="$HOME_DIR/.local/share/Trash" \
+    --exclude="$HOME_DIR/Downloads" \
+    -- "$HOME_DIR"
 
 mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
 TMP_BACKUP=""
@@ -398,6 +411,14 @@ rotate_backups() {
         || fail "$?" "清理旧备份失败（$DEST）"
 }
 
+HOME_DIR="$HOME"
+while [[ "$HOME_DIR" == */ ]]; do
+    HOME_DIR=${HOME_DIR%/}
+done
+if [[ ! -d "$HOME_DIR" || -L "$HOME_DIR" ]]; then
+    fail 1 "请将 HOME 设为实际家目录"
+fi
+
 DEST="/backups/user"
 KEEP_DAYS=30
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -410,10 +431,11 @@ TMP_BACKUP=$(mktemp "${DEST}/.home_${USER}_${TIMESTAMP}.XXXXXX")
 trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 tar -czf "$TMP_BACKUP" \
-    --exclude="$HOME/.cache" \
-    --exclude="$HOME/.local/share/Trash" \
-    --exclude="$HOME/Downloads" \
-    "$HOME" \
+    --no-unquote --anchored --no-wildcards \
+    --exclude="$HOME_DIR/.cache" \
+    --exclude="$HOME_DIR/.local/share/Trash" \
+    --exclude="$HOME_DIR/Downloads" \
+    -- "$HOME_DIR" \
     || fail "$?" "创建归档失败（$BACKUP_FILE）"
 
 verify_archive "$TMP_BACKUP" \
