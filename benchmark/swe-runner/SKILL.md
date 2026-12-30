@@ -79,3 +79,11 @@ JSON redaction applies the same boundary. A linked configuration produces a
 null redacted section while a regular local configuration is parsed and
 redacted as usual. The raw file record and the redacted value therefore agree
 about which object was eligible for provenance.
+
+# SWE-bench Runner Artifact Write Boundaries
+
+OpenClaw evidence writers (`write_evidence_json()`) refuse to publish evidence
+through a linked destination: when the output directory or the evidence
+subdirectory is a symbolic link or a Windows NTFS directory junction they log
+a warning and return `None` instead of writing into the link target. Regular
+directories keep their current behavior.
