@@ -165,3 +165,43 @@ def test_gold_files_skips_unreadable_and_embedded_headers(audit: ModuleType) -> 
         ]
     )
     assert audit.gold_files(patch) == {"real.py"}
+
+
+@pytest.mark.parametrize(
+    ("source", "destination"),
+    [
+        ("old name.py", "new name.py"),
+        ("old name.py", "new.py"),
+        ("old.py", "new name.py"),
+        ("old.py", "new.py"),
+    ],
+)
+def test_gold_files_reads_real_unquoted_renames(
+    audit: ModuleType, tmp_path: Path, source: str, destination: str
+) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True)
+
+    git("init", "-q")
+    (tmp_path / source).write_text("def calculate_total():\n    return 42\n")
+    git("add", "--", source)
+    git(
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "fixture",
+    )
+    git("mv", "--", source, destination)
+    patch = git("-c", "core.quotePath=true", "diff", "--cached", "--find-renames")
+    assert f"diff --git a/{source} b/{destination}\n" in patch
+    assert git("diff", "--cached", "--name-status", "--find-renames").strip() == (
+        f"R100\t{source}\t{destination}"
+    )
+    assert audit.gold_files(patch) == {source}
+
+
+def test_gold_files_does_not_guess_ambiguous_unquoted_rename(audit: ModuleType) -> None:
+    patch = (
+        "diff --git a/old b/pkg.py b/new name.py\n"
+        "diff --git a/real.py b/real.py\n"
+        "+diff --git a/not a header.py b/not a header.py\n"
+    )
+    assert audit.gold_files(patch) == {"real.py"}
