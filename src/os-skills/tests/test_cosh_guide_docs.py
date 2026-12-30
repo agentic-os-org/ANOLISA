@@ -8,6 +8,8 @@ import importlib.util
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -153,6 +155,70 @@ class TestCoshGuideDocs(unittest.TestCase):
 
     def test_main_returns_zero_for_repository_references(self) -> None:
         self.assertEqual(self.validator.main(), 0)
+
+    def test_main_with_explicit_empty_arguments_still_validates(self) -> None:
+        self.assertEqual(self.validator.main([]), 0)
+
+    def test_main_rejects_unknown_arguments(self) -> None:
+        with self.assertRaises(SystemExit) as raised:
+            self.validator.main(["--docs-dir=elsewhere"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_cli_rejects_unknown_arguments_before_validation(self) -> None:
+        for args in (("--docs-dir=elsewhere",), ("--bogus", "x"), ("extra",)):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 2, output)
+                self.assertIn("usage:", result.stderr.lower(), output)
+                self.assertNotIn("cosh-guide references OK", result.stdout)
+
+    def test_cli_without_arguments_still_validates(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cosh-guide references OK", result.stdout)
+
+    def test_cli_help_prints_usage_and_exits_zero(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("usage:", result.stdout.lower())
+        self.assertNotIn("cosh-guide references OK", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "pipe semantics differ on Windows")
+    def test_cli_help_reports_closed_stdout(self) -> None:
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--help"],
+                stdin=subprocess.DEVNULL,
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+        finally:
+            os.close(write_fd)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertEqual(result.returncode, 1, stderr)
+        self.assertIn(
+            "error: cannot write cosh-guide validation result", stderr
+        )
+        self.assertNotIn("Exception ignored", stderr)
 
     def test_sibling_locale_name_does_not_satisfy_required_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
