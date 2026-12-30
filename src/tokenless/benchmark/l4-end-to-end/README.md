@@ -564,7 +564,12 @@ patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
 and `empty_patch_ids` also remain `unscored` (marking the cell
 `evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
 `instances_failing_most_often`, and suppressing the affected repeat and pooled
-solve rates) until a clean re-grading supplies verdicts. Every retry archives
+solve rates) until a clean re-grading supplies verdicts. Rerun `evaluate_all.sh` with the same
+predictions after the harness recovers. The script checks the report named by
+the completion marker and re-evaluates arms with missing or incomplete reports.
+A valid unresolved or empty-patch verdict does not trigger a retry.
+
+Every sweep retry archives
 the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
