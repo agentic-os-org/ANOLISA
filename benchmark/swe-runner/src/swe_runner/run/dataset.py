@@ -21,6 +21,7 @@ import logging
 import os
 import re
 from collections.abc import Iterable, Iterator, Sequence
+from itertools import islice
 from pathlib import Path
 
 import datasets as hf_datasets
@@ -200,24 +201,37 @@ def _filter_positions(ids: Iterable[str], total: int, config: DatasetConfig) -> 
         config.slice_range,
     )
     positions: Sequence[int] = range(total)
+    slice_tuple = config.get_slice()
     if config.instance_ids or config.filter_regex:
         requested = set(config.instance_ids) if config.instance_ids else None
         pattern = re.compile(config.filter_regex) if config.filter_regex else None
-        matches = []
         by_id = 0
-        for index, instance_id in enumerate(ids):
-            if requested is not None and instance_id not in requested:
-                continue
-            by_id += 1
-            if pattern is None or pattern.search(instance_id):
-                matches.append(index)
-        positions = matches
-        if requested is not None:
-            logger.info("FILTER_INSTANCE_IDS instance=global remaining=%s requested=%s", by_id, len(requested))
-        if pattern is not None:
-            logger.info("FILTER_REGEX instance=global remaining=%s pattern=%s", len(positions), config.filter_regex)
 
-    slice_tuple = config.get_slice()
+        def matching_positions() -> Iterator[int]:
+            nonlocal by_id
+            for index, instance_id in enumerate(ids):
+                if requested is not None and instance_id not in requested:
+                    continue
+                by_id += 1
+                if pattern is None or pattern.search(instance_id):
+                    yield index
+
+        if slice_tuple is not None and min(slice_tuple) >= 0:
+            # Later matches cannot change this window. Cap the stop at the
+            # dataset size because islice, unlike list slicing, takes ssize_t.
+            start, end = slice_tuple
+            stop = min(total, end)
+            positions = list(islice(matching_positions(), start, stop)) if start < stop else []
+            logger.info("FILTER_SLICE instance=global remaining=%s start=%s end=%s", len(positions), start, end)
+            slice_tuple = None
+        else:
+            # Only a full scan can report totals for the intermediate filters.
+            positions = list(matching_positions())
+            if requested is not None:
+                logger.info("FILTER_INSTANCE_IDS instance=global remaining=%s requested=%s", by_id, len(requested))
+            if pattern is not None:
+                logger.info("FILTER_REGEX instance=global remaining=%s pattern=%s", len(positions), config.filter_regex)
+
     if slice_tuple is not None:
         start, end = slice_tuple
         open_ended = end == -1 and config.slice_range is not None and config.slice_range.endswith(":")
