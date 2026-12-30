@@ -1515,6 +1515,20 @@ normalize to the same component or differ only by case; the payload retains the
 exact ID. Use the recorded `input_manifest_path` / `manifest_path` to locate files.
 New writes use this convention; older recorded paths remain valid and no legacy
 directories are removed automatically.
+
+Manifest redaction (`swe_runner.run.io.manifest_records`) scrubs expanded
+credential keys (`jwt`/`jwts`, `session_key`, `master_key`, `app_key`,
+`consumer_key`, `tls_key`, `ssl_key`, `hmac_key`, `aws_access_key_id`,
+`secret_access_key`), embedded URL userinfo (`scheme://user:pass@host` ->
+`scheme://<redacted>@host`), inline sensitive `KEY=VALUE` assignments, and
+HTTP `Bearer`/`Basic` auth headers while preserving safe config fields such as
+`max_tokens`, `auth_mode`, and credential-free URLs. Manifest file hashing and
+redacted JSON reads open regular files with `O_NOFOLLOW | O_NONBLOCK`, verify
+opened-FD `(st_dev, st_ino)` identity, enforce a 16 MiB cap on redacted JSON
+inputs (logging `INPUT_MANIFEST_JSON_REDACTION_FAILED` on rejection), reject
+non-finite floats in canonical JSON, hash lone UTF-8 surrogates deterministically,
+sort directory tree entries by canonical POSIX relative paths, and skip both
+symlinks and Windows NTFS directory junctions.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
 | `run/openclaw-errors/*.log` | Per-instance stdout/stderr for failed OpenClaw turns, non-zero local exits and timeout diagnostics (including partial output) for watchdog timeouts; colliding or overlong stems use bounded SHA-256 suffixes (exact path in `openclaw_error_log` inside `run/results/*.json`) |
 | `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs, including partial-output hook markers captured on watchdog timeouts (collision-safe filenames; exact path in `metadata.openclaw_tokenless_evidence_path`) |
