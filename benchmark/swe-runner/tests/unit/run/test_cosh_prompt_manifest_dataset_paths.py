@@ -28,6 +28,7 @@ import pytest
 
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.cosh.adapter import CoshAdapter
+from swe_runner.common import path_validation
 from swe_runner.common.models import AgentConfig, DatasetConfig, Settings, SWEInstance
 from swe_runner.common.path_validation import NonDirectoryPathError
 from swe_runner.run.dataset import load_dataset
@@ -102,33 +103,42 @@ def test_prompt_resources_validate_skill_subdir_and_file_targets_up_front(
     with pytest.raises(ValueError, match="file path"):
         pr.validate_prompt_resources("case-1", use_per_case_prompt=True, prompts_dir=prompts_dir_target)
 
-    broken_skill_root = tmp_path / "skills-broken"
-    broken_skill_root.mkdir()
-    broken_subdir = broken_skill_root / pr.SKILL_NAME
-    with (
-        patch("os.lstat", side_effect=_fake_symlink_lstat(broken_subdir)),
-        pytest.raises(NonDirectoryPathError, match="broken symlink"),
-    ):
-        pr.resolve_builtin_skill_path(broken_skill_root)
-    broken_subdir.mkdir()
-    with (
-        patch("os.lstat", side_effect=_fake_symlink_lstat(broken_subdir / "SKILL.md")),
-        pytest.raises(ValueError, match="broken symlink"),
-    ):
-        pr.resolve_builtin_skill_path(broken_skill_root)
-
-    prompts_broken = tmp_path / "prompts-broken"
-    prompts_broken.mkdir()
-    with (
-        patch("os.lstat", side_effect=_fake_symlink_lstat(prompts_broken / "case-1")),
-        pytest.raises(ValueError, match="broken symlink"),
-    ):
-        pr.resolve_custom_prompt_path("case-1", prompts_broken)
-
     missing_root = tmp_path / "empty-resources"
     missing_root.mkdir()
     assert pr.builtin_skill_available(skills_dir=missing_root) is False
     assert pr.load_custom_prompt("case-1", prompts_dir=missing_root) is None
+
+
+@pytest.mark.parametrize(
+    ("resource", "error"),
+    [
+        (pr.SKILL_NAME, NonDirectoryPathError),
+        (f"{pr.SKILL_NAME}/SKILL.md", ValueError),
+        ("case-1", ValueError),
+    ],
+)
+def test_prompt_resources_reject_broken_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resource: str, error: type[ValueError]
+) -> None:
+    link = tmp_path / resource
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Keep the missing target inside the root so containment checks pass.
+        link.symlink_to("missing", target_is_directory=resource == pr.SKILL_NAME)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Without Windows symlink privileges, fake only the validator's lstat.
+        # A global patch also affects Path.resolve(), which calls readlink().
+        fs = SimpleNamespace(**vars(os))
+        fs.lstat = _fake_symlink_lstat(link)
+        monkeypatch.setattr(path_validation, "os", fs)
+
+    with pytest.raises(error, match="broken symlink"):
+        if resource == "case-1":
+            pr.resolve_custom_prompt_path(resource, tmp_path)
+        else:
+            pr.resolve_builtin_skill_path(tmp_path)
 
 
 def test_write_input_manifest_rejects_subpath_collisions_before_building(
