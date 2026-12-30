@@ -1749,6 +1749,38 @@ def test_input_label_and_arbitrary_mechanism_are_not_public(tmp_path):
     assert "样本-" in text
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Users/fixture/work",
+        "/home/fixture/work",
+        r"C:\Users\fixture\work",
+        r"d:\HOME\fixture",
+        "E:/users/fixture",
+        r"F:\Users/fixture",
+        json.dumps(r"C:\Users\fixture\work"),
+    ],
+)
+def test_personal_directories_are_blocked_without_echoing_the_path(path):
+    with pytest.raises(ReportError, match="personal_directory") as error:
+        check_output(f"source: {path}")
+    assert "fixture" not in str(error.value)
+
+
+def test_profile_path_in_second_report_blocks_both_writes(tmp_path):
+    source = data(tmp_path)["l1"]
+    output = tmp_path / "output"
+    args = parser().parse_args(["--l1", str(source), "--out", str(output)])
+    with patch("reportgen.__main__.report", side_effect=["clean", r"C:\Users\fixture\run"]):
+        with pytest.raises(ReportError, match="personal_directory"):
+            generate(args)
+    assert not output.exists()
+
+
+def test_similar_paths_are_not_personal_directories():
+    check_output(r"C:\UsersGuide\setup D:\homework\demo E:\Users\ /home/")
+
+
 def test_output_gate_precedes_any_write(tmp_path):
     inputs = data(tmp_path)
     output = tmp_path / "output"

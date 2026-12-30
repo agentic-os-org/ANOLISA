@@ -138,7 +138,8 @@ never logged or written to the reports. Pseudonyms are not a complete anonymity
 guarantee. Mode/content/tokenizer descriptions use a controlled vocabulary.
 Before any output is
 written, the whole generated text is checked for addresses, private directories,
-email and credential material. `--forbid <identifier>` adds operator-specific
+email and credential material. Directory checks include drive-qualified
+Windows paths such as `C:\Users\example` and their JSON-escaped forms. `--forbid <identifier>` adds operator-specific
 names or identifiers to the output denylist; these values are not logged.
 Pattern checks cannot recognize every possible person's name: the conservative
 field selection and anonymized labels are required, not replaced by regexes.

@@ -13,7 +13,10 @@ _PSEUDONYM_KEY = os.environ.get("REPORTGEN_SALT", "").encode() or os.urandom(32)
 
 PATTERNS = {
     "network_address": re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])"),
-    "personal_directory": re.compile(r"/(?:Users|home)/[^/\s]+"),
+    "personal_directory": re.compile(
+        r"/(?:Users|home)/[^/\s]+"
+        r"|(?ai:[a-z]:[\\/]+(?:users|home))[\\/]+[^\\/\s]+"
+    ),
     "email": re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
     "credential": re.compile(
         r"\b(?:sk-[A-Za-z0-9]{16,}|LTAI[A-Za-z0-9]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{20,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
