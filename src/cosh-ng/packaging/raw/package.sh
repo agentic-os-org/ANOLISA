@@ -149,6 +149,9 @@ CONTRACT="${RAW_CONTRACT:-$(default_contract_path)}"
 BUILD_METADATA="${COSH_NG_BUILD_METADATA:-$BIN_DIR/cosh-ng-build.toml}"
 
 validate_target
+if [ "$COMMAND" = "stage" ]; then
+    python3 "$SCRIPT_DIR/validate-stage.py" "${DESTDIR:-}"
+fi
 for input in \
     "$CONTRACT" \
     "$SOURCE_ROOT/Cargo.toml" \
@@ -193,7 +196,6 @@ fi
 verify_native_binary_version
 
 if [ "$COMMAND" = "stage" ]; then
-    [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage"
     stage_payload "$DESTDIR"
     printf 'Staged cosh-ng %s for %s-%s at %s\n' \
         "$VERSION" "$TARGET_OS" "$TARGET_ARCH" "$DESTDIR"

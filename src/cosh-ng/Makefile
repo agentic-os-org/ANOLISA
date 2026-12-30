@@ -22,6 +22,7 @@ install:
 test-packaging:
 	@bash "$(DELIVERY_COMPONENT_ROOT)/tests/test-system-install.sh"
 	@python3 "$(DELIVERY_COMPONENT_ROOT)/tests/test_rpm_split.py"
+	@python3 "$(DELIVERY_COMPONENT_ROOT)/tests/test_verify_stage_root.py"
 
 RPM_OUT ?= $(DELIVERY_COMPONENT_ROOT)/target/portable-rpm
 .PHONY: rpm-portable
