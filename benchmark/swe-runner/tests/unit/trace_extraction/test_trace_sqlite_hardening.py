@@ -224,6 +224,21 @@ def test_sqlite_skips_roleless_messages_from_billed_turns(tmp_path: Path) -> Non
     assert usage.aggregate_agrees is True
 
 
+@pytest.mark.parametrize("session_id", ["  ", "\t", "\u3000", " s1 "])
+def test_billed_session_requires_nonblank_text_without_normalizing(tmp_path: Path, session_id: str) -> None:
+    usage = {"input": 10, "output": 2, "cacheRead": 3}
+    store = _create_store(
+        tmp_path / "openclaw-agent.sqlite",
+        rows=[(session_id, 1, {"message": {"role": "assistant", "usage": usage}})],
+        aggregate=usage,
+    )
+    if session_id == " s1 ":
+        assert openclaw_sqlite.read_store_usage(store).session_id == session_id
+    else:
+        with pytest.raises(SqliteUsageError, match="missing or invalid session_id"):
+            openclaw_sqlite.read_store_usage(store)
+
+
 @pytest.mark.parametrize("bad_session", [None, "", b"raw-bytes"])
 def test_sqlite_rejects_missing_or_nonstring_session_id(
     tmp_path: Path, bad_session: object
