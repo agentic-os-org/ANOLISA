@@ -148,19 +148,6 @@ ACTIVATION_FAILURE_MARKERS = (
 )
 
 
-def arm_activation_failed(text: str) -> dict[str, bool]:
-    """Per arm, whether its last attempt showed an activation failure.
-
-    The summary is an append log, so only the final block for each arm counts:
-    an earlier aborted attempt must not condemn the run that replaced it.
-    """
-    out: dict[str, bool] = {}
-    for block in re.split(r"^\[sweep\] --- arm ", text, flags=re.M)[1:]:
-        arm = block.split()[0]
-        out[arm] = any(mark in block for mark in ACTIVATION_FAILURE_MARKERS)
-    return out
-
-
 def guard_clean(runs, hosts_map, repeat):
     """Derive each host's per-arm evidence verdict from its sweep summary.
 
@@ -177,6 +164,7 @@ def guard_clean(runs, hosts_map, repeat):
     generation (see :data:`ACTIVATION_FAILURE_MARKERS`).
     """
     start_re = re.compile(r"sweep repeat=\d+ arms=([^ ]+)")
+    arm_re = re.compile(r"^\[sweep\] --- arm (\S+)")
     bad_re = re.compile(r"arms whose evidence did not hold:([^\n]*)")
     out = {}
     for host, hdir in hosts_map.items():
@@ -184,7 +172,8 @@ def guard_clean(runs, hosts_map, repeat):
         if not os.path.exists(path):
             raise SystemExit(f"{host}: sweep-summary.txt missing; cannot derive guards")
         text = open(path, errors="ignore").read()
-        activation_failed = arm_activation_failed(text)
+        activation_failed: dict[str, bool] = {}
+        active_arm = None
         verdict = {a: None for a in ARMS}
         current = set(ARMS)
         for line in text.splitlines():
@@ -194,7 +183,16 @@ def guard_clean(runs, hosts_map, repeat):
                 # 新 attempt 未完成时，旧 verdict 不再有效；未重跑的其他臂仍保留。
                 for arm in current:
                     verdict[arm] = None
+                # A retry can fail while archiving the old run, before its
+                # first arm marker. Only this sweep can explain a flagged arm.
+                active_arm = None
+                activation_failed.clear()
                 continue
+            if marker := arm_re.match(line):
+                active_arm = marker.group(1)
+                activation_failed[active_arm] = False
+            if active_arm and any(mark in line for mark in ACTIVATION_FAILURE_MARKERS):
+                activation_failed[active_arm] = True
             bad = bad_re.search(line)
             if bad:
                 flagged = set(bad.group(1).split())

@@ -2240,6 +2240,35 @@ def _write_report_host(host: Path, arms: str = "ab", failed: str | None = None) 
     (evidence / f"{case}.json").write_text('{"strong":true}', encoding="utf-8")
 
 
+@pytest.mark.parametrize("arm", ["a", "b"])
+def test_failed_retry_before_arm_marker_revokes_previous_evidence(
+    tmp_path: Path, arm: str
+) -> None:
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    hosts = {"host1": "host1", "host2": "host2"}
+    for host in hosts:
+        _write_report_host(tmp_path / host)
+    # Archiving run/ can fail before remote_run.sh logs the new arm marker.
+    summary = tmp_path / "host1/out/repeat-1/sweep-summary.txt"
+    summary.write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] --- arm a config=a.json\n"
+        "[sweep] --- arm b config=b.json\n"
+        "[sweep] all arms produced evidence-backed results\n"
+        f"[sweep] sweep repeat=1 arms={arm} instances=1\n"
+        f"[sweep] arms whose evidence did not hold: {arm}\n",
+        encoding="utf-8",
+    )
+
+    clean = analysis.guard_clean(str(tmp_path), hosts, 1)
+    assert clean["host1"] == {"a": 1, "b": 1} | {arm: 0}
+    assert clean["host2"] == {"a": 1, "b": 1}
+    pools = analysis.paired_pools(str(tmp_path), hosts, clean, ["b"])
+    assert pools["guard_clean_pool"]["b"]["n"] == 1
+    assert pools["salvage_all_hosts_pool"]["b"]["n"] == 2
+
+
 @pytest.mark.parametrize(
     "totals",
     [
