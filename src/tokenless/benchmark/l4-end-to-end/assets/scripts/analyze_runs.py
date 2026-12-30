@@ -485,16 +485,45 @@ def proxy(runs, hosts_map):
     return out
 
 
+def _is_strong_activation(path):
+    """Return True only when *path* is a UTF-8 JSON object with ``strong: true``.
+
+    Matches ``check_instance_evidence`` in ``remote_run.sh``: non-boolean truthy
+    values (such as ``"false"`` or ``1``), non-object JSON roots, invalid UTF-8,
+    malformed or deeply nested JSON, and unreadable files degrade to weak so one
+    corrupt evidence file cannot abort the campaign report.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return False, True
+    if not isinstance(doc, dict):
+        return False, True
+    return doc.get("strong") is True, False
+
+
 def tokenless_activation(runs, hosts_map):
     """Structural activation evidence for the component under test."""
     out = {}
     for host in hosts_map:
-        fs = glob_under(
+        files = glob_under(
             arm_dir(runs, hosts_map, host, "b"), "run/openclaw-tokenless-evidence/*.json"
         )
+        strong = 0
+        unreadable = 0
+        for path in files:
+            is_strong, is_unreadable = _is_strong_activation(path)
+            strong += is_strong
+            unreadable += is_unreadable
+        if unreadable:
+            sys.stderr.write(
+                f"[analyze_runs] note: host={host} has {unreadable} unreadable or "
+                f"non-object tokenless evidence file(s); counting as weak\n"
+            )
         out[host] = {
-            "instances": len(fs),
-            "strong": sum(bool(json.load(open(f)).get("strong")) for f in fs),
+            "instances": len(files),
+            "strong": strong,
         }
     return out
 

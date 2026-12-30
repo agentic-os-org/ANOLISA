@@ -3047,3 +3047,41 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+def test_tokenless_activation_requires_boolean_true_and_tolerates_corrupt_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    analysis = load_analysis()
+    evidence = tmp_path / "host1/out/repeat-1/arm-b/run/openclaw-tokenless-evidence"
+    evidence.mkdir(parents=True)
+
+    # Nine JSON-object shapes: only explicit boolean True counts as strong.
+    object_records = [
+        ("01_true.json", {"strong": True}),
+        ("02_false.json", {"strong": False}),
+        ("03_str_false.json", {"strong": "false"}),
+        ("04_str_true.json", {"strong": "true"}),
+        ("05_int_one.json", {"strong": 1}),
+        ("06_null.json", {"strong": None}),
+        ("07_missing.json", {}),
+        ("08_list_val.json", {"strong": [True]}),
+        ("09_dict_val.json", {"strong": {"value": True}}),
+    ]
+    for name, payload in object_records:
+        (evidence / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    # Malformed, non-object, non-UTF-8, and deeply nested evidence stay in the
+    # denominator as weak rather than aborting report generation.
+    (evidence / "10_list_root.json").write_text("[true]", encoding="utf-8")
+    (evidence / "11_bool_root.json").write_text("true", encoding="utf-8")
+    (evidence / "12_truncated.json").write_text("{", encoding="utf-8")
+    (evidence / "13_empty.json").write_text("", encoding="utf-8")
+    (evidence / "14_bad_utf8.json").write_bytes(b"\xff\xfe{\"strong\":true}")
+    depth = sys.getrecursionlimit() + 200
+    (evidence / "15_deep.json").write_text("[" * depth + "]" * depth, encoding="utf-8")
+    (evidence / "16_dir.json").mkdir()
+
+    result = analysis.tokenless_activation(str(tmp_path), {"host1": "host1"})
+    assert result["host1"] == {"instances": len(object_records) + 7, "strong": 1}
+    assert "7 unreadable or non-object" in capsys.readouterr().err
