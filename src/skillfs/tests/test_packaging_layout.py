@@ -1,12 +1,15 @@
 """Check independent staging and legacy layout without building Linux binaries."""
 
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 COMPONENT = Path(__file__).resolve().parents[1]
 
@@ -387,6 +390,156 @@ class PackagingLayout(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("raw payload requires AWPRJ=anolisa", result.stderr)
+
+    def test_check_install_rejects_unsafe_target_syntax(self) -> None:
+        script = COMPONENT / "packaging/check-install.py"
+        for target in (
+            "file:/bad\\path",
+            "file://double",
+            "file:/traversal/../escape",
+        ):
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    [sys.executable, str(script), "", target],
+                    capture_output=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"ERROR:", result.stderr)
+
+    def check_install(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(COMPONENT / "packaging/check-install.py"),
+                *arguments,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def load_check_install(self):
+        spec = importlib.util.spec_from_file_location(
+            "skillfs_check_install", COMPONENT / "packaging/check-install.py"
+        )
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_accepts_existing_regular_tree(self) -> None:
+        tree = self.destination / "usr/share/anolisa/skillfs/skills"
+        (tree / "skillfs-mount").mkdir(parents=True)
+        (tree / "skillfs-mount/SKILL.md").write_text("fixture\n", encoding="utf-8")
+        binary = self.destination / "usr/local/bin/skillfs"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("fixture\n", encoding="utf-8")
+
+        result = self.check_install(
+            str(self.destination),
+            "file:/usr/local/bin/skillfs",
+            "tree:/usr/share/anolisa/skillfs/skills",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_rejects_symlink_entries_in_tree(self) -> None:
+        tree = self.destination / "usr/share/anolisa/skillfs/skills"
+        (tree / "nested").mkdir(parents=True)
+        (tree / "nested/SKILL.md").write_text("fixture\n", encoding="utf-8")
+        try:
+            (tree / "linked").symlink_to(tree / "nested", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation is unavailable")
+
+        result = self.check_install(
+            str(self.destination), "tree:/usr/share/anolisa/skillfs/skills"
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installation tree contains a symlink", result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO creation requires POSIX")
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_rejects_special_entries_in_tree(self) -> None:
+        tree = self.destination / "usr/share/anolisa/skillfs/skills"
+        (tree / "nested").mkdir(parents=True)
+        os.mkfifo(tree / "nested/pipe")
+
+        result = self.check_install(
+            str(self.destination), "tree:/usr/share/anolisa/skillfs/skills"
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installation tree contains a special file", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_propagates_scandir_failure_as_error(self) -> None:
+        tree = self.destination / "usr/share/anolisa/skillfs/skills"
+        (tree / "nested").mkdir(parents=True)
+        (tree / "nested/SKILL.md").write_text("fixture\n", encoding="utf-8")
+        module = self.load_check_install()
+
+        with mock.patch.object(
+            module.os, "scandir", side_effect=PermissionError("denied")
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                module.main(
+                    [
+                        "check-install.py",
+                        str(self.destination),
+                        "tree:/usr/share/anolisa/skillfs/skills",
+                    ]
+                )
+
+        self.assertEqual(str(caught.exception), "ERROR: denied")
+
+    def test_check_install_rejects_malformed_destination(self) -> None:
+        for destination in (
+            "relative",
+            "//double",
+            "/",
+            "/tmp/../escape",
+            "/tmp\\bad",
+        ):
+            with self.subTest(destination=destination):
+                result = self.check_install(
+                    destination, "file:/usr/local/bin/skillfs"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ERROR:", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_rejects_file_destination(self) -> None:
+        destination = self.work / "destination-file"
+        destination.write_text("fixture\n", encoding="utf-8")
+
+        result = self.check_install(str(destination), "file:/usr/local/bin/skillfs")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("DESTDIR is not a directory", result.stderr)
+
+    def test_check_install_rejects_nul_destination_and_target(self) -> None:
+        module = self.load_check_install()
+
+        with self.assertRaises(SystemExit) as destination_error:
+            module.main(["check-install.py", "/tmp/\x00stage"])
+        self.assertIn("ERROR:", str(destination_error.exception))
+
+        with self.assertRaises(SystemExit) as target_error:
+            module.main(["check-install.py", "", "file:/bad\x00path"])
+        self.assertIn("invalid installation target", str(target_error.exception))
+
+    @unittest.skipUnless(os.name == "posix", "check-install validates POSIX paths")
+    def test_check_install_rejects_trailing_slash_file_target(self) -> None:
+        result = self.check_install(
+            str(self.destination), "file:/usr/local/bin/skillfs/"
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid installation file target", result.stderr)
 
 
 if __name__ == "__main__":
