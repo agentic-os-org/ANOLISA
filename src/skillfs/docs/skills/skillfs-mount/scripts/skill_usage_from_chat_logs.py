@@ -32,8 +32,9 @@ def parse_function_calls(file_path):
     # Decode each physical line separately so corrupt bytes cannot abort the file.
     with open(file_path, "rb") as f:
         for line in f:
-            line = line.strip()
-            if not line:
+            # A JSON key can spell functionCall literally or with Unicode
+            # escapes. Let the decoder and the checks below decide all matches.
+            if b'"functionCall"' not in line and b"\\u" not in line:
                 continue
             try:
                 obj = json.loads(line.decode("utf-8").strip())
