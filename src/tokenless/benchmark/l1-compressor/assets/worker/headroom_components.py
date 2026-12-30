@@ -194,7 +194,7 @@ def normalized_search_records(text: str) -> str:
         if line.startswith("File="):
             try:
                 header = json.loads(line[len("File="):])
-            except ValueError:
+            except (ValueError, RecursionError):
                 header = None
             continue
         parts = line.split(":", 2)

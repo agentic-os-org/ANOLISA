@@ -30,6 +30,11 @@ its harness is the Python runner in [`benchmark/swe-runner`](../../../benchmark/
 plus docker, and it borrows only the naming and reporting conventions. See the
 per-layer `README.md` files for build/run instructions and methodology.
 
+If Python rejects JSON because of nesting depth or integer length, the L2
+and L3 Headroom workers return one error for that line and continue with the
+next request. In L1 search results, an unreadable `File=` header clears the
+current path. Later lines can supply their own path or a new header.
+
 For QwenWork macOS Hook overhead, use the standalone
 [PreTool rewrite latency benchmark](rewrite-latency/README.md). It compares
 staged plugins with identical inputs and verifies actual rewrites separately

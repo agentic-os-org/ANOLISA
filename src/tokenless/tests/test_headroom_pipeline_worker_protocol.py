@@ -140,7 +140,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("bad request json", responses[1]["error"])
         self.assertIs(responses[2]["ok"], True)
 
-    def test_decoder_recursion_error_and_followup(self) -> None:
+    def test_decoder_limits_and_followup(self) -> None:
         # Python releases enforce different decoder limits. Inject the error
         # at the decoder boundary and send both requests to the real worker.
         bootstrap = """\
@@ -154,6 +154,8 @@ loads = json.loads
 def decode(text, *args, **kwargs):
     if text == "decoder error fixture":
         raise RecursionError("fixture")
+    if text == "integer limit fixture":
+        raise ValueError("digits")
     return loads(text, *args, **kwargs)
 
 with patch.object(json, "loads", side_effect=decode):
@@ -161,7 +163,11 @@ with patch.object(json, "loads", side_effect=decode):
 """
         result = subprocess.run(
             [sys.executable, "-c", bootstrap, str(WORKER)],
-            input="decoder error fixture\n" + json.dumps(self._valid_request()) + "\n",
+            input=(
+                "decoder error fixture\ninteger limit fixture\n"
+                + json.dumps(self._valid_request())
+                + "\n"
+            ),
             capture_output=True,
             text=True,
             env=self.env,
@@ -169,10 +175,12 @@ with patch.object(json, "loads", side_effect=decode):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        ready, failed, followup = map(json.loads, result.stdout.splitlines())
+        ready, failed, oversized, followup = map(json.loads, result.stdout.splitlines())
         self.assertIs(ready["ready"], True)
         self.assertIs(failed["ok"], False)
         self.assertIn("RecursionError", failed["error"])
+        self.assertIs(oversized["ok"], False)
+        self.assertIn("ValueError", oversized["error"])
         self.assertIs(followup["ok"], True)
 
     def test_invalid_result_metadata_and_followup(self) -> None:

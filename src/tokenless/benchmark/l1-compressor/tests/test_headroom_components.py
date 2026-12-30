@@ -87,6 +87,16 @@ class FactRules(unittest.TestCase):
         records = worker.normalized_search_records("src/\nmain.rs:4:  fn main()\n")
         self.assertEqual(records, "src/main.rs:4:fn main()\n")
 
+    def test_failed_header_clears_path_and_preserves_later_records(self) -> None:
+        text = 'File="a.rs"\n1:first\nFile=[]\n2:orphan\nFile="b.rs"\n3:last\n'
+        for error in (RecursionError(), ValueError()):
+            with self.subTest(error=type(error).__name__), patch.object(
+                worker.json, "loads", side_effect=["a.rs", error, "b.rs"]
+            ):
+                self.assertEqual(
+                    worker.normalized_search_records(text), "a.rs:1:first\nb.rs:3:last\n"
+                )
+
     def test_rust_line_semantics(self):
         self.assertEqual(worker.rust_lines("a\r\nb\n"), ["a", "b"])
         self.assertEqual(worker.rust_lines("a\u2028b"), ["a\u2028b"])
