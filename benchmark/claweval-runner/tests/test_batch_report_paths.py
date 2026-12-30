@@ -913,18 +913,11 @@ def test_summary_rejects_invalid_explicit_flags_before_reading(
     assert error.value.code == 2
 
 
-def test_summary_preflight_dir_tilde_and_cli_io_error(
+def test_summary_rejects_tilde_without_a_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _script("summarize_results", monkeypatch)
     batch = _batch(tmp_path, "run", 100) / "batch_results.json"
-    out_dir = tmp_path / "out_dir"
-    out_dir.mkdir()
-    monkeypatch.setattr(sys, "argv", ["summarize_results.py", "-i", str(batch), "-o", str(out_dir)])
-    with pytest.raises(SystemExit) as error:
-        module.main()
-    assert error.value.code == 2
-
     home_var = "USERPROFILE" if os.name == "nt" else "HOME"
     monkeypatch.setenv(home_var, " ")
     if os.name == "nt":
@@ -934,11 +927,58 @@ def test_summary_preflight_dir_tilde_and_cli_io_error(
         module.main()
     assert error.value.code == 2
 
+
+@pytest.mark.parametrize(
+    ("bad_path", "exception"),
+    [
+        ("missing-input", FileNotFoundError),
+        ("input-directory", IsADirectoryError),
+        ("missing-output-parent", FileNotFoundError),
+        ("output-directory", IsADirectoryError),
+        ("file-as-output-parent", NotADirectoryError),
+        ("dangling-output-link", FileNotFoundError),
+    ],
+)
+def test_summary_reports_path_io_errors_only_at_cli_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_path: str,
+    exception: type[OSError],
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    directory = _batch(tmp_path, "run", 100)
+    batch = directory / "batch_results.json"
+    output = tmp_path / "out.csv"
+    if bad_path == "missing-input":
+        args = ["-i", str(tmp_path / "missing.json")]
+    elif bad_path == "input-directory":
+        args = ["-i", str(directory)]
+    else:
+        if bad_path == "missing-output-parent":
+            output = tmp_path / "missing" / "out.csv"
+        elif bad_path == "output-directory":
+            output = directory
+        elif bad_path == "file-as-output-parent":
+            output = batch / "out.csv"
+        else:
+            try:
+                output.symlink_to(tmp_path / "missing.csv")
+            except OSError as error:
+                pytest.skip(f"symlink unavailable: {error}")
+        args = ["-i", str(batch), "-o", str(output)]
+
+    monkeypatch.setattr(sys, "argv", ["summarize_results.py", *args])
+    with pytest.raises(exception):
+        module.main()
+
     result = subprocess.run(
-        [sys.executable, str(SCRIPTS / "summarize_results.py"), "-i", str(tmp_path / "missing.json")],
+        [sys.executable, str(SCRIPTS / "summarize_results.py"), *args],
         capture_output=True, text=True, check=False, timeout=20,
     )
-    assert result.returncode == 1 and "Traceback" not in result.stderr and "Error:" in result.stderr
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr and "Error:" in result.stderr
+    assert batch.read_bytes() == b"[]"
+    assert not (tmp_path / "missing.csv").exists()
 
 
 @pytest.mark.parametrize(

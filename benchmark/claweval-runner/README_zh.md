@@ -1157,7 +1157,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，在网关和沙箱启动前通过共享规则校验 `--sandbox-image`，拒绝空白或非法的 `task_id`、`--config` 与 `--sandbox-image`，限制裸任务名查找不越出 `claw-eval/tasks/`，并安全处理 `null`/非字符串 prompt 同时对就绪提示中的 JSON `curl` 请求体做 shell 引用转义） |
 | `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 |
-| `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
+| `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI 路径 I/O 错误返回退出码 1，不输出原始回溯；无效参数值和触发覆盖保护时仍返回 2。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（主目录可用时对 `--config` 与目录参数展开 `~` 并将 `./~/...` 锚定到当前目录，在扫描轨迹或写入报告前拒绝空白、Unicode `Cc` 控制字符、目录、非目录父路径及无效 `--config`/`--trace-dir`/`--tasks-dir`/`--output-dir`） |

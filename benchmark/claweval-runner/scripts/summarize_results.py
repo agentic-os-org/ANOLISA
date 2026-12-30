@@ -289,7 +289,7 @@ def main():
 
     try:
         _validate_cli_paths(args)
-    except (ValueError, IsADirectoryError, NotADirectoryError) as error:
+    except ValueError as error:
         parser.error(str(error))
 
     input_file = resolve_input(args)
