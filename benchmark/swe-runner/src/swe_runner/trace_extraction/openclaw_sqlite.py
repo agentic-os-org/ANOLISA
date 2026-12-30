@@ -261,7 +261,7 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
             continue
         # Reject a duplicate type only when it could change the request count.
         _event_field(event, "type")
-        if not isinstance(raw_session_id, str) or not raw_session_id:
+        if not isinstance(raw_session_id, str) or not raw_session_id.strip():
             raise SqliteUsageError(f"missing or invalid session_id in OpenClaw agent store {store_path}")
         if not turns:
             session_id = raw_session_id
