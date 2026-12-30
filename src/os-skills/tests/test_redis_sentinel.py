@@ -1,0 +1,130 @@
+"""Exercise the read-only Sentinel listings shipped with redis-admin."""
+
+import json
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1] / "devops" / "redis-admin"
+
+CLI = r"""
+redis-cli() {
+    printf '%s\n' "$@" >&2
+    case " $* " in
+        *" --raw "*) printf '%s\n' "$RAW" ;;
+        *) printf '%s\n' "$REPLY" ;;
+    esac
+    return "$STATUS"
+}
+python3() { "$PYTHON" "$@"; }
+"""
+
+
+def record(name: str, flags: str = "master", **details: str) -> list:
+    row = dict(name=name, ip="192.0.2.1", port="6379", flags=flags, **details)
+    return [value for pair in row.items() for value in pair]
+
+
+def summarize(reply: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "scripts/redis_sentinel.py"],
+        cwd=SKILL,
+        input=reply,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+def listing(
+    doc: str, verb: str, records: list, status: int
+) -> subprocess.CompletedProcess:
+    text = (SKILL / doc).read_text(encoding="utf-8")
+    (line,) = (
+        s
+        for s in text.splitlines()
+        if "redis-cli -p " in s and f" SENTINEL {verb}" in s
+    )
+    if line.startswith("|"):
+        line = line.split("`")[1].replace(r"\|", "|")
+    line = line.replace("<name>", '"$master"').replace("<master-name>", '"$master"')
+    return subprocess.run(
+        ["bash", "-c", CLI + line],
+        env={
+            "PYTHON": sys.executable,
+            "RAW": "\n".join(value for row in records for value in row),
+            "REPLY": json.dumps(records),
+            "STATUS": str(status),
+            "master": "main db",
+        },
+        cwd=SKILL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+class SentinelTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_both_guides_keep_the_second_instance_and_cli_errors(self) -> None:
+        # Each of the first instance's 20 pairs takes two lines in raw RESP2.
+        padding = {f"detail-{n}": str(n) for n in range(16)}
+        for verb, role in (("masters", "master"), ("replicas", "slave")):
+            records = [
+                record("first", role, **padding),
+                record("second", "s_down," + role),
+            ]
+            args = ["-p", "26379", "-2", "-e", "--json", "SENTINEL", verb]
+            if verb == "replicas":
+                args.append("main db")
+            for doc in ("SKILL.md", "references/diagnostics-quickref.md"):
+                with self.subTest(verb=verb, doc=doc):
+                    result = listing(doc, verb, records, 0)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("s_down", result.stdout)
+                    self.assertEqual(result.stderr.splitlines(), args)
+                    summary, second, first = result.stdout.splitlines()
+                    self.assertEqual(summary, "total=2 flagged=1 omitted=0")
+                    self.assertEqual(json.loads(second)["flags"], "s_down," + role)
+                    self.assertEqual(json.loads(first)["name"], "first")
+
+                    # A failed client can still have written valid JSON.
+                    failed = listing(doc, verb, records, 7)
+                    self.assertEqual(failed.returncode, 7)
+                    self.assertEqual(failed.stdout, "")
+
+    def test_instance_limit_prioritizes_link_errors_and_failover(self) -> None:
+        rows = [record(str(i)) for i in range(21)]
+        rows.append(record("lost", "slave", **{"master-link-status": "err"}))
+        rows.append(
+            record("new", "master,failover_in_progress", **{"config-epoch": "8"})
+        )
+        result = summarize(json.dumps(rows))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary, *shown = result.stdout.splitlines()
+        self.assertEqual(summary, "total=23 flagged=2 omitted=3")
+        self.assertEqual(len(shown), 20)
+        self.assertEqual(json.loads(shown[0])["master-link-status"], "err")
+        self.assertEqual(json.loads(shown[1])["config-epoch"], "8")
+
+    def test_empty_list_is_valid(self) -> None:
+        result = summarize("[]")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "total=0 flagged=0 omitted=0\n")
+
+    def test_no_partial_summary_on_bad_reply(self) -> None:
+        prefix = [record(str(i)) for i in range(20)]
+        for reply in (
+            "ERR No such master",
+            "{}",
+            json.dumps(prefix + [["name", "missing fields"]]),
+            json.dumps(prefix + [record("odd") + ["key"]]),
+            json.dumps(prefix + [record("duplicate") + ["flags", "slave"]]),
+        ):
+            with self.subTest(reply=reply[-50:]):
+                result = summarize(reply)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Sentinel", result.stderr)
