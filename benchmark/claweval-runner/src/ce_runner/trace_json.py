@@ -26,6 +26,7 @@ the same per-line BOM stripping.
 from __future__ import annotations
 
 import json
+import unicodedata
 from typing import Any, BinaryIO
 
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -35,24 +36,51 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"non-standard JSON constant: {value}")
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject repeated fields instead of silently keeping the last value."""
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON field: {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _valid_trace_id(value: object) -> str | None:
+    """Return a usable trace identity or None when it cannot match a trace."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        return None
+    return value
+
+
 def parse_trace_event(raw_line: bytes) -> dict[str, Any] | None:
-    """Return the JSON object on one trace line, dropping a leading UTF-8 BOM."""
+    """Return the JSON object on one trace line, dropping a leading UTF-8 BOM.
+
+    Repeated fields are rejected because a trace line is also parsed by
+    ``_read_grading_scores`` with duplicate-key detection; accepting the last
+    value here could bind a different trace identity than the grader reads.
+    """
     if raw_line.startswith(_UTF8_BOM):
         raw_line = raw_line[len(_UTF8_BOM):]
     try:
         event = json.loads(
-            raw_line.decode("utf-8"), parse_constant=_reject_constant
+            raw_line.decode("utf-8"),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_unique_fields,
         )
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
 
 
-def read_trace_header(handle: BinaryIO) -> tuple[Any, bool]:
+def read_trace_header(handle: BinaryIO) -> tuple[str | None, bool]:
     """Read the first record and report its ``trace_id`` when it is a trace start.
 
     Returns ``(trace_id, is_trace_start)``; the pair is ``(None, False)`` for an
-    empty file, a malformed header, or a first record that is not ``trace_start``.
+    empty file, a malformed header, a trace start without a usable string
+    ``trace_id``, or a first record that is not ``trace_start``.
     """
     for raw_line in handle:
         if not raw_line.strip():
@@ -60,5 +88,8 @@ def read_trace_header(handle: BinaryIO) -> tuple[Any, bool]:
         event = parse_trace_event(raw_line)
         if event is None or event.get("type") != "trace_start":
             return None, False
-        return event.get("trace_id"), True
+        trace_id = _valid_trace_id(event.get("trace_id"))
+        if trace_id is None:
+            return None, False
+        return trace_id, True
     return None, False
