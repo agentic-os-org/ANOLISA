@@ -36,6 +36,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
@@ -301,8 +303,14 @@ def main():
         log(f"[ERROR] {exc}")
         sys.exit(1)
 
-    task = load_task_yaml(task_yaml)
-    task_id = task["task_id"]
+    try:
+        task = load_task_yaml(task_yaml)
+        task_id = task.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task.yaml must declare a non-empty task_id")
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
+        sys.exit(1)
 
     log("=" * 60)
     log(f"  Prompt Task: {task_id}")
