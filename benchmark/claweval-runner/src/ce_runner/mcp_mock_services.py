@@ -93,6 +93,35 @@ def _python_type_for(prop_info: dict | None) -> Any:
     return _JSON_TYPE_MAP.get(json_type, str)
 
 
+def _validate_tool_definition(tool: object, index: int) -> dict:
+    """Validate a task tool before any mock service is started."""
+    if not isinstance(tool, dict):
+        raise ValueError(f"task tool {index} must be a mapping")
+    name = tool.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"task tool {index} requires a non-empty string 'name'")
+    schema = tool.get("input_schema") or {}
+    if not isinstance(schema, dict):
+        raise ValueError(f"task tool '{name}' input_schema must be a mapping")
+    properties = schema.get("properties") or {}
+    if not isinstance(properties, dict):
+        raise ValueError(f"task tool '{name}' input_schema.properties must be a mapping")
+    invalid = [key for key in properties if not isinstance(key, str) or not key.isidentifier()]
+    if invalid:
+        raise ValueError(
+            f"task tool '{name}' has invalid input_schema.properties names: {invalid!r}"
+        )
+    required = schema.get("required") or []
+    if not isinstance(required, list):
+        raise ValueError(f"task tool '{name}' input_schema.required must be a list")
+    invalid_required = [key for key in required if not isinstance(key, str) or not key.isidentifier()]
+    if invalid_required:
+        raise ValueError(
+            f"task tool '{name}' has invalid input_schema.required names: {invalid_required!r}"
+        )
+    return tool
+
+
 _Result = TypeVar("_Result")
 
 
@@ -383,14 +412,15 @@ class MockServiceManager:
 
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
         tools = self.task.get("tools") or []
+        if not isinstance(tools, list):
+            raise ValueError("task 'tools' must be a list when provided")
+        tools = [_validate_tool_definition(tool, index) for index, tool in enumerate(tools)]
         endpoints: dict[str, dict] = {}
         for ep in self.task.get("tool_endpoints") or []:
             if isinstance(ep, dict) and ep.get("tool_name"):
                 endpoints.setdefault(ep["tool_name"], ep)
         self.tool_endpoints = []
         for tool in tools:
-            if not isinstance(tool, dict):
-                continue
             name = tool.get("name", "")
             ep = endpoints.get(name)
             entry = dict(tool)
