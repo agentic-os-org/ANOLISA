@@ -258,6 +258,28 @@ def test_calendar_date_rejection_is_not_availability(
         assert module._grading_dispatch(other) is other
 
 
+def test_regrade_preserves_raw_bridge_failure_evidence(grader_env) -> None:
+    body = (
+        "{ content: [ { type: 'text', text: 'unavailable' } ], "
+        "structuredContent: { clawEvalStatus: 503 }, isError: true }"
+    )
+    grade = grader_env.module._grading_dispatch
+    for uid, status in (("mcporter_1", 200), ("native", 200), ("mcporter_1", 422)):
+        call = SimpleNamespace(
+            tool_use_id=uid,
+            tool_name="gmail_get_message",
+            request_body={"message_id": "m1"},
+            response_status=status,
+            response_body=body,
+        )
+        graded = grade(call)
+        if uid == "mcporter_1" and status == 200:
+            assert graded.response_status == 503
+        else:
+            assert graded is call
+        assert call.response_status == status and call.response_body == body
+
+
 def test_raw_mcporter_lookup_uses_only_the_matching_text(
     grader_env: SimpleNamespace,
 ) -> None:

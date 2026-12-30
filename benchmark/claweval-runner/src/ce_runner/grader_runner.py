@@ -64,11 +64,15 @@ from claw_eval.trace.reader import load_trace
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
     from grader_paths import load_env_snapshot_file, validate_grader_file_path
+    from mcporter_output import bridge_error_status, output_lines
+    from mcporter_output import unwrap_raw_mcporter as _unwrap_raw_mcporter
     from session_order import INTERRUPTED_STOP_REASONS, decode_event
     from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
     from ce_runner.audit_actions import audit_for_action
     from ce_runner.grader_paths import load_env_snapshot_file, validate_grader_file_path
+    from ce_runner.mcporter_output import bridge_error_status, output_lines
+    from ce_runner.mcporter_output import unwrap_raw_mcporter as _unwrap_raw_mcporter
     from ce_runner.session_order import INTERRUPTED_STOP_REASONS, decode_event
     from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
@@ -753,120 +757,6 @@ def _publish_graded_trace(
 
 # The pinned get endpoints report a missing record under HTTP 200. Graders
 # count successful reads and recovery by status alone, even on regrades.
-_NODE_WARNING_RE = re.compile(
-    r"^\(node:\d+\) (?:\[DEP\d+\] )?[A-Za-z]+Warning: .*$"
-)
-_NODE_TRACE_WARNING_RE = re.compile(
-    r"^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$"
-)
-
-
-_JS_SIMPLE_ESCAPES = {
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "b": "\b",
-    "f": "\f",
-    "v": "\v",
-    "0": "\0",
-    "'": "'",
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-}
-
-
-def _decode_js_string(body: str) -> str | None:
-    out: list[str] = []
-    i = 0
-    while i < len(body):
-        char = body[i]
-        if char != "\\":
-            out.append(char)
-            i += 1
-            continue
-        i += 1
-        if i >= len(body):
-            return None
-        escape = body[i]
-        i += 1
-        if escape in _JS_SIMPLE_ESCAPES:
-            out.append(_JS_SIMPLE_ESCAPES[escape])
-        elif escape == "x" and i + 2 <= len(body):
-            try:
-                out.append(chr(int(body[i : i + 2], 16)))
-            except ValueError:
-                return None
-            i += 2
-        elif escape == "u" and i + 4 <= len(body):
-            try:
-                out.append(chr(int(body[i : i + 4], 16)))
-            except ValueError:
-                return None
-            i += 4
-        elif escape == "\n":
-            continue
-        else:
-            out.append(escape)
-    return "".join(out)
-
-
-def _parse_raw_text_expression(expr: str) -> str | None:
-    pieces: list[str] = []
-    i = 0
-    while True:
-        while i < len(expr) and expr[i].isspace():
-            i += 1
-        if i >= len(expr) or expr[i] not in "'\"":
-            return None
-        quote = expr[i]
-        i += 1
-        chars: list[str] = []
-        while i < len(expr):
-            char = expr[i]
-            if char == "\\":
-                if i + 1 >= len(expr):
-                    return None
-                chars.append(char)
-                chars.append(expr[i + 1])
-                i += 2
-                continue
-            if char == quote:
-                i += 1
-                break
-            chars.append(char)
-            i += 1
-        else:
-            return None
-        decoded = _decode_js_string("".join(chars))
-        if decoded is None:
-            return None
-        pieces.append(decoded)
-        while i < len(expr) and expr[i].isspace():
-            i += 1
-        if i >= len(expr):
-            break
-        if expr[i] != "+":
-            return None
-        i += 1
-    return "".join(pieces)
-
-
-def _unwrap_raw_mcporter(payload: str) -> str | None:
-    prefix = re.match(
-        r"""\s*\{\s*content:\s*\[\s*\{\s*type:\s*(['"])text\1,\s*text:\s*""",
-        payload,
-        re.S,
-    )
-    if not prefix:
-        return None
-    rest = payload[prefix.end() :]
-    suffix = re.search(r"\s*\}\s*\],\s*isError:\s*false\s*\}\s*$", rest, re.S)
-    if not suffix:
-        return None
-    return _parse_raw_text_expression(rest[: suffix.start()])
-
-
 def _response_object(body: Any, *, raw_lookup: bool = False) -> dict | None:
     if isinstance(body, dict):
         return body
@@ -878,19 +768,7 @@ def _response_object(body: Any, *, raw_lookup: bool = False) -> dict | None:
         parsed = None
     if isinstance(parsed, dict):
         return parsed
-    # With 2>&1, Node can flush warnings after the tool writes stdout.
-    # Trim only complete lines at the edges. Never join two JSON
-    # fragments across a diagnostic or select one of several receipts.
-    def diagnostic(line: str) -> bool:
-        text = line.strip()
-        return bool(_NODE_WARNING_RE.match(text) or _NODE_TRACE_WARNING_RE.match(text))
-
-    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    start, end = 0, len(lines)
-    while start < end and (not lines[start].strip() or diagnostic(lines[start])):
-        start += 1
-    while end > start and (not lines[end - 1].strip() or diagnostic(lines[end - 1])):
-        end -= 1
+    lines, start, end = output_lines(body)
     if start == end:
         return None
     payload = "\n".join(lines[start:end])
@@ -968,6 +846,14 @@ def _grading_dispatch(
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
     mcporter = getattr(dispatch, "tool_use_id", "").startswith("mcporter_")
+    # Saved traces from before receipt handling can still carry status 200.
+    if mcporter and dispatch.response_status == 200:
+        failure = bridge_error_status(dispatch.response_body)
+        if failure is not None:
+            graded = copy(dispatch)
+            graded.response_status = failure
+            return graded
+
     if tool in ("calendar_list_events", "calendar_get_user_events"):
         request = dispatch.request_body
         date = request.get("date") if isinstance(request, dict) else None
