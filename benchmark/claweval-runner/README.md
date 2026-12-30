@@ -1794,6 +1794,10 @@ failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
 
+If `generate_trial_reports.py` or `analyze.py` cannot list the trace directory,
+it exits with status 1 before writing reports. Restore read access and retry.
+A readable archive without raw traces still supports offline analysis.
+
 Before writing any reports or calling the judge, `generate_trial_reports.py`
 checks each selected trial's output against the selected traces and explicit
 `--config` file. If they point to the same file, choose a fresh `--output-dir`.

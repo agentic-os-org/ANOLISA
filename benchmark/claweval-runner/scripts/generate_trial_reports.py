@@ -72,6 +72,7 @@ from report_configuration import resolve_report_configuration  # noqa: E402
 from report_formatting import unique_batch_fields
 from report_paths import (  # noqa: E402
     check_report_inputs,
+    iter_trial_traces,
     report_fs_path,
     report_path_text,
     trial_report_path,
@@ -470,12 +471,8 @@ def main():
     settings["tasks_dir"] = str(tasks_dir_path)
     output_dir = str(output_dir_path)
 
-    # Match only filenames and keep skipping hidden traces as glob.glob did.
     try:
-        trace_files = sorted(
-            str(path) for path in trace_dir_path.glob("*.jsonl")
-            if not path.name.startswith(".") and path.is_file()
-        )
+        trace_files = sorted(str(path) for path in iter_trial_traces(trace_dir_path))
     except OSError as error:
         print(f"Error: failed to scan --trace-dir {trace_dir}: {error}", file=sys.stderr)
         sys.exit(1)

@@ -20,6 +20,7 @@ import os
 import stat
 import sys
 import unicodedata
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -198,6 +199,16 @@ def validate_dir_target(path: Path, *, flag: str) -> None:
             raise NotADirectoryError(f"{flag} is a broken symlink: {path}") from exc
     if not stat.S_ISDIR(target_st.st_mode):
         raise NotADirectoryError(f"{flag} is not a directory: {path}")
+
+
+def iter_trial_traces(directory: Path) -> Iterator[Path]:
+    """Skip hidden entries and directories, but propagate scan failures."""
+    # Path.glob can hide a read error and make a live run look like an archive.
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if not entry.name.startswith(".") and path.match("*.jsonl") and entry.is_file():
+                yield path
 
 
 def trial_report_path(directory: Path, trace: Path) -> Path:
