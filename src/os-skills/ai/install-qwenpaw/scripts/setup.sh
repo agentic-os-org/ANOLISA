@@ -174,8 +174,6 @@ fi
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-QWENPAW_DIR="$HOME/.qwenpaw"
-SECRET_DIR="$HOME/.qwenpaw.secret"
 
 # Staged temp files are registered here so HUP/INT/TERM remove them on exit.
 TMP_PATHS=(); tmp_pid=""
@@ -216,6 +214,8 @@ validate_home_dir() {
 }
 
 validate_home_dir
+QWENPAW_DIR="$HOME/.qwenpaw"
+SECRET_DIR="$HOME/.qwenpaw.secret"
 
 # Setup only writes the default profile. Check other runtime selections
 # before installing packages or replacing any files in that profile.

@@ -37,7 +37,7 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret
 bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinking-2507
 ```
 
-一键脚本只配置 `~/.qwenpaw` 和 `~/.qwenpaw.secret`。QwenPaw 优先使用非空的 `QWENPAW_WORKING_DIR`，否则优先使用已存在的旧目录 `~/.copaw`。未设置 `QWENPAW_SECRET_DIR` 时，模型配置目录由工作目录加上 `.secret` 得到。
+运行一键脚本前需确保环境变量 `HOME` 已设置为有效的绝对目录路径（不含控制字符，且不能指向普通文件；未设置或无效时脚本会在检查 uv 前直接报错退出，仅 `-h` / `--help` 可在无 `HOME` 环境下运行）。一键脚本只配置 `~/.qwenpaw` 和 `~/.qwenpaw.secret`。QwenPaw 优先使用非空的 `QWENPAW_WORKING_DIR`，否则优先使用已存在的旧目录 `~/.copaw`。未设置 `QWENPAW_SECRET_DIR` 时，模型配置目录由工作目录加上 `.secret` 得到。
 
 如果目录与脚本的写入位置不一致，脚本会在检查 uv 前退出，保留原有配置。若要继续使用旧实例或自定义实例，请按实际目录核对下方手动部署步骤中的配置路径。若要另行部署默认实例，请先备份默认目录中已有的配置，在运行脚本和后续管理命令的终端中设置 `export QWENPAW_WORKING_DIR="$HOME/.qwenpaw"`，并确认 `QWENPAW_SECRET_DIR` 未设置或指向 `~/.qwenpaw.secret`。将后者设为空字符串会选择当前目录。
 

@@ -91,5 +91,67 @@ class QwenPawSetupArgsTest(unittest.TestCase):
                 self.assertTrue(result.stderr.strip(), "expected diagnostic on stderr")
 
 
+    def _setup_with_env(self, env_overrides, *args):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, command in {
+                "dirname": "echo .",
+                "pip": "echo pip >> calls; exit 1",
+                "uv": "echo uv >> calls; exit 1",
+                "curl": "exit 1",
+                "sh": "exit 1",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + command + "\n", encoding="utf-8")
+                tool.chmod(0o755)
+            env = {"PATH": directory}
+            if env_overrides is not None:
+                env.update(env_overrides)
+            result = subprocess.run(
+                [shutil.which("bash"), str(SCRIPT), *args],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+            return result, (root / "calls").exists(), (root / ".qwenpaw").exists()
+
+    def test_unset_home_exits_with_clear_error_before_install(self):
+        result, called, created = self._setup_with_env(None, *REQUIRED)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(called)
+        self.assertFalse(created)
+        self.assertIn("Error: HOME must be set and non-empty.", result.stderr)
+        self.assertNotIn("unbound variable", result.stderr)
+
+    def test_invalid_home_values_exit_with_clear_error_before_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file_home = Path(tmp) / "not-a-dir"
+            file_home.write_text("x", encoding="utf-8")
+            for label, home_val, expected in (
+                ("empty", "", "Error: HOME must be set and non-empty."),
+                ("relative", "relative/home", "Error: HOME must be an absolute path:"),
+                ("file", str(file_home), "Error: HOME is not a directory:"),
+                ("control-char", "/tmp/bad\x07home", "Error: HOME must not contain control characters."),
+            ):
+                with self.subTest(case=label):
+                    result, called, created = self._setup_with_env({"HOME": home_val}, *REQUIRED)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertFalse(called)
+                    self.assertFalse(created)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("unbound variable", result.stderr)
+
+    def test_help_flags_work_when_home_is_unset(self):
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                result, called, created = self._setup_with_env(None, flag)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertFalse(called)
+                self.assertFalse(created)
+                self.assertIn("用法:", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
