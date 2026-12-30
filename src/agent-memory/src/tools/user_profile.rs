@@ -10,13 +10,16 @@
 //! can be queried via the `mem_dream` MCP tool.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEntry, is_sanitized_query_path};
-use crate::error::Result;
+use crate::error::{MemoryError, Result};
+use crate::safe_fs;
 use crate::service::MemoryService;
 
 /// Synthesized user profile.
@@ -54,9 +57,18 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
     };
 
     // Phase 1: Analyze session logs from .anolisa/session-logs/
-    let session_logs_dir = svc.mount.meta_dir.join("session-logs");
-    if session_logs_dir.exists() {
-        analyze_session_logs(&session_logs_dir, &mut profile)?;
+    let logs_rel = Path::new(svc.mount.meta_dir_name()).join("session-logs");
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), &logs_rel) {
+        Ok(m) if m.is_dir() => {
+            analyze_session_logs_in_root(
+                svc.mount.root_fd.as_fd(),
+                &logs_rel,
+                &svc.mount.root.join(&logs_rel),
+                &mut profile,
+            )?;
+        }
+        Ok(_) | Err(MemoryError::NotFound(_)) => {}
+        Err(e) => return Err(e),
     }
 
     // Load DB-authoritative supersession marks when the index is enabled.
@@ -66,15 +78,37 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
     };
 
     // Phase 2: Analyze consolidated facts
-    let facts_dir = svc.mount.root.join("facts");
-    if facts_dir.exists() {
-        analyze_facts(&facts_dir, &svc.mount.root, &superseded, &mut profile)?;
+    let facts_rel = Path::new("facts");
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), facts_rel) {
+        Ok(m) if m.is_dir() => {
+            analyze_facts_in_root(
+                svc.mount.root_fd.as_fd(),
+                facts_rel,
+                &svc.mount.root.join(facts_rel),
+                &svc.mount.root,
+                &superseded,
+                &mut profile,
+            )?;
+        }
+        Ok(_) | Err(MemoryError::NotFound(_)) => {}
+        Err(e) => return Err(e),
     }
 
     // Phase 3: Analyze observed notes
-    let notes_dir = svc.mount.root.join("notes").join("observed");
-    if notes_dir.exists() {
-        analyze_notes(&notes_dir, &svc.mount.root, &superseded, &mut profile)?;
+    let notes_rel = Path::new("notes").join("observed");
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), &notes_rel) {
+        Ok(m) if m.is_dir() => {
+            analyze_notes_in_root(
+                svc.mount.root_fd.as_fd(),
+                &notes_rel,
+                &svc.mount.root.join(&notes_rel),
+                &svc.mount.root,
+                &superseded,
+                &mut profile,
+            )?;
+        }
+        Ok(_) | Err(MemoryError::NotFound(_)) => {}
+        Err(e) => return Err(e),
     }
 
     // Sort each dimension by evidence_count descending
@@ -93,11 +127,12 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
     profile.constraints.truncate(20);
     profile.context.truncate(20);
 
-    // Write profile to .anolisa/user-profile.toml
-    let profile_path = svc.mount.meta_dir.join("user-profile.toml");
+    // Write profile to .anolisa/user-profile.toml anchored to mount root_fd so
+    // a symlinked profile file cannot redirect writes outside the mount.
+    let profile_rel = Path::new(svc.mount.meta_dir_name()).join("user-profile.toml");
     let content = toml::to_string_pretty(&profile)
-        .map_err(|e| crate::error::MemoryError::Other(format!("serialize profile: {e}")))?;
-    std::fs::write(&profile_path, &content)?;
+        .map_err(|e| MemoryError::Other(format!("serialize profile: {e}")))?;
+    safe_fs::write(svc.mount.root_fd.as_fd(), &profile_rel, content.as_bytes())?;
 
     svc.audit_log(
         AuditEntry::new("mem_dream")
@@ -113,8 +148,27 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
     Ok(profile)
 }
 
+fn join_rel(dir_rel: &Path, name: &OsStr) -> PathBuf {
+    if dir_rel.as_os_str().is_empty() || dir_rel == Path::new(".") {
+        PathBuf::from(name)
+    } else {
+        dir_rel.join(name)
+    }
+}
+
 /// Analyze session log files for behavioral patterns.
+#[cfg(test)]
 fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+    let root_fd = safe_fs::open_root(dir)?;
+    analyze_session_logs_in_root(root_fd.as_fd(), Path::new("."), dir, profile)
+}
+
+fn analyze_session_logs_in_root(
+    root_fd: BorrowedFd<'_>,
+    dir_rel: &Path,
+    dir: &Path,
+    profile: &mut UserProfile,
+) -> Result<()> {
     let mut tool_frequency: HashMap<String, usize> = HashMap::new();
     let mut search_topics: HashMap<String, usize> = HashMap::new();
     let mut edited_files: HashMap<String, usize> = HashMap::new();
@@ -128,12 +182,16 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        profile.sessions_analyzed += 1;
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
 
-        let content = match std::fs::read_to_string(&path) {
+        let entry_rel = join_rel(dir_rel, &entry.file_name());
+        let content = match safe_fs::read_to_string(root_fd, &entry_rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
+        profile.sessions_analyzed += 1;
 
         for line in content.lines() {
             let entry: serde_json::Value = match serde_json::from_str(line) {
@@ -212,7 +270,28 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze consolidated facts for profile dimensions.
+#[cfg(test)]
 fn analyze_facts(
+    dir: &Path,
+    mount_root: &Path,
+    superseded: &HashSet<String>,
+    profile: &mut UserProfile,
+) -> Result<()> {
+    let root_fd = safe_fs::open_root(mount_root)?;
+    let dir_rel = dir.strip_prefix(mount_root).unwrap_or(Path::new("."));
+    analyze_facts_in_root(
+        root_fd.as_fd(),
+        dir_rel,
+        dir,
+        mount_root,
+        superseded,
+        profile,
+    )
+}
+
+fn analyze_facts_in_root(
+    root_fd: BorrowedFd<'_>,
+    dir_rel: &Path,
     dir: &Path,
     mount_root: &Path,
     superseded: &HashSet<String>,
@@ -230,7 +309,12 @@ fn analyze_facts(
         if !ft.is_dir() {
             continue;
         }
-        let category = category_entry.file_name().to_string_lossy().to_string();
+        let cat_name = category_entry.file_name();
+        let cat_rel = join_rel(dir_rel, &cat_name);
+        if !safe_fs::metadata(root_fd, &cat_rel).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let category = cat_name.to_string_lossy().to_string();
 
         let dir_entries = match std::fs::read_dir(category_entry.path()) {
             Ok(d) => d,
@@ -245,10 +329,14 @@ fn analyze_facts(
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
+            if !file_entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             if is_path_superseded(mount_root, &path, superseded) {
                 continue;
             }
-            let content = match std::fs::read_to_string(&path) {
+            let file_rel = join_rel(&cat_rel, &file_entry.file_name());
+            let content = match safe_fs::read_to_string(root_fd, &file_rel) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -307,7 +395,28 @@ fn analyze_facts(
 }
 
 /// Analyze observed notes for additional context.
+#[cfg(test)]
 fn analyze_notes(
+    dir: &Path,
+    mount_root: &Path,
+    superseded: &HashSet<String>,
+    profile: &mut UserProfile,
+) -> Result<()> {
+    let root_fd = safe_fs::open_root(mount_root)?;
+    let dir_rel = dir.strip_prefix(mount_root).unwrap_or(Path::new("."));
+    analyze_notes_in_root(
+        root_fd.as_fd(),
+        dir_rel,
+        dir,
+        mount_root,
+        superseded,
+        profile,
+    )
+}
+
+fn analyze_notes_in_root(
+    root_fd: BorrowedFd<'_>,
+    dir_rel: &Path,
     dir: &Path,
     mount_root: &Path,
     superseded: &HashSet<String>,
@@ -322,10 +431,14 @@ fn analyze_notes(
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         if is_path_superseded(mount_root, &path, superseded) {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
+        let file_rel = join_rel(dir_rel, &entry.file_name());
+        let content = match safe_fs::read_to_string(root_fd, &file_rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -709,5 +822,77 @@ mod tests {
             "only the three recorded rows count as evidence"
         );
         assert_eq!(profile.tool_calls_analyzed, 5);
+    }
+
+    #[test]
+    fn synthesize_profile_skips_external_and_same_dir_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_fact = outside.path().join("outside_fact.md");
+        std::fs::write(
+            &outside_fact,
+            "---\ncategory: lesson\ncreated_at: 2026-10-19T12:00:00Z\n---\nOUTSIDE_FACT_SECRET\n",
+        )
+        .unwrap();
+        let outside_note = outside.path().join("outside_note.md");
+        std::fs::write(
+            &outside_note,
+            "---\nhint: preference\ncreated_at: 2026-10-19T12:00:00Z\n---\nOUTSIDE_NOTE_SECRET\n",
+        )
+        .unwrap();
+
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().into_owned();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+
+        let lesson_dir = svc.mount.root.join("facts").join("lesson");
+        std::fs::create_dir_all(&lesson_dir).unwrap();
+        let real_fact = lesson_dir.join("real.md");
+        std::fs::write(
+            &real_fact,
+            "---\ncategory: lesson\ncreated_at: 2026-10-19T10:00:00Z\n---\nREAL_LESSON\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_fact, lesson_dir.join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(&real_fact, lesson_dir.join("alias.md")).unwrap();
+
+        let obs_dir = svc.mount.root.join("notes").join("observed");
+        std::fs::create_dir_all(&obs_dir).unwrap();
+        let real_note = obs_dir.join("real_obs.md");
+        std::fs::write(
+            &real_note,
+            "---\nhint: preference\ncreated_at: 2026-10-19T10:00:00Z\n---\nREAL_OBS_PREF\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_note, obs_dir.join("leak_obs.md")).unwrap();
+        std::os::unix::fs::symlink(&real_note, obs_dir.join("alias_obs.md")).unwrap();
+
+        let profile = synthesize_profile(&svc).unwrap();
+        let descs: Vec<&str> = profile
+            .preferences
+            .iter()
+            .map(|p| p.description.as_str())
+            .collect();
+        assert!(
+            !descs
+                .iter()
+                .any(|d| d.contains("OUTSIDE_FACT_SECRET") || d.contains("OUTSIDE_NOTE_SECRET")),
+            "external symlink leaked into profile: {descs:?}"
+        );
+        assert_eq!(
+            descs.iter().filter(|d| d.contains("REAL_LESSON")).count(),
+            1,
+            "same-dir fact symlink must not duplicate profile entry: {descs:?}"
+        );
+        assert_eq!(
+            descs.iter().filter(|d| d.contains("REAL_OBS_PREF")).count(),
+            1,
+            "same-dir note symlink must not duplicate profile entry: {descs:?}"
+        );
     }
 }
