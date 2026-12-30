@@ -77,9 +77,13 @@ def _translate_payload(tool_name: str, params: dict) -> dict:
             if (
                 isinstance(raw_timeout, (int, float))
                 and not isinstance(raw_timeout, bool)
-                and math.isfinite(raw_timeout)
             ):
-                payload["timeout_seconds"] = max(1, int(raw_timeout) // 1000)
+                try:
+                    finite = math.isfinite(raw_timeout)
+                except OverflowError:
+                    finite = False
+                if finite:
+                    payload["timeout_seconds"] = max(1, int(raw_timeout) // 1000)
         payload.pop("description", None)
         payload.pop("run_in_background", None)
     elif tool_name in ("Read", "Write", "Edit", "ReadMedia", "Download"):
