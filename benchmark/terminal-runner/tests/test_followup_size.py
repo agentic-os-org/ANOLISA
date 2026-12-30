@@ -104,6 +104,33 @@ def test_command_labels_alone_exceed_budget(runner: Any, tmp_path: Path) -> None
     assert feedback.endswith("or say TASK_COMPLETE if done.")
 
 
+@pytest.mark.parametrize("on_stderr", [False, True])
+@pytest.mark.parametrize("escaped", [False, True])
+def test_matching_log_echo_uses_the_reply_stream(
+    runner: Any, on_stderr: bool, escaped: bool
+) -> None:
+    agent = runner.OpenClawExternalAgent(
+        extra_env={
+            "OPENCLAW_MAX_STDOUT_BYTES": "65536",
+            "OPENCLAW_MAX_STDERR_BYTES": "4096",
+        }
+    )
+    meta = {"finalPromptText": "collect 页"}
+    reply = {"payloads": [{"text": "commands"}], "meta": meta}
+    data = json.dumps(reply, ensure_ascii=escaped)
+    log = json.dumps({"level": "debug", "meta": meta}, ensure_ascii=not escaped)
+    stdout, stderr = (log, data) if on_stderr else (data, log)
+    parsed = agent._parse_openclaw_response(stdout, stderr)
+    assert parsed == reply
+
+    cap = 4096 if on_stderr else 65536
+    overhead = len(json.dumps({**reply, "meta": {"finalPromptText": ""}}).encode())
+    assert agent._echo_budget(parsed, stdout, stderr) == (
+        (cap - overhead) * 7 // 8,
+        escaped,
+    )
+
+
 @pytest.mark.parametrize("stream", ["STDOUT", "STDERR"])
 @pytest.mark.parametrize("batches", [(22,), (22, 36)])
 @pytest.mark.parametrize(

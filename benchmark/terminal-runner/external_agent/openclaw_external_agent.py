@@ -1724,7 +1724,15 @@ class OpenClawExternalAgent(BaseAgent):
         prompt = meta.get("finalPromptText") if isinstance(meta, dict) else None
         if not isinstance(prompt, str):
             return None
-        # Some CLI releases write the JSON reply to stderr, even on success.
+        # A debug record can echo the very same prompt as the reply. Resolve
+        # the stream by reply precedence only when both carry the field.
+        if '"finalPromptText"' in stdout and '"finalPromptText"' in stderr:
+            out = self._iter_json_dicts(stdout)
+            selected = self._select_reply([*out, *self._iter_json_dicts(stderr)])
+            if any(item is selected for item in out):
+                stderr = ""
+            else:
+                stdout = ""
         decoder = json.JSONDecoder(strict=False)
         for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
             # Match the field and its value together. Equivalent JSON
