@@ -272,6 +272,8 @@ def load_grading_result(
             if kind == "grading_result":
                 grading = event
             if kind == "trace_end":
+                if trace_end is not None:
+                    raise InvalidTrialEvidence(f"second trace_end at line {number}")
                 # Native runs write trace_end even when the loop raises.
                 # Older archives can still contain a grade for that attempt.
                 if event.get("failure_modes"):
