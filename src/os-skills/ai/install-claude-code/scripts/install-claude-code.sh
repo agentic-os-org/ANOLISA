@@ -980,6 +980,12 @@ write_config() {
     return 0
   fi
 
+  # API keys copied from a web page often carry a leading or trailing ASCII
+  # space.  Trim only U+0020 here so spaces inside a key stay unchanged and
+  # other whitespace still reaches the existing validation below.
+  api_key="${api_key#"${api_key%%[! ]*}"}"
+  api_key="${api_key%"${api_key##*[! ]}"}"
+
   local config_dir
   if ! config_dir="$(claude_profile_dir)" || [[ "$config_dir" != /* ]]; then
     CONFIG_WRITE_FAILED=true

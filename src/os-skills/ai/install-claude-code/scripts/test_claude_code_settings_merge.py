@@ -128,6 +128,14 @@ class SettingsMergeTests(unittest.TestCase):
         for key, value in EXPECTED_ENV.items():
             self.assertEqual(document["env"][key], value)
 
+    def assert_invalid_api_key_is_rejected(self, api_key, search_path=None):
+        original = json.dumps(EXISTING_SETTINGS)
+        self.write_settings(original)
+        result = self.run_installer(api_key, search_path=search_path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+        self.assertIn("control characters", self.output_of(result))
+
     # --- the reported defects --------------------------------------------
 
     def test_existing_settings_are_merged_not_replaced(self):
@@ -165,6 +173,17 @@ class SettingsMergeTests(unittest.TestCase):
         result = self.run_installer(WEIRD_KEY)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_dashscope_env(self.read_settings(), WEIRD_KEY)
+
+    def test_api_key_surrounding_ascii_spaces_are_trimmed(self):
+        self.write_settings("{}")
+        result = self.run_installer("  sk-with spaces inside  ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_dashscope_env(self.read_settings(), "sk-with spaces inside")
+
+    def test_api_key_trailing_newlines_are_rejected(self):
+        for api_key in ("sk-trailing-newline\n", "sk-trailing-space \n"):
+            with self.subTest(api_key=repr(api_key)):
+                self.assert_invalid_api_key_is_rejected(api_key)
 
     def test_merge_preserves_the_file_mode(self):
         # The token lives in this file; collapsing 0600 to the umask default is
@@ -250,6 +269,24 @@ class SettingsMergeTests(unittest.TestCase):
         # The fallback has no JSON library, so it escapes by hand and the value
         # must still parse back to exactly what the operator typed.
         self.assert_dashscope_env(self.read_settings(), WEIRD_KEY)
+
+    def test_without_python3_surrounding_ascii_spaces_are_trimmed(self):
+        result = self.run_installer(
+            "  sk-no-python-with spaces inside  ", search_path=self.without_python3()
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_dashscope_env(
+            self.read_settings(), "sk-no-python-with spaces inside"
+        )
+
+    def test_without_python3_trailing_newlines_are_rejected(self):
+        search_path = self.without_python3()
+        for api_key in (
+            "sk-no-python-trailing-newline\n",
+            "sk-no-python-trailing-space \n",
+        ):
+            with self.subTest(api_key=repr(api_key)):
+                self.assert_invalid_api_key_is_rejected(api_key, search_path)
 
     def test_without_python3_a_key_with_control_characters_is_not_written(self):
         # The hand-rolled escaper covers `"` and `\` only; a raw control
