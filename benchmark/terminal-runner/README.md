@@ -168,6 +168,11 @@ on `<PROVIDER>_API_KEY` in the trial environment without synthesizing a
 overridden providers are synced from the trial `openclaw.json` entry or evicted
 if absent so stale cached credentials or endpoints cannot override the trial.
 
+If the host provider has no key and the trial supplies both the URL and
+key, declared models still inherit the provider's `api` (for example,
+`anthropic-messages`). A model's own `api` takes precedence. The runner
+leaves the host provider's URL and headers out of this trial configuration.
+
 The external agent uses the latest nonblank `meta.agentMeta.sessionId`
 returned by OpenClaw for the next `--session-id` and for per-round usage.
 If a later reply switches IDs, only the new transcript supplies token counts.

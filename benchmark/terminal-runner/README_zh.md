@@ -162,6 +162,10 @@ Provider 覆盖会从 `--agent-env`（或宿主机环境）读取 `<PROVIDER>_BA
 与试验 `openclaw.json` 保持同步，或移除不再对应的陈旧缓存条目，防止宿主机旧配置
 覆盖本次试验设置。
 
+如果宿主机上的 provider 没有密钥，试验同时提供了 URL 和密钥，已声明的模型
+仍会继承该 provider 的 `api`（例如 `anthropic-messages`）。模型单独指定的
+`api` 优先。此时运行器不会将宿主机上该 provider 的 URL 和请求头复制到试验配置中。
+
 External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 设置
 下一次调用的 `--session-id`，并按该会话统计每轮 token 用量。如果后续回复更换
 了 ID，只统计新会话的用量。回复缺少 ID 时沿用上次的选择。Harbor 中的
