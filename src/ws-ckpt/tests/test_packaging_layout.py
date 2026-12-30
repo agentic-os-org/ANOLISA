@@ -530,6 +530,71 @@ class PackagingLayout(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("DATADIR=/usr/local/share/anolisa/ws-ckpt", result.stdout)
 
+    def _run_raw_stage(self, destination):
+        env = {**os.environ, "AWPRJ": "anolisa"}
+        if destination is None:
+            env.pop("DESTDIR", None)
+        else:
+            env["DESTDIR"] = destination
+        return subprocess.run(
+            ["bash", str(self.source / "packaging/raw/package.sh"), "stage"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def test_raw_stage_rejects_unsafe_destdir_before_binary_checks(self) -> None:
+        outside = self.work / "outside-stage"
+        outside.mkdir()
+        stage_link = self.work / "stage-link"
+        try:
+            stage_link.symlink_to(outside, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        linked_parent = self.work / "linked-parent"
+        linked_parent.symlink_to(outside, target_is_directory=True)
+        existing_file = self.work / "not-dir"
+        existing_file.write_text("keep", encoding="utf-8")
+        file_parent = self.work / "file-parent"
+        file_parent.write_text("keep", encoding="utf-8")
+
+        cases = [
+            (None, "DESTDIR is required by stage"),
+            ("", "DESTDIR is required by stage"),
+            (str(stage_link), "symlink"),
+            (str(linked_parent / "stage"), "symlink"),
+            (str(existing_file), "directory"),
+            (str(file_parent / "stage"), "ancestor"),
+            ("relative/stage", "absolute path"),
+            ("/../escape", "dot segments"),
+            (str(self.work / "a" / ".." / "b"), "dot segments"),
+            ("/", "filesystem root"),
+        ]
+        for destination, expected in cases:
+            with self.subTest(destination=destination):
+                result = self._run_raw_stage(destination)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("missing executable", result.stderr)
+
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(existing_file.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(file_parent.read_text(encoding="utf-8"), "keep")
+
+    def test_raw_stage_allows_missing_and_empty_destdir_past_validation(self) -> None:
+        missing = self.work / "missing-stage"
+        empty = self.work / "empty-stage"
+        empty.mkdir()
+        for destination in (str(missing), str(empty)):
+            with self.subTest(destination=destination):
+                result = self._run_raw_stage(destination)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing executable", result.stderr)
+                self.assertNotIn("DESTDIR", result.stderr)
+        self.assertFalse(missing.exists())
+        self.assertEqual(list(empty.iterdir()), [])
+
     def test_raw_archive_rejects_independent_namespace(self) -> None:
         result = subprocess.run(
             ["bash", str(COMPONENT / "packaging/raw/package.sh"), "package"],

@@ -21,6 +21,10 @@ case "$COMMAND" in stage | package) ;; *) die "usage: $0 {stage|package}" ;; esa
 if [ "${AWPRJ+x}" = x ] && [ "$AWPRJ" != anolisa ]; then
     die "raw payload requires AWPRJ=anolisa; use make install DESTDIR=<temporary-root> for independent layouts"
 fi
+if [ "$COMMAND" = stage ]; then
+    [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage"
+    python3 "$SCRIPT_DIR/validate-stage.py" "$DESTDIR"
+fi
 case "$TARGET_OS/$TARGET_ARCH" in
     linux/x86_64 | linux/aarch64) ;;
     *) die "unsupported ws-ckpt target: $TARGET_OS/$TARGET_ARCH" ;;
@@ -96,7 +100,6 @@ PY
 }
 
 if [ "$COMMAND" = stage ]; then
-    [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage"
     stage_payload "$DESTDIR"
     exit 0
 fi
