@@ -1303,6 +1303,14 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+When converting OpenClaw sessions, ClawEval accepts tool argument objects and
+JSON strings containing those objects, including `kwargs` wrappers. If the
+arguments cannot be decoded or do not contain an object, the trace keeps the tool
+result and adds `request_parse_error` to its `tool_dispatch`. Read `{}` in that
+record as unavailable request evidence, not as an intentionally empty request.
+The marker does not change the tool response status or copy unreadable text into
+the converted trace. Reconvert older sessions to add the marker.
+
 A standalone MCPorter call counts once when the grader computes recovery
 from tool failures. The trace keeps the original `exec` and matching
 `process` polls with `mcporter_transport_for` pointing to the virtual tool

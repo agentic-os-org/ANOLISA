@@ -93,6 +93,29 @@ def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
     assert trace.read_bytes() == b"previous"
 
 
+def test_unreadable_discarded_call_cannot_make_audit_look_unambiguous(
+    tmp_path: Path,
+) -> None:
+    source = Path(_session(tmp_path))
+    rows = [
+        json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()
+    ]
+    discarded = next(row for row in rows if row["id"] == "call")
+    discarded["message"]["content"][0]["arguments"] = "null"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    audit = {
+        "calendar": {"calls": [{"endpoint": CREATE}], "created_events": [{"id": "1"}]}
+    }
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous")
+
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        converter.convert_session_to_trace(
+            str(source), TASK, str(trace), preloaded_audit_data=audit
+        )
+    assert trace.read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize("saved", [True, False])
 @pytest.mark.parametrize(
     "command",

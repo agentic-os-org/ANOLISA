@@ -415,7 +415,7 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     return audit_data
 
 
-def parse_openclaw_arguments(args_value: Any) -> dict:
+def parse_openclaw_arguments(args_value: Any) -> dict[str, Any]:
     """Parse openclaw toolCall arguments.
 
     Openclaw stores arguments as either:
@@ -423,26 +423,25 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     - A JSON string: '{"kwargs": "{}"}'
     - A dict: {"kwargs": '{"foo": "bar"}'}
 
-    We need to extract the actual tool parameters.
+    Returns an empty mapping when the recorded arguments cannot be read.
     """
-    if isinstance(args_value, dict):
-        # Check if it has a 'kwargs' wrapper
-        if "kwargs" in args_value:
-            kwargs_str = args_value["kwargs"]
-            if isinstance(kwargs_str, str):
-                try:
-                    return json.loads(kwargs_str)
-                except json.JSONDecodeError:
-                    return {}
-            return kwargs_str if isinstance(kwargs_str, dict) else {}
-        # Direct dict - return as-is
-        return args_value
-    elif isinstance(args_value, str):
-        try:
-            return json.loads(args_value)
-        except json.JSONDecodeError:
-            return {}
-    return {}
+    parameters, _ = _decode_openclaw_arguments(args_value)
+    return parameters
+
+
+def _decode_openclaw_arguments(args_value: Any) -> tuple[dict[str, Any], str | None]:
+    try:
+        if isinstance(args_value, str):
+            args_value = json.loads(args_value)
+        if isinstance(args_value, dict) and "kwargs" in args_value:
+            args_value = args_value["kwargs"]
+            if isinstance(args_value, str):
+                args_value = json.loads(args_value)
+    except json.JSONDecodeError:
+        return {}, "invalid_json"
+    if not isinstance(args_value, dict):
+        return {}, "not_object"
+    return args_value, None
 
 
 def _native_mcp_status(
@@ -1102,9 +1101,7 @@ def _branch_calls(
             name = block.get("name")
             if not isinstance(name, str):
                 continue
-            args = parse_openclaw_arguments(block.get("arguments", {}))
-            if not isinstance(args, dict):
-                continue
+            args, parse_error = _decode_openclaw_arguments(block.get("arguments", {}))
             mcporter = name == "exec"
             if mcporter:
                 parsed = _parse_mcporter_call(args.get("command", ""), schemas)
@@ -1115,7 +1112,10 @@ def _branch_calls(
                 name, args = _native_dispatch(name, args, task_id, schemas)
             if name in tools and isinstance(urls.get(name), str):
                 path = urlsplit(urls[name])[:3]
-                calls[path].append((event.get("id") in active_ids, args, mcporter))
+                # An unreadable call can still be a discarded write, but
+                # cannot establish ownership of an audit receipt.
+                params = None if parse_error else args
+                calls[path].append((event.get("id") in active_ids, params, mcporter))
     return calls
 
 
@@ -1163,11 +1163,12 @@ def _check_branch_audit(
                 owners = {
                     active
                     for active, args, mcporter in candidates
-                    if _matches_request(args, call.get("request_body"), mcporter)
+                    if args is not None
+                    and _matches_request(args, call.get("request_body"), mcporter)
                 }
                 if owners == {True}:
                     continue
-            elif any(active for active, _, _ in candidates):
+            elif any(active and args is not None for active, args, _ in candidates):
                 # Unknown action formats retain the original endpoint check.
                 continue
             raise RequiredAuditError(
@@ -1470,6 +1471,8 @@ def convert_session_to_trace(
     def _append_tool_dispatch(tool_id: str, tc_info: dict[str, Any]) -> None:
         nonlocal tool_dispatches
         dispatch = _make_tool_dispatch(tool_id, tc_info)
+        if "request_parse_error" in tc_info:
+            dispatch["request_parse_error"] = tc_info["request_parse_error"]
         if "mcporter_transport_for" in tc_info:
             dispatch["mcporter_transport_for"] = tc_info["mcporter_transport_for"]
         body_events.append(dispatch)
@@ -1556,7 +1559,9 @@ def convert_session_to_trace(
                     # Convert to claw-eval tool_use block
                     tool_name = block.get("name", "")
                     tool_id = block.get("id", str(uuid.uuid4()))
-                    tool_input = parse_openclaw_arguments(block.get("arguments", {}))
+                    tool_input, parse_error = _decode_openclaw_arguments(
+                        block.get("arguments", {})
+                    )
 
                     ce_content.append({
                         "type": "tool_use",
@@ -1573,7 +1578,9 @@ def convert_session_to_trace(
                         "timestamp": timestamp,
                         "response_status": 500,  # Unanswered call.
                     }
-                    if tool_name == "exec" and isinstance(tool_input, dict):
+                    if parse_error is not None:
+                        call["request_parse_error"] = parse_error
+                    elif tool_name == "exec":
                         # Parse once so matching polls can use the same link.
                         cmd = tool_input.get("command", "")
                         parsed = _parse_mcporter_call(cmd, tool_schemas)
