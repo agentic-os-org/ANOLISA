@@ -9,6 +9,10 @@
 | 源码包（两种架构共用） | https://mirrors.aliyun.com/alinux/4/updates/source/Packages/ |
 | Alinux4 官方文档 | https://www.alibabacloud.com/help/zh/alinux |
 
+与 `setup.sh` 一样，`scripts/install-deps.sh` 只支持 `uname -m` 返回
+`x86_64` 或 `aarch64` 的主机。遇到不支持的架构时，脚本在更新软件包索引
+或安装依赖前退出，返回状态码 1。
+
 ## 配置 YUM 仓库
 
 以下配置会自动检测架构并使用对应的仓库 URL：

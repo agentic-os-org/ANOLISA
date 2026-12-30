@@ -45,7 +45,7 @@ def run_install_deps(
             "  *)  echo Linux ;;\n"
             "esac\n"
         ),
-        "yum": "#!/bin/sh\nexit 0\n",
+        "yum": f"#!/bin/sh\n: > {shlex.quote(str(root / 'yum.called'))}\nexit 0\n",
     }
     for name, body in stubs.items():
         stub = bindir / name
@@ -148,6 +148,34 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("invalid host architecture from uname -m", proc.stderr)
         self.assertNotIn("Installing common dependencies", proc.stdout)
+
+    def test_unsupported_architecture_never_reaches_package_manager(self) -> None:
+        for arch in ("ppc64le", "riscv64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                proc = run_install_deps(
+                    root,
+                    self.bash,
+                    build_dir_mode="valid_symlink",
+                    uname_machine=arch,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(f"Unsupported architecture: {arch}", proc.stderr)
+                self.assertFalse((root / "yum.called").exists())
+                self.assertNotIn("Installation Complete!", proc.stdout)
+
+    def test_aarch64_reaches_package_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_machine="aarch64",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((root / "yum.called").is_file())
+            self.assertIn("Installation Complete!", proc.stdout)
 
     def test_single_line_host_architecture_with_crlf_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
