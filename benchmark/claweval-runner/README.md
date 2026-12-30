@@ -841,13 +841,13 @@ or uses a foreign absolute path, the map keeps its original reference.
 The original session path stays unchanged. Older checkpoints and legacy
 results need `session_map.json` to identify the previous directory.
 
-Each retained grade needs a distinct trace when a `trace_file` is recorded.
-For regular files next to the checkpoint, two names for the same file
-(such as a hard link or symbolic link) also count as one trace when the
-filesystem supplies a file ID. Separate files with identical content are
-still distinct. External or unavailable traces are compared by path.
-If two trials point to the same trace after moving the batch, restore the
-original trial records before resuming. The check uses the latest entry
+Each retained grade needs its own trace and archived session when
+`trace_file` or `session_archive_file` is recorded. Resume compares paths
+after relocating the batch. For traces beside the checkpoint and archives
+in `sessions/`, it also compares file IDs when available. A hard link or
+symlink cannot turn one file into two independent trials. Separate files
+with identical contents are valid. Restore the original evidence if the
+same file appears in two grades. The check uses the latest entry
 for each trial and skips errors discarded by `--retry-failed`.
 
 If you interrupt a batch during grading, workers finish their submitted
@@ -1865,6 +1865,9 @@ Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
 A second `trace_start` marks the trial `insufficient_evidence` even if both
 IDs and all counts match. The CSV still shows the observed token counts.
+Within one run, pairs sharing a session or trace file also receive
+`insufficient_evidence`. This applies to both same-stem pairs and worker
+copies matched through `session_map.json`.
 
 If a message, tool dispatch, audit snapshot, media load or compaction
 appears after `trace_end`, the CSV keeps the observed counts but reports
