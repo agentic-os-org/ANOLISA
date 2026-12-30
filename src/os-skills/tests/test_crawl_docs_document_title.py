@@ -31,6 +31,23 @@ class CrawlDocsDocumentTitleTests(unittest.TestCase):
         self.assertIsNotNone(data, output.getvalue())
         return data
 
+    def test_cached_title_prefers_the_selected_article_heading(self) -> None:
+        for container in ("markdown-body", "doc-content"):
+            with self.subTest(container=container):
+                data = self._extract(
+                    "<header><h1>Portal</h1></header>"
+                    f'<div class="{container}"><nav><h1>Menu</h1></nav>'
+                    "<h1> </h1><h1>Install<br><em>ANOLISA</em></h1><h1>Later</h1></div>"
+                )
+                self.assertEqual(data["title"], "Install ANOLISA")
+
+    def test_removed_navigation_does_not_supply_the_title(self) -> None:
+        data = self._extract(
+            "<title>Guide - Site</title>"
+            '<div class="markdown-body"><nav><h1>Menu</h1></nav>Steps</div>'
+        )
+        self.assertEqual(data["title"], "Guide")
+
     def test_heading_breaks_separate_words_in_the_saved_title(self) -> None:
         data = self._extract(
             '<h1><span>ANO</span>LISA<br>Quick <em>start<br/>guide</em></h1>'

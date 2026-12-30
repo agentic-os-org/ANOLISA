@@ -699,9 +699,9 @@ def _plain_title_line(text: str, *, strip_site_suffix: bool = False) -> str:
     return line.strip()
 
 
-def _extract_document_title(soup: Any) -> str:
-    """Return a single-line non-empty page title from <h1>, <title>, or default."""
-    for heading in soup.find_all('h1'):
+def _extract_document_title(soup: Any, article: Any) -> str:
+    """Prefer the saved article's heading over a page-wide banner."""
+    for heading in article.find_all("h1") + soup.find_all("h1"):
         # A heading is one line in the cache. Only explicit breaks need a
         # separator. Inline tags can split a word across several text nodes.
         for br in heading.find_all("br"):
@@ -745,9 +745,6 @@ def extract_markdown(html, url, final_url=None):
         ):
             tag.decompose()
 
-    # 提取标题
-    title = _extract_document_title(soup)
-
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
     last_mod = meta_modified.get('content', '') if meta_modified else ''
@@ -770,6 +767,8 @@ def extract_markdown(html, url, final_url=None):
     # 清理不需要的元素
     for tag in markdown_body.find_all(['script', 'style', 'nav', 'footer', 'header']):
         tag.decompose()
+
+    title = _extract_document_title(soup, markdown_body)
 
     # Icon-only anchors otherwise lose both their name and destination.
     # Insert plain text before the empty-page check and normal label escaping.
