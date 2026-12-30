@@ -18,12 +18,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
+from swe_runner.agents.input_manifest import CollectedInputManifest
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.common.models import AgentConfig, Settings, SWEInstance
-from swe_runner.run.io.input_manifest import write_input_manifest
+from swe_runner.run.io import input_manifest
+from swe_runner.run.io.input_manifest import build_input_manifest, selected_manifest_paths, write_input_manifest
 
 
 def _sha256_text(text: str) -> str:
@@ -206,3 +212,152 @@ def test_write_input_manifest_omits_openclaw_section_for_other_agents(tmp_path: 
     assert "openclaw_agents" not in data["files"]
     assert "openclaw_config" not in data["files"]
     assert "openclaw_profile_dir" not in data["files"]
+
+
+def _path_prepared(tmp_path: Path, instance_id: str = "path-case") -> PreparedAgentRun:
+    return PreparedAgentRun(
+        instance=SWEInstance(
+            instance_id=instance_id,
+            repo="org/project",
+            version="1",
+            base_commit="revision",
+            problem_statement="path safety",
+            patch="",
+            test_patch="",
+        ),
+        settings=Settings(
+            agent=AgentConfig(name="fixture", timeout=30, step_limit=1, workers=1),
+            output={"output_dir": tmp_path / "run"},
+        ),
+        work_dir=tmp_path / "repo",
+        prompt="path safety",
+        timeout=30,
+        max_turns=1,
+        base_revision="revision",
+        metadata={},
+    )
+
+
+def _stub_manifest_build() -> dict[str, str]:
+    return {"schema_version": "1", "instance_id": "path-case"}
+
+
+@pytest.mark.parametrize("slot", ("output", "manifests", "case"))
+def test_write_rejects_symlinked_destination_ancestors_before_build(
+    tmp_path: Path, slot: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    prepared = _path_prepared(tmp_path)
+    if slot == "output":
+        destination = tmp_path / "linked" / "nested"
+        destination.parent.symlink_to(outside, target_is_directory=True)
+    elif slot == "manifests":
+        destination = run_root
+        (run_root / "input-manifests").symlink_to(outside, target_is_directory=True)
+    else:
+        destination = run_root
+        case_dir = input_manifest._manifest_path(run_root, prepared.instance.instance_id).parent
+        case_dir.parent.mkdir(parents=True)
+        case_dir.symlink_to(outside, target_is_directory=True)
+
+    with patch("swe_runner.run.io.input_manifest.build_input_manifest", side_effect=_stub_manifest_build) as build:
+        with pytest.raises(ValueError, match="symlink path"):
+            write_input_manifest(destination, agent_name="fixture", prepared=prepared)
+        assert build.call_count == 0
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("relative_parts", (("run",), ("nested", "run"), ("a", "b", "run")))
+def test_write_allows_nested_real_destinations(tmp_path: Path, relative_parts: tuple[str, ...]) -> None:
+    destination = tmp_path.joinpath(*relative_parts)
+    prepared = _path_prepared(tmp_path)
+    with patch(
+        "swe_runner.run.io.input_manifest.build_input_manifest",
+        return_value=_stub_manifest_build(),
+    ):
+        written = write_input_manifest(destination, agent_name="fixture", prepared=prepared)
+    if len(relative_parts) > 1:
+        assert written.parent.parent.parent.is_relative_to(tmp_path)
+    assert written.is_file()
+    assert json.loads(written.read_text(encoding="utf-8")) == _stub_manifest_build()
+
+
+def test_write_rejects_broken_symlink_ancestor_without_creating_siblings(tmp_path: Path) -> None:
+    missing_target = tmp_path / "missing-target"
+    linked = tmp_path / "broken"
+    linked.symlink_to(missing_target, target_is_directory=True)
+    prepared = _path_prepared(tmp_path)
+    for candidate in (linked / "run", linked / "other" / "run"):
+        with patch("swe_runner.run.io.input_manifest.build_input_manifest") as build:
+            with pytest.raises(ValueError):
+                write_input_manifest(candidate, agent_name="fixture", prepared=prepared)
+            assert build.call_count == 0
+    assert not missing_target.exists()
+
+
+def test_write_revalidates_destination_after_creating_missing_directories(tmp_path: Path) -> None:
+    prepared = _path_prepared(tmp_path)
+    real_validate = input_manifest._validate_manifest_destination
+    with patch(
+        "swe_runner.run.io.input_manifest.build_input_manifest",
+        return_value=_stub_manifest_build(),
+    ), patch(
+        "swe_runner.run.io.input_manifest._validate_manifest_destination",
+        wraps=real_validate,
+    ) as validate:
+        write_input_manifest(tmp_path / "fresh" / "run", agent_name="fixture", prepared=prepared)
+    assert validate.call_count == 3
+    assert all(call.args[0].is_relative_to(tmp_path) for call in validate.call_args_list)
+
+
+def test_selected_manifest_paths_keeps_distinct_instance_id_paths(tmp_path: Path) -> None:
+    ids = ("project__one", "project__two", "project/three")
+    selected = selected_manifest_paths(tmp_path, ids)
+    for path, instance_id in selected.items():
+        if instance_id == "project/three":
+            assert path.name == "input_manifest.json"
+        assert path.parent.name.endswith(_sha256_text(instance_id))
+    assert tuple(selected.values()) == ids
+
+
+def test_build_input_manifest_sorts_extension_keys_for_stable_json(tmp_path: Path) -> None:
+    prepared = _path_prepared(tmp_path)
+    collected = CollectedInputManifest(
+        files={"z_file": {"path": "z"}, "a_file": {"path": "a"}},
+        sections={"z_section": {"value": 1}, "a_section": {"value": 2}},
+    )
+    with patch("swe_runner.run.io.input_manifest.collect_input_manifest", return_value=collected), patch(
+        "swe_runner.run.io.input_manifest._runner_git_info",
+        return_value={"repo_root": "/repo", "commit": "rev", "dirty": False, "status_porcelain_sha256": ""},
+    ):
+        payload = build_input_manifest(
+            agent_name="fixture",
+            prepared=prepared,
+            manifest_path=tmp_path / "input_manifest.json",
+        )
+    assert list(payload["files"]) == ["per_case_prompt", "builtin_skill", "a_file", "z_file"]
+    assert list(payload)[:8] == [
+        "schema_version", "manifest_path", "instance_id", "agent_name",
+        "dataset", "settings", "runtime", "prompt",
+    ]
+    assert list(payload)[-2:] == ["a_section", "z_section"]
+
+
+def test_write_records_the_exact_destination_path_in_payload(tmp_path: Path) -> None:
+    prepared = _path_prepared(tmp_path)
+    captured: dict[str, Path] = {}
+
+    def build(**kwargs: object) -> dict[str, str]:
+        captured["path"] = kwargs["manifest_path"]  # type: ignore[assignment]
+        return _stub_manifest_build()
+
+    destination = tmp_path / "nested" / "run"
+    with patch("swe_runner.run.io.input_manifest.build_input_manifest", side_effect=build):
+        written = write_input_manifest(destination, agent_name="fixture", prepared=prepared)
+    if os.name == "nt":
+        assert captured["path"].drive == written.drive
+    assert captured["path"] == written
+    assert written.is_relative_to(destination)

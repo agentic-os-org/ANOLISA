@@ -114,6 +114,48 @@ def _manifest_path(output_dir: Path, instance_id: str) -> Path:
     return output_dir / _INPUT_MANIFESTS_DIR / component / "input_manifest.json"
 
 
+def _manifest_path_ancestors(path: Path) -> tuple[Path, ...]:
+    """Return *path* and every lexical ancestor, including the filesystem root."""
+    ancestors: list[Path] = []
+    current = path
+    while True:
+        ancestors.append(current)
+        if current == current.parent:
+            return tuple(ancestors)
+        current = current.parent
+
+
+def _symlink_component(path: Path) -> Path | None:
+    """Find a symlink anywhere in a manifest destination path without following it."""
+    for component in _manifest_path_ancestors(path):
+        try:
+            if component.is_symlink():
+                return component
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect input manifest path component: {component}") from exc
+    return None
+
+
+def _validate_manifest_destination(
+    output_dir: Path, manifests_root: Path, manifest_path: Path
+) -> None:
+    """Reject symlinked ancestors before a manifest directory or file is created."""
+    for label, target in (
+        ("output_dir", output_dir),
+        ("input_manifests_dir", manifests_root),
+        ("input_manifest_path", manifest_path),
+    ):
+        symlink = _symlink_component(target)
+        if symlink is not None:
+            raise ValueError(f"Refusing to write input manifest through symlink path: {symlink}")
+        if label == "output_dir":
+            resolve_directory_path(target, label=label)
+        elif label == "input_manifests_dir":
+            resolve_directory_path(target, label=label)
+        else:
+            resolve_file_path(target, label=label)
+
+
 def dataset_row_digest(instance: SWEInstance) -> str:
     """Use the same canonical row for the input manifest and the saved result."""
     return sha256_bytes(canonical_json_bytes(instance.model_dump(mode="json")))
@@ -121,7 +163,13 @@ def dataset_row_digest(instance: SWEInstance) -> str:
 
 def selected_manifest_paths(output_dir: Path, instance_ids: Iterable[str]) -> dict[Path, str]:
     """Identify selected rows by their writer paths, independently of the saved IDs."""
-    return {_manifest_path(output_dir, instance_id): instance_id for instance_id in instance_ids}
+    selected: dict[Path, str] = {}
+    for instance_id in instance_ids:
+        path = _manifest_path(output_dir, instance_id)
+        if path in selected and selected[path] != instance_id:
+            raise ValueError(f"Manifest path collision for instance IDs {selected[path]!r} and {instance_id!r}")
+        selected[path] = instance_id
+    return selected
 
 
 def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifest_path: Path) -> dict[str, Any]:
@@ -142,7 +190,7 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         if settings.agent.use_skill
         else {"path": None, "exists": False},
     }
-    for file_key, file_value in agent_manifest.files.items():
+    for file_key, file_value in sorted(agent_manifest.files.items()):
         if file_key in _CORE_FILE_KEYS:
             logger.warning("INPUT_MANIFEST_RESERVED_FILE_KEY_IGNORED key=%s", file_key)
             continue
@@ -184,7 +232,7 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         "metadata": metadata,
         "runner": copy.deepcopy(_runner_git_info()),
     }
-    for section_key, section_value in agent_manifest.sections.items():
+    for section_key, section_value in sorted(agent_manifest.sections.items()):
         if section_key in _CORE_MANIFEST_KEYS:
             logger.warning("INPUT_MANIFEST_RESERVED_SECTION_IGNORED key=%s", section_key)
             continue
@@ -197,16 +245,14 @@ def write_input_manifest(output_dir: Path | str, *, agent_name: str, prepared: P
     resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
     path = _manifest_path(resolved_output_dir, prepared.instance.instance_id)
     manifests_root = resolved_output_dir / _INPUT_MANIFESTS_DIR
-    for target in (resolved_output_dir, manifests_root, path.parent, path):
-        if target.is_symlink():
-            raise ValueError(f"Refusing to write input manifest through symlink path: {target}")
-    resolve_directory_path(manifests_root, label="input_manifests_dir")
-    resolve_directory_path(path.parent, label="input_manifest_dir")
-    resolve_file_path(path, label="input_manifest_path")
+    _validate_manifest_destination(resolved_output_dir, manifests_root, path)
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)
     serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
+    # Collectors may create or replace paths while building their records.
+    _validate_manifest_destination(resolved_output_dir, manifests_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _validate_manifest_destination(resolved_output_dir, manifests_root, path)
     fd, temporary_path = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",

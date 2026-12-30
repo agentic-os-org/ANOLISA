@@ -17,3 +17,22 @@ Each collector receives the result metadata as a read-only
 
 The input-manifest collector registry (`collect_input_manifest()`) shares the
 same read-only view, so both extension points have one contract.
+
+## Input-manifest destination safety
+
+The runner writes one manifest per instance under `input-manifests/`.
+
+- Destination components are inspected without following symlinks.
+- The output directory, manifest root, instance directory, and file ancestors
+  must all be regular filesystem paths.
+- A symlink in any ancestor is rejected before collector output is serialized.
+- The destination is checked again after collectors return and after missing
+  directories are created. This protects the atomic replace from a path that
+  changed during manifest construction.
+- A rejected destination leaves the existing manifest and external link target
+  untouched.
+- Extension file and section keys are emitted in sorted order after reserved
+  core keys have been applied, which makes equivalent manifests reproducible.
+
+The detailed behavior and examples are documented in
+`references/input-manifest-contract.md`.
