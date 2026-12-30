@@ -356,6 +356,55 @@ tool_endpoints:
     assert mgr.tool_endpoints[0]["endpoint_method"] == "GET"
 
 
+@pytest.mark.parametrize(
+    ("tools_yaml", "message"),
+    [
+        (
+            """  - input_schema:
+        type: object
+        properties:
+          query:
+            type: string
+""",
+            "requires a non-empty string 'name'",
+        ),
+        (
+            """  - name: lookup
+    input_schema:
+      type: object
+      properties:
+        user-id:
+          type: string
+""",
+            "invalid input_schema.properties names",
+        ),
+        (
+            """  - name: lookup
+    input_schema:
+      type: object
+      properties: not-a-map
+""",
+            "input_schema.properties must be a mapping",
+        ),
+    ],
+)
+def test_manager_rejects_invalid_tools_before_start(
+    tmp_path: Path, tools_yaml: str, message: str
+) -> None:
+    task_yaml = _write_yaml(
+        tmp_path,
+        "services:\n"
+        "  - name: svc\n"
+        "    port: 9100\n"
+        "    command: python svc.py\n"
+        "tools:\n"
+        f"{tools_yaml}",
+    )
+
+    with pytest.raises(ValueError, match=message):
+        MockServiceManager(task_yaml)
+
+
 def test_manager_start_all_cleans_up_on_error_and_stop_all_is_fault_tolerant(
     tmp_path: Path, monkeypatch
 ) -> None:
