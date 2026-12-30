@@ -25,11 +25,52 @@ missing_value() {
 }
 
 has_control_chars() {
+  local value="${1:-}"
   local LC_ALL=C
-  case "$1" in
-    *[[:cntrl:]]*) return 0 ;;
-  esac
-  return 1
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+
+  if [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]]; then
+    return 0
+  fi
+  if [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+    return 0
+  fi
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in
+        [$'\x80'-$'\xbf']) ;;
+        *) return 0 ;;
+      esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        if [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; then
+          return 0
+        fi
+        lo=0
+        hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x20'-$'\x7e']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  if [ "$need" -eq 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 is_blank() {
@@ -48,6 +89,19 @@ check_value() {
   esac
   if has_control_chars "$value"; then
     echo "$option must not contain control characters" >&2
+    return 2
+  fi
+  return 0
+}
+
+validate_bin() {
+  local bin="$1"
+  if is_blank "$bin"; then
+    echo "clawhub.sh: CLAWHUB_BIN must not be blank" >&2
+    return 2
+  fi
+  if has_control_chars "$bin"; then
+    echo "CLAWHUB_BIN must not contain control characters" >&2
     return 2
   fi
   return 0
@@ -150,6 +204,10 @@ main() {
       fi
       before_args+=(--registry "$CLAWHUB_REGISTRY")
     fi
+  fi
+
+  if ! validate_bin "$CLAWHUB_BIN"; then
+    return 2
   fi
 
   "$CLAWHUB_BIN" ${before_args[@]+"${before_args[@]}"} ${dd_args[@]+"${dd_args[@]}"}
