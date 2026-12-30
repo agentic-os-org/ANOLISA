@@ -36,7 +36,7 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--write", action="store_true", help="Update each manifest's Skill list."
     )

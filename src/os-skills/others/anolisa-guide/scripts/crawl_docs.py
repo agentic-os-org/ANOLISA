@@ -1857,7 +1857,7 @@ def main(argv=None):
     """主函数"""
     import argparse
     
-    parser = argparse.ArgumentParser(description='ANOLISA 文档爬取脚本')
+    parser = argparse.ArgumentParser(description='ANOLISA 文档爬取脚本', allow_abbrev=False)
     parser.add_argument('--output-dir', type=str, help='指定输出目录（默认使用用户缓存目录）')
     args = parser.parse_args(argv)
 

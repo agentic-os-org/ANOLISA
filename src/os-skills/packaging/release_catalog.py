@@ -148,14 +148,14 @@ def check_payload(source: Path, released: List[Path]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action")
     commands.required = True  # Python 3.6 does not accept required as a keyword.
-    commands.add_parser("paths").add_argument("source", type=Path)
-    manifest = commands.add_parser("manifest")
+    commands.add_parser("paths", allow_abbrev=False).add_argument("source", type=Path)
+    manifest = commands.add_parser("manifest", allow_abbrev=False)
     manifest.add_argument("source", type=Path)
     manifest.add_argument("output", type=Path)
-    staging = commands.add_parser("stage")
+    staging = commands.add_parser("stage", allow_abbrev=False)
     staging.add_argument("source", type=Path)
     staging.add_argument("destination", type=Path)
     staging.add_argument("--layout", required=True, choices=("source", "flat"))
