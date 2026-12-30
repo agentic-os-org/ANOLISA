@@ -161,6 +161,54 @@ def test_invalid_measurements_preserve_existing_export(tmp_path: Path, field: st
     assert not (out / "batch/summary.csv").exists()
 
 
+@pytest.mark.parametrize(
+    ("field", "literal"),
+    [
+        ("input_tokens", "8.0000000000000001"),
+        ("output_tokens", "-1e-400"),
+        ("input_tokens", "1e-400"),
+        ("output_tokens", "9007199254740992.5"),
+    ],
+)
+def test_rounded_tokens_cannot_replace_a_report(
+    tmp_path: Path, field: str, literal: str
+) -> None:
+    src, out = tmp_path / "batch", tmp_path / "out"
+    src.mkdir()
+    (out / "batch").mkdir(parents=True)
+    saved = out / "batch/report.json"
+    saved.write_bytes(b"previous report")
+    (src / "batch_results.json").write_text(
+        '[{"task_id":"T","trials":[{},{"' + field + '":' + literal + "}]}]",
+        encoding="utf-8",
+    )
+    result = run_analyze(src, out)
+    assert result.returncode == 1
+    assert f"task[0].trials[1].{field}".encode() in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert saved.read_bytes() == b"previous report"
+    assert not (out / "batch/summary.csv").exists()
+
+
+def test_report_preserves_whole_token_literals(tmp_path: Path) -> None:
+    src, out = tmp_path / "batch", tmp_path / "out"
+    src.mkdir()
+    (src / "batch_results.json").write_text(
+        '[{"task_id":"T","trials":[{"input_tokens":9007199254740993.0,'
+        '"output_tokens":8.1e1,"wall_time_s":2.5,"task_score":0.75}]}]',
+        encoding="utf-8",
+    )
+    result = run_analyze(src, out)
+    assert result.returncode == 0, result.stderr
+    report = json.loads((out / "batch/report.json").read_text(encoding="utf-8"))
+    trial = report["tasks"][0]["trials"][0]
+    assert trial["input_tokens"] == 9007199254740993
+    assert trial["output_tokens"] == 81
+    assert trial["task_score"] == 0.75
+    assert report["summary"]["total_tokens"] == 9007199254741074
+    assert report["summary"]["total_time_s"] == 2.5
+
+
 def test_repeated_pass_cannot_replace_an_export(tmp_path: Path) -> None:
     src, out = tmp_path / "batch", tmp_path / "out"
     src.mkdir()

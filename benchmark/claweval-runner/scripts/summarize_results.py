@@ -52,6 +52,7 @@ from report_formatting import (
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
     index_trial_report,
+    load_batch_results,
     render_csv as render_csv,
     render_table as render_table,
     reported_pass_percentage,
@@ -177,9 +178,7 @@ def _reject_constant(value: str) -> None:
 
 def load_data(path):
     with open(path, encoding="utf-8-sig") as f:
-        return json.load(
-            f, object_pairs_hook=unique_batch_fields, parse_constant=_reject_constant
-        )
+        return load_batch_results(f, parse_constant=_reject_constant)
 
 
 def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -> dict:

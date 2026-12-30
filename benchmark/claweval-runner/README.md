@@ -2274,6 +2274,9 @@ Both tools check trial usage before replacing a report. Use nonnegative
 whole numbers for `input_tokens` and `output_tokens` (`8.0` is accepted)
 and finite nonnegative seconds for `wall_time_s`. Omit unknown values or
 use `null` to display `N/A`. A measured zero stays zero.
+Both tools check token counts using the digits in `batch_results.json`.
+For example, `8.0000000000000001` is fractional and stops the export,
+while `9007199254740993.0` contributes exactly `9007199254740993` tokens.
 
 In both tools, the table and CSV keep extra digits for Task Score, Avg Score,
 Pass@1 and PassHatK when rounding would make a different value look like
