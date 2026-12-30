@@ -699,7 +699,8 @@ Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件
 （`resolve_builtin_skill_path`、`resolve_custom_prompt_path` 与
 `validate_prompt_resources`）会拒绝非目录技能子目录、目录形态的目标文件以及目录内
 悬空符号链接；`write_input_manifest` 会在执行 git 元数据采集前拒绝
-`input-manifests` 下的文件/目录路径冲突；`load_dataset` 也会在调用 HuggingFace
+`input-manifests` 下的文件/目录路径冲突，并拒绝输出目录、`input-manifests`、
+实例目录或清单文件上的符号链接与目录联接（junction）；`load_dataset` 也会在调用 HuggingFace
 `datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径，并拒绝缺失的本地
 `.json`、`.jsonl` 或 `.parquet` 路径；`openclaw_sqlite`
 用量读取接口（`read_store_usage`、`find_agent_stores`、`read_profiles_usage` 与

@@ -29,7 +29,7 @@ from typing import Any
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.input_manifest import collect_input_manifest
 from swe_runner.common.models import SWEInstance
-from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
+from swe_runner.common.path_validation import is_link_or_junction, resolve_directory_path, resolve_file_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.io.manifest_records import (
     canonical_json_bytes,
@@ -126,10 +126,10 @@ def _manifest_path_ancestors(path: Path) -> tuple[Path, ...]:
 
 
 def _symlink_component(path: Path) -> Path | None:
-    """Find a symlink anywhere in a manifest destination path without following it."""
+    """Find a symlink or junction anywhere in a manifest destination path."""
     for component in _manifest_path_ancestors(path):
         try:
-            if component.is_symlink():
+            if is_link_or_junction(component):
                 return component
         except OSError as exc:
             raise ValueError(f"Cannot inspect input manifest path component: {component}") from exc
@@ -147,7 +147,7 @@ def _validate_manifest_destination(
     ):
         symlink = _symlink_component(target)
         if symlink is not None:
-            raise ValueError(f"Refusing to write input manifest through symlink path: {symlink}")
+            raise ValueError(f"Refusing to write input manifest through symlink path or junction: {symlink}")
         if label == "output_dir":
             resolve_directory_path(target, label=label)
         elif label == "input_manifests_dir":
