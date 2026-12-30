@@ -378,20 +378,34 @@ def validate_task_grade(task: dict[str, Any]) -> None:
     """Check reported grades for one task using the runner's scored attempts."""
     trials = [] if task.get("error") else task.get("trials", [])
     scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
-    if any(type(score) not in (int, float) for score in scores):
-        return  # Other tasks may still have complete evidence.
+    average = task.get("avg_score")
+    passed = task.get("avg_passed")
+    if (not trials and not task.get("error")) or any(
+        type(score) not in (int, float) for score in scores
+    ):
+        # The runner applies its cutoff to the published average. That
+        # comparison survives archiving even when the raw mean is lost.
+        if average is None or passed is None:
+            return
+        if type(average) not in (int, float) or not (
+            -sys.float_info.max <= average <= sys.float_info.max
+        ):
+            raise ValueError(f"invalid avg_score for task {task['task_id']!r}")
+        if passed != (average >= 0.75):
+            raise ValueError(
+                f"avg_passed disagrees with avg_score for task {task['task_id']!r}"
+            )
+        return
     # aggregate_trials uses zero when every trial errored and otherwise
     # applies the pass threshold to the rounded mean.
     try:
         expected = round(math.fsum(scores) / len(scores), 4) if scores else 0.0
     except OverflowError as exc:
         raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
-    average = task.get("avg_score")
     if average is not None and (
         type(average) not in (int, float) or average != expected
     ):
         raise ValueError(f"avg_score disagrees with trials for task {task['task_id']!r}")
-    passed = task.get("avg_passed")
     if passed is not None and passed != (expected >= 0.75):
         raise ValueError(f"avg_passed disagrees with trials for task {task['task_id']!r}")
 

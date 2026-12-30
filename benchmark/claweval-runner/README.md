@@ -1691,8 +1691,9 @@ missing or the results include unrequested tasks.
 With `trial_score_sum` set to `fsum`, Phase 2 also checks each requested
 ce-runner task's `avg_score` and `avg_passed` when present. It rounds the
 mean of the non-error scores to four decimals before applying the `0.75`
-threshold. An all-error task scores zero. A missing score skips only that
-task's grade check, even when the batch omits its average.
+threshold. An all-error task scores zero. If individual scores are missing,
+Phase 2 still checks a recorded verdict against the task's saved average
+when both fields are available.
 
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
@@ -2130,8 +2131,10 @@ the task error before exporting. A batch error count alone does not
 imply that every attempt failed.
 
 The runner rounds the mean to four decimal places before applying the
-0.75 cutoff. If one task lacks score details, the analyzer can still
-check the other tasks.
+0.75 cutoff. If trial rows or individual scores were removed, the analyzer
+still checks that `avg_passed` agrees with the saved `avg_score` when both
+are present. For example, `0.7499` requires `false` and `0.75` requires
+`true`. Missing fields stay unknown.
 
 In the same runner archives, a task with N trial rows and C passes reports
 `pass_at_1` as C/N and `pass_hat_k` as (C/N) raised to the Nth power.

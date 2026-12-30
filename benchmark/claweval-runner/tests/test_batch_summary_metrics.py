@@ -195,9 +195,32 @@ def test_task_verdict_uses_rounded_valid_scores_even_in_a_partial_batch(
     with pytest.raises(ValueError, match="avg_passed"):
         _check(tmp_path, module, data, summary)
 
-    # A missing score leaves the task verdict undecidable.
+    # The runner uses the saved average directly for its cutoff.
     del task["trials"][0]["task_score"]
+    with pytest.raises(ValueError, match="avg_passed.*avg_score"):
+        _check(tmp_path, module, data, summary)
+    del task["avg_score"]
     _check(tmp_path, module, data, summary)
+
+
+@pytest.mark.parametrize("detail", [{}, {"trials": []}, {"trials": [{}, {}]}])
+@pytest.mark.parametrize(("average", "passed"), [(0.7499, False), (0.75, True)])
+def test_retained_average_still_determines_the_task_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    detail: dict,
+    average: float,
+    passed: bool,
+) -> None:
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    task = {"task_id": "A", "avg_score": average, "error": None, **detail}
+    _check(tmp_path, module, [task], summary)
+    _check(tmp_path, module, [dict(task, avg_passed=passed)], summary)
+    stale = dict(task, avg_passed=not passed)
+    with pytest.raises(ValueError, match="avg_passed.*avg_score.*task 'A'"):
+        _check(tmp_path, module, [stale], summary)
+    _check(tmp_path, module, [stale], {"trials_per_task": 2})
 
 
 @pytest.mark.parametrize(("field", "stale"), [("avg_score", 1.0), ("avg_passed", True)])
@@ -218,9 +241,23 @@ def test_all_errored_trials_rule_out_a_passing_grade(
     with pytest.raises(ValueError, match=f"{field}.*task 'failed'"):
         _check(tmp_path, module, [task], summary)
 
-    # Without trial rows or the runner's scoring convention, the grade is unknown.
-    _check(tmp_path, module, [dict(task, trials=[])], summary)
+    # With no trial rows the grade cannot be recomputed, but the two
+    # retained fields still contradict each other under the runner rule.
+    with pytest.raises(ValueError, match="avg_passed.*avg_score"):
+        _check(tmp_path, module, [dict(task, trials=[])], summary)
+    archived = dict(task, trials=[], avg_score=1, avg_passed=True)
+    _check(tmp_path, module, [archived], summary)
     _check(tmp_path, module, [task], {"trials_per_task": 2})
+
+
+@pytest.mark.parametrize("average", [True, "0.8", float("inf"), float("nan")])
+def test_archived_verdict_needs_a_numeric_average(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, average: object
+) -> None:
+    task = {"task_id": "A", "avg_score": average, "avg_passed": True}
+    summary = {"trials_per_task": 1, "trial_score_sum": "fsum"}
+    with pytest.raises(ValueError, match="invalid avg_score.*task 'A'"):
+        _check(tmp_path, _analyze(monkeypatch), [task], summary)
 
 
 @pytest.mark.parametrize(
