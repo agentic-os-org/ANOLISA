@@ -39,6 +39,29 @@ class _ReportConfigError(ValueError):
     pass
 
 
+def _mapping_key_entry(loader: yaml.SafeLoader, key_node, deep, first_lines: dict[str, int]) -> tuple[str, int]:
+    key = loader.construct_object(key_node, deep=deep)
+    line = key_node.start_mark.line + 1
+    if not isinstance(key, str):
+        raise _ReportConfigError(
+            f"Mapping keys must be strings, got {type(key).__name__} at line {line}"
+        )
+    if key in first_lines:
+        raise _ReportConfigError(
+            f"Duplicate key {key!r} at line {line} (first defined at line {first_lines[key]})"
+        )
+    return key, line
+
+
+def _merge_key_line(key_node, previous_line: int | None) -> int:
+    line = key_node.start_mark.line + 1
+    if previous_line is not None:
+        raise _ReportConfigError(
+            f"Duplicate merge key at line {line} (first defined at line {previous_line})"
+        )
+    return line
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_object(self, node, deep=False):
         try:
@@ -67,23 +90,14 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         if id(node) in validated:
             return
         validated.add(id(node))
-        first_lines = {}
+        first_lines: dict[str, int] = {}
+        merge_line: int | None = None
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                merge_line = _merge_key_line(key_node, merge_line)
                 self._validate_merge_node(value_node, deep, seen)
                 continue
-            key = self.construct_object(key_node, deep=deep)
-            line = key_node.start_mark.line + 1
-            if not isinstance(key, str):
-                raise _ReportConfigError(
-                    f"Mapping keys must be strings, got {type(key).__name__} "
-                    f"at line {line}"
-                )
-            if key in first_lines:
-                raise _ReportConfigError(
-                    f"Duplicate key {key!r} at line {line} "
-                    f"(first defined at line {first_lines[key]})"
-                )
+            key, line = _mapping_key_entry(self, key_node, deep, first_lines)
             first_lines[key] = line
 
     def construct_mapping(self, node, deep=False):
@@ -125,6 +139,32 @@ def _resolve_config_file(config_path: str | os.PathLike[str]) -> Path:
         raise ValueError(str(exc)) from exc
 
 
+def _load_config_mapping(config_file: Path) -> dict[str, Any]:
+    try:
+        with config_file.open(encoding="utf-8") as handle:
+            config = yaml.load(handle, Loader=_UniqueKeyLoader)
+    except _ReportConfigError as exc:
+        raise ValueError(f"Invalid report configuration {config_file}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid report configuration {config_file}: invalid UTF-8") from exc
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValueError(
+            f"Invalid report configuration {config_file}: invalid YAML{location}"
+        ) from exc
+    except RecursionError as exc:
+        raise ValueError(f"Report configuration {config_file} is nested too deeply to load") from exc
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Report configuration {config_file} must contain a YAML mapping "
+            f"at the root, got {type(config).__name__}"
+        )
+    return config
+
+
 def _mapping_section(
     config: dict[str, Any], name: str, config_file: Path
 ) -> dict[str, Any]:
@@ -164,32 +204,7 @@ def resolve_report_configuration(
 
     if config_path is not None:
         config_file = _resolve_config_file(config_path)
-        try:
-            with config_file.open(encoding="utf-8") as handle:
-                config = yaml.load(handle, Loader=_UniqueKeyLoader)
-        except _ReportConfigError as exc:
-            raise ValueError(
-                f"Invalid report configuration {config_file}: {exc}"
-            ) from exc
-        except yaml.YAMLError as exc:
-            mark = getattr(exc, "problem_mark", None)
-            location = (
-                f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-            )
-            raise ValueError(
-                f"Invalid report configuration {config_file}: invalid YAML{location}"
-            ) from exc
-        except RecursionError as exc:
-            raise ValueError(
-                f"Report configuration {config_file} is nested too deeply to load"
-            ) from exc
-        if config is None:
-            config = {}
-        if not isinstance(config, dict):
-            raise ValueError(
-                f"Report configuration {config_file} must contain a YAML mapping "
-                f"at the root, got {type(config).__name__}"
-            )
+        config = _load_config_mapping(config_file)
         judge = _mapping_section(config, "judge", config_file)
         defaults = _mapping_section(config, "defaults", config_file)
         for judge_key, result_key in (
