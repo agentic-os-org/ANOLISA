@@ -512,6 +512,31 @@ def test_resume_rejects_invalid_saved_sandbox_image(
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
 
 
+@pytest.mark.parametrize("kind", ["directory", "broken_link", "valid_link"])
+def test_present_checkpoint_takes_precedence_over_stale_results(tmp_path: Path, kind: str) -> None:
+    checkpoint = tmp_path / "batch_checkpoint.json"
+    stale = _trial_entry("T001", 1, score=0.2, passed=False)
+    batch_resume.atomic_write_json(
+        tmp_path / "batch_results.json", [{"task_id": "T001", "trials": [stale["trial"]]}]
+    )
+    if kind == "directory":
+        checkpoint.mkdir()
+    else:
+        checkpoint.symlink_to("saved.json")
+
+    if kind == "valid_link":
+        batch_resume.atomic_write_json(
+            tmp_path / "saved.json",
+            {"schema_version": 1, "trials_per_task": 1, "entries": [_trial_entry("T001", 1)]},
+        )
+        retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+        assert retained[0]["trial"]["task_score"] == 0.85
+        assert pending == {"T001": []}
+    else:
+        with pytest.raises(ValueError, match=r"batch_checkpoint\.json"):
+            batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
 def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Path) -> None:
     legacy_results = [
         {
