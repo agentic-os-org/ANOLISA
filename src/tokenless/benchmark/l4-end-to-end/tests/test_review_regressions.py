@@ -708,7 +708,10 @@ def test_evaluation_complete_treats_null_outcome_lists_as_empty(
     assert solve.evaluation_complete(str(run_dir), str(cell_root), "run-1")
 
 
-@pytest.mark.parametrize("mode", ["unreadable", "mismatch", "success", "mv-failed"])
+@pytest.mark.parametrize(
+    "mode",
+    ["unreadable", "mismatch", "success", "mktemp-failed", "mv-failed", "directory"],
+)
 def test_report_retry_cannot_reuse_old_report(tmp_path: Path, mode: str) -> None:
     out = tmp_path / "arm-b"
     out.mkdir()
@@ -717,7 +720,10 @@ def test_report_retry_cannot_reuse_old_report(tmp_path: Path, mode: str) -> None
         "revision": "old",
     }
     report = out / "report.json"
-    report.write_text(json.dumps(stale))
+    if mode == "directory":
+        report.mkdir()
+    else:
+        report.write_text(json.dumps(stale))
     runner = tmp_path / "runner"
     runner.write_text("""#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -733,6 +739,7 @@ exit 0
     begin = re.search(r"    local report_(?:started|candidate)\n", source).start()
     end = source.index("\n}", begin)
     harness = (
+        'if [ "$REPORT_MODE" = mktemp-failed ]; then mktemp() { return 1; }; fi\n'
         'if [ "$REPORT_MODE" = mv-failed ]; then mv() { return 1; }; fi\n'
         'note() { printf "%s\\n" "$*"; }; run_report() { local ok=1 arm=b;\n'
         + source[begin:end]
@@ -751,13 +758,41 @@ exit 0
             REPORT_MODE=mode,
         ),
     )
-    assert result.returncode == int(mode in ("unreadable", "mv-failed")), result.stderr
+    publication_failed = mode in ("mktemp-failed", "mv-failed", "directory")
+    failed = mode == "unreadable" or publication_failed
+    assert result.returncode == int(failed), result.stderr
     assert ("token-report instance exclusions" in result.stdout) == (mode == "mismatch")
-    if mode == "mv-failed":
-        assert json.loads(report.read_text()) == stale
+    if publication_failed:
+        if mode == "directory":
+            assert not list(report.iterdir())
+        else:
+            assert json.loads(report.read_text()) == stale
+        # Feed the real writer's notice to the reader, as in a failed sweep.
+        repeat = write_flagged_repeat(tmp_path, result.stdout.strip(), bad_agrees=True)
+        rejected = repeat / "arm-b" / "report.json"
+        rejected.unlink()
+        if mode == "directory":
+            rejected.mkdir()
+        analysis = load_analysis()
+        analysis.ARMS = ["a", "b"]
+        runs, hosts = str(tmp_path), {"host1": "host1"}
+        clean = analysis.guard_clean(runs, hosts, 1)
+        assert clean["host1"] == {"a": 1, "b": 0}
+        pools = analysis.paired_pools(runs, hosts, clean, ["b"])
+        assert pools["guard_clean_pool"]["b"]["n"] == 0
+        assert pools["salvage_all_hosts_pool"]["b"]["n"] == 0
+        totals = analysis.totals(runs, hosts, clean)
+        assert totals["b"]["host_cells_without_report"] == ["host1"]
+        assert totals["b"]["prompt_tokens"] is None
+        if mode == "directory":
+            with pytest.raises(IsADirectoryError):
+                analysis.load_arm(runs, hosts, "host1", "b")
+        assert not list(out.glob(".token-report.*"))
     elif mode == "unreadable":
         assert json.loads(report.read_text()) == stale
-        assert "token-report refused arm b" in result.stdout
+        assert (
+            f"token-report refused arm b; see {tmp_path / 'summary'}" in result.stdout
+        )
     else:
         assert json.loads(report.read_text())["revision"] == "new"
 

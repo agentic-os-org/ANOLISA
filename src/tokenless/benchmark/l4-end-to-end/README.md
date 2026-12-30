@@ -521,6 +521,14 @@ may omit the list, but an explicit list must contain only nonempty instance
 IDs. The `instances` field must be an object when present. Recomputing
 disputed totals requires this object even if the list names only absent
 IDs. Correct malformed entries before rerunning the analysis.
+
+If a sweep cannot stage or publish an arm's token report, it records
+`GUARD FAILED` in that arm's summary and exits unsuccessfully. The clean
+pool excludes that cell. For a refused cell, a missing report, a dangling
+link or a directory at `report.json` is listed in `host_cells_without_report`.
+Invalid JSON and permission errors still stop analysis. Check the sweep
+summary and output directory, then rerun the affected arm.
+
 In `totals_by_arm`, the token counts, request counts and cache shares pool
 every host cell that produced a `report.json` (regardless of
 `guard_clean_map`) over its retained billing instances.
