@@ -281,7 +281,9 @@ def write_summary(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Summarize batch evaluation results.")
+    parser = argparse.ArgumentParser(
+        description="Summarize batch evaluation results.", allow_abbrev=False
+    )
     parser.add_argument("--input", "-i", default=None,
                         help="Path to batch_results.json (default: latest trace dir)")
     parser.add_argument("--config", "-c", default=None,

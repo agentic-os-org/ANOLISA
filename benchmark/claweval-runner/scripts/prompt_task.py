@@ -257,6 +257,7 @@ def main():
     _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Send a prompt to an agent in a task environment and print the response",
+        allow_abbrev=False,
     )
     parser.add_argument("task", nargs="?", default=DEFAULT_TASK,
                         help=f"Task ID (default: {DEFAULT_TASK})")
