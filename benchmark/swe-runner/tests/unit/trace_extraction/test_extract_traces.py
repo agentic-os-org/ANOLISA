@@ -1404,6 +1404,8 @@ def test_command_lookups_are_not_tool_invocations(
         ("/opt/venv/bin/python3 -u -m pytest", (1, 0, 0)),
         ("env FOO=1 /usr/bin/git diff", (0, 1, 0)),
         ("command -p pytest -q", (1, 0, 0)),
+        ("rtk pytest -q", (1, 0, 0)),
+        ("tokenless rtk git diff", (0, 1, 0)),
     ],
 )
 def test_tool_executables_are_matched_only_at_command_position(

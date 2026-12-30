@@ -685,6 +685,13 @@ def _normalize_command(masked: str) -> str:
                 tokens = tokens[1:]
                 break
             tokens = tokens[1:]
+    while tokens and tokens[0].rsplit("/", 1)[-1] in {"rtk", "tokenless"}:
+        tokens = tokens[1:]
+        while tokens and tokens[0].startswith("-"):
+            if tokens[0] == "--":
+                tokens = tokens[1:]
+                break
+            tokens = tokens[1:]
     if not tokens:
         return ""
     tokens[0] = tokens[0].rsplit("/", 1)[-1]
