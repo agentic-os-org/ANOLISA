@@ -63,6 +63,12 @@ main() {
         dd_args+=("$arg")
         continue
         ;;
+      "")
+        if [ -z "$cmd" ]; then
+          usage >&2
+          return 2
+        fi
+        ;;
       --dir) has_dir=1; expect_value="--dir" ;;
       --registry) has_registry=1; expect_value="--registry" ;;
       --workdir|--site) expect_value="$arg" ;;

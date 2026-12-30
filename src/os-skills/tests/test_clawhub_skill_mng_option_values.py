@@ -126,6 +126,21 @@ class ClawhubOptionValueTests(unittest.TestCase):
             ["--dir=/custom --registry=https://registry.example.test list"],
         )
 
+    def test_empty_command_token_is_rejected_before_invocation(self) -> None:
+        for args in (("", "search"), ("--dir", "/tmp", "")):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                proc, calls = run_wrapper(Path(tmp).resolve(), self.bash, *args)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("Usage:", proc.stderr)
+                self.assertEqual(calls, [])
+
+    def test_empty_arguments_after_command_are_forwarded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, calls = run_wrapper(Path(tmp).resolve(), self.bash, "search", "")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("search "))
+
 
 if __name__ == "__main__":
     unittest.main()
