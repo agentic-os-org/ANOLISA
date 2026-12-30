@@ -89,3 +89,38 @@ def test_invalid_since_is_a_usage_error_without_traceback(tmp_path: Path) -> Non
     assert "Traceback" not in res.stderr
     assert "--since" in res.stderr
     assert not out_path.exists()
+
+
+def test_deep_and_huge_proxy_lines_are_skipped(tmp_path: Path) -> None:
+    log_path = tmp_path / "proxy.jsonl"
+    depth = 20000
+    log_path.write_text(
+        "[" * depth + "]" * depth + "\n"
+        + "[" + "9" * 5000 + "]\n"
+        + json.dumps(_make_proxy_entry("after_deep", "2026-12-04T00:00:01Z"))
+        + "\n",
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "results.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--arm",
+            "c",
+            "--since",
+            "2026-12-04T00:00:00Z",
+            "--proxy-log",
+            str(log_path),
+            "--min-chars",
+            "0",
+            "--output",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(out_path.read_text(encoding="utf-8"))
+    assert [row["call_id"] for row in data["rows"]] == ["after_deep"]

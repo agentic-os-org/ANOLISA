@@ -273,28 +273,40 @@ def pair_tool_results(
     return changed, len(original) - len(pairs)
 
 
+def _decode_proxy_entry(line: str) -> dict | None:
+    """Decode one proxy log line, skipping malformed or oversized JSON."""
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _proxy_entry_time(entry: dict) -> datetime.datetime | None:
+    """Return a timezone-aware timestamp for proxy entries, if valid."""
+    stamp = entry.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return when.replace(tzinfo=datetime.timezone.utc)
+    return when
+
+
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
 ) -> tuple[list[dict], int]:
     out = []
     unpaired = 0
     for line in path.read_text(errors="replace").splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
+        entry = _decode_proxy_entry(line)
+        if entry is None:
             continue
-        if not isinstance(entry, dict):
-            continue
-        stamp = entry.get("timestamp")
-        if not isinstance(stamp, str):
-            continue
-        try:
-            when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
-        if when < since:
+        when = _proxy_entry_time(entry)
+        if when is None or when < since:
             continue
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
