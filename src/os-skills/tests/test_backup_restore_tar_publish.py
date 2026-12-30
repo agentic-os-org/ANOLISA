@@ -67,7 +67,7 @@ def _block(doc: str, heading: str) -> str:
 class BackupArchivePublishTests(unittest.TestCase):
     def _run(
         self, doc, heading, pattern, *, seed=None, tar_rc=0, verify_rc=0,
-        sqlite_rc=0, source=None, home=None,
+        sqlite_rc=0, source=None, home=None, tar_options=None,
     ):
         tmp = tempfile.TemporaryDirectory(prefix="backup-publish-")
         self.addCleanup(tmp.cleanup)
@@ -112,6 +112,8 @@ class BackupArchivePublishTests(unittest.TestCase):
             "HOME": str(home), "USER": "alice", "PATH": f"{stubs}:/usr/bin:/bin", "REAL_TAR": REAL_TAR,
             "TAR_RC": str(tar_rc), "VERIFY_RC": str(verify_rc), "SQLITE_RC": str(sqlite_rc),
         }
+        if tar_options is not None:
+            env["TAR_OPTIONS"] = tar_options
         result = subprocess.run(
             [BASH, "-c", script], cwd=root, env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=30,
@@ -128,6 +130,21 @@ class BackupArchivePublishTests(unittest.TestCase):
                 rc = {"tar_rc": 2} if tool == "tar" else {"sqlite_rc": 1}
                 result, old, archives, staged = self._run(doc, heading, pattern, seed=final, **rc)
                 self.assertEqual(result.returncode, 2 if tool == "tar" else 1, result.stdout + result.stderr)
+                self.assertEqual(old.read_bytes(), b"previous")
+                self.assertEqual(archives, [old])
+                self.assertEqual(staged, [])
+
+    def test_inherited_tar_options_preserve_previous_archive(self) -> None:
+        for doc, heading, pattern, tool, final in CASES:
+            if tool != "tar":
+                continue
+            with self.subTest(doc=doc, heading=heading):
+                result, old, archives, staged = self._run(
+                    doc, heading, pattern, seed=final, tar_options="--no-recursion"
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("TAR_OPTIONS", result.stderr)
+                self.assertNotIn("rotation-called", result.stdout)
                 self.assertEqual(old.read_bytes(), b"previous")
                 self.assertEqual(archives, [old])
                 self.assertEqual(staged, [])
