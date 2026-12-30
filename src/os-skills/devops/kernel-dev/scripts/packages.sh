@@ -16,9 +16,14 @@ version_line() {
 }
 
 gcc_meets_minimum() {
-    # Ignore distribution versions in e.g. gcc (Ubuntu 9.5.0-1~22.04) 9.5.0.
-    local gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+(\([^)]*\)[[:space:]]+)?([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
-    [[ $1 =~ $gcc_banner ]] && [ "${BASH_REMATCH[4]}" -ge 10 ]
+    # Ignore distribution versions including nested vendor parens, e.g.
+    # arm-none-eabi-gcc (Arm GNU Toolchain 12.3.Rel1 (Build arm-12.35)) 12.3.1.
+    local banner="$1"
+    while [[ $banner =~ ^(.*)\([^()]*\)(.*)$ ]]; do
+        banner="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    done
+    local gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    [[ $banner =~ $gcc_banner ]] && [ "${BASH_REMATCH[3]}" -ge 10 ]
 }
 
 detect_package_manager() {
