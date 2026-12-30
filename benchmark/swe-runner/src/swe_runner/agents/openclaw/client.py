@@ -66,6 +66,15 @@ def _resolve_cli_executable(cli_path: str | Path) -> str:
     return raw
 
 
+def _validate_prompt(prompt: object) -> str:
+    """Validate the prompt before it enters the CLI argv vector."""
+    if not isinstance(prompt, str):
+        raise ValueError(f"OpenClaw prompt must be a string, got {type(prompt).__name__}")
+    if "\x00" in prompt:
+        raise ValueError("OpenClaw prompt must not contain NUL bytes")
+    return prompt
+
+
 def _validate_timeout(timeout: int | float) -> int | float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"OpenClaw timeout must be a positive finite number, got {timeout!r}")
@@ -144,6 +153,7 @@ class OpenClawClient:
         max_steps: int,
     ) -> OpenClawRunOutcome:
         del max_steps
+        validated_prompt = _validate_prompt(prompt)
         _require_non_blank("session_id", session_id)
         validated_timeout = _validate_timeout(timeout)
         cmd = [
@@ -158,7 +168,7 @@ class OpenClawClient:
             "--session-id",
             session_id,
             "--message",
-            prompt,
+            validated_prompt,
             "--timeout",
             str(validated_timeout),
         ]

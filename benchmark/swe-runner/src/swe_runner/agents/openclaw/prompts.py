@@ -24,6 +24,25 @@ from swe_runner.run.prompting.prompt_resources import load_custom_prompt, valida
 
 logger = logging.getLogger(__name__)
 
+_NUL_ESCAPE = "\\x00"
+
+
+def _escape_nul_text(value: str, label: str) -> str:
+    """Render NUL bytes in free-form prompt text as printable escapes."""
+    if not isinstance(value, str):
+        raise TypeError(f"OpenClaw {label} must be a string, got {type(value).__name__}")
+    return value.replace("\x00", _NUL_ESCAPE)
+
+
+def _reject_nul_field(value: str, label: str) -> str:
+    """Reject NUL bytes in structured prompt fields that cannot be escaped."""
+    if not isinstance(value, str):
+        raise TypeError(f"OpenClaw {label} must be a string, got {type(value).__name__}")
+    if "\x00" in value:
+        raise ValueError(f"OpenClaw {label} must not contain NUL bytes")
+    return value
+
+
 OPENCLAW_COMMON_AGENTS_TEXT = """# Repository Task Guidelines
 
 You are working on a single repository issue. The repository working tree is `/testbed`.
@@ -55,7 +74,7 @@ def build_openclaw_agents_text(*, skill_text: str | None = None) -> str:
     """Build the AGENTS.md content injected into each OpenClaw workspace."""
     parts = [OPENCLAW_COMMON_AGENTS_TEXT.strip()]
     if skill_text:
-        parts.append(skill_text.strip())
+        parts.append(_escape_nul_text(skill_text, "skill text").strip())
     return "\n\n".join(parts)
 
 
@@ -72,20 +91,25 @@ def build_openclaw_prompt(
         use_per_case_prompt=use_per_case_prompt,
         prompts_dir=prompts_dir,
     )
+    repo = _reject_nul_field(instance.repo, "repository")
+    instance_id = _reject_nul_field(instance.instance_id, "instance ID")
+    base_commit = _reject_nul_field(instance.base_commit, "base commit")
+    problem_statement = _escape_nul_text(instance.problem_statement, "problem statement")
     prompt = f"""Solve the following issue.
 
 <pr_description>
 
-Repository: {instance.repo}
-Issue ID: {instance.instance_id}
-Base Commit: {instance.base_commit}
+Repository: {repo}
+Issue ID: {instance_id}
+Base Commit: {base_commit}
 
-{instance.problem_statement}
+{problem_statement}
 </pr_description>"""
     if use_per_case_prompt:
         custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir)
         if custom_prompt:
-            prompt = f"{prompt}\n\n<task_guidance>\n\n{custom_prompt}\n\n</task_guidance>"
+            guidance = _escape_nul_text(custom_prompt, "per-case prompt")
+            prompt = f"{prompt}\n\n<task_guidance>\n\n{guidance}\n\n</task_guidance>"
         else:
             logger.warning("PER_CASE_PROMPT_SKIPPED instance=%s reason=prompt_missing_or_empty", instance.instance_id)
     return prompt
