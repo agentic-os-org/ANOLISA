@@ -614,6 +614,13 @@ def prompt_guidance(runs, hosts_map):
         methods.discard(None)
         if len(methods) > 1:
             consistent = False
+        named_definitions = {
+            doc.get("summary", {}).get("named_definition")
+            for doc in audits.values()
+        }
+        named_definitions.discard(None)
+        if len(named_definitions) > 1:
+            consistent = False
 
         counts = {host: len(doc.get("instances", [])) for host, doc in audits.items()}
         comparable_hosts = {
