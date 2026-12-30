@@ -1814,8 +1814,14 @@ def run_check_mode(config_path: str | Path | None = None):
                         )
                 auth = gateway.get("auth")
                 auth = auth if isinstance(auth, dict) else {}
-                if not auth.get("token"):
+                # Match ce_runner.agent._gateway_credentials even when /health succeeds.
+                token = auth.get("token")
+                if not token:
                     cfg_errors.append("openclaw.json missing gateway.auth.token")
+                elif not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+                    cfg_errors.append(
+                        "openclaw.json gateway.auth.token must be a nonempty visible ASCII token"
+                    )
                 http_cfg = gateway.get("http")
                 http_cfg = http_cfg if isinstance(http_cfg, dict) else {}
                 endpoints = http_cfg.get("endpoints")
