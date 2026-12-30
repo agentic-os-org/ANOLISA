@@ -165,6 +165,10 @@ the default profile.
 export CLAUDE_CONFIG_DIR="$HOME/.claude-work"
 ```
 
+If the Python merge reports that the settings changed, check the latest
+profile and rerun with `--config`. Avoid editing the profile during installation.
+Any backup left by that merge contains the settings read before the edit.
+
 **DashScope (Qwen) Configuration Template:**
 
 If configuring manually, merge the following fields into the selected profile's

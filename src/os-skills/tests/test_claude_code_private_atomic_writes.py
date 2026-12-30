@@ -170,6 +170,39 @@ class ClaudeCodeEmbeddedMergeHelperTestCase(unittest.TestCase):
         self.assertEqual(self.backup.read_bytes(), snapshots[0])
         self.assertEqual(list(self.root.glob("*.tmp")), [])
 
+    def test_merge_preserves_settings_changed_during_staging(self) -> None:
+        edited = b'{"theme":"blue","keep":true}\n'
+        for existing, step in ((False, 1), (True, 1), (True, 2)):
+            with self.subTest(existing=existing, fsync=step):
+                original = b'{"theme":"dark","keep":true}\n'
+                if existing:
+                    self.settings.write_bytes(original)
+                prologue = (
+                    "import os, sys\n"
+                    "real_fsync = os.fsync\n"
+                    "calls = 0\n"
+                    "def save_edit(fd):\n"
+                    "    global calls\n"
+                    "    real_fsync(fd)\n"
+                    "    calls += 1\n"
+                    f"    if calls == {step}:\n"
+                    "        with open(sys.argv[1], 'wb') as other:\n"
+                    f"            other.write({edited!r})\n"
+                    "os.fsync = save_edit\n"
+                )
+                result = self._run_helper(
+                    backup=self.backup if existing else None, prologue=prologue
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("changed", result.stderr)
+                self.assertNotIn(API_KEY, result.stderr + result.stdout)
+                self.assertEqual(self.settings.read_bytes(), edited)
+                self.assertEqual(self.backup.exists(), step == 2)
+                if step == 2:
+                    self.assertEqual(self.backup.read_bytes(), original)
+                self.assertEqual(list(self.root.glob("*.tmp")), [])
+
     def test_failed_backup_publication_keeps_settings_untouched(self) -> None:
         original = b'{"keep": true}\n'
         self.settings.write_bytes(original)

@@ -1235,6 +1235,20 @@ def _validate_unicode(document):
                 raise ValueError("unpaired Unicode surrogate") from None
 
 
+def settings_state():
+    # Keep working dotfile links. A dangling link is itself the destination.
+    target = (
+        os.path.realpath(path)
+        if os.path.islink(path) and os.path.exists(path)
+        else path
+    )
+    try:
+        entry = os.lstat(target)
+    except FileNotFoundError:
+        return target, None
+    return target, (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_ctime_ns)
+
+
 def merge():
     if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in api_key):
         print("CLAUDE_API_KEY contains control characters", file=sys.stderr)
@@ -1244,6 +1258,7 @@ def merge():
         sys.exit(4)
     raw_existing = None
     try:
+        original_state = settings_state()
         info = os.stat(path)
     except FileNotFoundError:
         # An absent path (or a dangling symlink) has nothing to merge into.
@@ -1294,24 +1309,21 @@ def merge():
     env["ANTHROPIC_MODEL"] = "qwen3-coder-plus"
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
-    # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start. Preserve valid dotfile symlinks by staging beside the
-    # resolved target, while keeping dangling symlinks at `path` so os.replace
-    # replaces the broken link instead of creating its missing target. The token
-    # lives in this file, so keep the mode the user chose for it (0600 is
-    # common); a fresh file starts private (0600 from creation via mkstemp)
-    # instead of umask-default.
-    target = (
-        os.path.realpath(path)
-        if os.path.islink(path) and os.path.exists(path)
-        else path
-    )
-    try:
-        keep_mode = stat.S_IMODE(os.stat(target).st_mode)
-    except FileNotFoundError:
-        keep_mode = 0o600
+    target = original_state[0]
+    keep_mode = stat.S_IMODE(info.st_mode) if info is not None else 0o600
+
+    def check_settings():
+        if settings_state() == original_state:
+            if raw_existing is None:
+                return
+            # A same-size edit can share the old timestamp.
+            with open(target, "rb") as current:
+                if current.read(len(raw_existing) + 1) == raw_existing:
+                    return
+        raise RuntimeError("settings changed during the merge. Retry --config.")
 
     def publish_existing_backup():
+        check_settings()
         if backup and raw_existing is not None:
             # This backup is our artifact holding the rotated key in cleartext:
             # stage privately (0600 from creation) and publish only after the
@@ -1321,6 +1333,8 @@ def merge():
                 backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
             )
             print(f"Existing settings backed up to {backup_path}")
+            # A second writer can finish while the backup is being synced.
+            check_settings()
 
     def dump_settings(handle):
         json.dump(
