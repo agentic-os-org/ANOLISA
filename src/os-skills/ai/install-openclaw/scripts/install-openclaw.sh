@@ -1,12 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A symlink on PATH may live outside the directory containing the installer.
-SCRIPT_PATH="${BASH_SOURCE[0]}"
-if [[ -L "$SCRIPT_PATH" ]]; then
-  SCRIPT_PATH="$(readlink -f -- "$SCRIPT_PATH")"
+# Work in a subshell so resolving a link never changes the caller's directory.
+wrapper_dir() {
+  local path="$1" hops=0
+  while :; do
+    if [[ "$path" == */* ]]; then
+      CDPATH= cd -P -- "${path%/*}/" || return 1
+      path="${path##*/}"
+    fi
+    if [[ ! -L "$path" ]]; then
+      [[ -f "$path" ]] || return 1
+      printf '%s.' "$PWD"
+      return
+    fi
+    (( ++hops <= 40 )) || return 1
+    # A sentinel protects trailing newlines from command substitution.
+    # Remove only readlink's record separator and the sentinel.
+    path="$(readlink "./$path" && printf .)" || return 1
+    path="${path%$'\n.'}"
+  done
+}
+
+if ! SCRIPT_DIR="$(wrapper_dir "${BASH_SOURCE[0]}")"; then
+  printf 'Cannot locate the OpenClaw wrapper: %s\n' "${BASH_SOURCE[0]}" >&2
+  exit 1
 fi
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+SCRIPT_DIR="${SCRIPT_DIR%.}"
 
 # bash's [:space:] is locale-dependent: under LC_ALL=C it matches ASCII
 # whitespace only, while the Python side trims with locale-independent
