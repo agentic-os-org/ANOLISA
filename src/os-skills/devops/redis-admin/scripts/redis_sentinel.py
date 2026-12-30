@@ -28,10 +28,29 @@ def instance(fields: object) -> Dict[str, str]:
     return {key: row[key] for key in IDENTITY + DETAILS if key in row}
 
 
+def load_reply(stream=None):
+    """Parse one Sentinel reply from a binary or text stdin stream."""
+    if stream is None:
+        stream = sys.stdin
+    try:
+        if stream is None:
+            raise OSError("stdin is unavailable")
+        buffer = getattr(stream, "buffer", None)
+        raw = buffer.read() if buffer is not None else stream.read()
+    except (OSError, ValueError, AttributeError):
+        raise ValueError("stdin is unreadable") from None
+    if isinstance(raw, bytes):
+        return json.loads(raw)
+    if not isinstance(raw, str):
+        raise ValueError("stdin is not text or bytes")
+    # Text streams can still surface a UTF-8 BOM that binary stdin strips.
+    return json.loads(raw.lstrip("\ufeff"))
+
+
 def main() -> int:
     alerts, others = [], []
     try:
-        reply = json.load(sys.stdin.buffer)
+        reply = load_reply(sys.stdin)
         if not isinstance(reply, list):
             raise ValueError
         # Check every row before displaying a bounded view of the reply.
