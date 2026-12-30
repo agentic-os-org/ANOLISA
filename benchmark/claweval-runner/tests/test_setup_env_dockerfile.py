@@ -73,12 +73,18 @@ except OSError as exc:
 else:
     raise AssertionError("expected a short write")
 """
-    subprocess.run(
+    # RLIMIT_FSIZE also applies to pytest's capture files. Use pipes so
+    # the existing-backup log cannot trigger EFBIG before the edit.
+    result = subprocess.run(
         [sys.executable, "-B", "-c", code, str(tmp_path)],
         cwd=SCRIPT.parent,
-        check=True,
+        check=False,
+        capture_output=True,
+        text=True,
+        errors="replace",
         timeout=15,
     )
+    assert result.returncode == 0, result.stdout + result.stderr
     assert dockerfile.read_bytes() == ORIGINAL
     assert (backup.read_bytes() if backup.exists() else None) == saved
     assert set(tmp_path.iterdir()) == ({dockerfile} if saved is None else {dockerfile, backup})
