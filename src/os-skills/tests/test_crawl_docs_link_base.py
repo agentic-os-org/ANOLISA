@@ -114,6 +114,46 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
                     'src="https://example.org/docs/media/start.png"', rendered
                 )
 
+    def test_labeled_video_without_fallback_has_a_readable_link(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        for clip in (
+            '<video aria-label=" Watch  ] &amp; learn " src="v.mp4"></video>',
+            '<video aria-label="Watch ] &amp; learn"><source src="v.mp4"></video>',
+        ):
+            with self.subTest(clip=clip):
+                page = f'<div class="markdown-body">{clip}</div>'
+                result = self.crawl_docs.extract_markdown(page, "/demo/start")
+                self.assertIsNotNone(result)
+                view = BeautifulSoup(
+                    MarkdownIt().render(result["content"]), "html.parser"
+                )
+                self.assertEqual(view.a.get_text(), "Watch ] & learn")
+                self.assertEqual(view.a["href"], SITE + "/demo/v.mp4")
+
+    def test_video_label_respects_existing_content_and_visibility(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body"><p>See '
+            '<video aria-label="Other" src="v.mp4">Manual</video>'
+            '<video aria-label="Missing"></video>'
+            '<span aria-hidden="true"><video aria-label="Hidden" src="h.mp4"></video></span>'
+            '<video aria-label="Poster" src="demo.mp4" poster="p.png"></video>'
+            "</p></div>"
+        )
+        content = self.crawl_docs.extract_markdown(page, "/demo/start")["content"]
+        self.assertIn(f"[Manual]({SITE}/demo/v.mp4)", content)
+        self.assertIn(f"[![]({SITE}/demo/p.png)]({SITE}/demo/demo.mp4)", content)
+        for name in ("Other", "Missing", "Hidden", "Poster"):
+            self.assertNotIn(name, content)
+
     def test_video_only_article_with_a_poster_keeps_the_link(self) -> None:
         if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
             self.skipTest("requires markdownify")
