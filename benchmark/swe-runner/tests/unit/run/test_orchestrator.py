@@ -331,6 +331,25 @@ def test_run_batch_all_succeed(tmp_path: Path) -> None:
     assert all(result.success for result in results)
 
 
+def test_run_batch_calls_post_batch_when_prepare_batch_fails(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class FailingPrepareAdapter(FakeAdapter):
+        def prepare_batch(self, instances: list[SWEInstance], settings: Settings) -> None:
+            calls.append("prepare_batch")
+            raise RuntimeError("prepare failed")
+
+        def post_batch(self) -> None:
+            calls.append("post_batch")
+
+    orchestrator = Orchestrator(FailingPrepareAdapter())
+
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        orchestrator.run_batch([make_instance("instance-prepare-fails")], tmp_path)
+
+    assert calls == ["prepare_batch", "post_batch"]
+
+
 def test_run_batch_mixed_results(tmp_path: Path) -> None:
     orchestrator = Orchestrator(SequenceAdapter(outputs=[SAMPLE_DIFF, "no diff here", SAMPLE_DIFF]))
     instances = [make_instance(f"instance-{i}") for i in range(3)]
