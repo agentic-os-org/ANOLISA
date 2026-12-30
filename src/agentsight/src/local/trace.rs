@@ -68,19 +68,7 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
             }
         };
 
-    let collector_config = CollectorConfig {
-        scan_interval_secs: config.features.trajectory_scan_interval_secs,
-        scan_dirs: config
-            .features
-            .trajectory_scan_dirs
-            .as_ref()
-            .map(|dirs| dirs.iter().map(std::path::PathBuf::from).collect())
-            .or_else(crate::local::server::local_trajectory_scan_dirs),
-        maintenance: TrajectoryMaintenancePolicy {
-            retention_days: config.storage.trajectories.retention_days,
-            max_db_size_mb: config.storage.trajectories.max_db_size_mb,
-        },
-    };
+    let collector_config = build_collector_config(&config);
 
     let mut jobs = match trajectory_maintenance_jobs(
         &manager,
@@ -175,6 +163,22 @@ pub fn run_local_trace(verbose: bool, config: AgentsightConfig) {
 
     if let Err(error) = manager.stop_maintenance() {
         log::warn!("Trajectory maintenance worker shutdown failed: {error}");
+    }
+}
+
+fn build_collector_config(config: &AgentsightConfig) -> CollectorConfig {
+    CollectorConfig {
+        scan_interval_secs: config.features.trajectory_scan_interval_secs,
+        scan_dirs: config
+            .features
+            .trajectory_scan_dirs
+            .as_ref()
+            .map(|dirs| dirs.iter().map(PathBuf::from).collect())
+            .or_else(crate::local::server::local_trajectory_scan_dirs),
+        maintenance: TrajectoryMaintenancePolicy {
+            retention_days: config.storage.trajectories.retention_days,
+            max_db_size_mb: config.storage.trajectories.max_db_size_mb,
+        },
     }
 }
 
@@ -275,5 +279,118 @@ mod tests {
         assert!(jobs.is_empty());
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_trace_collects_gemini_by_default_and_honors_explicit_scan_dirs() {
+        const CHILD_ENV: &str = "ANOLISA_LOCAL_TRACE_GEMINI_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local::trace::tests::local_trace_collects_gemini_by_default_and_honors_explicit_scan_dirs",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let home = dirs::home_dir().unwrap();
+        let gemini_project = home.join(".gemini/tmp/sample");
+        let gemini_chats = gemini_project.join("chats");
+        let gemini_bin = home.join(".gemini/tmp/bin");
+        let codex_sessions = home.join(".codex/sessions");
+        std::fs::create_dir_all(&gemini_chats).unwrap();
+        std::fs::create_dir_all(&gemini_bin).unwrap();
+        std::fs::create_dir_all(&codex_sessions).unwrap();
+
+        std::fs::write(gemini_project.join(".project_root"), "/tmp/demo-project\n").unwrap();
+        std::fs::write(
+            gemini_chats.join("session-example.jsonl"),
+            concat!(
+                "{\"sessionId\":\"example\",\"projectHash\":\"sample\"}\n",
+                "{\"id\":\"u\",\"type\":\"user\",\"content\":\"What is two plus two?\"}\n",
+                "{\"id\":\"a\",\"type\":\"gemini\",\"content\":\"Four.\"}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            gemini_chats.join("session-legacy.json"),
+            serde_json::json!({
+                "sessionId": "legacy",
+                "projectHash": "sample",
+                "messages": [
+                    {"id": "u1", "type": "user", "content": "Legacy question"},
+                    {"id": "a1", "type": "gemini", "content": "Legacy answer"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Sibling runtime directories under ~/.gemini/tmp without a chats/ child
+        // must not be collected as sessions.
+        std::fs::write(
+            gemini_bin.join("ignored.jsonl"),
+            "{\"sessionId\":\"ignored\",\"projectHash\":\"bin\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_sessions.join("rollout-control.jsonl"),
+            concat!(
+                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"control\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Say hello.\"}}\n",
+                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        // 1. Default discovery (trajectory_scan_dirs = None) collects both Gemini CLI and Codex.
+        let default_db = home.join("default-trajectories.db");
+        let default_store = TrajectoryStore::new_with_path(&default_db).unwrap();
+        let default_collector = build_collector_config(&AgentsightConfig::default());
+        agentsight_trajectory_collector::scan_once(&default_store, &default_collector);
+
+        let mut rows: Vec<(String, String, i64)> = default_store
+            .list_summaries(None, None, None, 16)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.source, row.project, row.num_steps))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("codex".to_string(), "(default)".to_string(), 2),
+                ("gemini-cli".to_string(), "demo-project".to_string(), 2),
+                ("gemini-cli".to_string(), "demo-project".to_string(), 2),
+            ]
+        );
+
+        // 2. Explicit trajectory_scan_dirs overrides default discovery without falling back.
+        let override_db = home.join("override-trajectories.db");
+        let override_store = TrajectoryStore::new_with_path(&override_db).unwrap();
+        let mut explicit_config = AgentsightConfig::default();
+        explicit_config.features.trajectory_scan_dirs =
+            Some(vec![codex_sessions.to_string_lossy().into_owned()]);
+        let override_collector = build_collector_config(&explicit_config);
+        agentsight_trajectory_collector::scan_once(&override_store, &override_collector);
+
+        let override_rows: Vec<(String, i64)> = override_store
+            .list_summaries(None, None, None, 16)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.source, row.num_steps))
+            .collect();
+        assert_eq!(override_rows, vec![("codex".to_string(), 2)]);
     }
 }
