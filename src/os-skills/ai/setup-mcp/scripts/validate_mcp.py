@@ -716,8 +716,10 @@ def check(config_path):
         with open(config_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f, **_JSON_DECODE_OPTIONS)
         _validate_unicode(data)
+    except UnicodeDecodeError as e:
+        print(f"ERROR: Cannot decode {config_path} as UTF-8: {e}", file=sys.stderr)
+        sys.exit(1)
     except (
-        UnicodeDecodeError,
         json.JSONDecodeError,
         _DuplicateKeyError,
         _JSONNumberError,

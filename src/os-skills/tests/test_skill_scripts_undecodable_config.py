@@ -191,11 +191,23 @@ class ValidateMcpDecodeTest(unittest.TestCase):
         self.assertEqual(merged["theme"], "dark")
         self.assertEqual(merged["mcpServers"]["new-server"], {"command": "uvx"})
 
+    def test_check_reports_an_undecodable_config(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            self.module.check(str(self.config))
+        message = stderr.getvalue()
+        self.assertIn("Cannot decode", message)
+        self.assertIn(f"{self.config} as UTF-8", message)
+        self.assertEqual(self.config.read_bytes(), CORRUPT)
+        self.assertNotIsInstance(raised.exception, UnicodeDecodeError)
+
     def test_check_reports_invalid_json(self) -> None:
+        self.config.write_bytes(b'{"mcpServers": {"x": }}')
         stderr = io.StringIO()
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
             self.module.check(str(self.config))
         self.assertIn("Invalid JSON", stderr.getvalue())
+        self.assertEqual(raised.exception.code, 1)
         self.assertNotIsInstance(raised.exception, UnicodeDecodeError)
 
 

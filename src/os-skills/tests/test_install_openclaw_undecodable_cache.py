@@ -128,7 +128,24 @@ class UndecodableConfigTest(unittest.TestCase):
 
     def test_apply_config_reports_an_undecodable_config(self) -> None:
         config = self.root / "openclaw.json"
-        config.write_bytes(b'{"mcp": {"servers": "\xff"}}')
+        original = b'{"mcp": {"servers": "\xff"}}'
+        config.write_bytes(original)
+
+        with self.assertRaises(SystemExit) as raised:
+            self.module.apply_config({"mcp": {"servers": {}}}, config)
+
+        message = str(raised.exception)
+        self.assertIn("Cannot decode", message)
+        self.assertIn("as UTF-8", message)
+        self.assertIn(str(config), message)
+        self.assertEqual(config.read_bytes(), original)
+        # A SystemExit is the contract; an escaping decode error is the defect.
+        self.assertNotIsInstance(raised.exception, UnicodeDecodeError)
+
+    def test_apply_config_reports_malformed_json(self) -> None:
+        config = self.root / "openclaw.json"
+        original = b'{"mcp": {"servers": {}}'
+        config.write_bytes(original)
 
         with self.assertRaises(SystemExit) as raised:
             self.module.apply_config({"mcp": {"servers": {}}}, config)
@@ -136,7 +153,7 @@ class UndecodableConfigTest(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("Invalid JSON in", message)
         self.assertIn(str(config), message)
-        # A SystemExit is the contract; an escaping decode error is the defect.
+        self.assertEqual(config.read_bytes(), original)
         self.assertNotIsInstance(raised.exception, UnicodeDecodeError)
 
     def test_a_valid_config_is_still_merged(self) -> None:

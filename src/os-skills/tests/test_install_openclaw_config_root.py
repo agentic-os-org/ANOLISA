@@ -97,10 +97,28 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
 
     def test_invalid_bom_inputs_leave_the_config_untouched(self) -> None:
         cases = (
-            BOM_UTF8 + b"{",
-            BOM_UTF8 + b'{"label":"\xff"}',
-            BOM_UTF8 + BOM_UTF8 + b"{}",
-            "{}".encode("utf-16"),
+            (BOM_UTF8 + b"{", f"Invalid JSON in {self.config_path}"),
+            (BOM_UTF8 + BOM_UTF8 + b"{}", f"Invalid JSON in {self.config_path}"),
+            (BOM_UTF8 + b'{"label":"\xff"}', f"Cannot decode {self.config_path} as UTF-8"),
+            ("{}".encode("utf-16"), f"Cannot decode {self.config_path} as UTF-8"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.config_path.write_bytes(raw)
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as err:
+                        self.ioc.apply_config(self.new_config, self.config_path)
+                self.assertIn(expected, str(err.exception))
+                self.assertEqual(self.config_path.read_bytes(), raw)
+                self.assertFalse(self.backup_path.exists())
+
+    def test_undecodable_configs_are_reported_as_decode_errors(self) -> None:
+        cases = (
+            b'{"label":"\xc3\x28"}',
+            b'{"label":"\x80"}',
+            b'{"label":"\xe4\xb8"}',
+            b'{"label":"\xed\xa0\x80"}',
+            BOM_UTF8 + b'{"label":"\xf5\x80\x80\x80"}',
         )
         for raw in cases:
             with self.subTest(raw=raw):
@@ -108,9 +126,23 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     with self.assertRaises(SystemExit) as err:
                         self.ioc.apply_config(self.new_config, self.config_path)
-                self.assertIn(f"Invalid JSON in {self.config_path}", str(err.exception))
+                message = str(err.exception)
+                self.assertIn(f"Cannot decode {self.config_path} as UTF-8", message)
+                self.assertNotIn(f"Invalid JSON in {self.config_path}", message)
+                self.assertIn("Fix the file, then rerun the installer.", message)
                 self.assertEqual(self.config_path.read_bytes(), raw)
                 self.assertFalse(self.backup_path.exists())
+
+    def test_truncated_json_still_reports_invalid_json(self) -> None:
+        raw = b'{"models": {"mode": "merge"}'
+        self.config_path.write_bytes(raw)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as err:
+                self.ioc.apply_config(self.new_config, self.config_path)
+        message = str(err.exception)
+        self.assertIn(f"Invalid JSON in {self.config_path}", message)
+        self.assertNotIn("Cannot decode", message)
+        self.assertEqual(self.config_path.read_bytes(), raw)
 
     def test_dry_run_skips_reading_non_object_root(self) -> None:
         self.config_path.write_text("[1, 2]", encoding="utf-8")
