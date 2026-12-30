@@ -51,6 +51,63 @@ DEFAULT_MIN_CONTAINER_SLEEP_SECONDS = 7200
 CONTAINER_SLEEP_HEADROOM_SECONDS = 600
 
 
+def _has_surrogate_chars(value: str) -> bool:
+    for char in value:
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            return True
+    return False
+
+
+def _escape_prompt_for_argv(prompt: object) -> str:
+    if not isinstance(prompt, str):
+        raise ValueError(f"cosh prompt must be a string, got {type(prompt).__name__}")
+    parts: list[str] = []
+    for char in prompt:
+        if char == "\x00":
+            parts.append("\\x00")
+        elif 0xD800 <= ord(char) <= 0xDFFF:
+            parts.append(f"\\u{ord(char):04x}")
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
+def _log_safe_text(value: str) -> str:
+    parts: list[str] = []
+    for char in value:
+        if char == "\\":
+            parts.append("\\\\")
+        elif char == "\n":
+            parts.append("\\n")
+        elif char == "\r":
+            parts.append("\\r")
+        elif char == "\t":
+            parts.append("\\t")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\x{ord(char):02x}")
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
+def _build_cosh_command(cosh_path: str, max_turns: int, prompt: str) -> list[str]:
+    cmd = [cosh_path, "--yolo"]
+    if max_turns > 0:
+        cmd.extend(["--max-session-turns", str(max_turns)])
+    cmd.append(prompt)
+    return cmd
+
+
+def _has_directory_path_syntax(raw: str) -> bool:
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if raw in {"~", ".", ".."} or raw.endswith(seps):
+        return True
+    for sep in seps:
+        if raw.endswith((f"{sep}.", f"{sep}..")):
+            return True
+    return False
+
+
 def _resolve_cosh_executable(cosh_path: str | Path) -> str:
     """Validate *cosh_path* syntax and expand leading ``~`` without trimming literal spaces."""
     if not isinstance(cosh_path, (str, os.PathLike)):
@@ -60,15 +117,11 @@ def _resolve_cosh_executable(cosh_path: str | Path) -> str:
         raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
     if has_control_chars(raw):
         raise ValueError(f"cosh_path must not contain control characters: {raw!r}")
+    if _has_surrogate_chars(raw):
+        raise ValueError(f"cosh_path must not contain surrogate code points: {raw!r}")
     if not raw.strip():
         raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
-    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
-    if (
-        raw == "~"
-        or raw in {".", ".."}
-        or raw.endswith(seps)
-        or any(raw.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
-    ):
+    if _has_directory_path_syntax(raw):
         raise ValueError(f"cosh_path must be a file path, not a directory path: {raw!r}")
     if raw.startswith("~"):
         return str(expand_home_path(raw))
@@ -158,15 +211,17 @@ class CoshAdapter(AgentAdapter):
         work_dir = docker.start()
         try:
             base_revision = get_git_revision(work_dir)
-            prompt = build_prompt(
-                instance,
-                work_dir,
-                docker.container_name,
-                agent_name=self.name,
-                use_skill=settings.agent.use_skill,
-                skills_dir=settings.agent.skills_dir,
-                use_per_case_prompt=settings.agent.per_case_prompt,
-                prompts_dir=settings.agent.prompts_dir,
+            prompt = _escape_prompt_for_argv(
+                build_prompt(
+                    instance,
+                    work_dir,
+                    docker.container_name,
+                    agent_name=self.name,
+                    use_skill=settings.agent.use_skill,
+                    skills_dir=settings.agent.skills_dir,
+                    use_per_case_prompt=settings.agent.per_case_prompt,
+                    prompts_dir=settings.agent.prompts_dir,
+                )
             )
             return PreparedAgentRun(
                 instance=instance,
@@ -188,17 +243,14 @@ class CoshAdapter(AgentAdapter):
             raise
 
     def run(self, prepared: PreparedAgentRun) -> AgentResult:
-        prompt = prepared.prompt
+        prompt = _escape_prompt_for_argv(prepared.prompt)
         work_dir = prepared.work_dir
         timeout = prepared.timeout
         max_turns = prepared.max_turns
         instance_id = prepared.instance.instance_id
         thread_name = threading.current_thread().name
 
-        cmd = [self._cosh_path, "--yolo"]
-        if max_turns > 0:
-            cmd.extend(["--max-session-turns", str(max_turns)])
-        cmd.append(prompt)
+        cmd = _build_cosh_command(self._cosh_path, max_turns, prompt)
 
         logger.info(
             "COSH_AGENT_START instance=%s thread=%s cwd=%s timeout=%ss max_turns=%s",
@@ -208,7 +260,11 @@ class CoshAdapter(AgentAdapter):
             timeout,
             max_turns,
         )
-        logger.debug("COSH_AGENT_COMMAND instance=%s cmd=%s", instance_id, " ".join(cmd))
+        logger.debug(
+            "COSH_AGENT_COMMAND instance=%s cmd=%s",
+            instance_id,
+            " ".join(_log_safe_text(part) for part in cmd),
+        )
 
         start_time = time.monotonic()
         try:
