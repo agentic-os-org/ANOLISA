@@ -1651,6 +1651,13 @@ fn read_network_info() -> Result<Vec<NetInfo>> {
 /// path no longer resolved — the interface was reported with speed 0.
 /// `net_dir` is a parameter so tests can build a fake sysfs tree.
 fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
+    read_network_info_with(net_dir, read_sysfs_u64)
+}
+
+fn read_network_info_with(
+    net_dir: &Path,
+    mut read_index: impl FnMut(&Path) -> Option<u64>,
+) -> Result<Vec<NetInfo>> {
     let mut nets = Vec::new();
     // The interfaces this pass dropped as plumbing, and the ones that survived
     // it together with the devices they report the link state of. A device
@@ -1667,14 +1674,20 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
     let mut kept = Vec::new();
 
     if let Ok(entries) = fs::read_dir(net_dir) {
-        let entries: Vec<fs::DirEntry> = entries.filter_map(|e| e.ok()).collect();
-        // Every ifindex this namespace has, for the peer test below.
-        let local_ifindexes: Vec<u64> = entries
-            .iter()
-            .filter_map(|entry| read_sysfs_u64(&entry.path().join("ifindex")))
+        // Collect indices before filtering. A peer can name a device that
+        // appears later in read_dir or is itself excluded from the report.
+        let entries: Vec<_> = entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                let index = read_index(&path.join("ifindex"));
+                (entry.file_name(), path, index)
+            })
             .collect();
-        for entry in &entries {
-            let name = entry.file_name();
+        let local_ifindexes: HashSet<_> =
+            entries.iter().filter_map(|(_, _, index)| *index).collect();
+        for (raw_name, path, ifindex) in entries {
+            let name = raw_name;
             let bytes = name.as_bytes();
             // The tun driver creates tun/tap devices and reports a fixed
             // SPEED_10000 for every one of them — `tun_setup()` seeds the link
@@ -1695,7 +1708,20 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             // in `tun_attr_group`), which no other netdev has. Skip on the
             // marker so a custom-named tunnel cannot masquerade as the host
             // link either.
-            let is_tun_device = entry.path().join("tun_flags").exists();
+            if name == "lo"
+                || bytes.starts_with(b"veth")
+                || bytes.starts_with(b"br-")
+                || bytes.starts_with(b"virbr")
+                || name == "docker0"
+                || name == "bonding_masters"
+                || bytes.starts_with(b"tun")
+                || bytes.starts_with(b"tap")
+                || path.join("tun_flags").exists()
+            {
+                plumbing.push(name);
+                continue;
+            }
+
             // The veth driver reports the same fixed SPEED_10000
             // (`veth_get_link_ksettings`, v6.6 drivers/net/veth.c:126-134) for
             // every device it registers, and its devices are the container
@@ -1707,35 +1733,17 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             // names (`ip link add h1 type veth peer name h2`), so the name
             // prefixes above cannot be the whole guard. Skip on the marker,
             // like the tun marker above.
-            let speed_mbps = read_speed_mbps(&entry.path());
-            let is_veth_end = is_veth_end(&entry.path(), speed_mbps);
-            // The link shapes that derive a reading from another device (a VLAN
-            // its parent, a bridge port its bridge, an attached tunnel the
-            // device it runs over) are told apart by `iflink`: one that names
-            // an interface of this namespace keeps its reading, one that names
-            // a device outside it — or nothing at all — does not. A veth end is
-            // already skipped above and never reaches this test, because its
-            // peer's index names a device of the PEER's namespace and could
-            // collide with a local one.
-            let peer_is_external = link_peer_leaves_namespace(&entry.path(), &local_ifindexes);
-            if name == "lo"
-                || bytes.starts_with(b"veth")
-                || bytes.starts_with(b"br-")
-                || bytes.starts_with(b"virbr")
-                || name == "docker0"
-                || name == "bonding_masters"
-                || bytes.starts_with(b"tun")
-                || bytes.starts_with(b"tap")
-                || is_tun_device
-                || is_veth_end
-                || peer_is_external
+            let speed_mbps = read_speed_mbps(&path);
+            let indices = ifindex.zip(read_index(&path.join("iflink")));
+            // Check the veth marker first: a foreign peer index can
+            // collide with the index of a local NIC.
+            if is_veth_end(&path, speed_mbps, indices)
+                || link_peer_leaves_namespace(indices, &local_ifindexes)
             {
                 plumbing.push(name);
                 continue;
             }
-
-            let lowers = lower_link_names(&entry.path());
-            kept.push((name, speed_mbps, lowers));
+            kept.push((name, speed_mbps, lower_link_names(&path)));
         }
 
         // The skip is transitive because the rate is. A VLAN and a bridge do
@@ -1838,8 +1846,7 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
     Ok(nets)
 }
 
-/// Whether the interface in `dir` links to a device outside this network
-/// namespace.
+/// Whether the observed index pair links to a device outside this network namespace.
 ///
 /// `iflink` names the ifindex of the device an interface is linked to, and
 /// `dev_get_iflink`'s contract is that a physical interface links to itself
@@ -1859,17 +1866,8 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
 /// is 2 and the host end of the pair reports `iflink = 2`, which on the host is
 /// the first real NIC. The caller skips every veth end by its driver marker
 /// before asking, so no local index is ever compared against a foreign one.
-fn link_peer_leaves_namespace(dir: &Path, local_ifindexes: &[u64]) -> bool {
-    let (Some(ifindex), Some(iflink)) = (
-        read_sysfs_u64(&dir.join("ifindex")),
-        read_sysfs_u64(&dir.join("iflink")),
-    ) else {
-        return false;
-    };
-    if iflink == ifindex {
-        return false;
-    }
-    !local_ifindexes.contains(&iflink)
+fn link_peer_leaves_namespace(indices: Option<(u64, u64)>, local_ifindexes: &HashSet<u64>) -> bool {
+    indices.is_some_and(|(index, link)| link != index && !local_ifindexes.contains(&link))
 }
 
 /// The link speed the veth driver reports for every device it registers
@@ -1923,17 +1921,12 @@ fn read_speed_mbps(dir: &Path) -> u64 {
 /// (`netdev_upper_dev_link()`, v6.6 net/core/dev.c:7509-7510), and no veth code
 /// creates one (`drivers/net/veth.c` never calls it), so a device with a
 /// `lower_` link reports the lower device's reading and is not a pair end.
-fn is_veth_end(dir: &Path, speed_mbps: u64) -> bool {
+fn is_veth_end(dir: &Path, speed_mbps: u64, indices: Option<(u64, u64)>) -> bool {
     if speed_mbps != VETH_SPEED_MBPS || dir.join("device").exists() || has_lower_link(dir) {
         return false;
     }
-    if let (Some(ifindex), Some(iflink)) = (
-        read_sysfs_u64(&dir.join("ifindex")),
-        read_sysfs_u64(&dir.join("iflink")),
-    ) {
-        if iflink == ifindex {
-            return false;
-        }
+    if indices.is_some_and(|(index, link)| index == link) {
+        return false;
     }
     // The uevent embeds the interface name in its `INTERFACE=` line, and a
     // name the kernel accepts may be non-UTF-8 (`dev_valid_name` rejects only
@@ -4425,6 +4418,47 @@ mod tests {
         std::fs::write(&path, b"2\n").unwrap();
         assert_eq!(read_sysctl_i64(path.to_str().unwrap()), 2);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn network_inventory_reads_each_index_once_per_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_net_index_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        for (name, index, link, speed) in [
+            ("veth0", 9, 99, 10000),
+            ("cali0", 3, 9, 10000),
+            ("port0", 4, 9, 1000),
+            ("eth0", 5, 5, 10000),
+        ] {
+            let iface = dir.join(name);
+            fs::create_dir_all(&iface).unwrap();
+            fs::write(iface.join("ifindex"), index.to_string()).unwrap();
+            fs::write(iface.join("iflink"), link.to_string()).unwrap();
+            fs::write(iface.join("speed"), speed.to_string()).unwrap();
+            fs::write(iface.join("uevent"), format!("INTERFACE={name}\n")).unwrap();
+        }
+        let scan = || {
+            let mut seen = HashSet::new();
+            let interfaces = read_network_info_with(&dir, |path| {
+                assert!(seen.insert(path.to_owned()), "repeated read of {path:?}");
+                read_sysfs_u64(path)
+            })
+            .unwrap();
+            assert!(seen.contains(&dir.join("veth0/ifindex")));
+            assert!(!seen.contains(&dir.join("veth0/iflink")));
+            assert_eq!(seen.len(), 7);
+            let mut names: Vec<_> = interfaces.into_iter().map(|iface| iface.name).collect();
+            names.sort();
+            names
+        };
+        // An excluded interface is still a local target for port0.
+        assert_eq!(scan(), ["eth0", "port0"]);
+        fs::write(dir.join("veth0/ifindex"), "10").unwrap();
+        assert_eq!(scan(), ["eth0"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The kernel's `dev_valid_name` accepts any interface name without `/`,
