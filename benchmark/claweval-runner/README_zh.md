@@ -1008,6 +1008,16 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 字面空格与 POSIX 尾随 `\` 会被保留，`./~/...` 锚定在当前目录，`mcp_sandbox_tools`
 省略 `--task-yaml` 或传入尚不存在的普通文件路径时仍默认使用 `sandbox` 服务名。
 
+`mcp_sandbox_tools` 同时会在打印启动日志或加载 FastMCP 前校验 `--sandbox-url`
+与 `--task-yaml` 中的 `task_id`（遇到非 HTTP(S) 协议、空白、控制字符、用户信息
+凭据、查询串/片段或超出 `1..65535` 的端口时以状态码 2 退出，并拒绝含控制字符或
+内嵌空白的 `task_id`），将 `localhost.` 与 `*.localhost` 识别为绕过代理的回环
+地址，将正数 `Bash` 超时向上取整为秒（省略非正数或超大超时），在请求前校验
+RFC 8259 严格 JSON 负载并在重试期间共享受限的单调墙钟超时预算，将所有非 2xx
+HTTP 响应（含 3xx 重定向）视为错误并截断非 JSON 错误体解码字节数，防护媒体覆盖
+告警与 `frame_count` 免受畸形帧或数值溢出影响，并通过 `asyncio.to_thread()` 卸载
+阻塞式容器 HTTP 调用以保持 FastMCP 事件循环响应。
+
 `mcp_mock_services` 还会在启动任何模拟服务前校验任务的 `tools`：每一项必须是
 映射并带有非空字符串 `name`，`input_schema.properties` 的每个键都必须是可用作
 Python 参数名的字符串标识符（且不是关键字、不以 `_` 开头、也不是

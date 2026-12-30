@@ -28,12 +28,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
+from collections.abc import Mapping
 import ipaddress
 import json
 import math
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -70,22 +73,19 @@ _PATH_MAP = {
 }
 
 
-def _translate_payload(tool_name: str, params: dict) -> dict:
+def _translate_payload(tool_name: str, params: Mapping) -> dict:
     """Translate MCP tool parameters to container HTTP API parameters."""
     payload = dict(params)
     if tool_name == "Bash":
         if "timeout" in payload:
             raw_timeout = payload.pop("timeout")
-            if (
-                isinstance(raw_timeout, (int, float))
-                and not isinstance(raw_timeout, bool)
-            ):
-                try:
-                    finite = math.isfinite(raw_timeout)
-                except OverflowError:
-                    finite = False
-                if finite:
-                    payload["timeout_seconds"] = max(1, int(raw_timeout) // 1000)
+            timeout_ms = _positive_finite_number(raw_timeout)
+            if timeout_ms is not None:
+                if isinstance(raw_timeout, int):
+                    timeout_s = (raw_timeout + 999) // 1000
+                else:
+                    timeout_s = math.ceil(timeout_ms / 1000.0)
+                payload["timeout_seconds"] = min(_MAX_TOOL_TIMEOUT_S, max(1, timeout_s))
         payload.pop("description", None)
         payload.pop("run_in_background", None)
     elif tool_name in ("Read", "Write", "Edit", "ReadMedia", "Download"):
@@ -99,7 +99,12 @@ def _translate_payload(tool_name: str, params: dict) -> dict:
 
 _DEFAULT_HTTP_TIMEOUT_S = 120.0
 _HTTP_TIMEOUT_GRACE_S = 30.0
+_MAX_TOOL_TIMEOUT_S = 3600
+_MAX_HTTP_TIMEOUT_S = float(_MAX_TOOL_TIMEOUT_S) + _HTTP_TIMEOUT_GRACE_S
 _MAX_ERROR_BODY_CHARS = 300
+_MAX_ERROR_SNIPPET_BYTES = 4096
+_MIN_TCP_PORT = 1
+_MAX_TCP_PORT = 65535
 
 
 def _finite_number(value: object) -> float | None:
@@ -122,19 +127,25 @@ def _positive_finite_number(value: object) -> float | None:
     return None
 
 
+def _clamp_http_timeout(raw_timeout: float) -> float:
+    """Clamp an HTTP timeout into ``[_DEFAULT_HTTP_TIMEOUT_S, _MAX_HTTP_TIMEOUT_S]``."""
+    if not math.isfinite(raw_timeout):
+        return _MAX_HTTP_TIMEOUT_S
+    return min(_MAX_HTTP_TIMEOUT_S, max(_DEFAULT_HTTP_TIMEOUT_S, raw_timeout))
+
+
 def _request_timeout_seconds(tool_name: str, payload: dict) -> float:
-    """Compute an HTTP client timeout with grace above container execution timeouts."""
+    """Compute a bounded HTTP client timeout with grace above execution timeouts."""
     if tool_name == "Bash":
         timeout_seconds = _positive_finite_number(payload.get("timeout_seconds"))
         if timeout_seconds is not None:
-            return max(_DEFAULT_HTTP_TIMEOUT_S, timeout_seconds + _HTTP_TIMEOUT_GRACE_S)
+            return _clamp_http_timeout(timeout_seconds + _HTTP_TIMEOUT_GRACE_S)
     elif tool_name == "BrowserScreenshot":
         wait_seconds = _positive_finite_number(payload.get("wait_seconds"))
         frame_count = _positive_finite_number(payload.get("frame_count"))
         if wait_seconds is not None and frame_count is not None:
-            return max(
-                _DEFAULT_HTTP_TIMEOUT_S,
-                wait_seconds * frame_count + _HTTP_TIMEOUT_GRACE_S,
+            return _clamp_http_timeout(
+                wait_seconds * frame_count + _HTTP_TIMEOUT_GRACE_S
             )
     return _DEFAULT_HTTP_TIMEOUT_S
 
@@ -154,41 +165,157 @@ _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
 
-def _is_loopback_url(url: str) -> bool:
-    """Return True when *url* targets a loopback host."""
+def _validate_sandbox_url(raw_url: object) -> str:
+    """Validate and normalize a sandbox container HTTP(S) base URL."""
+    if not isinstance(raw_url, str):
+        raise ValueError(
+            f"sandbox_url must be a string, got {type(raw_url).__name__}"
+        )
+    if not raw_url or has_control_chars(raw_url) or any(ch.isspace() for ch in raw_url):
+        raise ValueError(
+            "sandbox_url must be a non-empty URL without whitespace or control characters"
+        )
+    if "?" in raw_url or "#" in raw_url:
+        raise ValueError("sandbox_url must not contain a query string or fragment")
     try:
-        host = urlsplit(url).hostname or ""
-        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+        parts = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ValueError(f"Invalid sandbox_url: {exc}") from exc
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise ValueError(
+            f"sandbox_url must use http or https scheme, got {parts.scheme!r}"
+        )
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("sandbox_url must not contain userinfo credentials")
+    if (
+        not parts.netloc
+        or not parts.hostname
+        or "\\" in parts.netloc
+        or parts.netloc.endswith(":")
+    ):
+        raise ValueError(f"sandbox_url must include a valid host: {raw_url!r}")
+    if parts.netloc.startswith("["):
+        try:
+            ipaddress.IPv6Address(parts.hostname)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid IPv6 host in sandbox_url {raw_url!r}: {exc}"
+            ) from exc
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in sandbox_url {raw_url!r}: {exc}") from exc
+    if port is not None and not (_MIN_TCP_PORT <= port <= _MAX_TCP_PORT):
+        raise ValueError(
+            f"sandbox_url port {port} is outside {_MIN_TCP_PORT}..{_MAX_TCP_PORT}"
+        )
+    return raw_url.rstrip("/")
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host (including RFC 6761 *.localhost)."""
+    try:
+        raw_host = (urlsplit(url).hostname or "").lower()
     except ValueError:
         return False
+    if not raw_host:
+        return False
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if host == "localhost":
+        return True
+    if host.endswith(".localhost"):
+        return not host.startswith(".") and ".." not in host
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return False
+
+
+def _bounded_error_snippet(
+    resp: object, max_chars: int = _MAX_ERROR_BODY_CHARS
+) -> str:
+    """Extract a bounded text snippet from a non-JSON response without decoding huge bodies."""
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray, memoryview)):
+        bounded = bytes(raw_content[:_MAX_ERROR_SNIPPET_BYTES])
+        encoding = getattr(resp, "charset_encoding", None)
+        if not isinstance(encoding, str) or not encoding:
+            raw_enc = getattr(resp, "encoding", None)
+            encoding = raw_enc if isinstance(raw_enc, str) and raw_enc else "utf-8"
+        try:
+            decoded = bounded.decode(encoding, errors="replace")
+        except LookupError:
+            decoded = bounded.decode("utf-8", errors="replace")
+        return decoded.strip()[:max_chars]
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str):
+        return raw_text[:_MAX_ERROR_SNIPPET_BYTES].strip()[:max_chars]
+    return ""
 
 
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
-    Retry connection setup with exponential backoff. After a lost reply
-    only repeat requests that cannot change the sandbox.
+    Retry connection setup with exponential backoff within a bounded
+    wall-clock deadline. After a lost reply only repeat requests that
+    cannot change the sandbox.
     """
-    import time as _time
+    try:
+        normalized_url = _validate_sandbox_url(sandbox_url)
+    except ValueError as exc:
+        return json.dumps({"error": f"Invalid sandbox URL: {exc}"})
 
     path = _PATH_MAP.get(tool_name)
     if not path:
         return json.dumps({"error": f"Unknown sandbox tool: {tool_name}"})
 
-    endpoint = f"{sandbox_url.rstrip('/')}{path}"
+    if not isinstance(params, Mapping):
+        return json.dumps(
+            {
+                "error": (
+                    f"Invalid container payload for {tool_name}: "
+                    f"params must be a mapping, got {type(params).__name__}"
+                )
+            }
+        )
+
+    endpoint = f"{normalized_url}{path}"
     payload = _translate_payload(tool_name, params)
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return json.dumps(
+            {"error": f"Invalid container payload for {tool_name}: {exc}"}
+        )
+
     http_timeout = _request_timeout_seconds(tool_name, payload)
     trust_env = not _is_loopback_url(endpoint)
+    deadline = time.monotonic() + http_timeout
 
     last_error: Exception | None = None
+    budget_exhausted = False
     for attempt in range(_MAX_RETRIES + 1):
+        if attempt == 0:
+            attempt_timeout = http_timeout
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                budget_exhausted = True
+                break
+            attempt_timeout = min(http_timeout, remaining)
+
         try:
-            with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
+            with httpx.Client(timeout=attempt_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
                     body = loads_for_rewrite(resp.content)
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    snippet = (resp.text or "").strip()[:_MAX_ERROR_BODY_CHARS]
+                    snippet = _bounded_error_snippet(resp)
                     return json.dumps(
                         {
                             "error": (
@@ -201,7 +328,7 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                     return json.dumps({
                         "error": f"Invalid container JSON (HTTP {resp.status_code})"
                     })
-                if resp.status_code >= 400:
+                if not (200 <= resp.status_code < 300):
                     if isinstance(body, dict) and body.get("error"):
                         return json.dumps(body, ensure_ascii=False, indent=2)
                     return json.dumps(
@@ -226,17 +353,30 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                 )
             last_error = e
             if attempt < _MAX_RETRIES:
+                remaining = deadline - time.monotonic()
                 wait = _BACKOFF_SECONDS[attempt]
+                if remaining <= 0 or remaining <= wait:
+                    budget_exhausted = True
+                    break
                 print(
                     f"[mcp-sandbox] transient error on {tool_name} "
                     f"(attempt {attempt + 1}/{_MAX_RETRIES + 1}): {e}; "
                     f"retrying in {wait}s",
                     file=sys.stderr,
                 )
-                _time.sleep(wait)
+                time.sleep(wait)
         except Exception as e:
             return json.dumps({"error": f"Container call failed: {e}"})
 
+    if budget_exhausted:
+        return json.dumps(
+            {
+                "error": (
+                    f"Container call failed: wall-clock timeout budget "
+                    f"({http_timeout:g}s) exhausted: {last_error}"
+                )
+            }
+        )
     return json.dumps({"error": f"Container call failed after retries: {last_error}"})
 
 
@@ -294,7 +434,7 @@ def _build_media_result(raw: str) -> list | None:
         return None
 
     summary = {k: v for k, v in data.items() if k != "frames"}
-    summary["frame_count"] = len(frames)
+    summary["frame_count"] = len(summary_frames)
     summary["frames"] = summary_frames
 
     text_block = TextContent(
@@ -347,7 +487,7 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
     end_val = _finite_number(requested_end_time) if requested_end_time is not None else None
     if end_val is None:
         return None
-    if isinstance(max_frames, bool) or not isinstance(max_frames, int):
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames <= 0:
         return None
     try:
         data = loads_for_rewrite(raw)
@@ -361,23 +501,30 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
     frames = data.get("frames")
     if not isinstance(frames, list) or not frames:
         return None
-    if max_frames > 0 and len(frames) < max_frames:
+    if len(frames) < max_frames:
         return None
 
-    timestamps = [
-        f.get("timestamp_s") for f in frames
-        if isinstance(f, dict)
-        and isinstance(f.get("timestamp_s"), (int, float))
-        and not isinstance(f.get("timestamp_s"), bool)
-        and math.isfinite(f.get("timestamp_s"))
-    ]
+    timestamps: list[float] = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        ts = _finite_number(frame.get("timestamp_s"))
+        if ts is not None:
+            timestamps.append(ts)
     if not timestamps:
         return None
 
     first_ts = min(timestamps)
     last_ts = max(timestamps)
     fps_val = _positive_finite_number(fps)
-    tol = (1.0 / fps_val) if fps_val is not None else 1.5
+    tol = 1.5
+    if fps_val is not None:
+        try:
+            candidate_tol = 1.0 / fps_val
+        except (OverflowError, ZeroDivisionError):
+            candidate_tol = float("inf")
+        if math.isfinite(candidate_tol):
+            tol = candidate_tol
     if last_ts >= end_val - tol:
         return None
 
@@ -467,10 +614,29 @@ def _resolve_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
     if not isinstance(task_data, dict):
         raise ValueError(f"--task-yaml must contain a YAML mapping: {validated}")
     raw_id = task_data.get("task_id")
-    return raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "sandbox"
+    if not isinstance(raw_id, str):
+        return "sandbox"
+    if has_control_chars(raw_id) or any(ch in "\u2028\u2029" for ch in raw_id):
+        raise ValueError(
+            f"--task-yaml task_id must not contain control characters: {validated}"
+        )
+    stripped = raw_id.strip()
+    if not stripped:
+        return "sandbox"
+    if any(ch.isspace() for ch in stripped):
+        raise ValueError(
+            f"--task-yaml task_id must not contain whitespace: {validated}"
+        )
+    return stripped
 
 
 def main():
+    def _sandbox_url_arg(value: str) -> str:
+        try:
+            return _validate_sandbox_url(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     def _task_yaml_arg(value: str) -> str:
         try:
             return str(_validate_sandbox_task_yaml(value, label="--task-yaml"))
@@ -478,7 +644,7 @@ def main():
             raise argparse.ArgumentTypeError(str(exc)) from None
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sandbox-url", required=True,
+    parser.add_argument("--sandbox-url", required=True, type=_sandbox_url_arg,
                         help="Sandbox container HTTP URL (e.g. http://localhost:32778)")
     parser.add_argument("--task-yaml", type=_task_yaml_arg, default=None,
                         help="Path to task.yaml (for context in MCP server name)")
@@ -513,11 +679,16 @@ def main():
         description="Execute a bash command in the sandbox container and return its output.",
     )
     async def bash(command: str, description: str = "", timeout: int = 120000) -> str:
-        return _call_container(sandbox_url, "Bash", {
-            "command": command,
-            "description": description,
-            "timeout": timeout,
-        })
+        return await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "Bash",
+            {
+                "command": command,
+                "description": description,
+                "timeout": timeout,
+            },
+        )
 
     # --- Read tool ---
     @mcp.tool(
@@ -530,7 +701,7 @@ def main():
             params["offset"] = offset
         if limit:
             params["limit"] = limit
-        raw = _call_container(sandbox_url, "Read", params)
+        raw = await asyncio.to_thread(_call_container, sandbox_url, "Read", params)
         # If the container returned image/PDF frames (image_b64), surface them
         # as ImageContent so the model can actually see the pixels.
         media = _build_media_result(raw)
@@ -544,10 +715,15 @@ def main():
         description="Write content to a file in the sandbox. Creates parent directories if needed.",
     )
     async def write(file_path: str, content: str) -> str:
-        return _call_container(sandbox_url, "Write", {
-            "file_path": file_path,
-            "content": content,
-        })
+        return await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "Write",
+            {
+                "file_path": file_path,
+                "content": content,
+            },
+        )
 
     # --- Edit tool ---
     @mcp.tool(
@@ -556,12 +732,17 @@ def main():
     )
     async def edit(file_path: str, old_string: str, new_string: str,
                    replace_all: bool = False) -> str:
-        return _call_container(sandbox_url, "Edit", {
-            "file_path": file_path,
-            "old_string": old_string,
-            "new_string": new_string,
-            "replace_all": replace_all,
-        })
+        return await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "Edit",
+            {
+                "file_path": file_path,
+                "old_string": old_string,
+                "new_string": new_string,
+                "replace_all": replace_all,
+            },
+        )
 
     # --- Glob tool ---
     @mcp.tool(
@@ -569,10 +750,15 @@ def main():
         description="Find files matching a glob pattern in the sandbox.",
     )
     async def glob(pattern: str, path: str = "/workspace") -> str:
-        return _call_container(sandbox_url, "Glob", {
-            "pattern": pattern,
-            "path": path,
-        })
+        return await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "Glob",
+            {
+                "pattern": pattern,
+                "path": path,
+            },
+        )
 
     # --- Grep tool ---
     @mcp.tool(
@@ -587,7 +773,7 @@ def main():
             params["glob"] = glob
         if case_insensitive:
             params["case_insensitive"] = case_insensitive
-        return _call_container(sandbox_url, "Grep", params)
+        return await asyncio.to_thread(_call_container, sandbox_url, "Grep", params)
 
     # --- BrowserScreenshot tool ---
     @mcp.tool(
@@ -604,11 +790,16 @@ def main():
         wait_seconds: float = 2.0,
         frame_count: int = 4,
     ):
-        raw = _call_container(sandbox_url, "BrowserScreenshot", {
-            "url": url,
-            "wait_seconds": wait_seconds,
-            "frame_count": frame_count,
-        })
+        raw = await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "BrowserScreenshot",
+            {
+                "url": url,
+                "wait_seconds": wait_seconds,
+                "frame_count": frame_count,
+            },
+        )
         return _format_browser_screenshot_result(raw)
 
     # --- ReadMedia tool ---
@@ -645,7 +836,7 @@ def main():
             params["end_time"] = end_time
         if screen_size is not None:
             params["screen_size"] = screen_size
-        raw = _call_container(sandbox_url, "ReadMedia", params)
+        raw = await asyncio.to_thread(_call_container, sandbox_url, "ReadMedia", params)
         # Detect a silently-truncated frame window so the agent doesn't assume
         # it scanned the whole requested range.
         warning = _coverage_warning(raw, end_time, effective_max_frames, fps)
@@ -675,10 +866,15 @@ def main():
         path: str,
         max_bytes: int = 50_000_000,
     ) -> str:
-        return _call_container(sandbox_url, "Download", {
-            "path": path,
-            "max_bytes": max_bytes,
-        })
+        return await asyncio.to_thread(
+            _call_container,
+            sandbox_url,
+            "Download",
+            {
+                "path": path,
+                "max_bytes": max_bytes,
+            },
+        )
 
     print(f"[mcp-sandbox] MCP server running with {len(_PATH_MAP)} tools", file=sys.stderr)
 
