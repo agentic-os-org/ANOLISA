@@ -52,6 +52,7 @@ Usage:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
@@ -62,6 +63,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        atomic_write_config, init_config_defaults,
@@ -73,6 +75,7 @@ from .sandbox_helpers import resolve_sandbox_image
 from .skill_generator import cleanup_task_skill
 from .worker_paths import (
     expand_worker_path,
+    has_control_chars,
     resolve_openclaw_config_target,
     validate_file_path,
 )
@@ -422,6 +425,117 @@ def _openclaw_cli_env(config_path: str | Path | None = None) -> dict[str, str]:
     return env
 
 
+_PORT_STRIDE = 50
+_SANDBOX_BASE_PORT = 20000
+_MIN_TCP_PORT = 1
+_MAX_TCP_PORT = 65535
+
+
+def _validate_port_offset(port_offset: object) -> int:
+    """Validate a non-negative integer TCP port offset."""
+    if isinstance(port_offset, bool) or not isinstance(port_offset, int) or port_offset < 0:
+        raise ValueError(f"port_offset must be a non-negative integer, got {port_offset!r}")
+    max_offset = _MAX_TCP_PORT - _MIN_TCP_PORT
+    if port_offset > max_offset:
+        raise ValueError(f"port_offset {port_offset} exceeds maximum TCP offset {max_offset}")
+    return port_offset
+
+
+def _validate_sandbox_url(sandbox_url: object) -> str | None:
+    """Validate an optional HTTP(S) sandbox URL before persisting to MCP args."""
+    if sandbox_url is None:
+        return None
+    if not isinstance(sandbox_url, str):
+        raise ValueError(f"sandbox_url must be a string or None, got {type(sandbox_url).__name__}")
+    if not sandbox_url or has_control_chars(sandbox_url) or any(ch.isspace() for ch in sandbox_url):
+        raise ValueError(
+            f"sandbox_url must not be empty or contain control/whitespace chars: {sandbox_url!r}"
+        )
+    if "?" in sandbox_url or "#" in sandbox_url:
+        raise ValueError(f"sandbox_url must not contain query or fragment: {sandbox_url!r}")
+    try:
+        parts = urlsplit(sandbox_url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid sandbox_url {sandbox_url!r}: {exc}") from exc
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"sandbox_url must use http or https scheme: {sandbox_url!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"sandbox_url must not contain userinfo credentials: {sandbox_url!r}")
+    if not parts.netloc or not parts.hostname or "\\" in parts.netloc or parts.netloc.endswith(":"):
+        raise ValueError(f"sandbox_url must include a valid host and port: {sandbox_url!r}")
+    if parts.netloc.startswith("["):
+        try:
+            ipaddress.IPv6Address(parts.hostname)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv6 host in sandbox_url {sandbox_url!r}: {exc}") from exc
+    if port is not None and not (_MIN_TCP_PORT <= port <= _MAX_TCP_PORT):
+        raise ValueError(
+            f"sandbox_url port {port} is outside {_MIN_TCP_PORT}..{_MAX_TCP_PORT}: {sandbox_url!r}"
+        )
+    return sandbox_url
+
+
+def _collect_shifted_mock_ports(
+    task: dict[str, Any], task_yaml: str, port_offset: int
+) -> list[tuple[int, str]]:
+    """Validate declared mock service ports and return ``(shifted_port, name)`` pairs."""
+    services = task.get("services")
+    if services is None:
+        return []
+    if not isinstance(services, list):
+        raise ValueError(
+            f"Task YAML 'services' must be a list ({task_yaml}), got {type(services).__name__}"
+        )
+    shifted_ports: list[tuple[int, str]] = []
+    for index, svc in enumerate(services):
+        if not isinstance(svc, dict) or "port" not in svc or svc["port"] is None:
+            continue
+        raw_name = svc.get("name")
+        service_name = (
+            raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"services[{index}]"
+        )
+        raw_port = svc["port"]
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            raise ValueError(
+                f"Mock service {service_name!r} in {task_yaml} requires integer 'port', got {raw_port!r}"
+            )
+        if not (_MIN_TCP_PORT <= raw_port <= _MAX_TCP_PORT):
+            raise ValueError(
+                f"Mock service {service_name!r} in {task_yaml} base port {raw_port} is outside 1..65535"
+            )
+        shifted = raw_port + port_offset
+        if not (_MIN_TCP_PORT <= shifted <= _MAX_TCP_PORT):
+            raise ValueError(
+                f"Mock service {service_name!r} in {task_yaml} shifted port {shifted} "
+                f"(base {raw_port} + offset {port_offset}) is outside 1..65535"
+            )
+        shifted_ports.append((shifted, service_name))
+    return shifted_ports
+
+
+def _claim_tcp_port(port_owners: dict[int, str], port: int, owner: str) -> None:
+    if port in port_owners:
+        raise ValueError(f"Port collision on {port} between {port_owners[port]} and {owner}")
+    port_owners[port] = owner
+
+
+def _close_sandbox_runner(runner: object, task_id: str) -> None:
+    """Best-effort close of a SandboxRunner (or its Docker client) during rollback."""
+    targets = [(runner, "")] + [
+        (getattr(runner, attr, None), f".{attr}")
+        for attr in ("_client", "client", "_docker_client", "docker_client")
+    ]
+    for target, suffix in targets:
+        close = getattr(target, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                log(f"[tool-injector] rollback close SandboxRunner({task_id}){suffix} failed: {exc}")
+            return
+
+
 @dataclass
 class ToolInjectionContext:
     """Tracks resources created during tool injection for cleanup."""
@@ -473,6 +587,8 @@ class ToolInjector:
         Returns:
             ToolInjectionContext describing the injected resources.
         """
+        port_offset = _validate_port_offset(port_offset)
+        sandbox_url = _validate_sandbox_url(sandbox_url)
         normalized_yaml = str(
             validate_file_path(task_yaml, label="task_yaml", must_exist=True)
         )
@@ -480,6 +596,7 @@ class ToolInjector:
         if not isinstance(task, dict):
             raise ValueError(f"Task YAML must be a mapping: {normalized_yaml}")
         task_id = _extract_valid_task_id(task, normalized_yaml)
+        _collect_shifted_mock_ports(task, normalized_yaml, port_offset)
         abs_task_yaml = os.path.abspath(normalized_yaml)
         agent_id = task_agent_id(task_id)
         mcp_name = mock_mcp_name(task_id)
@@ -513,7 +630,7 @@ class ToolInjector:
             ],
         }
 
-        if sandbox_url:
+        if sandbox_url is not None:
             sandbox_mcp = sandbox_mcp_name(task_id)
             mcp_servers[sandbox_mcp] = {
                 "command": _PYTHON,
@@ -530,15 +647,15 @@ class ToolInjector:
             mcp_name, mock_tool_names, sandbox_mcp,
         )
 
-        # Step 4: Compute extra deny entries (other MCP servers' tools).
+        # Step 4: Load config once after defaults and derive cross-server deny
+        # wildcards directly from that snapshot before the single atomic write.
+        config = _load_openclaw_config(self.config_path)
         task_mcp_names = {mcp_name}
         if sandbox_mcp:
             task_mcp_names.add(sandbox_mcp)
-        extra_deny = self._build_deny_list(task_mcp_names)
+        extra_deny = self._build_deny_list(task_mcp_names, config=config)
 
         # Step 5: Single atomic write — MCP servers + agent config
-        config = _load_openclaw_config(self.config_path)
-
         mcp_section = _ensure_dict(config, "mcp")
         servers = _ensure_dict(mcp_section, "servers")
         servers.update(mcp_servers)
@@ -700,7 +817,11 @@ class ToolInjector:
         seen_task_ids: set[str] = set()
         seen_worker_ids: dict[str, str] = {}
         seen_mcp_keys: dict[str, str] = {}
+        port_owners: dict[int, str] = {}
+        planned_slots: list[tuple[str, str, str, str, str, int, str, str, int]] = []
 
+        # Validate all task IDs, MCP keys, and shifted TCP ports before constructing
+        # any SandboxRunner or touching openclaw.json.
         for idx, (task_yaml, normalized_yaml) in enumerate(validated_yamls):
             task = load_task_yaml(normalized_yaml)
             if not isinstance(task, dict):
@@ -719,7 +840,18 @@ class ToolInjector:
             loaded_tasks[task_yaml] = task
 
             abs_task_yaml = os.path.abspath(normalized_yaml)
-            port_offset = idx * 50  # PORT_STRIDE
+            port_offset = _validate_port_offset(idx * _PORT_STRIDE)
+            sandbox_host_port = _SANDBOX_BASE_PORT + idx * _PORT_STRIDE
+            if not (_MIN_TCP_PORT <= sandbox_host_port <= _MAX_TCP_PORT):
+                raise ValueError(
+                    f"Sandbox host port {sandbox_host_port} for task {task_id!r} "
+                    f"(slot {idx}) is outside 1..65535"
+                )
+            _claim_tcp_port(port_owners, sandbox_host_port, f"task {task_id!r} sandbox (slot {idx})")
+            for shifted_port, svc_name in _collect_shifted_mock_ports(task, normalized_yaml, port_offset):
+                _claim_tcp_port(
+                    port_owners, shifted_port, f"task {task_id!r} mock service {svc_name!r} (slot {idx})"
+                )
 
             mock_name = mock_mcp_name(task_id)
             sandbox_mcp = sandbox_mcp_name(task_id)
@@ -732,121 +864,127 @@ class ToolInjector:
                     )
                 seen_mcp_keys[normalized_key] = task_yaml
 
-            mcp_servers[mock_name] = {
-                "command": _PYTHON,
-                "args": [
-                    "-m", "ce_runner.mcp_mock_services",
-                    "--task-yaml", abs_task_yaml,
-                    "--mcp-only",
-                    "--no-start-services",
-                    "--port-offset", str(port_offset),
-                ],
+            planned_slots.append((
+                task_yaml, normalized_yaml, abs_task_yaml, task_id, agent_id,
+                port_offset, mock_name, sandbox_mcp, sandbox_host_port,
+            ))
+
+        created_runners: list[tuple[str, Any]] = []
+        try:
+            for (
+                task_yaml, normalized_yaml, abs_task_yaml, task_id, agent_id,
+                port_offset, mock_name, sandbox_mcp, sandbox_host_port,
+            ) in planned_slots:
+                sandbox_url = f"http://localhost:{sandbox_host_port}"
+                mcp_servers[mock_name] = {
+                    "command": _PYTHON,
+                    "args": [
+                        "-m", "ce_runner.mcp_mock_services",
+                        "--task-yaml", abs_task_yaml,
+                        "--mcp-only",
+                        "--no-start-services",
+                        "--port-offset", str(port_offset),
+                    ],
+                }
+
+                # Every task gets a sandbox container slot.
+                # Container is NOT started here — it will be created per-trial in
+                # _execute_one to ensure file-system isolation between trials.
+                from claw_eval.config import SandboxConfig
+                from claw_eval.models.task import TaskDefinition
+                from claw_eval.runner.sandbox_runner import SandboxRunner
+
+                task_def = TaskDefinition.from_yaml(normalized_yaml)
+                runner = SandboxRunner(SandboxConfig(image=resolved_image))
+                created_runners.append((task_id, runner))
+
+                mcp_servers[sandbox_mcp] = {
+                    "command": _PYTHON,
+                    "args": [
+                        "-m", "ce_runner.mcp_sandbox_tools",
+                        "--sandbox-url", sandbox_url,
+                        "--task-yaml", abs_task_yaml,
+                    ],
+                }
+                task_slots[task_yaml] = {
+                    "task_id": task_id,
+                    "port_offset": port_offset,
+                    "mock_mcp_name": mock_name,
+                    "sandbox_mcp_name": sandbox_mcp,
+                    "sandbox_handle": None,  # deferred to per-trial
+                    "sandbox_url": sandbox_url,
+                    "sandbox_host_port": sandbox_host_port,
+                    "sandbox_runner": runner,
+                    "task_def": task_def,
+                    "sandbox_image": resolved_image,
+                    "agent_id": agent_id,
+                }
+
+            # Apply defaults after validating config and task YAMLs, then reload before
+            # merging MCP servers and agents into a single atomic config write.
+            init_config_defaults(self.config_path)
+            config = _load_openclaw_config(self.config_path)
+
+            mcp_section = _ensure_dict(config, "mcp")
+            servers = _ensure_dict(mcp_section, "servers")
+            servers.update(mcp_servers)
+
+            agents_section = _ensure_dict(config, "agents")
+            raw_agents_list = agents_section.get("list")
+            agents_list = raw_agents_list if isinstance(raw_agents_list, list) else []
+            agents_list = [a for a in agents_list if not _is_claweval_agent_entry(a)]
+
+            # Collect all claw-eval MCP server names for cross-task deny
+            all_claw_eval_mcp = set()
+            for slot in task_slots.values():
+                all_claw_eval_mcp.add(slot["mock_mcp_name"])
+                if slot["sandbox_mcp_name"]:
+                    all_claw_eval_mcp.add(slot["sandbox_mcp_name"])
+
+            # Find pre-existing non-claw-eval MCP servers
+            other_mcp_servers = {
+                server_key
+                for server_key in servers
+                if isinstance(server_key, str) and server_key and server_key not in all_claw_eval_mcp
             }
 
-            slot_info = {
-                "task_id": task_id,
-                "port_offset": port_offset,
-                "mock_mcp_name": mock_name,
-                "sandbox_mcp_name": None,
-                "sandbox_handle": None,
-                "sandbox_url": None,
-                "agent_id": agent_id,
-            }
+            for task_yaml, slot in task_slots.items():
+                agent_id = slot["agent_id"]
+                task = loaded_tasks[task_yaml]
+                mock_tool_names = self._extract_mock_tool_names(task)
+                allowed = self._build_allowlist(
+                    slot["mock_mcp_name"], mock_tool_names,
+                    slot["sandbox_mcp_name"],
+                )
 
-            # Every task gets a sandbox container slot.
-            # Container is NOT started here — it will be created per-trial in
-            # _execute_one to ensure file-system isolation between trials.
-            from claw_eval.config import SandboxConfig
-            from claw_eval.models.task import TaskDefinition
-            from claw_eval.runner.sandbox_runner import SandboxRunner
+                # Per-task deny: built-ins + other tasks' MCP + non-claw-eval MCP
+                this_task_mcp = {slot["mock_mcp_name"]}
+                if slot["sandbox_mcp_name"]:
+                    this_task_mcp.add(slot["sandbox_mcp_name"])
+                extra_deny = [
+                    f"{key}__*"
+                    for key in sorted((all_claw_eval_mcp - this_task_mcp) | other_mcp_servers)
+                ]
 
-            task_def = TaskDefinition.from_yaml(normalized_yaml)
-            sandbox_cfg = SandboxConfig(image=resolved_image)
-            runner = SandboxRunner(sandbox_cfg)
+                agent_entry = {
+                    "id": agent_id,
+                    "name": agent_id,
+                    "tools": build_agent_tools(allowed=allowed, extra_deny=extra_deny),
+                }
+                agents_list.append(agent_entry)
+                slot["agent_id"] = agent_id
 
-            # Compute a deterministic host port for this task slot
-            sandbox_host_port = 20000 + idx * 50  # PORT_STRIDE
-            sandbox_url = f"http://localhost:{sandbox_host_port}"
-
-            mcp_servers[sandbox_mcp] = {
-                "command": _PYTHON,
-                "args": [
-                    "-m", "ce_runner.mcp_sandbox_tools",
-                    "--sandbox-url", sandbox_url,
-                    "--task-yaml", abs_task_yaml,
-                ],
-            }
-            slot_info["sandbox_mcp_name"] = sandbox_mcp
-            slot_info["sandbox_handle"] = None  # deferred to per-trial
-            slot_info["sandbox_url"] = sandbox_url
-            slot_info["sandbox_host_port"] = sandbox_host_port
-            slot_info["sandbox_runner"] = runner
-            slot_info["task_def"] = task_def
-            slot_info["sandbox_image"] = resolved_image
-
-            task_slots[task_yaml] = slot_info
-
-        # Apply defaults after validating config and task YAMLs, then reload before
-        # merging MCP servers and agents into a single atomic config write.
-        init_config_defaults(self.config_path)
-        config = _load_openclaw_config(self.config_path)
-
-        mcp_section = _ensure_dict(config, "mcp")
-        servers = _ensure_dict(mcp_section, "servers")
-        servers.update(mcp_servers)
-
-        agents_section = _ensure_dict(config, "agents")
-        raw_agents_list = agents_section.get("list")
-        agents_list = raw_agents_list if isinstance(raw_agents_list, list) else []
-        agents_list = [a for a in agents_list if not _is_claweval_agent_entry(a)]
-
-        # Collect all claw-eval MCP server names for cross-task deny
-        all_claw_eval_mcp = set()
-        for slot in task_slots.values():
-            all_claw_eval_mcp.add(slot["mock_mcp_name"])
-            if slot["sandbox_mcp_name"]:
-                all_claw_eval_mcp.add(slot["sandbox_mcp_name"])
-
-        # Find pre-existing non-claw-eval MCP servers
-        other_mcp_servers = {
-            server_key
-            for server_key in servers
-            if isinstance(server_key, str) and server_key and server_key not in all_claw_eval_mcp
-        }
-
-        for task_yaml, slot in task_slots.items():
-            agent_id = slot["agent_id"]
-            task = loaded_tasks[task_yaml]
-            mock_tool_names = self._extract_mock_tool_names(task)
-            allowed = self._build_allowlist(
-                slot["mock_mcp_name"], mock_tool_names,
-                slot["sandbox_mcp_name"],
+            agents_section["list"] = agents_list
+            defaults = _ensure_dict(agents_section, "defaults")
+            defaults["maxConcurrent"] = _coerce_max_concurrent(
+                defaults.get("maxConcurrent"), floor=parallel, default_existing=4
             )
 
-            # Per-task deny: built-ins + other tasks' MCP + non-claw-eval MCP
-            this_task_mcp = {slot["mock_mcp_name"]}
-            if slot["sandbox_mcp_name"]:
-                this_task_mcp.add(slot["sandbox_mcp_name"])
-            extra_deny = [
-                f"{key}__*"
-                for key in sorted((all_claw_eval_mcp - this_task_mcp) | other_mcp_servers)
-            ]
-
-            agent_entry = {
-                "id": agent_id,
-                "name": agent_id,
-                "tools": build_agent_tools(allowed=allowed, extra_deny=extra_deny),
-            }
-            agents_list.append(agent_entry)
-            slot["agent_id"] = agent_id
-
-        agents_section["list"] = agents_list
-        defaults = _ensure_dict(agents_section, "defaults")
-        defaults["maxConcurrent"] = _coerce_max_concurrent(
-            defaults.get("maxConcurrent"), floor=parallel, default_existing=4
-        )
-
-        atomic_write_config(self.config_path, config)
+            atomic_write_config(self.config_path, config)
+        except BaseException:
+            for created_task_id, created_runner in reversed(created_runners):
+                _close_sandbox_runner(created_runner, created_task_id)
+            raise
 
         return {
             "task_slots": task_slots,
@@ -1033,7 +1171,12 @@ class ToolInjector:
                 allowed.append(f"{sandbox_mcp_name}__{name}")
         return allowed
 
-    def _build_deny_list(self, task_mcp_names: set[str]) -> list[str]:
+    def _build_deny_list(
+        self,
+        task_mcp_names: set[str],
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> list[str]:
         """Build the *extra* deny entries: other MCP servers' tools.
 
         Returns ``<serverKey>__*`` wildcard entries for every pre-existing MCP
@@ -1043,26 +1186,35 @@ class ToolInjector:
         stays in one place. The returned list is meant to be passed as
         ``extra_deny`` to :func:`build_agent_tools`.
 
+        When *config* is supplied, entries are computed directly from that
+        already-loaded mapping without re-reading ``openclaw.json`` from disk.
+        When *config* is ``None``, the method falls back to reading
+        ``self.config_path`` defensively for direct callers.
+
         Since we cannot enumerate tools without starting the MCP server, we
         deny using the ``<serverKey>__*`` wildcard pattern. If the gateway
         doesn't support wildcards in deny, the non-claw-eval MCP tools will
         still be visible but pose minimal risk (they can't access answers).
         """
+        if config is None:
+            try:
+                config = _load_openclaw_config(self.config_path)
+            except Exception:
+                return []
+        elif not isinstance(config, dict):
+            return []
+
         deny: list[str] = []
-        try:
-            config = _load_openclaw_config(self.config_path)
-            mcp_section = config.get("mcp")
-            servers = mcp_section.get("servers") if isinstance(mcp_section, dict) else None
-            if isinstance(servers, dict):
-                for server_key in servers:
-                    if (
-                        isinstance(server_key, str)
-                        and server_key
-                        and server_key not in task_mcp_names
-                    ):
-                        deny.append(f"{server_key}__*")
-        except Exception:
-            pass
+        mcp_section = config.get("mcp")
+        servers = mcp_section.get("servers") if isinstance(mcp_section, dict) else None
+        if isinstance(servers, dict):
+            for server_key in servers:
+                if (
+                    isinstance(server_key, str)
+                    and server_key
+                    and server_key not in task_mcp_names
+                ):
+                    deny.append(f"{server_key}__*")
         return deny
 
     @staticmethod

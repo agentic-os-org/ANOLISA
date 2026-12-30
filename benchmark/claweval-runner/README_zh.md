@@ -1291,6 +1291,15 @@ HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使�
 - `_DENY_MEMORY_PLUGIN_TOOLS` —— 需屏蔽的 agent-memory 插件工具静态列表
 - `_DENY_HOST_TOOLS` —— 内置工具 + 记忆插件工具,即 `build_agent_tools()` 的 deny 基线
 
+`ToolInjector.configure()` 会在执行 OpenClaw CLI 或修改 `openclaw.json` 前校验
+`port_offset`（TCP 合法范围内的非负整数）、偏移后的模拟服务端口以及 `sandbox_url`
+（合法主机与端口的 `http`/`https` URL，禁止控制字符、空白、凭据、查询参数与片段），
+并直接基于已加载的配置快照生成跨服务 `<serverKey>__*` 拒绝通配符（读取失败时直接
+报错中止，避免静默丢失隔离规则）。在并行批量初始化阶段，`ToolInjector.setup_parallel_workers()`
+会在修改配置前校验每个槽位的 `sandbox_host_port` 与偏移后模拟服务端口均处于
+`1..65535` 且不存在同槽位、跨槽位或模拟服务与沙箱端口冲突；若初始化中途出错或被中断，
+则会按逆序关闭已创建的 `SandboxRunner` 实例。
+
 ## 脚本
 
 离线任务清单可用于检查按标签选择的批量任务：
