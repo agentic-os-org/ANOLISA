@@ -387,6 +387,7 @@ Python 调用方传入同名原生关键字参数。
 trailer（`Fixes` / `Closes` / `Resolves` / `Refs` / `Supplements` / `Revert` /
 `cherry picked from` / 评审类 trailer / `BREAKING CHANGE`）以及
 `--stat` / `--numstat` / `--name-status` 中的全部文件名，并在顶部横幅如实声明折叠与保留项。
+回退合并提交时，摘要会将 Git 在下一行写明的父提交与回退说明一同保留，也支持 `git revert --reference` 生成的引用。
 开关关闭时，日志输出标注为 `plain_text` 并透传，响应不携带新协议值。
 
 ## 可选混合内容区域压缩

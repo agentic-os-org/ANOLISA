@@ -314,6 +314,46 @@ fn stage2_keeps_repository_qualified_issues_and_urls_without_matching_prose() {
 }
 
 #[test]
+fn stage2_keeps_the_parent_of_a_merge_revert() {
+    let merge = "a".repeat(40);
+    let parent = "b".repeat(40);
+    let body = [
+        format!("This reverts commit {merge}, reversing"),
+        format!("changes made to {parent}."),
+        "This reverts commit abc1234 (Merge topic, 2026-12-08), reversing".into(),
+        "changes made to def5678 (Parent, 2026-12-07).".into(),
+        format!("This reverts commit {merge}."),
+        "changes made to the release notes.".into(),
+        format!("This reverts commit {merge}, reversing"),
+        "changes made to an unrelated file.".into(),
+        "Fixes #3503".into(),
+    ]
+    .join("\n    ");
+    let input = make_multi_commit_log(12, true, true, false).replacen("Fixes #3503", &body, 1);
+    let store = InMemoryStore::new();
+    let result = VcsLogCompressor.compress(&input, Some(&store));
+    assert_eq!(result.recoverability, Recoverability::Retrievable);
+    assert_eq!(
+        store.retrieve(&result.stash_writes[0].key).unwrap(),
+        Some(input)
+    );
+    assert!(result.output.contains(&format!(
+        "\n  This reverts commit {merge}, reversing changes made to {parent}.\n"
+    )));
+    assert!(result.output.contains(
+        "This reverts commit abc1234 (Merge topic, 2026-12-08), reversing changes made to def5678 (Parent, 2026-12-07)."
+    ));
+    assert!(
+        result
+            .output
+            .contains(&format!("\n  This reverts commit {merge}.\n"))
+    );
+    assert!(!result.output.contains("changes made to the release notes"));
+    assert!(!result.output.contains("changes made to an unrelated file"));
+    assert_eq!(result.output.matches("\n  Fixes #3503\n").count(), 12);
+}
+
+#[test]
 fn stage2_unfolds_multiline_subjects_and_wrapped_key_trailers() {
     let mut parts = Vec::new();
     for i in 0..12 {
