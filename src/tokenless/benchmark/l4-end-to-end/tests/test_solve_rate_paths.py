@@ -359,3 +359,209 @@ def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str)
     cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
     assert cell["evaluation_complete"]
     assert cell["solve_rate_pct"] == 0.0
+
+
+def seed_two_shards(tmp_path, separate):
+    evals = tmp_path / "evals"
+    runs = tmp_path / "runs" if separate else evals
+    seed_run_tree(evals, runs, "first")
+    write_json(
+        runs / "host1/out/repeat-1/arm-a/selection.json",
+        {"instance_ids": ["first-solved"]},
+    )
+    arm = runs / "host2/out/repeat-1/arm-a"
+    write_json(
+        arm / "selection.json", {"instance_ids": ["other"], "attempt_complete": True}
+    )
+    return evals, runs, arm
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["collected", "split"])
+@pytest.mark.parametrize(
+    ("denied", "pending"),
+    [("out", False), ("arm-a", True), ("run", True), ("evaluate", False)],
+)
+def test_unreadable_shard_preserves_report(tmp_path, separate, denied, pending):
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX directory permissions")
+    evals, runs, arm = seed_two_shards(tmp_path, separate)
+    if pending:
+        write_json(arm / "run/preds.json", [{"instance_id": "other"}])
+    blocked = {
+        "out": arm.parents[1],
+        "arm-a": arm,
+        "run": arm / "run",
+        "evaluate": evals / "host1/eval/repeat-1-arm-a/evaluate",
+    }[denied]
+    output = tmp_path / "rates.json"
+    command = [
+        sys.executable,
+        str(SOLVE_RATE),
+        "--evals",
+        str(evals),
+        "--out",
+        str(output),
+    ]
+    if separate:
+        command.extend(["--runs", str(runs)])
+    subprocess.run(command, check=True, capture_output=True, timeout=15)
+    before = output.read_bytes()
+    pooled = json.loads(before)["pooled_by_arm_over_repeats"]["a"]
+    assert pooled["selected"] == 2
+    assert pooled["solve_rate_pct"] == (None if pending else 50.0)
+    mode = blocked.stat().st_mode
+    try:
+        blocked.chmod(0)
+        try:
+            list(blocked.iterdir())
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("user can still read the directory")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    finally:
+        blocked.chmod(mode)
+    assert result.returncode == 1
+    assert str(blocked) in result.stderr
+    assert output.read_bytes() == before
+    subprocess.run(command, check=True, capture_output=True, timeout=15)
+    assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["collected", "split"])
+def test_disconnected_named_shard_preserves_rate(tmp_path, separate):
+    evals, runs, _ = seed_two_shards(tmp_path, separate)
+    archive = (runs / "host2").rename(tmp_path / "archive")
+    shard = runs / "worker"
+    try:
+        shard.symlink_to(archive, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink: {exc}")
+
+    cell = solve_rate_cells(tmp_path, str(evals), str(runs))["repeat1-arma"]
+    assert cell["selected"] == 2 and cell["solve_rate_pct"] == 50.0
+    output = tmp_path / "reports/solve_rate.json"
+    before = output.read_bytes()
+    offline = archive.rename(tmp_path / "offline")
+    result = subprocess.run(
+        [sys.executable, str(SOLVE_RATE), "--evals", str(evals), "--runs", str(runs),
+         "--out", str(output)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1 and str(shard) in result.stderr
+    assert output.read_bytes() == before
+    offline.rename(archive)
+    solve_rate_cells(tmp_path, str(evals), str(runs))
+    assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("target", ["out", "preds.json"])
+def test_unavailable_archive_link_cannot_hide_a_shard(tmp_path, target):
+    collected = tmp_path / "collected"
+    seed_run_tree(collected, collected, "first")
+    arm = collected / "host2/out/repeat-1/arm-a"
+    write_json(
+        arm / "selection.json", {"instance_ids": ["other"], "attempt_complete": True}
+    )
+    predictions = arm / "run/preds.json"
+    write_json(predictions, [{"instance_id": "other"}])
+    link = predictions if target == "preds.json" else arm.parents[1]
+    archive = link.rename(tmp_path / "archive")
+    try:
+        link.symlink_to(archive, target_is_directory=archive.is_dir())
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink: {exc}")
+    cells = solve_rate_cells(tmp_path, str(collected))
+    assert cells["repeat1-arma"]["unscored_ids"] == ["other"]
+    archive.rename(tmp_path / "offline")
+    unscored = runpy.run_path(str(SOLVE_RATE))["unscored_cells"]
+    with pytest.raises(SystemExit) as error:
+        list(unscored(str(collected), None, set()))
+    assert str(link) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "run/openclaw-profiles/swebench-abc-123/extensions/plugin",
+        "previous-attempts/id/worktree/vendor/link",
+    ],
+)
+def test_unrelated_link_warns_without_changing_rate(tmp_path, name):
+    collected = tmp_path / "runs"
+    seed_run_tree(collected, collected, "first")
+    output = tmp_path / "rates.json"
+    command = [
+        sys.executable, str(SOLVE_RATE), "--evals", "runs", "--runs", "runs",
+        "--out", str(output),
+    ]
+    subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, timeout=15)
+    before = output.read_bytes()
+    link = collected / "host1/out/repeat-1/arm-a" / name
+    link.parent.mkdir(parents=True)
+    make_broken_link(link, tmp_path / "remote-home")
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+    assert str(link.relative_to(tmp_path)) in result.stderr
+    assert output.read_bytes() == before
+
+
+def make_broken_link(link, missing):
+    try:
+        link.symlink_to(missing)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlink: {exc}")
+
+
+def test_missing_collection_root_reports_empty_tree(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(SOLVE_RATE), "--evals", str(tmp_path / "missing")],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1
+    assert "no evaluation reports found under" in result.stderr
+
+
+def test_completed_arm_under_logs_contributes_to_denominator(tmp_path):
+    seed_run_tree(tmp_path, tmp_path, "first")
+    write_json(
+        tmp_path / "logs/host2/out/repeat-1/arm-a/selection.json",
+        {"instance_ids": ["extra"], "attempt_complete": True},
+    )
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["selected"] == 3 and cell["solve_rate_pct"] == 33.3
+    assert "extra" in cell["unresolved_ids"]
+
+
+def test_broken_marker_is_not_legacy_evidence(tmp_path):
+    seed_run_tree(tmp_path, tmp_path, "first")
+    marker = tmp_path / "host1/eval/repeat-1-arm-a/.eval-complete"
+    marker.unlink()
+    make_broken_link(marker, tmp_path / "offline")
+    load = runpy.run_path(str(SOLVE_RATE))["load_reports"]
+    with pytest.raises(SystemExit) as error:
+        load(str(tmp_path), allow_legacy=True)
+    assert str(marker) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "host2-archive",
+        "host1/out/repeat-1/arm-a/run",
+        "host1/eval",
+        "host1/eval/repeat-1-arm-a",
+        "host1/eval/repeat-1-arm-a/evaluate",
+        "host1/eval/repeat-1-arm-a/evaluate/a.json",
+    ],
+)
+def test_broken_evaluation_path_still_aborts(tmp_path, name):
+    link = tmp_path / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    make_broken_link(link, tmp_path / "offline")
+    load = runpy.run_path(str(SOLVE_RATE))["load_reports"]
+    with pytest.raises(SystemExit) as error:
+        load(str(tmp_path))
+    assert str(link) in str(error.value)
