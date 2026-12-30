@@ -19,24 +19,38 @@ export const ResourceAnomaliesPage: React.FC = () => {
   const [targets,setTargets] = useState<ResourceTarget[]>([]);
   const [showTrend, setShowTrend] = useState(false);
   const [picked,pick] = useState('');
-  const [request, setRequest] = useState<{group: string; id?: string; until: number}>();
+  const [request, setRequest] = useState<{
+    group: string;
+    until: number;
+    id?: string;
+    submission?: AbortController;
+  }>();
   const [notice, setNotice] = useState<string>();
   useEffect(() => {
-    if (!request?.id) return;
-    const match = rows?.find(r => r.events.some(e => e.request_id === request.id));
+    if (!request) return;
+    const match = request.id && rows?.find(r => r.events.some(e => e.request_id === request.id));
     if (match) {
       select({ id: request.group, time: match.timestamp_ns });
       setRequest(undefined);
       return;
     }
-    if (Date.now() > request.until) {
+    const expire = () => {
+      request.submission?.abort();
       setNotice(t('res.expired'));
       setRequest(undefined);
+    };
+    const remaining = request.until - Date.now();
+    if (remaining <= 0) {
+      expire();
       return;
     }
-    const timer = window.setTimeout(() => setRefresh(n => n + 1), 1500);
+    // A refresh cancels both reads. Keep one deadline from the click,
+    // but don't poll until the POST and the current reads have settled.
+    const timer = !request.id || loading || remaining <= 1500
+      ? window.setTimeout(expire, remaining)
+      : window.setTimeout(() => setRefresh(n => n + 1), 1500);
     return () => window.clearTimeout(timer);
-  }, [request, rows, refresh, t]);
+  }, [request, rows, refresh, loading, t]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,6 +69,12 @@ export const ResourceAnomaliesPage: React.FC = () => {
     });
     return () => controller.abort();
   }, [hours, refresh]);
+
+  // Rerendering during a refresh must not cancel an outstanding submission.
+  useEffect(() => {
+    const submission = request?.submission;
+    return () => submission?.abort();
+  }, [request?.submission]);
 
   // Refresh only while a recent diagnosis is outstanding. Orphaned pending
   // records from an interrupted collector must never cause endless polling.
@@ -114,12 +134,15 @@ export const ResourceAnomaliesPage: React.FC = () => {
             if (!target) return;
             setNotice(undefined);
             const pending = {group: target.pid + "-" + target.process_start_ticks, until: Date.now() + 15000};
-            setRequest(pending);
+            const submission = new AbortController();
+            setRequest({...pending, submission});
             try {
-              const result = await requestDiagnosis(target);
+              const result = await requestDiagnosis(target, submission.signal);
+              if (submission.signal.aborted) return;
               setRequest({...pending, id: result.request_id});
               setRefresh(n => n + 1);
             } catch (error) {
+              if (submission.signal.aborted) return;
               setRequest(undefined);
               setNotice(t(error instanceof ApiRequestError && error.status === 409 ? 'res.notReady' : 'res.error'));
             }

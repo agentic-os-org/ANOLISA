@@ -69,9 +69,9 @@ export function fetchTargets(signal: AbortSignal) {
   return apiFetch<{targets:ResourceTarget[]}>(`${API_BASE}/api/metrics/resource-targets`, {signal});
 }
 
-export function requestDiagnosis(row: ResourceTarget) {
+export function requestDiagnosis(row: ResourceTarget, signal?: AbortSignal) {
   return apiFetch<{ request_id: string }>(`${API_BASE}/api/metrics/file-diagnosis`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({pid: row.pid, process_start_ticks: row.process_start_ticks}),
   });
 }
