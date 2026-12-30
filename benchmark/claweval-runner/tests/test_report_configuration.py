@@ -183,6 +183,20 @@ def test_nonstring_overrides_are_rejected(reporter, tmp_path, name, value):
         module.load_config(str(path), overrides(**{name: value}))
 
 
+def test_invalid_judge_values_fail_before_client_creation(reporter, tmp_path):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text('judge:\n  api_key: "sample\\nkey"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"judge\.api_key") as error:
+        module.load_config(str(path), overrides(judge_api_key="valid"))
+    assert str(path) in str(error.value)
+    assert "sample" not in str(error.value)
+
+    with pytest.raises(ValueError, match="--judge-model") as error:
+        module.load_config(None, overrides(judge_model="sample\x00model"))
+    assert "sample" not in str(error.value)
+
+
 def test_judge_whitespace_is_normalized_in_yaml_and_overrides(reporter, tmp_path):
     _, module = reporter
     path = tmp_path / "config.yaml"
