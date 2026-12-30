@@ -49,6 +49,15 @@ def register_input_manifest_collector(collector: InputManifestCollector) -> None
         _LEGACY_REGISTERED_COLLECTORS.append(collector)
 
 
+def _readonly_metadata(metadata: Mapping[str, object]) -> ReadOnlyMapping:
+    if not isinstance(metadata, Mapping):
+        raise TypeError(f"Input manifest metadata must be a mapping, got {type(metadata).__name__}")
+    for key in metadata:
+        if not isinstance(key, str):
+            raise TypeError("Input manifest metadata keys must be strings")
+    return ReadOnlyMapping(copy.deepcopy(dict(metadata)))
+
+
 def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, object]) -> CollectedInputManifest:
     """Collect agent-specific input manifest files and sections."""
     collectors = _dedupe(
@@ -59,7 +68,7 @@ def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, ob
     )
     collected_items: list[CollectedInputManifest] = []
     for collector in collectors:
-        readonly_metadata: Mapping[str, object] = ReadOnlyMapping(copy.deepcopy(dict(metadata)))
+        readonly_metadata: Mapping[str, object] = _readonly_metadata(metadata)
         result = collector(prepared, readonly_metadata)
         if not isinstance(result, CollectedInputManifest):
             raise TypeError(
@@ -70,13 +79,39 @@ def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, ob
     return _merge_collected_input_manifests(collected_items)
 
 
+def _validated_manifest_mapping(entries: object, field_name: str) -> Mapping[str, Any]:
+    if not isinstance(entries, Mapping):
+        raise TypeError(
+            f"CollectedInputManifest.{field_name} must be a mapping, "
+            f"got {type(entries).__name__}"
+        )
+    for key in entries:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"CollectedInputManifest.{field_name} keys must be non-empty strings"
+            )
+    return entries
+
+
+def _copy_manifest_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _copy_manifest_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_manifest_value(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _merge_mapping_entry(target: dict[str, Any], key: str, value: object) -> None:
+    existing = target.get(key)
+    if isinstance(existing, dict) and isinstance(value, Mapping):
+        _deep_merge_mapping(existing, value)
+        return
+    target[key] = _copy_manifest_value(value)
+
+
 def _deep_merge_mapping(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
     for key, value in incoming.items():
-        existing = target.get(key)
-        if isinstance(existing, dict) and isinstance(value, Mapping):
-            _deep_merge_mapping(existing, value)
-        else:
-            target[key] = copy.deepcopy(value)
+        _merge_mapping_entry(target, key, value)
 
 
 def _merge_collected_input_manifests(items: list[CollectedInputManifest]) -> CollectedInputManifest:
@@ -87,6 +122,8 @@ def _merge_collected_input_manifests(items: list[CollectedInputManifest]) -> Col
             raise TypeError(
                 f"Expected CollectedInputManifest item, got {type(item).__name__}"
             )
-        _deep_merge_mapping(files, item.files)
-        _deep_merge_mapping(sections, item.sections)
+        files_mapping = _validated_manifest_mapping(item.files, "files")
+        sections_mapping = _validated_manifest_mapping(item.sections, "sections")
+        _deep_merge_mapping(files, files_mapping)
+        _deep_merge_mapping(sections, sections_mapping)
     return CollectedInputManifest(files=files, sections=sections)
