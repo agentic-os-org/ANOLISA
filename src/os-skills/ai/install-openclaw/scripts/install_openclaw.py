@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -28,6 +29,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import NamedTuple, Optional, Union
@@ -1428,6 +1430,75 @@ def _config_backup_path(config_path: Path) -> Path:
     return backup
 
 
+def _save_previous_backup(path: Path, saved: Path, mode: int) -> None:
+    if stat.S_ISLNK(mode):
+        os.symlink(os.readlink(path), saved)
+        return
+    try:
+        os.link(path, saved)
+    except OSError:
+        # Filesystems such as exFAT cannot keep a second name for the same file.
+        with path.open("rb") as source:
+            fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as copy:
+                shutil.copyfileobj(source, copy)
+
+
+@contextmanager
+def _rotate_config_backup(path: Path, current: bytes):
+    """Keep the previous recovery copy until the staged config is published."""
+    try:
+        mode = path.lstat().st_mode
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENAMETOOLONG):
+            raise
+        mode = 0
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        # Preserve the first backup even if the config rename fails.
+        write_private_bytes(path, current)
+        yield
+        return
+
+    directory = Path(tempfile.mkdtemp(prefix=".bak-", dir=os.path.realpath(path.parent)))
+    saved = directory / "previous"
+    keep = False
+    try:
+        _save_previous_backup(path, saved, mode)
+        write_private_bytes(path, current)
+        published = None
+        try:
+            published = path.lstat()
+            yield
+        except OSError:
+            # Preserve both the original error and any independent backup edit.
+            try:
+                now = path.lstat()
+                if (
+                    published is None
+                    or not stat.S_ISREG(now.st_mode)
+                    or not os.path.samestat(now, published)
+                    or now.st_size != len(current)
+                    or path.read_bytes() != current
+                    or not os.path.samestat(path.lstat(), published)
+                ):
+                    raise OSError("backup changed after rotation")
+                os.replace(saved, path)
+            except OSError as exc:
+                keep = True
+                print(
+                    f"Warning: cannot restore {path}: {exc}. Previous backup kept at {saved}",
+                    file=sys.stderr,
+                )
+            raise
+    finally:
+        if not keep:
+            try:
+                saved.unlink(missing_ok=True)
+                directory.rmdir()
+            except OSError as exc:
+                print(f"Warning: could not clean up {directory}: {exc}", file=sys.stderr)
+
+
 def _merge_config_locked(
     config: dict, config_path: Path, write_target: Path = None
 ) -> "tuple[dict, dict]":
@@ -1524,13 +1595,11 @@ def _merge_config_locked(
 
     def backup_existing():
         if backup_path is not None:
-            # The backup keeps the previous API key in cleartext.
-            write_private_bytes(backup_path, raw_existing)
+            backups.enter_context(_rotate_config_backup(backup_path, raw_existing))
 
     try:
-        write_private_json(
-            target_path, merged, before_replace=backup_existing, allow_nan=False
-        )
+        with ExitStack() as backups:
+            write_private_json(target_path, merged, before_replace=backup_existing, allow_nan=False)
     except UnicodeEncodeError:
         raise SystemExit(
             f"Cannot write OpenClaw config {config_path}: unpaired Unicode surrogate"
