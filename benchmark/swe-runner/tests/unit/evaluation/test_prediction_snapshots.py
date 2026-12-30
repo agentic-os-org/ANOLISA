@@ -174,6 +174,43 @@ def test_resume_checks_completed_patch_before_publishing(tmp_path: Path, evidenc
     assert all(path.read_bytes() == contents for path, contents in before.items())
 
 
+@pytest.mark.parametrize("name", ["patch.diff", "run_instance.log", "eval.sh", "test_output.txt"])
+@pytest.mark.parametrize("link", ["hardlink", "symlink"])
+def test_retry_preserves_another_runs_completed_patch(tmp_path: Path, name: str, link: str) -> None:
+    output = tmp_path / "out/evaluate"
+    logs = output / "logs/run_evaluation"
+    done = logs / "done/org__model/example-1"
+    pending = logs / "retry/org__model/example-1"
+    done.mkdir(parents=True)
+    pending.mkdir(parents=True)
+    (done / "report.json").write_text('{"example-1": {"resolved": true}}', encoding="utf-8")
+    original = done / "patch.diff"
+    old = prediction("old")["model_patch"].encode()
+    original.write_bytes(old)
+    try:
+        if link == "hardlink":
+            (pending / name).hardlink_to(original)
+        else:
+            (pending / name).symlink_to(original)
+    except OSError as exc:
+        pytest.skip(f"{link} unavailable: {exc}")
+
+    source = tmp_path / "preds.json"
+    row = dict(prediction("new"), model_name_or_path="org/model")
+    source.write_text(json.dumps([row]), encoding="utf-8")
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(output.parent), "--run-id", "retry"])
+
+    assert result.exit_code == 1, result.output
+    assert name in result.output and "example-1" in result.output
+    backend.assert_not_called()
+    assert original.read_bytes() == old
+    assert latest.read_bytes() == b"{}"
+    assert not (output / "prediction-inputs").exists()
+
+
 @pytest.mark.parametrize("resolved", [True, False])
 def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, resolved: bool) -> None:
     output = tmp_path / "out/evaluate"
