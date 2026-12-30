@@ -49,6 +49,21 @@ def _run_analyze(
     return result, output_dir
 
 
+def test_archived_verdict_cannot_replace_a_report_below_the_cutoff(tmp_path: Path) -> None:
+    saved = tmp_path / "out/run/report.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"prior report")
+    result, _ = _run_analyze(
+        tmp_path,
+        {"trials_per_task": 2, "trial_score_sum": "fsum"},
+        task={"task_id": "A", "avg_score": 0.2, "avg_passed": True},
+    )
+    assert result.returncode == 1
+    assert "avg_passed disagrees with avg_score for task 'A'" in result.stderr
+    assert saved.read_bytes() == b"prior report"
+    assert not (saved.parent / "summary.csv").exists()
+
+
 @pytest.mark.parametrize(
     "summary, expected",
     [

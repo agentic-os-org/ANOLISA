@@ -402,8 +402,6 @@ def _check_task_grades(data: list) -> None:
     """A correct batch mean can conceal grades attached to the wrong tasks."""
     for task in data:
         trials = task.get("trials") or []
-        if not trials and not task.get("error"):
-            continue
         # The summary already fixes the row count. A repeated pass can
         # still hide a missing trial when both scores are identical.
         if any("trial" in trial for trial in trials):
@@ -421,7 +419,7 @@ def _check_task_grades(data: list) -> None:
                 seen.add(number)
         # A single timeout counts toward the batch's errored total, but
         # aggregate_trials marks the task itself only if every attempt failed.
-        if "error" in task:
+        if trials and "error" in task:
             # A missing field leaves that attempt unknown. One explicit
             # non-error still rules out an error on every attempt.
             if task["error"]:

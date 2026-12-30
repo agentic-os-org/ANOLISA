@@ -540,6 +540,18 @@ def test_integration_rejects_swapped_task_grades(
     assert f"{field} disagrees with trials for task '{task}'" in capsys.readouterr().out
 
 
+def test_integration_checks_task_verdict_without_individual_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def produce(command: str) -> None:
+        task = {"task_id": "T001", "trials": [{}], "avg_score": 0.2, "avg_passed": True}
+        summary = {"pass_hat_1": 0, "trial_score_sum": "fsum"}
+        _write_batch(tmp_path / "traces" / command, [task], summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == 1
+    assert "avg_passed disagrees with avg_score for task 'T001'" in capsys.readouterr().out
+
+
 def test_integration_checks_rounded_task_grade_after_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
