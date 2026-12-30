@@ -65,6 +65,15 @@ If a path is replaced during parsing, the decoded value is discarded and the
 manifest records a null redacted section. This keeps a late replacement from
 turning a safe path check into an external-content record.
 
+## Write destinations
+
+Evidence writers apply the same link boundary to their destinations.
+`write_evidence_json()` returns `None` and logs a warning when the output
+directory or the evidence subdirectory is a symbolic link or a Windows NTFS
+directory junction, so evidence JSON cannot be published into a linked target
+outside the output root. Regular directories continue to receive writes, and an
+existing regular evidence file is replaced atomically.
+
 ## Compatibility
 
 The record shape for ordinary files is unchanged. Existing consumers that read

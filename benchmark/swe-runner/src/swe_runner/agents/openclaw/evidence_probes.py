@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
-from swe_runner.common.path_validation import has_control_chars, resolve_io_path
+from swe_runner.common.path_validation import has_control_chars, is_link_or_junction, resolve_io_path
 
 logger = logging.getLogger(__name__)
 
@@ -372,21 +372,21 @@ def write_evidence_json(
     instance_id: str,
     evidence: Mapping[str, Any],
 ) -> Path | None:
-    """Atomically write an evidence JSON file without following symlinks or clobbering collisions."""
+    """Atomically write an evidence JSON file without following symlinks or junctions."""
     resolved_output_dir = resolve_io_path(output_dir, label="output_dir")
     validated_subdir = _validate_evidence_subdir(subdir)
-    if _safe_is_symlink(resolved_output_dir):
-        logger.warning("Refusing to write evidence into symlinked output directory: %s", resolved_output_dir)
+    if is_link_or_junction(resolved_output_dir):
+        logger.warning("Refusing to write evidence into linked output directory: %s", resolved_output_dir)
         return None
     evidence_dir = resolved_output_dir / validated_subdir
-    if _safe_is_symlink(evidence_dir):
-        logger.warning("Refusing to write evidence into symlinked evidence directory: %s", evidence_dir)
+    if is_link_or_junction(evidence_dir):
+        logger.warning("Refusing to write evidence into linked evidence directory: %s", evidence_dir)
         return None
 
     tmp_path: Path | None = None
     try:
         evidence_dir.mkdir(parents=True, exist_ok=True)
-        if _safe_is_symlink(evidence_dir) or not evidence_dir.is_dir():
+        if is_link_or_junction(evidence_dir) or not evidence_dir.is_dir():
             raise OSError(f"evidence directory is not a regular directory: {evidence_dir}")
         target = _resolve_evidence_path(evidence_dir, instance_id)
         serialized = json.dumps(dict(evidence), indent=2)

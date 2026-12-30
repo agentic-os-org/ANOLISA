@@ -29,6 +29,14 @@ def has_control_chars(value: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in value)
 
 
+def is_link_or_junction(path: Path) -> bool:
+    """Return whether *path* is a symbolic link or a Windows NTFS directory junction."""
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
+        return False
+
+
 def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
     return path.is_dir() if stat.S_ISLNK(st.st_mode) else stat.S_ISDIR(st.st_mode)
 
