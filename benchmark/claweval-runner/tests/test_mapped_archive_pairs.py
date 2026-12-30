@@ -190,6 +190,35 @@ def test_worker_mapping_needs_a_unique_positive_trial(tmp_path, trial):
         assert rows["T001_converted"] == "ok"
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("trial", [1, 2, None])
+def test_direct_pair_reserves_its_mapped_trial(tmp_path, trial, reverse):
+    run = _mapped(tmp_path)
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_bytes())
+    session = "sessions/T001_native.session.jsonl"
+    trace = "T001_native.jsonl"
+    _session(run / session, tokens=22)
+    _trace(run / trace, tokens=22)
+    if trial is not None:
+        data["entries"].append({
+            "task_id": "T001", "trial": trial, "session_file": session, "trace_file": trace,
+        })
+    if reverse:
+        data["entries"].reverse()
+    mapping.write_text(json.dumps(data), encoding="utf-8")
+
+    rows = {row["trial"]: row for row in _rows(run)}
+    assert rows["T001_native"]["status"] == "ok"
+    assert rows["T001_native"]["session_input"] == "22"
+    if trial == 1:
+        assert rows["T001_converted"]["status"] == "missing_session"
+        assert rows["T001_t1_saved"]["status"] == "missing_trace"
+    else:
+        assert rows["T001_converted"]["status"] == "ok"
+        assert rows["T001_converted"]["session_input"] == "11"
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)
