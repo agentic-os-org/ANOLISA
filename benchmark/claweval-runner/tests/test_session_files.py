@@ -46,6 +46,21 @@ def _snapshot_with(
     return snapshot
 
 
+def test_device_id_recovers_the_valid_transcript_for_the_same_agent(tmp_path):
+    snapshot = _snapshot_with(
+        tmp_path, ("turn.jsonl", "turn", 1), ("other.jsonl", "other", 2)
+    )
+    (tmp_path / "sessions.json").write_text(
+        json.dumps({
+            "agent:main:openai:1": {"sessionId": "turn", "updatedAt": 1},
+            "agent:main:openai:2": {"sessionId": "NuL.turn", "updatedAt": 2},
+            "agent:other:openai:3": {"sessionId": "other", "updatedAt": 3},
+        }),
+        encoding="utf-8",
+    )
+    assert snapshot.by_id("NuL.turn") == str(tmp_path / "turn.jsonl")
+
+
 def test_by_id_matches_custom_filename_by_header(tmp_path):
     snapshot = _snapshot_with(tmp_path, ("custom.jsonl", "current", 1))
     assert snapshot.by_id("current") == str(tmp_path / "custom.jsonl")

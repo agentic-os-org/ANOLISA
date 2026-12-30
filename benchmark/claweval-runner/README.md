@@ -359,6 +359,8 @@ that file. A custom filename is supported when one changed transcript
 has the expected ID. If the CLI returns no ID or the transcript has no
 header, the first turn can still use a single unambiguous fallback.
 On `session_file_missing`, check the session ID and retry the trial.
+Choose a portable ID such as `run-42`. The runner rejects Windows device
+names on every host, including names with an extension such as `NUL.turn`.
 
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated

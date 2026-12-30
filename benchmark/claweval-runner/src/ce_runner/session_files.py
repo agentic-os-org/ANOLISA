@@ -70,6 +70,13 @@ def read_session_id(path: Path) -> str:
     return ""
 
 
+# Windows resolves device names even with an extension such as .jsonl.
+_WINDOWS_DEVICES = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"{port}{digit}" for port in ("COM", "LPT") for digit in "123456789¹²³"),
+}
+
+
 def valid_session_id(session_id: object) -> bool:
     """Reject IDs that cannot name a direct <sessionId>.jsonl transcript."""
     return (
@@ -79,6 +86,7 @@ def valid_session_id(session_id: object) -> bool:
         and session_id == session_id.strip()
         and session_id.isprintable()
         and not any(char in session_id for char in '/\\:<>\"|?*')
+        and session_id.partition(".")[0].rstrip(" ").upper() not in _WINDOWS_DEVICES
         and not session_id.endswith(".trajectory")
     )
 
