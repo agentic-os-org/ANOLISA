@@ -422,6 +422,53 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                 if target != config:
                     self.assertEqual(config.read_text(), original)
 
+    def test_partial_copy_never_publishes_a_backup(self) -> None:
+        failing_cp = '#!/bin/sh\nfor dest do :; done\nprintf partial > "$dest"\nexit 42\n'
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                config = root / "etc" / "mdadm.conf"
+                config.parent.mkdir()
+                config.write_bytes(b"# current\n")
+                backup = config.with_name("mdadm.conf.bak")
+                if existing:
+                    backup.write_bytes(b"# previous\n")
+                expected = {p.name: p.read_bytes() for p in config.parent.iterdir()}
+
+                proc, _, dracut, _ = run_mdadm_config(
+                    root,
+                    self.bash,
+                    "--config",
+                    str(config),
+                    uid=1000,
+                    custom_stubs={"cp": failing_cp},
+                )
+
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                self.assertEqual(dracut, [])
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in config.parent.iterdir()}, expected
+                )
+
+    @unittest.skipUnless(os.name == "posix", "requires symlinks")
+    def test_required_backup_link_is_not_replaced_or_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config, backup = root / "mdadm.conf", root / "mdadm.conf.bak"
+            saved = root / "saved"
+            config.write_bytes(b"# current\n")
+            saved.write_bytes(b"# previous\n")
+            backup.symlink_to(saved)
+
+            proc, _, dracut, _ = run_mdadm_config(root, self.bash, "--config", str(config))
+
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(str(backup), proc.stderr)
+            self.assertTrue(backup.is_symlink())
+            self.assertEqual(saved.read_bytes(), b"# previous\n")
+            self.assertEqual(config.read_bytes(), b"# current\n")
+            self.assertEqual(dracut, [])
+
     def test_unused_backup_directory_allows_first_write_and_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -787,10 +834,16 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
             merged = real_config.read_text(encoding="utf-8")
             backup = real_config.with_name(real_config.name + ".bak")
             backup_text = backup.read_text(encoding="utf-8") if backup.exists() else ""
+            saved_files = set(real_dir.iterdir())
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"test -f {public_config.as_posix()}", sudo_calls)
         self.assertIn(f"cat {public_config.as_posix()}", sudo_calls)
-        self.assertIn(f"cp -p {public_config.as_posix()} {public_config.as_posix()}.bak", sudo_calls)
+        prefix = f"cp -p {public_config.as_posix()} "
+        copies = [cmd[len(prefix) :] for cmd in sudo_calls if cmd.startswith(prefix)]
+        self.assertEqual(len(copies), 1, sudo_calls)
+        self.assertEqual(Path(copies[0]).parent, real_dir)
+        self.assertIn(f"mv -fT -- {copies[0]} {public_config.as_posix()}.bak", sudo_calls)
+        self.assertEqual(saved_files, {real_config, backup})
         self.assertEqual(dracut_calls, ["-f"])
         self.assertEqual(backup_text, original)
         for expected in (

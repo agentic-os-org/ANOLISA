@@ -5,6 +5,7 @@ CONFIG_FILE="${MDADM_CONFIG_FILE:-/etc/mdadm.conf}"
 INITRAMFS_CMD="${MDADM_INITRAMFS_CMD:-dracut -f}"
 TMP_MERGED=""
 TMP_STAGE=""
+TMP_BACKUP=""
 ACTIVE_PID=""
 
 SUDO_CMD=()
@@ -23,7 +24,8 @@ usage() {
     'Merge mdadm --detail --scan output into the Alinux4 mdadm config' \
     '(default /etc/mdadm.conf), preserving existing MAILADDR, PROGRAM, ARRAY' \
     'and comment lines, then rebuild initramfs with dracut -f.' \
-    'Give a file path for --config. Neither it nor a required backup may be a directory.' \
+    'Give a file path for --config. A required backup must be a regular file' \
+    'or absent. A failed copy leaves any previous backup intact.' \
     'Prefix a file named like an option with ./, for example --config ./--dry-run.' \
     '' \
     'Requires root privileges: run as root or with sudo, for example:' \
@@ -103,6 +105,10 @@ cleanup_temp_files() {
   trap '' HUP INT TERM
   set +e
   stop_active_child
+  if [ -n "$TMP_BACKUP" ]; then
+    run_privileged rm -f -- "$TMP_BACKUP" || true
+    TMP_BACKUP=""
+  fi
   if [ -n "$TMP_STAGE" ]; then
     run_privileged rm -f -- "$TMP_STAGE" || true
     TMP_STAGE=""
@@ -124,7 +130,9 @@ print_dry_run() {
   printf '%smkdir -p %s\n' "$(cmd_prefix)" "$config_dir"
   printf '%stee %s < merged config\n' "$(cmd_prefix)" "$tmp_file"
   if [ -f "$config_file" ]; then
-    printf '%scp -p %s %s.bak\n' "$(cmd_prefix)" "$config_file" "$config_file"
+    printf "backup_tmp=\$(%smktemp %q/.mdadm.bak.XXXXXXXX)\n" "$(cmd_prefix)" "$config_dir"
+    printf "%scp -p %q \"\$backup_tmp\"\n" "$(cmd_prefix)" "$config_file"
+    printf "%smv -fT -- \"\$backup_tmp\" %q.bak\n" "$(cmd_prefix)" "$config_file"
   fi
   printf '%smv -f %s %s\n' "$(cmd_prefix)" "$tmp_file" "$config_file"
   printf '# Rebuild even if the config is unchanged:\n'
@@ -214,11 +222,17 @@ write_config() {
     return 0
   fi
 
-  # cp would put the old config inside a directory, possibly overwriting a
-  # saved file there. Only check this destination when we need a backup.
-  if [ "$config_exists" -eq 1 ] && run_privileged test -d "$config_file.bak"; then
-    printf 'Cannot save mdadm backup: %s.bak is a directory\n' "$config_file" >&2
-    return 1
+  # Do not replace a link or special file when publishing the backup.
+  if [ "$config_exists" -eq 1 ]; then
+    if run_privileged test -d "$config_file.bak"; then
+      printf 'Cannot save mdadm backup: %s.bak is a directory\n' "$config_file" >&2
+      return 1
+    fi
+    if run_privileged test -L "$config_file.bak" ||
+       { run_privileged test -e "$config_file.bak" && ! run_privileged test -f "$config_file.bak"; }; then
+      printf 'Cannot save mdadm backup: expected a regular file at %s.bak\n' "$config_file" >&2
+      return 1
+    fi
   fi
 
   run_privileged mkdir -p "$config_dir"
@@ -228,8 +242,12 @@ write_config() {
   ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} tee "$tmp_file" < "$merged" >/dev/null &
   wait_active_child
   if [ "$config_exists" -eq 1 ]; then
-    ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} cp -p "$config_file" "$config_file.bak" &
+    # A failed or interrupted cp must leave the previous backup intact.
+    TMP_BACKUP=$(run_privileged mktemp "$config_dir/.mdadm.bak.XXXXXXXX")
+    ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} cp -p "$config_file" "$TMP_BACKUP" &
     wait_active_child
+    run_privileged mv -fT -- "$TMP_BACKUP" "$config_file.bak"
+    TMP_BACKUP=""
   fi
   run_privileged mv -f "$tmp_file" "$config_file"
   TMP_STAGE=""

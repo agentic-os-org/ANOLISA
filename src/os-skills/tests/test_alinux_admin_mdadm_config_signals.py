@@ -178,9 +178,17 @@ class MdadmConfigSignalCleanupTests(unittest.TestCase):
 
     def test_sigterm_during_backup_cp_cleans_up_without_replacing_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp) / "etc" / "mdadm.conf.bak"
+            backup.parent.mkdir()
+            backup.write_bytes(b"# previous\n")
+            partial = 'for dest do :; done\nprintf partial > "$dest"\n'
             rc, stdout, stderr, events, config, tmpdir = self._run_and_signal(
-                Path(tmp), signal.SIGTERM, custom_stubs={"cp": _blocking_body("cp")},
+                Path(tmp),
+                signal.SIGTERM,
+                custom_stubs={"cp": _blocking_body("cp", pre=partial)},
             )
+            self.assertEqual(backup.read_bytes(), b"# previous\n")
+            self.assertEqual(set(config.parent.iterdir()), {config, backup})
             self.assertEqual(rc, 143, stdout + stderr)
             self.assertIn("cp_stopped", events, events)
             self.assertFalse(any(line.startswith("dracut ") for line in events), events)
