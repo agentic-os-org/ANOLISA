@@ -97,6 +97,13 @@ fn try_migrate_aliyun_credentials(cfg_dir: &Path, config_path: &Path) {
         }
     };
 
+    if st.is_none() {
+        // `migrate_settings` selects the ECS RAM role for every Aliyun login,
+        // and that source ignores configured keys. A pair without a security
+        // token is a long-lived AK/SK the user entered, so use it directly.
+        existing = existing.replace("auth_source = \"ecs_ram_role\"\n", "");
+    }
+
     if !existing.contains("[ai]") {
         existing.push_str("[ai]\n");
         existing.push_str("active_provider = \"aliyun\"\n\n");
@@ -917,6 +924,8 @@ api_key = "sk-current"
         assert_eq!(provider.api_key.as_deref(), Some("sk-custom"));
         assert_eq!(provider.access_key_id.as_deref(), Some("LTAI-test"));
         assert_eq!(provider.access_key_secret.as_deref(), Some("secret-test"));
+        // The ECS role source would ignore the migrated long-lived pair.
+        assert_eq!(provider.auth_source.as_deref(), None);
     }
 
     fn encrypt_test_credential(plaintext: &str, salt: &[u8; 32]) -> String {
