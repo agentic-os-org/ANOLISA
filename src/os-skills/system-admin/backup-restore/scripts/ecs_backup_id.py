@@ -2,6 +2,7 @@
 """Print the resource ID in an ECS CreateImage or CopySnapshot response."""
 
 import io
+import os
 import re
 import sys
 
@@ -29,6 +30,23 @@ def read_response(stream=None):
     return raw.lstrip("\ufeff")
 
 
+def emit(value: str) -> None:
+    """Print the ID, exiting 1 instead of 120 if stdout is a broken pipe."""
+    try:
+        print(value, flush=True)
+    except OSError:
+        # Python flushes sys.stdout at shutdown; point it at devnull so a
+        # closed pipe cannot raise again and change the exit status.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (AttributeError, OSError, ValueError):
+            pass
+        sys.exit("Cannot write the ID to stdout")
+
 def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in FIELDS:
         sys.exit("Usage: ecs_backup_id.py CreateImage|CopySnapshot")
@@ -48,7 +66,7 @@ def main() -> None:
         rf"{prefix}-[A-Za-z0-9][A-Za-z0-9_-]*", value
     ):
         sys.exit(f"Missing or invalid {field} in the {action} response")
-    print(value)
+    emit(value)
 
 
 if __name__ == "__main__":

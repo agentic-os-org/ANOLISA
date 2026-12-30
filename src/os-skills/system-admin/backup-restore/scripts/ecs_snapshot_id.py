@@ -3,6 +3,7 @@
 """Read the snapshot ID from one ECS CreateSnapshot response on stdin."""
 
 import json
+import os
 import re
 import sys
 
@@ -61,6 +62,23 @@ def extract_snapshot_id(response) -> str:
     return snapshot_id
 
 
+def emit(value: str) -> None:
+    """Print the ID, exiting 1 instead of 120 if stdout is a broken pipe."""
+    try:
+        print(value, flush=True)
+    except OSError:
+        # Python flushes sys.stdout at shutdown; point it at devnull so a
+        # closed pipe cannot raise again and change the exit status.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (AttributeError, OSError, ValueError):
+            pass
+        sys.exit("Cannot write the ID to stdout")
+
 def main() -> None:
     try:
         response = parse_response(read_response(sys.stdin))
@@ -71,7 +89,7 @@ def main() -> None:
         snapshot_id = extract_snapshot_id(response)
     except ValueError:
         sys.exit("Missing or invalid SnapshotId in CreateSnapshot response")
-    print(snapshot_id)
+    emit(snapshot_id)
 
 
 if __name__ == "__main__":

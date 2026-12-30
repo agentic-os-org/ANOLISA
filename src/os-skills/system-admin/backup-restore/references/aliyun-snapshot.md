@@ -27,7 +27,7 @@ python3 scripts/json_get.py '.SnapshotId' <<< "$JSON"
 
 从 `backup-restore` 技能目录运行下方的快照创建脚本。脚本使用 Python 3 和 `scripts/ecs_snapshot_id.py` 核对 [CreateSnapshot 响应](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createsnapshot)。只有命令成功且响应中有明确的 `s-` 开头的快照 ID 时，脚本才报告已提交；响应开头的 UTF-8 BOM 会被忽略。若无法确认，请先按云盘和快照名称核对状态，避免重复提交。
 
-`ecs_snapshot_id.py` 从 stdin 读取一份 JSON；若 stdin 已关闭或不可读、输入不是合法 JSON（包括重复键或非标准数字），或缺少合法的 `s-` 开头 `SnapshotId`，它会向 stderr 输出一行诊断（`Cannot read an unambiguous CreateSnapshot response` 或 `Missing or invalid SnapshotId in CreateSnapshot response`）并以非零状态退出，不输出 traceback 或快照 ID。此时请按云盘和快照名称核对状态，避免重复提交。
+`ecs_snapshot_id.py` 从 stdin 读取一份 JSON；若 stdin 已关闭或不可读、输入不是合法 JSON（包括重复键或非标准数字），或缺少合法的 `s-` 开头 `SnapshotId`，它会向 stderr 输出一行诊断（`Cannot read an unambiguous CreateSnapshot response` 或 `Missing or invalid SnapshotId in CreateSnapshot response`）并以非零状态退出，不输出 traceback 或快照 ID。若 stdout 管道已关闭，它会向 stderr 输出 `Cannot write the ID to stdout` 并以状态码 `1` 退出。此时请按云盘和快照名称核对状态，避免重复提交。
 
 ---
 
@@ -402,7 +402,7 @@ echo "[OK] 挂载请求已提交。确认云盘 $NEW_DISK_ID 已挂载到实例�
 
 从 `backup-restore` 技能目录运行。请先确认地域和实例。只有 [CreateImage](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createimage) 命令成功且返回有效的镜像 ID 时，才查询镜像状态。提交后仍需等待镜像可用。
 
-`ecs_backup_id.py` 从 stdin 读取 CreateImage 或 CopySnapshot 响应，二进制或文本流均可，响应开头的 UTF-8 BOM 会被忽略。若 stdin 已关闭或不可读，它会输出 `Cannot read the <Action> response`；输入不是合法 JSON（包括重复键或非标准数字）时输出 `Cannot parse the <Action> response`；缺少合法的 `m-` 或 `s-` 开头 ID 时输出 `Missing or invalid <Field> in the <Action> response`。这些诊断写入 stderr 并以非零状态退出，不输出 traceback 或 ID，此时请先核对已提交的请求，避免重复提交。
+`ecs_backup_id.py` 从 stdin 读取 CreateImage 或 CopySnapshot 响应，二进制或文本流均可，响应开头的 UTF-8 BOM 会被忽略。若 stdin 已关闭或不可读，它会输出 `Cannot read the <Action> response`；输入不是合法 JSON（包括重复键或非标准数字）时输出 `Cannot parse the <Action> response`；缺少合法的 `m-` 或 `s-` 开头 ID 时输出 `Missing or invalid <Field> in the <Action> response`。这些诊断写入 stderr 并以非零状态退出，不输出 traceback 或 ID；若 stdout 管道已关闭，它会输出 `Cannot write the ID to stdout` 并以状态码 `1` 退出。此时请先核对已提交的请求，避免重复提交。
 
 ```bash
 set -euo pipefail
