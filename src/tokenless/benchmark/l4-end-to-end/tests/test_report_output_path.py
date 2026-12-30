@@ -202,3 +202,113 @@ def test_one_comparison_per_task_across_shards(tmp_path, report_inputs, script):
         assert doc["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
     else:
         assert doc["by_arm"]["a"]["instances_compared"] == 1
+
+
+@pytest.mark.parametrize(
+    ("end_a", "end_b", "durations", "expected_range", "expected_gap", "contiguous"),
+    [
+        ("11:59:00", "12:03:00", (None, 1.0), [1.0, 1.0], None, None),
+        ("11:59:59.900000", "12:03:00", (None, 1.0), [1.0, 1.0], None, None),
+        ("12:01:00", "12:01:00", (1.0, None), [1.0, 1.0], None, None),
+        ("11:59:00", "12:01:00", (None, None), None, None, None),
+        ("12:00:00", "12:03:00", (0.0, 1.0), [0.0, 1.0], 120, True),
+        ("12:01:00", "12:03:00", (1.0, 1.0), [1.0, 1.0], 60, True),
+    ],
+)
+def test_run_timing_ignores_reversed_intervals(
+    tmp_path: Path,
+    report_inputs: tuple[Path, Path],
+    end_a: str,
+    end_b: str,
+    durations: tuple[float | None, float | None],
+    expected_range: list[float] | None,
+    expected_gap: int | None,
+    contiguous: bool | None,
+) -> None:
+    runs, _ = report_inputs
+    repeat = runs / "host1" / "out" / "repeat-1"
+    shutil.copytree(repeat / "arm-a", repeat / "arm-b")
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n",
+        encoding="utf-8",
+    )
+    for arm, start, end in (
+        ("a", "2026-12-01T12:00:00Z", f"2026-12-01T{end_a}Z"),
+        ("b", "2026-12-01T12:02:00Z", f"2026-12-01T{end_b}Z"),
+    ):
+        metadata = repeat / f"arm-{arm}" / "run" / "run_metadata.json"
+        metadata.write_text(
+            json.dumps({"instance_ids": ["case"], "started_at": start, "ended_at": end}),
+            encoding="utf-8",
+        )
+    report = tmp_path / "analysis.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ASSETS / "scripts" / "analyze_runs.py"),
+            "--runs", str(runs), "--out", str(report),
+        ],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    doc = json.loads(report.read_bytes())
+    integrity = doc["run_integrity"]
+    host = integrity["by_host"]["host1"]
+    assert host["arms"]["a"]["ended_at"] == f"2026-12-01T{end_a}Z"
+    assert host["arms"]["a"]["duration_minutes"] == durations[0]
+    assert host["arms"]["b"]["ended_at"] == f"2026-12-01T{end_b}Z"
+    assert host["arms"]["b"]["duration_minutes"] == durations[1]
+    assert host["inter_arm_gap_seconds"] == [expected_gap]
+    assert host["max_gap_seconds"] == expected_gap
+    assert host["contiguous"] is contiguous
+    assert integrity["arm_duration_minutes_range"] == expected_range
+    assert doc["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
+
+
+@pytest.mark.parametrize(("start_c", "known_gap", "contiguous"), [
+    ("12:04:00", 60, None),
+    ("12:02:59.900000", 0, False),
+    ("12:33:01", 1801, False),
+])
+def test_run_timing_preserves_known_gaps(
+    tmp_path: Path,
+    report_inputs: tuple[Path, Path],
+    start_c: str,
+    known_gap: int,
+    contiguous: bool | None,
+) -> None:
+    runs, _ = report_inputs
+    repeat = runs / "host1" / "out" / "repeat-1"
+    for arm in ("b", "c"):
+        shutil.copytree(repeat / "arm-a", repeat / f"arm-{arm}")
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b,c instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n",
+        encoding="utf-8",
+    )
+    for arm, start, end in (
+        ("a", "12:00:00", "11:59:00"),
+        ("b", "12:02:00", "12:03:00"),
+        ("c", start_c, "12:34:00"),
+    ):
+        metadata = repeat / f"arm-{arm}" / "run" / "run_metadata.json"
+        metadata.write_text(
+            json.dumps({
+                "instance_ids": ["case"],
+                "started_at": f"2026-12-01T{start}Z",
+                "ended_at": f"2026-12-01T{end}Z",
+            }),
+            encoding="utf-8",
+        )
+    report = tmp_path / "analysis.json"
+    result = subprocess.run(
+        [sys.executable, str(ASSETS / "scripts" / "analyze_runs.py"),
+         "--runs", str(runs), "--out", str(report)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    host = json.loads(report.read_bytes())["run_integrity"]["by_host"]["host1"]
+    assert host["inter_arm_gap_seconds"] == [None, known_gap]
+    assert host["max_gap_seconds"] is None
+    assert host["contiguous"] is contiguous
