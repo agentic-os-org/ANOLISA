@@ -71,6 +71,39 @@ class ResolveAgentIdTest(unittest.TestCase):
             "claude-code",
         )
 
+    def test_rejects_option_looking_blank_and_control_arguments(self) -> None:
+        os.environ["TOKENLESS_AGENT_ID"] = "qoder-cli"
+        for args in (
+            ["--agent-id", "--other"],
+            ["--agent-id", ""],
+            ["--agent-id", " "],
+            ["--agent-id=--other"],
+            ["--agent-id=bad\nvalue"],
+            ["--agent-id", "bad\x7fvalue"],
+            ["--agent-id", "bad\xa0value"],
+            ["--agent-id", "bad\x9cvalue"],
+            ["--agent-id", "bad\u200bvalue"],
+            ["--agent-id"],
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    hook_dispatch.resolve_agent_id(argv=args), "qoder-cli"
+                )
+
+    def test_argument_value_may_contain_equals(self) -> None:
+        for args in (["--agent-id=a=b"], ["--agent-id", "a=b"]):
+            with self.subTest(args=args):
+                self.assertEqual(hook_dispatch.resolve_agent_id(argv=args), "a=b")
+
+    def test_first_invalid_argument_wins_and_falls_back(self) -> None:
+        os.environ["TOKENLESS_AGENT_ID"] = "claude-code"
+        self.assertEqual(
+            hook_dispatch.resolve_agent_id(
+                argv=["--agent-id", "--foo", "--agent-id", "qoder-cli"]
+            ),
+            "claude-code",
+        )
+
     def test_cosh_ng_runtime_wins_over_argument_and_env(self) -> None:
         os.environ["TOKENLESS_AGENT_ID"] = "copilot-shell"
         os.environ["COSH_RUNTIME"] = "cosh-ng"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from types import ModuleType
 
@@ -31,6 +32,15 @@ def load_adapter(agent_id: str) -> ModuleType:
     return module
 
 
+def _valid_agent_id(value: str) -> str | None:
+    """Return a safe agent id value, or None for blank/option/control input."""
+    if not value or value.startswith("-"):
+        return None
+    if any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in value):
+        return None
+    return value
+
+
 def _agent_id_from_argv(argv: list[str] | None) -> str | None:
     """Return an explicit ``--agent-id`` value from hook command arguments.
 
@@ -41,15 +51,18 @@ def _agent_id_from_argv(argv: list[str] | None) -> str | None:
     to the fallback. An id passed as a command argument is therefore the robust
     channel. Accepts both ``--agent-id VALUE`` and ``--agent-id=VALUE``;
     unrelated arguments are ignored so hooks that take no other options are
-    unaffected.
+    unaffected. The first matching ``--agent-id`` wins; if its value is
+    blank, option-looking, or contains whitespace/control characters it is
+    ignored and the caller falls back to the environment/default. Values may
+    contain ``=`` after the option prefix.
     """
     args = sys.argv[1:] if argv is None else argv
     for index, arg in enumerate(args):
         if arg == "--agent-id":
             following = args[index + 1] if index + 1 < len(args) else ""
-            return following or None
+            return _valid_agent_id(following)
         if arg.startswith("--agent-id="):
-            return arg[len("--agent-id=") :] or None
+            return _valid_agent_id(arg[len("--agent-id=") :])
     return None
 
 
@@ -64,7 +77,11 @@ def resolve_agent_id(default: str = "unknown", argv: list[str] | None = None) ->
        to copilot-shell. ``COSH_RUNTIME`` / ``COSH_NG_VERSION`` are injected by
        the host after the manifest env, so they win.
     2. **``--agent-id`` command argument** — the robust declared channel, since
-       the host always honours the hook ``command`` string.
+       the host always honours the hook ``command`` string. Invalid values
+       (blank, option-looking, whitespace/control characters) are ignored and
+       fall through to the next source; failing open keeps hook dispatch from
+       breaking tool calls, while the visible ``"unknown"`` sentinel keeps the
+       attribution gap observable.
     3. **``TOKENLESS_AGENT_ID`` environment variable** — the legacy declared
        channel, kept for backward compatibility but not always propagated.
     4. **``default``** — a visible ``"unknown"`` sentinel rather than the tool's
