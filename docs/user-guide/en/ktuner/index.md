@@ -262,6 +262,25 @@ as 10,000 Mbps even if the kernel reports 20,000 Mbps. A down or
 standby veth also leaves the real 10,000 Mbps aggregate intact.
 These are link speeds. KTuner does not measure throughput.
 
+### Check a workload before deployment
+
+Before starting a latency-sensitive database, inspect the dirty-page ratio
+advice for its planned workload.
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
+
+`--workload` accepts `memory-intensive`, `io-throughput`, `io-latency`,
+`network-intensive` or `mixed`. The report's `workload` is the class used
+for scoring and recommendations. `detected_workload` gives the observed
+class. Filters apply after evaluation. Without the option, `check` detects
+the class automatically and omits `detected_workload`.
+
+Only the workload input to the rules changes. Hardware, processes and
+listening sockets still come from the host. This option is exclusive to
+`check`. It writes no settings and has no effect on later `tune` runs.
+
 ## Permission Boundary
 
 | Command | Root | Effect |

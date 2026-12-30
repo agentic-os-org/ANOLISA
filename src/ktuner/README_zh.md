@@ -105,6 +105,13 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 未指定指标、出现未知指标或测量失败时，退出码为 2，错误以 JSON 写入 stderr，stdout 为空。
 此命令不应用调优设置，也不决定是否回滚。
 
+准备部署服务时，可用 `--workload` 指定预计负载。报告中的 `workload` 用于本次评估，
+`detected_workload` 保留自动识别的结果。此选项仅适用于只读的 `check`。
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
+
 ### check 输出
 
 ```json

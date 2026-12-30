@@ -223,6 +223,23 @@ KTuner 跳过这项比较。
 实际的 10,000 Mbps 聚合速率也会保留。这里的速率表示链路能力，
 不代表实测吞吐量。
 
+### 部署前按预计负载检查
+
+服务尚未启动时，可先按预计负载查看建议。例如，在部署延迟敏感型数据库之前，
+可以单独查看脏页比例建议。
+
+```bash
+ktuner check --workload io-latency --only vm.dirty_ratio
+```
+
+`--workload` 接受 `memory-intensive`、`io-throughput`、`io-latency`、
+`network-intensive` 或 `mixed`。报告的 `workload` 是评分和建议采用的负载，
+`detected_workload` 是根据实际主机识别的负载。评估之后再应用筛选条件。
+省略选项时，`check` 自动识别负载，报告中没有 `detected_workload`。
+
+这里只指定规则使用的负载类别。硬件、进程和监听端口仍来自本机。
+此选项仅限 `check`，不会写入设置，也不会改变后续 `tune` 的行为。
+
 ## 权限边界
 
 | 命令 | Root | 作用 |
