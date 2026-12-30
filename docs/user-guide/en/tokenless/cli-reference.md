@@ -306,7 +306,11 @@ Function Calling entries may be OpenAI `{"function": {...}}` wrappers, Gemini
 `{name, description, parameters}` declarations. Do not pass `--batch` for this
 shape; non-function tools and fields outside `tools` are preserved.
 
-If any number cannot retain its exact value during schema parsing (for example,
+If an object repeats a member name, even outside `tools`, the CLI preserves
+every occurrence. For example, `"id"` and `"\u0069d"` name the same member
+within one object. The same name in separate objects is fine.
+
+For repeated names or numbers that cannot survive parsing exactly (such as
 `18446744073709551617`, `1.234567890123456789`, or `1e-400`), the CLI only removes
 formatting whitespace when that saves tokens. Every number and string literal,
 description, and batch item is retained. This also applies with `--no-stash` and
@@ -314,7 +318,7 @@ in dry-run mode: no descriptions are stashed, and actual or predicted savings
 reflect only lossless compaction. Numeric text inside strings does not trigger
 this check. The Rust/Python `compress_schema` raw-string API returns the complete
 original bytes as `passthrough` without predicting savings. Neither entry can
-recover precision already lost before the caller supplies JSON.
+recover members or precision lost before the caller supplies JSON.
 
 ```bash
 tokenless compress-schema -f request.json

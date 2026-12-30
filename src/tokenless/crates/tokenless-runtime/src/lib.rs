@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
-pub use tokenless_compressors::numbers_are_exact;
 use tokenless_compressors::{JsonCompressionConfig, parse_toon_input};
+pub use tokenless_compressors::{numbers_are_exact, parse_checked_json};
 use tokenless_protocol::{
     AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
     ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
@@ -610,8 +610,8 @@ impl TokenlessRuntime {
 
 /// Compress a Function Calling schema or top-level `tools` request using an optional stash store.
 ///
-/// Inputs whose numbers cannot survive parsing exactly pass through unchanged,
-/// without writing descriptions to the stash or predicting compression savings.
+/// Repeated object members and inexact numbers cause the original input to
+/// pass through without stashing descriptions or predicting savings.
 ///
 /// # Errors
 ///
@@ -623,12 +623,10 @@ pub fn compress_schema_with_store(
     stash_store: Option<&Arc<dyn StashStore>>,
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
-    let value: serde_json::Value = serde_json::from_str(input)?;
-    // Schema recovery stores descriptions, not numeric constraints. Decline
-    // before any stash writes when parsing would change a constraint's value.
-    if !numbers_are_exact(input) {
+    // Description recovery cannot restore dropped members or rounded numbers.
+    let (Some(value), _) = parse_checked_json(input)? else {
         return Ok(compression_passthrough(input, estimate_tokens(input)));
-    }
+    };
     let attached_store = if compression_enabled {
         stash_store
     } else {

@@ -457,13 +457,29 @@ pub fn numbers_are_exact(input: &str) -> bool {
 ///
 /// Returns the usual JSON diagnostic for invalid input.
 pub fn parse_toon_input(input: &str) -> Result<Option<Value>, serde_json::Error> {
+    parse_checked_json(input).map(|(value, _)| value)
+}
+
+/// Parses JSON for paths that must preserve member names and numeric values.
+///
+/// The first result is `None` if a map would drop a repeated member or a
+/// number would lose precision. The second tells callers whether the root
+/// is an array, so batch validation also works on the passthrough path.
+///
+/// # Errors
+///
+/// Returns the usual JSON diagnostic for invalid input.
+pub fn parse_checked_json(input: &str) -> Result<(Option<Value>, bool), serde_json::Error> {
     if let Ok(document) = exact::parse(input)
         && numbers_are_exact(input)
         && let Some(value) = exact::to_serde_value(&document)
     {
-        return Ok(Some(value));
+        let is_array = value.is_array();
+        return Ok((Some(value), is_array));
     }
-    serde_json::from_str::<Value>(input).map(|_| None)
+    // A rejected scan can also mean malformed input. Validate the entire
+    // document before allowing a caller to pass it through.
+    serde_json::from_str::<Value>(input).map(|value| (None, value.is_array()))
 }
 
 /// Builds the TOON candidate for an already-compacted exact document.
