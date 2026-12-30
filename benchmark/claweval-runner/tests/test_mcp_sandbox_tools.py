@@ -514,7 +514,7 @@ class TestMcpToolDiscoveryDiagnostic:
         task_yaml.write_text(f"task_id: {TEST_TASK_ID}\n", encoding="utf-8")
         proc = subprocess.Popen(
             [_PYTHON, "-m", "ce_runner.mcp_sandbox_tools",
-             "--sandbox-url", "http://localhost:99999",
+             "--sandbox-url", "http://localhost:59999",
              "--task-yaml", str(task_yaml)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

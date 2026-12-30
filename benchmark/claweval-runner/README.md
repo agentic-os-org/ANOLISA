@@ -1280,6 +1280,19 @@ to the current directory, and omitting `--task-yaml` or passing a missing
 regular file path in `mcp_sandbox_tools` continues to default to the `sandbox`
 server name.
 
+`mcp_sandbox_tools` also validates `--sandbox-url` and `--task-yaml` `task_id`
+before printing startup logs or loading FastMCP (exiting with status 2 on
+non-HTTP(S) schemes, whitespace, control characters, userinfo credentials,
+query/fragment strings, or ports outside `1..65535`, and rejecting control
+characters or embedded whitespace in `task_id`), treats `localhost.` and
+`*.localhost` as proxy-bypassed loopback hosts, rounds positive `Bash` timeouts
+up to whole seconds (omitting non-positive or oversized timeouts), enforces
+strict RFC 8259 JSON payloads and a single bounded monotonic wall-clock timeout
+budget across retries, rejects all non-2xx HTTP responses (including 3xx
+redirects) with bounded non-JSON error body decoding, guards media coverage and
+`frame_count` reporting against malformed frames or numeric overflows, and
+offloads blocking container HTTP calls via `asyncio.to_thread()`.
+
 `mcp_mock_services` also validates the task's `tools` before starting any mock
 service: every entry must be a mapping with a non-empty string `name`, each
 `input_schema.properties` key must be a string identifier that is not a Python
