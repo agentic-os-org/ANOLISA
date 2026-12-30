@@ -260,6 +260,28 @@ class PrunePlanCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--until", result.stdout)
 
+    def test_cli_rejects_abbreviated_options(self) -> None:
+        result = self.run_cli("--vol")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unrecognized arguments", result.stderr)
+
+    def test_cli_reports_closed_stdout_without_shutdown_traceback(self) -> None:
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(SCRIPT)],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+        finally:
+            os.close(write_fd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unable to write plan to stdout", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
+
     def test_cli_rejects_invalid_until(self) -> None:
         result = self.run_cli("--until", "24h;id")
         self.assertEqual(result.returncode, 2)

@@ -10,6 +10,7 @@ prune in separate steps and never executes docker.
 import argparse
 import calendar
 import codecs
+import os
 import re
 import sys
 
@@ -284,6 +285,7 @@ def render_plan(plan):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="docker_prune_plan.py",
+        allow_abbrev=False,
         description=(
             "Print the read-only inventory and ordered docker prune commands. "
             "Docker rejects `--filter until` with `--volumes`, so the plan "
@@ -336,7 +338,25 @@ def main(argv=None):
         codec = None
     if codec not in ("utf-8", "utf-8-sig"):
         text = text.replace("µs", "us").replace("μs", "us")
-    print(text)
+    try:
+        # Flush while the exception can still be handled.  A plain ``print``
+        # leaves a buffered stream that reports a second ``Exception ignored``
+        # during interpreter shutdown when the reader closes the pipe.
+        sys.stdout.write(text)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError) as error:
+        try:
+            sys.stderr.write("error: unable to write plan to stdout: %s\n" % error)
+        except OSError:
+            pass
+        # Rebind stdout so interpreter shutdown does not flush the broken
+        # descriptor a second time and print an unhandled traceback.
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 1
     return 0
 
 
