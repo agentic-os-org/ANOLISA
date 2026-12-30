@@ -376,6 +376,8 @@ du -sh /backups/workspace_*.tar.gz | sort -h
 
 新归档通过校验并发布后，脚本只清理目标目录第一层中符合 `workspace_YYYYMMDD_HHMMSS.tar.gz` 格式且满足 `-mtime +14` 的普通文件。需要长期保留的归档请放到单独的子目录。
 
+本任务生成可独立恢复的全量备份。若 `TAR_OPTIONS` 非空，脚本会在创建归档和清理旧备份前停止。请先核对其中的排除规则，将需要保留的规则写入下方命令，再仅为本任务清空该变量。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
@@ -385,6 +387,11 @@ fail() {
     exit "$1"
 }
 trap 'fail "$?" "备份在第 $LINENO 行失败"' ERR
+
+# A directory-only or incremental archive can still pass tar -t.
+if [[ -n "${TAR_OPTIONS:-}" ]]; then
+    fail 2 "检测到 TAR_OPTIONS，请核对备份范围并清空本任务的 TAR_OPTIONS"
+fi
 
 verify_archive() {
     local members

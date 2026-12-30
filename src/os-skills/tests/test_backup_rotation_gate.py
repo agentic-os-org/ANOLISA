@@ -240,6 +240,42 @@ class BackupRotationTests(unittest.TestCase):
                     self.assertEqual(calls[1:], [["-tzf", calls[0][1]]] if data else [])
                     self.assertIsNone(published)
 
+    def test_inherited_tar_options_stop_before_backup_and_rotation(self) -> None:
+        for job in JOBS:
+            for options in ("--no-recursion", "--listed-incremental=state", "--exclude=*.py"):
+                with self.subTest(job=job, options=options), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    source = root / "project"
+                    source.mkdir()
+                    (source / "module.py").write_bytes(b"source\n")
+                    dest = root / "backups"
+                    dest.mkdir()
+                    old = dest / (JOBS[job][1].format(user="demo") + "20200101_120000.tar.gz")
+                    original = archive_bytes()
+                    old.write_bytes(original)
+                    script = backup_script(job).replace("/path/to/project", "$HOME")
+                    result = subprocess.run(
+                        ["bash", "-c", "find() { touch rotation; }\n" + script],
+                        cwd=root,
+                        env={
+                            "HOME": str(source),
+                            "TARGET": str(dest),
+                            "USER": "demo",
+                            "PATH": "/usr/bin:/bin",
+                            "TAR_OPTIONS": options,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("TAR_OPTIONS", result.stderr)
+                    self.assertNotIn(options, result.stderr)
+                    self.assertFalse((root / "state").exists())
+                    self.assertFalse((root / "rotation").exists())
+                    self.assertEqual(list(dest.iterdir()), [old])
+                    self.assertEqual(old.read_bytes(), original)
+
     def test_memberless_archive_stops_publication_and_rotation(self) -> None:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz"):
