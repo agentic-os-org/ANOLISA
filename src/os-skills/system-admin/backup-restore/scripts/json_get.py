@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read a dotted JSON field from stdin without eval."""
 
+import io
 import json
 import re
 import sys
@@ -66,6 +67,22 @@ def reject_invalid_unicode(value):
             pending.extend(item)
 
 
+def read_stdin():
+    """Return the raw JSON document from stdin, rejecting a missing stream."""
+    stream = sys.stdin
+    if stream is None:
+        raise ValueError("stdin is unavailable")
+    try:
+        raw = stream.read()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    except (OSError, ValueError, AttributeError) as exc:
+        raise ValueError(f"cannot read stdin: {exc}") from exc
+    if not isinstance(raw, (str, bytes)):
+        raise ValueError("stdin is not text or bytes")
+    return raw
+
+
 def load_json(stream):
     try:
         data = json.load(
@@ -110,7 +127,9 @@ def main(argv):
         print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)", file=sys.stderr)
         return 2
     try:
-        data = load_json(sys.stdin)
+        raw = read_stdin()
+        payload = io.BytesIO(raw) if isinstance(raw, bytes) else io.StringIO(raw)
+        data = load_json(payload)
         value = get_path(data, argv[1])
         output = format_value(value)
         # stdout may allow surrogateescape, silently producing invalid UTF-8.
