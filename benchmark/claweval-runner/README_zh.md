@@ -1259,11 +1259,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，在网关和沙箱启动前通过共享规则校验 `--sandbox-image`，拒绝空白或非法的 `task_id`、`--config` 与 `--sandbox-image`，限制裸任务名查找不越出 `claw-eval/tasks/`，并安全处理 `null`/非字符串 prompt 同时对就绪提示中的 JSON `curl` 请求体做 shell 引用转义） |
-| `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 |
+| `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 详见[评审模型配置校验](REPORT_CONFIGURATION.md#中文说明)。 |
 | `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
-| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（主目录可用时对 `--config` 与目录参数展开 `~` 并将 `./~/...` 锚定到当前目录，在扫描轨迹或写入报告前拒绝空白、Unicode `Cc` 控制字符、目录、非目录父路径及无效 `--config`/`--trace-dir`/`--tasks-dir`/`--output-dir`） |
+| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（主目录可用时对 `--config` 与目录参数展开 `~` 并将 `./~/...` 锚定到当前目录，在扫描轨迹或写入报告前拒绝空白、Unicode `Cc` 控制字符、目录、非目录父路径及无效 `--config`/`--trace-dir`/`--tasks-dir`/`--output-dir`） 详见[评审模型配置校验](REPORT_CONFIGURATION.md#中文说明)。 |
 | `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`、任务路径与 `--sandbox-image`，先于空白回退拒绝 Unicode `Cc` 控制字符，并拒绝空白、目录、断链、非常规文件、非目录父路径、`ELOOP`、越界裸任务名及主目录不可用时的 `~` 展开，同时保留字面空格并将 `./~/...`、Windows `~user` 与 POSIX `~\...` 锚定到当前目录） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |

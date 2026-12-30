@@ -27,6 +27,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from credential_validation import clean_credential  # noqa: E402
 from task_paths import (  # noqa: E402
     expand_script_path,
     has_control_chars,
@@ -202,7 +203,9 @@ def resolve_report_configuration(
                     f"Report configuration {config_file}: judge.{judge_key} must be a "
                     f"string or null, got {type(value).__name__}"
                 )
-            result[result_key] = value.strip() if isinstance(value, str) else ""
+            result[result_key] = clean_credential(
+                f"Report configuration {config_file}: judge.{judge_key}", value
+            )
         for key, fallback in (("trace_dir", "traces"), ("tasks_dir", "tasks")):
             value = defaults.get(key)
             if value is not None and not isinstance(value, str):
@@ -239,14 +242,14 @@ def resolve_report_configuration(
     for key, value in overrides.items():
         if value is None:
             continue
+        name = "judge_model" if key == "judge_model_id" else key
         if not isinstance(value, str):
-            name = "judge_model" if key == "judge_model_id" else key
             raise TypeError(
                 f"Report override {name} must be a string or None, "
                 f"got {type(value).__name__}"
             )
         if key in judge_override_keys:
-            value = value.strip()
+            value = clean_credential(f"--{name.replace('_', '-')}", value)
             if not value:
                 continue
         else:
