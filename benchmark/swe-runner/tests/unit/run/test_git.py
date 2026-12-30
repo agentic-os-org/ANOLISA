@@ -47,6 +47,7 @@ def test_run_git_adds_worktree_and_config_options() -> None:
     mock_run.assert_called_once_with(
         ("git", "-C", str(Path("/tmp/repo")), "-c", "core.quotepath=off", "diff"),
         timeout=5,
+        env=None,
         preserve_newlines=False,
         preserve_stdout_bytes=False,
     )
@@ -102,7 +103,10 @@ def test_get_git_status_porcelain_preserves_unstaged_column(tmp_path: Path) -> N
     assert get_git_status_porcelain(tmp_path) == " M notes.txt"
 
 
-def test_stage_all_recovers_from_a_subdirectory_without_losing_deletions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("literal", [False, True], ids=["default", "literal-pathspecs"])
+def test_stage_all_recovers_from_a_subdirectory_without_losing_deletions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, literal: bool
+) -> None:
     run_git(["init"], work_dir=tmp_path, check=True)
     (tmp_path / "old").touch()
     stage_all(tmp_path)
@@ -112,6 +116,8 @@ def test_stage_all_recovers_from_a_subdirectory_without_losing_deletions(tmp_pat
     subdir.mkdir()
     (subdir / "new").touch()
 
+    if literal:
+        monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
     stage_all(subdir)
 
     assert run_git(["ls-files"], work_dir=tmp_path, check=True).stdout.splitlines() == ["src/new"]
