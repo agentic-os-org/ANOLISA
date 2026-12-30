@@ -276,3 +276,30 @@ describe("MessageStore", () => {
     });
   });
 });
+
+describe("MessageStore NUL queries", () => {
+  let db: DatabaseSync;
+  let store: MessageStore;
+
+  beforeEach(() => {
+    db = createConnection(":memory:");
+    runMigrations(db);
+    store = new MessageStore(db);
+  });
+
+  afterEach(() => {
+    closeConnection(db);
+  });
+
+  it("matches terms separated by a NUL character", () => {
+    store.createMessage({
+      sessionId: "s1",
+      seq: 1,
+      turnSeq: 1,
+      role: "user",
+      content: "deploy database now",
+      tokenCount: 3,
+    });
+    expect(store.searchMessages("s1", "deploy\u0000database", 10)).toHaveLength(1);
+  });
+});
