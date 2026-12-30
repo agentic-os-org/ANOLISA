@@ -205,6 +205,11 @@ JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正
 SWE-bench 评测时一致。两者都不存在时，仍由 Datasets 自动查找分片。
 生成补丁和评测时请使用相同的目录和分片名。
 
+如果本地 `--subset` 路径不存在，`run` 和 `evaluate` 会在打开日志或检查代理环境
+之前停止，并报告 `Error: Local dataset path not found: ...`。当 HuggingFace
+`datasets` 在加载本地数据集时抛出 `OSError`，两条命令都会打印 `Error: ...` 并以
+状态码 1 退出，而不是输出 traceback。
+
 自定义数据集需要提供 SWE-bench 兼容字段：`instance_id`、`repo`、
 `version`、`base_commit`、`problem_statement`、`patch`、`test_patch`。
 `image_name` 和 `docker_image` 为可选字段。
@@ -682,7 +687,8 @@ Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件
 `validate_prompt_resources`）会拒绝非目录技能子目录、目录形态的目标文件以及目录内
 悬空符号链接；`write_input_manifest` 会在执行 git 元数据采集前拒绝
 `input-manifests` 下的文件/目录路径冲突；`load_dataset` 也会在调用 HuggingFace
-`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径；`openclaw_sqlite`
+`datasets` 前校验本地悬空符号链接及 `*/.`、`*/..` 形态的子集路径，并拒绝缺失的本地
+`.json`、`.jsonl` 或 `.parquet` 路径；`openclaw_sqlite`
 用量读取接口（`read_store_usage`、`find_agent_stores`、`read_profiles_usage` 与
 `build_usage_report`）及 `openclaw_source` 追踪源解析也会在扫描或连接 SQLite 前以
 `SqliteUsageError` / `ExtractionError` 校验存储文件与 profile 目录路径；

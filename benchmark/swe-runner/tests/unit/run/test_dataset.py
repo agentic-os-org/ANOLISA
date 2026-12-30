@@ -244,6 +244,12 @@ class TestLoadDataset:
 
         mock_load.assert_called_once_with(str(directory), split="validation")
 
+    @pytest.mark.parametrize("name", ["missing.json", "missing.jsonl", "missing.parquet"])
+    def test_load_dataset_rejects_missing_local_file(self, name: str, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="Local dataset path not found") as exc:
+            load_dataset(DatasetConfig(subset=str(tmp_path / name), split="test"))
+        assert name in str(exc.value)
+
     @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
     def test_load_dataset_uses_correct_path(self, mock_load):
         mock_load.return_value = MOCK_DATASET_ROWS
@@ -411,6 +417,7 @@ class TestDatasetSourceValidationAndExpansion:
 
     def test_run_cli_expands_home_prefixed_subset(self, isolated_home: Path) -> None:
         report = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+        (isolated_home / "datasets" / "local_swe").mkdir(parents=True)
         with (
             patch("swe_runner.cli_commands.setup_logging"),
             patch("swe_runner.run.session.RunSession.execute", autospec=True, return_value=report) as execute,

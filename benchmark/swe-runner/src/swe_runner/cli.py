@@ -166,7 +166,7 @@ def run(
     except (ResultScanError, RunResumeError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
-    except (CommandUsageError, DuplicateInstanceError, ValueError) as e:
+    except (CommandUsageError, DuplicateInstanceError, ValueError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
@@ -231,7 +231,7 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
-    except (CommandUsageError, EvaluationError, PredictionInputError) as e:
+    except (CommandUsageError, EvaluationError, PredictionInputError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 

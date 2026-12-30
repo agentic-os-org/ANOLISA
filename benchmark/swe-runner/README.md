@@ -216,6 +216,12 @@ For a local directory, `run --subset ./cases --split dev` first looks for
 If neither exists, Datasets uses its usual split discovery. Use the same
 directory and split for both commands.
 
+If a local `--subset` path does not exist, `run` and `evaluate` stop before
+opening logs or checking the agent environment and report
+`Error: Local dataset path not found: ...`. When HuggingFace `datasets` raises
+an `OSError` while loading a local dataset, both commands print `Error: ...`
+and exit with status 1 instead of a traceback.
+
 Custom datasets must expose SWE-bench-compatible fields: `instance_id`, `repo`,
 `version`, `base_commit`, `problem_statement`, `patch`, and `test_patch`.
 `image_name` and `docker_image` are optional.
@@ -785,7 +791,8 @@ launch-time error classification, prompt and skill resource resolution
 directory file targets, and in-bounds broken symlinks, `write_input_manifest`
 rejects file/directory collisions under `input-manifests` before running git
 metadata probes, `load_dataset` validates local broken symlinks and `*/.` /
-`*/..` subset paths before calling HuggingFace `datasets`, `openclaw_sqlite`
+`*/..` subset paths and rejects a missing local `.json`, `.jsonl`, or
+`.parquet` path before calling HuggingFace `datasets`, `openclaw_sqlite`
 usage readers (`read_store_usage`, `find_agent_stores`, `read_profiles_usage`,
 and `build_usage_report`) and `openclaw_source` trace source resolution
 validate store and profile directory paths with `SqliteUsageError` /

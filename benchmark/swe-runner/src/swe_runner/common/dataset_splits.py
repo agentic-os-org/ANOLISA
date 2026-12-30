@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+import glob
 import json
 from pathlib import Path
 
-from swe_runner.common.dataset_registry import resolve_dataset_source
+from swe_runner.common.dataset_registry import expand_home_path, resolve_dataset_source
 
 
 def local_split_path(source: Path, split: str) -> Path | None:
@@ -33,11 +34,24 @@ def local_split_path(source: Path, split: str) -> Path | None:
     return saved if (saved / "dataset_info.json").is_file() else None
 
 
+def require_local_dataset_path(dataset: Path) -> Path:
+    """Reject a missing local dataset path before reading rows or opening logs."""
+    if not dataset.exists() and not glob.has_magic(str(dataset)):
+        raise ValueError(f"Local dataset path not found: {dataset}")
+    return dataset
+
+
+def _is_broken_symlink(path: Path) -> bool:
+    return path.is_symlink() and not path.exists()
+
+
 def local_dataset_files(subset: str, split: str) -> list[Path]:
     """Return explicit local inputs without triggering automatic discovery."""
     dataset = Path(resolve_dataset_source(subset, anchor_local=True))
     if not dataset.is_absolute():
         return []
+    if not _is_broken_symlink(expand_home_path(subset)):
+        require_local_dataset_path(dataset)
     selected = local_split_path(dataset, split)
     if selected is None:
         return [dataset]
