@@ -3335,6 +3335,7 @@ def print_summary(metadata, args):
 
 def parse_args():
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description="Install and configure OpenClaw non-interactively for Alibaba Cloud Model Studio."
     )
 
