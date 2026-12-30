@@ -3,7 +3,9 @@
 import json
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 from test_batch_analyze import batch_analyze
 
@@ -49,6 +51,59 @@ class BatchToolReplyTests(unittest.TestCase):
         self.assertEqual(
             [item["source_call_id"] for item in document["steps"][0]["observation"]["results"]],
             ["a", "b"],
+        )
+
+    def test_timestamped_results_do_not_rescan_parallel_siblings(self) -> None:
+        visits = 0
+
+        class CountedCalls(list):
+            def __iter__(self) -> Iterator[dict]:
+                nonlocal visits
+                for call in super().__iter__():
+                    visits += 1
+                    yield call
+
+        ids = [f"call_{i}" for i in range(64)]
+        replies = [
+            dict(user([result(key, "ok")]), timestamp=f"t-{key}")
+            for key in reversed(ids)
+        ]
+        extract = batch_analyze.extract_tool_calls
+        with patch.object(
+            batch_analyze,
+            "extract_tool_calls",
+            lambda blocks: CountedCalls(extract(blocks)),
+        ):
+            step = self.convert([assistant(*ids), *replies])["steps"][0]
+
+        self.assertLessEqual(visits, 3 * len(ids))
+        self.assertEqual(
+            [call["extra"]["result_timestamp"] for call in step["tool_calls"]],
+            [f"t-{key}" for key in ids],
+        )
+
+    def test_timestamp_tracks_all_duplicates_only_on_latest_issuer(self) -> None:
+        first, second = self.convert(
+            [
+                assistant("call_a"),
+                dict(user([result("call_a", "old")]), timestamp="before"),
+                assistant("call_a", "other", "call_a", "call_b"),
+                dict(user([result("calla", "one")]), timestamp="after"),
+                dict(user([result("callb", "alias")]), timestamp="alias-time"),
+                dict(user([result("call_a", "two")]), timestamp="latest"),
+                user([result("calla", "three")]),
+            ]
+        )["steps"]
+        self.assertEqual(first["tool_calls"][0]["extra"]["result_timestamp"], "before")
+        self.assertNotIn("_result_times", first)
+        self.assertNotIn("_result_times", second)
+        self.assertEqual(
+            [c.get("extra", {}).get("result_timestamp") for c in second["tool_calls"]],
+            ["latest", None, "latest", "alias-time"],
+        )
+        self.assertEqual(
+            [r["content"] for r in second["observation"]["results"]],
+            ["one", "alias", "two", "three"],
         )
 
     def test_mixed_reply_preserves_human_text_and_observation(self) -> None:

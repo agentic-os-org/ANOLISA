@@ -298,9 +298,8 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
                 if owner is not None:
                     owner.setdefault("observation", {"results": []})["results"].append(result)
                     if isinstance(timestamp, str) and timestamp:
-                        for call in owner.get("tool_calls", []):
-                            if call.get("tool_call_id") == owner_id:
-                                call.setdefault("extra", {})["result_timestamp"] = timestamp
+                        # Resolve all sibling timestamps in one pass at finalization.
+                        owner.setdefault("_result_times", {})[owner_id] = timestamp
                 else:
                     unmatched_results.append(result)
 
@@ -391,6 +390,12 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     steps = [step for step, standalone in pending_steps if standalone or "metrics" in step]
     for step_id, step in enumerate(steps, start=1):
         step["step_id"] = step_id
+        times = step.pop("_result_times", None)
+        if times:
+            for call in step["tool_calls"]:
+                call_id = call.get("tool_call_id")
+                if isinstance(call_id, str) and call_id in times:
+                    call.setdefault("extra", {})["result_timestamp"] = times[call_id]
 
     if not steps and not unmatched_tool_results:
         return None
