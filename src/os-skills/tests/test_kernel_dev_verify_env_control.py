@@ -176,6 +176,19 @@ class TestKernelDevVerifyEnvControl(unittest.TestCase):
             "Failed to detect valid running kernel version (uname -r)", proc.stdout
         )
 
+    def test_multiline_host_architecture_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_machine="x86_64\n5.10.0-INJECTED",
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Architecture supported (x86_64)", proc.stdout)
+        self.assertIn("Unsupported architecture", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

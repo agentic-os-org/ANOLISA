@@ -28,6 +28,7 @@ def run_install_deps(
     *,
     build_dir_mode: str,
     kernel_release: str = KERNEL_VER,
+    uname_machine: str = "x86_64",
     uname_release_status: int = 0,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -38,7 +39,7 @@ def run_install_deps(
         "uname": (
             "#!/bin/sh\n"
             'case "$1" in\n'
-            "  -m) echo x86_64 ;;\n"
+            f"  -m) printf '%s\\n' {shlex.quote(uname_machine)} ;;\n"
             f"  -r) printf '%s\\n' {shlex.quote(kernel_release)}; "
             f"exit {uname_release_status} ;;\n"
             "  *)  echo Linux ;;\n"
@@ -135,6 +136,30 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("invalid running kernel version from uname -r", proc.stderr)
         self.assertNotIn("Installing common dependencies", proc.stdout)
+
+    def test_multiline_host_architecture_is_rejected_before_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_machine="x86_64\nunexpected second line",
+            )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("invalid host architecture from uname -m", proc.stderr)
+        self.assertNotIn("Installing common dependencies", proc.stdout)
+
+    def test_single_line_host_architecture_with_crlf_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                uname_machine="x86_64\r",
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Architecture: x86_64", proc.stdout)
+        self.assertIn("Installation Complete!", proc.stdout)
 
     def test_single_line_kernel_release_with_crlf_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
