@@ -317,6 +317,8 @@ On exit `6`, stdout still contains the directory. Run `df -h` on the
 host named on stderr. Keep the `&&` guard above so only exit `0` runs
 the local check. For other failures, follow the diagnostic on stderr.
 
+- `1` — Standard output could not be written (for example a broken pipe);
+  stderr reports `error: cannot write persistence directory: ...`.
 - `2` — Resolve a relative directory against the server's working directory.
 - `3` — Authentication failed or is required. Ask the user for `REDISCLI_AUTH`.
 - `4` — For denied or renamed `CONFIG`, read `config_file` from `INFO server`
