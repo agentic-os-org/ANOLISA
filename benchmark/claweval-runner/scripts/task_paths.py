@@ -166,6 +166,25 @@ def validate_file_target(
     return path
 
 
+def is_batch_task_dir(directory: Path) -> bool:
+    """Return True when *directory* is a task the batch runner would discover.
+
+    Mirrors ``ce_runner.run_task.discover_tasks``: the task directory and
+    ``task.yaml`` must resolve strictly inside their containing tasks root and
+    the manifest must be a regular file. In-root links keep their position;
+    escaping, broken, or non-file entries are skipped before indexing.
+    """
+    try:
+        root = directory.parent.resolve(strict=True)
+        task = directory.resolve(strict=True)
+        if task == root or not task.is_relative_to(root) or not task.is_dir():
+            return False
+        manifest = (task / "task.yaml").resolve(strict=True)
+        return manifest.is_relative_to(root) and manifest.is_file()
+    except (OSError, RuntimeError):
+        return False
+
+
 def validate_dir_target(path: Path, *, label: str, must_exist: bool = False) -> Path:
     """Reject non-directory targets, broken symlinks, missing required dirs, and bad ancestors."""
     try:

@@ -43,6 +43,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from task_paths import (  # noqa: E402
     expand_script_path,
     has_control_chars,
+    is_batch_task_dir,
     validate_dir_target,
 )
 
@@ -97,27 +98,13 @@ def scan_task_index(tasks_dir: Path | str, prefix: str | None = None) -> list[tu
         d.name
         for d in root.iterdir()
         # Exclude skipped tasks before assigning positions for --range.
-        if _is_batch_task(d)
+        if is_batch_task_dir(d)
     )
 
     if prefix is not None:
         task_ids = [name for name in task_ids if name.startswith(prefix)]
 
     return list(enumerate(task_ids, start=1))
-
-
-def _is_batch_task(directory: Path) -> bool:
-    """Mirror batch discovery without importing the runner or loading YAML."""
-    try:
-        root = directory.parent.resolve(strict=True)
-        task = directory.resolve(strict=True)
-        if task == root or not task.is_relative_to(root) or not task.is_dir():
-            return False
-        manifest = (task / "task.yaml").resolve(strict=True)
-        return manifest.is_relative_to(root) and manifest.is_file()
-    except (OSError, RuntimeError):
-        # Broken links and loops do not take a position in the batch.
-        return False
 
 
 def print_mapping(mapping: list[tuple[int, str]]) -> None:
