@@ -15,6 +15,8 @@ def verify(binary: Path, arch: str, metadata: Path | None, version: str) -> None
     blob = binary.read_bytes()
     if len(blob) < 64 or blob[:6] != b"\x7fELF\x02\x01":
         raise ValueError(f"not a 64-bit little-endian ELF executable: {binary}")
+    if struct.unpack_from("<H", blob, 16)[0] not in (2, 3):  # ET_EXEC, ET_DYN
+        raise ValueError(f"not an executable ELF type: {binary}")
     if struct.unpack_from("<H", blob, 18)[0] != {"x86_64": 62, "aarch64": 183}[arch]:
         raise ValueError(f"ELF architecture does not match {arch}: {binary}")
     if metadata is not None:
