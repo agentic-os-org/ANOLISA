@@ -284,6 +284,105 @@ class TestNativeSkillReads(SessionLogsTestCase):
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
 
+    def make_grouped_workspace(self):
+        ws = self.logs_dir / "workspace with spaces"
+        for name in ("office/calendar", "office/mail", "triage", "triage/docs"):
+            folder = ws / "skills" / name
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").touch()
+        return ws
+
+    def test_grouped_entries_share_native_and_shell_counts(self):
+        ws = self.make_grouped_workspace()
+        entry = ws / "skills" / "office" / "calendar" / "SKILL.md"
+        self.write_log([
+            json.dumps({"cwd": str(ws)}),
+            self.event(
+                ("read", {"path": str(entry)}),
+                ("read", {"file_path": "skills/office/mail/SKILL.md"}),
+                ("exec", {"command": f'cat "{entry}"'}),
+                ("exec", {"command": "cat skills/office/mail/SKILL.md"}),
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        expected = {"calendar": 2, "mail": 2}
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+        self.assertEqual(report["by_date"], {"2026-01-01": expected})
+        (session,) = report["by_session"]
+        self.assertEqual(session["skills"], expected)
+        self.assertEqual(session["calls"], 4)
+
+    def assert_grouped_usage(self, ws, entries, expected):
+        calls = []
+        for entry in entries:
+            path = f"skills/{entry}/SKILL.md"
+            calls.extend([
+                ("read", {"path": path}),
+                ("exec", {"command": f"cat {path}"}),
+                ("exec", {"command": f'cat "{ws / path}"'}),
+            ])
+        self.write_log([json.dumps({"cwd": str(ws)}), self.event(*calls)])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks required")
+    def test_grouped_manifests_must_be_regular_files(self):
+        ws = self.make_grouped_workspace()
+        office = ws / "skills" / "office"
+        (office / "SKILL.md").symlink_to("mail/SKILL.md")
+        (office / "alias").mkdir()
+        (office / "alias" / "SKILL.md").symlink_to("../mail/SKILL.md")
+        self.assert_grouped_usage(ws, ["office/mail", "office/alias"], {"mail": 3})
+
+    def test_grouped_reads_skip_hidden_categories_and_children(self):
+        ws = self.make_grouped_workspace()
+        for entry in (".office/mail", "office/.hidden"):
+            directory = ws / "skills" / entry
+            directory.mkdir(parents=True)
+            (directory / "SKILL.md").touch()
+        self.assert_grouped_usage(
+            ws, [".office/mail", "office/.hidden", "office/calendar"], {"calendar": 3}
+        )
+
+    def test_grouped_reads_require_evidence_in_the_session_workspace(self):
+        ws = self.make_grouped_workspace()
+        paths = [
+            "skills/triage/docs/SKILL.md", "skills/office/missing/SKILL.md",
+            "skills/office/../SKILL.md", "skills/office/*/SKILL.md",
+            "/other/skills/office/mail/SKILL.md", "skills/office/mail/SKILL.md",
+        ]
+        event = self.event(*[("read", {"path": path}) for path in paths])
+        output = self.logs_dir / "usage.json"
+        for cwd, expected in ((None, {}), (str(ws), {"agent-1": {"mail": 1}})):
+            with self.subTest(cwd=cwd):
+                self.write_log([json.dumps({"cwd": cwd}), event])
+                proc = self.run_cli("--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                report = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(report["by_agent"], expected)
+
+    def test_grouped_shell_reads_refine_only_the_selected_entry(self):
+        ws = self.make_grouped_workspace()
+        self.write_log([
+            json.dumps({"cwd": str(ws)}),
+            tool_call("cat skills/triage/docs/SKILL.md"),
+            tool_call("cat skills/office/mail/SKILL.md.bak"),
+            tool_call("cat /other/skills/office/mail/SKILL.md"),
+            tool_call("cat skills/office/mail/SKILL.md && echo done"),
+            tool_call(f'cat skills/office/mail/SKILL.md && cat "{ws}/skills/triage/SKILL.md"'),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"triage": 2, "office": 2, "mail": 1}})
+
 
 class TestWorkspaceFallback(SessionLogsTestCase):
     def test_config_is_agent_specific_and_cwd_wins(self) -> None:

@@ -227,6 +227,60 @@ def _is_named_skill(name: str, known: dict | None) -> bool:
     return "." not in name
 
 
+def _regular_manifest(directory: Path) -> bool:
+    """SkillStore treats only a regular, non-symlink SKILL.md as a manifest."""
+    return stat.S_ISREG((directory / "SKILL.md").lstat().st_mode)
+
+
+def _grouped_skill(directory: Path, name: str, *, flat: str | None = None) -> str | None:
+    """Resolve one category level. Shell commands can also name a flat skill."""
+    if directory.name.startswith("."):
+        return None
+    if not name or name in _NAVIGATION or any(c in name for c in _GLOB_CHARS):
+        return flat
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return None
+        try:
+            if _regular_manifest(directory):
+                return flat
+        except FileNotFoundError:
+            pass
+
+        if name.startswith("."):
+            return None
+        child = directory / name
+        if stat.S_ISDIR(child.lstat().st_mode) and _regular_manifest(child):
+            return name
+    except (OSError, ValueError):
+        # Keep the original attribution when workspace evidence is unavailable.
+        return flat
+    return None
+
+
+_GROUPED_ENTRY = re.compile(
+    rf"/([^/{re.escape(_SHELL_WORD_DELIMITERS)}]+)/SKILL\.md"
+    rf"(?=$|[{re.escape(_SHELL_WORD_DELIMITERS)}])"
+)
+
+
+def _skill_at_reference(command: str, end: int, name: str, path: str | None) -> str | None:
+    """Resolve the entry at the reference that won normal command attribution."""
+    if not path:
+        return name
+    entry = _GROUPED_ENTRY.match(command, end)
+    if entry is None:
+        return name
+    # A relative suffix in another workspace must not consult our catalog.
+    for prefix in (path, f"skills/{name}", f"./skills/{name}"):
+        start = end - len(prefix)
+        if start < 0 or (start and command[start - 1] not in _SHELL_WORD_DELIMITERS):
+            continue
+        if command.startswith(prefix, start):
+            return _grouped_skill(Path(path), entry[1], flat=name)
+    return name
+
+
 def _first_skill_dir_name(pattern: re.Pattern, command: str,
                           skill_paths: dict | None = None) -> str | None:
     """First ``skills/``-relative component in ``command`` that names a skill.
@@ -244,14 +298,15 @@ def _first_skill_dir_name(pattern: re.Pattern, command: str,
         if name in _NAVIGATION or any(char in name for char in _GLOB_CHARS):
             continue
         if command[match.end():match.end() + 1] == "/":
-            return name
+            path = skill_paths.get(name) if skill_paths else None
+            return _skill_at_reference(command, match.end(), name, path)
         if bare is None and _is_named_skill(name, skill_paths):
             bare = name
     return bare
 
 
-def _references_path(command: str, skill_path: str) -> bool:
-    """Whether ``command`` references ``skill_path`` as a whole path.
+def _references_path(command: str, skill_path: str) -> int | None:
+    """Return the end offset of the first whole-path reference, if any.
 
     A bare substring test misattributes a call to whichever skill the dict
     iterates first whenever one skill's path is a prefix of another's
@@ -268,7 +323,7 @@ def _references_path(command: str, skill_path: str) -> bool:
     while True:
         idx = command.find(skill_path, start)
         if idx < 0:
-            return False
+            return None
         end = idx + len(skill_path)
         starts_at_boundary = (
             idx == 0
@@ -281,7 +336,7 @@ def _references_path(command: str, skill_path: str) -> bool:
             or command[end] in _SHELL_WORD_DELIMITERS
         )
         if starts_at_boundary and ends_at_boundary:
-            return True
+            return end
         start = idx + 1
 
 
@@ -358,8 +413,9 @@ def find_skill_in_command(
         sorted_skill_paths = _sorted_skill_paths(skill_paths)
 
     for skill_name, skill_path in sorted_skill_paths:
-        if _references_path(command, skill_path):
-            return skill_name
+        end = _references_path(command, skill_path)
+        if end is not None:
+            return _skill_at_reference(command, end, skill_name, skill_path)
 
     return _first_skill_dir_name(_FALLBACK_SKILL, command, skill_paths)
 
@@ -389,8 +445,18 @@ def _skill_from_tool_call(item: dict, catalog: _SessionCatalog) -> str | None:
         if not isinstance(path, str) or "\0" in path:
             return None
         parts = path.rsplit("/", 3)
-        if len(parts) < 3 or parts[-3] != "skills" or parts[-1] != "SKILL.md":
+        if len(parts) < 3 or parts[-1] != "SKILL.md":
             return None
+        if parts[-3] != "skills":
+            if len(parts) != 4 or not catalog.workspace:
+                return None
+            root, group, child, _ = parts
+            skills = Path(catalog.workspace) / "skills"
+            if root not in ("skills", "./skills", str(skills)):
+                return None
+            if not group or group.startswith(".") or any(c in group for c in _GLOB_CHARS):
+                return None
+            return _grouped_skill(skills / group, child)
         name = parts[-2]
         if not name or name in _NAVIGATION or any(c in name for c in _GLOB_CHARS):
             return None

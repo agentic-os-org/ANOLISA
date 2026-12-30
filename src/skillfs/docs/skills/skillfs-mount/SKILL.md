@@ -45,6 +45,12 @@ OpenClaw 报告按请求估算使用次数。`cat skills/triage/SKILL.md` 和用
 原生 `read` 使用 `path`，缺少该字段时使用 `file_path`。
 读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
 
+对一级分类下的 `skills/office/mail/SKILL.md`，当前脚本会把原生读取和
+`cat` 命令都计入 `mail`。这要求 `office` 和 `mail` 都是非隐藏的真实目录，
+且只有 `mail` 下的 `SKILL.md` 是普通文件。符号链接不算清单。
+如果 `office` 自己就是技能，它的子目录不会被当成独立技能。
+移动技能可能影响历史会话的统计结果。
+
 输出示例：
 ```
 === Skill Invocation Statistics ===
