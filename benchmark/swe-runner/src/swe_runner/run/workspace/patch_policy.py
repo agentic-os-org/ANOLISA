@@ -140,6 +140,7 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     # Build artefacts, dependency directories, and tool caches.
     ":(exclude,glob)**/*.mo",
     ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/*.pyo",
     ":(exclude,glob)**/__pycache__/**",
     ":(exclude,glob)**/*.db",
     ":(exclude,glob)**/*.sqlite",
@@ -163,19 +164,29 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     ":(exclude,glob)**/.ruff_cache/**",
     ":(exclude,glob).openclaw/**",
     ":(exclude,glob)**/.openclaw/**",
+    ":(exclude,glob).runner/**",
+    ":(exclude,glob)**/.runner/**",
+    ":(exclude,glob).local/**",
+    ":(exclude,glob)**/.local/**",
     ":(exclude,glob)AGENTS.md",
     ":(exclude,glob)**/AGENTS.md",
 )
 
+_SECTION_START_RE = re.compile(r"(?m)^(?=diff --git )")
 _BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
 _GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")
-_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)\s*$")
+# A cached diff uses c/ and i/ instead of a/ and b/ with diff.mnemonicPrefix.
+_DIFF_HEADER_RE = re.compile(r'^diff --git (?:[aciow]/.*?|"[aciow]/(?:[^"\\]|\\.)*") ([biow]/.*|"[biow]/.*")\s*$')
 _QUOTED_DIFF_HEADER_RE = re.compile(r'^diff --git "a/(.*?)" "b/(.*?)"\s*$')
+_NO_PREFIX_HEADER_RE = re.compile(r"^diff --git (.+) \1$")
+_GIT_PATH_ESCAPE_RE = re.compile(rb'\\([0-3][0-7]{2}|[abtnvfr"\\])')
+_GIT_PATH_ESCAPES = bytes.maketrans(b"abtnvfr", b"\a\b\t\n\v\f\r")
 _HUNK_RE = re.compile(r"^@@ ")
 _NEW_FILE_RE = re.compile(r"^new file mode ")
 _DEV_NULL_OLD_RE = re.compile(r"^--- /dev/null(?:\t|\s*$)")
-_COPY_TO_RE = re.compile(r"^copy to (.+?)\s*$")
-_RENAME_TO_RE = re.compile(r"^rename to (.+?)\s*$")
+_PLUS_PATH_RE = re.compile(r'^\+\+\+ ("(?:[^"\\]|\\.)*"|[^\t]+)(?:\t|$)')
+_COPY_TO_RE = re.compile(r"^copy to (.+)$")
+_RENAME_TO_RE = re.compile(r"^rename to (.+)$")
 _GITLINK_MODE_RE = re.compile(r"^(?:new file mode|deleted file mode|old mode|new mode) 160000\s*$")
 _GITLINK_INDEX_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+ 160000\s*$")
 _NON_GITLINK_MODE_RE = re.compile(
@@ -204,17 +215,24 @@ def clean_model_patch_diff(diff_text: str) -> str | None:
     cleaned = _strip_new_root_helper_sections(cleaned) if cleaned.strip() else ""
     if not cleaned.strip():
         return None
+    # A diffstat or other preamble alone is not a patch.
+    if _SECTION_START_RE.search(diff_text) and not _SECTION_START_RE.search(cleaned):
+        return None
     return cleaned if cleaned.endswith("\n") else cleaned + "\n"
 
 
 def _split_diff_sections(diff_text: str) -> list[str]:
     """Split raw ``git diff`` output into non-empty ``diff --git`` sections."""
-    return [part for part in re.split(r"(?m)^(?=diff --git )", diff_text) if part.strip()]
+    preamble, *sections = _SECTION_START_RE.split(diff_text)
+    parts = [preamble] if preamble.strip() else []
+    parts.extend(part for part in sections if part.partition("\n")[2].strip())
+    return parts
 
 
 def _split_section_header_and_body(section: str) -> tuple[list[str], list[str]]:
     """Split a diff section into header lines (before ``@@ ``) and hunk body lines."""
-    lines = section.splitlines()
+    # Git separates lines with LF. Unicode line separators can be part of a path.
+    lines = [line.removesuffix("\r") for line in section.split("\n")]
     for idx, line in enumerate(lines):
         if _HUNK_RE.match(line):
             return lines[:idx], lines[idx:]
@@ -222,10 +240,18 @@ def _split_section_header_and_body(section: str) -> tuple[list[str], list[str]]:
 
 
 def _unquote_git_path(path: str) -> str:
-    """Remove optional surrounding double quotes from a git header path."""
-    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
-        return path[1:-1]
-    return path
+    """Decode Git's quoted paths, whose octal escapes represent individual bytes."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+
+    def unescape(match: re.Match[bytes]) -> bytes:
+        value = match[1]
+        if len(value) == 3:
+            return bytes([int(value, 8)])
+        return value.translate(_GIT_PATH_ESCAPES)
+
+    raw = path[1:-1].encode("utf-8", "surrogateescape")
+    return _GIT_PATH_ESCAPE_RE.sub(unescape, raw).decode("utf-8", "surrogateescape")
 
 
 def _is_binary_section(header_lines: list[str], body_lines: list[str]) -> bool:
@@ -233,8 +259,6 @@ def _is_binary_section(header_lines: list[str], body_lines: list[str]) -> bool:
     if not header_lines or not header_lines[0].startswith("diff --git "):
         return False
     for line in header_lines[1:]:
-        if line.startswith(("--- ", "+++ ")):
-            return False
         if _GIT_BINARY_PATCH_RE.match(line):
             return True
         if not body_lines and _BINARY_MARKER_RE.match(line):
@@ -296,6 +320,8 @@ def _strip_gitlink_sections(diff_text: str) -> str:
 
 def _is_root_helper_path(path: str) -> bool:
     """Return true for common ad-hoc root-level verification script names."""
+    while path.startswith("./"):
+        path = path[2:]
     if "/" in path:
         return False
     return (
@@ -313,6 +339,8 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
     is_created = False
     relocated_dest: str | None = None
     plus_dest: str | None = None
+    # With --no-prefix a new file repeats the same path, even for a real b/ directory.
+    unprefixed = _NO_PREFIX_HEADER_RE.match(header_lines[0])
 
     for line in header_lines[1:]:
         copy_match = _COPY_TO_RE.match(line)
@@ -328,21 +356,22 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         if _NEW_FILE_RE.match(line) or _DEV_NULL_OLD_RE.match(line):
             is_created = True
             continue
-        if line.startswith("+++ "):
-            plus_path = _unquote_git_path(line[4:].split("\t", 1)[0])
-            if plus_path.startswith("b/"):
-                plus_dest = plus_path[2:]
+        plus_match = _PLUS_PATH_RE.match(line)
+        if plus_match:
+            plus_dest = _unquote_git_path(plus_match[1])
             continue
 
     if not is_created:
         return None
     if relocated_dest is not None:
         return relocated_dest
+    if unprefixed:
+        return plus_dest if plus_dest is not None else _unquote_git_path(unprefixed[1])
     if plus_dest is not None:
-        return plus_dest
-    diff_header = _DIFF_HEADER_RE.match(header_lines[0]) or _QUOTED_DIFF_HEADER_RE.match(header_lines[0])
+        return plus_dest[2:] if plus_dest.startswith(("b/", "i/", "w/", "o/")) else plus_dest
+    diff_header = _DIFF_HEADER_RE.match(header_lines[0])
     if diff_header:
-        return _unquote_git_path(diff_header.group(2))
+        return _unquote_git_path(diff_header[1])[2:]
     return None
 
 
