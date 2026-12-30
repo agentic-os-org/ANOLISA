@@ -73,13 +73,14 @@ class RunMetadataSnapshot:
             "failed": len(instance_ids) - self.succeeded,
             "run_count": 1,
         }
+        owners = _mapping_owners(instance_ids)
         for key, values in self.metadata_mappings.items():
             if not isinstance(key, str) or not key.strip():
                 continue
             if key in RUN_METADATA_CORE_KEYS:
                 logger.warning("RUN_METADATA_RESERVED_KEY_IGNORED key=%s", key)
                 continue
-            sanitized_mapping = _sanitize_metadata_mapping(values)
+            sanitized_mapping = _sanitize_metadata_mapping(values, owners)
             if sanitized_mapping:
                 payload[key] = sanitized_mapping
         return payload
@@ -115,15 +116,11 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
     # window to every file on disk.
     started_at_ns = _earliest_timestamp(existing.get("started_at_ns"), current.get("started_at_ns"))
     ended_at_ns = _latest_timestamp(existing.get("ended_at_ns"), current.get("ended_at_ns"))
-    instance_ids = _ordered_unique_strings(
-        [
-            item
-            for value in (existing.get("instance_ids"), current.get("instance_ids"))
-            if isinstance(value, list)
-            for item in value
-            if isinstance(item, str) and item
-        ]
-    )
+    # Filtering against the union would let a later batch redirect an
+    # earlier case's session or profile without actually retrying it.
+    old_ids = _instance_ids_for_merge(existing)
+    new_ids = _instance_ids_for_merge(current)
+    instance_ids = _ordered_unique_strings(old_ids + new_ids)
     existing_agent_names = existing.get("agent_names")
     agent_names = _ordered_unique_strings(
         [
@@ -154,10 +151,14 @@ def merge_run_metadata(existing: dict[str, Any] | None, current: dict[str, Any])
     if agent_names:
         merged["agent_names"] = agent_names
 
-    attempted = current.get("instance_ids")
-    replaced = {item for item in attempted if isinstance(item, str)} if isinstance(attempted, list) else set()
-    for key in sorted(_run_metadata_mapping_keys(existing, current)):
-        metadata_mapping = _merge_metadata_mapping(existing.get(key), current.get(key), replaced)
+    retained = set(old_ids)
+    incoming = set(new_ids)
+    # Only an explicit attempt list invalidates old evidence across all maps.
+    if isinstance(current.get("instance_ids"), list):
+        retained.difference_update(incoming)
+    for key in sorted(set(_metadata_mapping_keys(existing)) | set(_metadata_mapping_keys(current))):
+        metadata_mapping = _sanitize_metadata_mapping(existing.get(key), retained) or {}
+        metadata_mapping.update(_sanitize_metadata_mapping(current.get(key), incoming) or {})
         if metadata_mapping:
             merged[key] = metadata_mapping
     return merged
@@ -179,6 +180,7 @@ def _payload_timestamp_ns(value: object) -> int:
 def _sanitize_run_metadata_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Normalize timestamps and metadata mappings in a standalone run metadata payload."""
     sanitized: dict[str, Any] = {}
+    owners = _mapping_owners(payload.get("instance_ids"))
     for key, value in payload.items():
         if key in RUN_METADATA_CORE_KEYS:
             if key in {"instance_ids", "agent_names"} and isinstance(value, list):
@@ -188,7 +190,7 @@ def _sanitize_run_metadata_payload(payload: dict[str, Any]) -> dict[str, Any]:
             continue
         if not isinstance(key, str) or not key.strip():
             continue
-        sanitized_mapping = _sanitize_metadata_mapping(value)
+        sanitized_mapping = _sanitize_metadata_mapping(value, owners)
         if sanitized_mapping:
             sanitized[key] = sanitized_mapping
     started_at_ns = _payload_timestamp_ns(payload.get("started_at_ns"))
@@ -231,53 +233,50 @@ def _metadata_string_values(value: Any) -> list[str]:
     return []
 
 
-def _sanitize_metadata_mapping(value: Any) -> dict[str, str] | None:
+def _mapping_owners(instance_ids: object) -> set[str] | None:
+    """An explicit empty list permits no bindings. Legacy payloads may lack a list."""
+    if not isinstance(instance_ids, list):
+        return None
+    return {item for item in instance_ids if isinstance(item, str) and item}
+
+
+def _sanitize_metadata_mapping(value: Any, owners: set[str] | None) -> dict[str, str] | None:
     """Return a clean copy of a ``{instance_id: value}`` mapping, or ``None`` if empty."""
     if not isinstance(value, dict):
         return None
     sanitized = {
         raw_key: raw_item
         for raw_key, raw_item in value.items()
-        if isinstance(raw_key, str) and raw_key.strip() and isinstance(raw_item, str) and raw_item.strip()
+        if isinstance(raw_key, str)
+        and raw_key.strip()
+        and (owners is None or raw_key in owners)
+        and isinstance(raw_item, str)
+        and raw_item.strip()
     }
     return sanitized or None
 
 
-def _merge_metadata_mapping(
-    old_value: Any,
-    new_value: Any,
-    replaced: set[str],
-) -> dict[str, str] | None:
-    """Carry forward only unattempted cases, then install this attempt's evidence."""
-    merged: dict[str, str] = {}
-
-    if (old_mapping := _sanitize_metadata_mapping(old_value)) is not None:
-        for raw_key, raw_item in old_mapping.items():
-            if raw_key not in replaced:
-                merged[raw_key] = raw_item
-
-    if (new_mapping := _sanitize_metadata_mapping(new_value)) is not None:
-        merged.update(new_mapping)
-
-    return merged or None
+def _metadata_mapping_keys(payload: dict[str, Any]) -> list[str]:
+    return [
+        key
+        for key, value in payload.items()
+        if isinstance(key, str) and key.strip() and key not in RUN_METADATA_CORE_KEYS and isinstance(value, dict)
+    ]
 
 
-def _is_metadata_mapping(value: Any) -> bool:
-    return _sanitize_metadata_mapping(value) is not None
-
-
-def _run_metadata_mapping_keys(*payloads: dict[str, Any]) -> set[str]:
-    keys: set[str] = set()
-    for payload in payloads:
-        for key, value in payload.items():
-            if (
-                isinstance(key, str)
-                and key.strip()
-                and key not in RUN_METADATA_CORE_KEYS
-                and _is_metadata_mapping(value)
-            ):
-                keys.add(key)
-    return keys
+def _instance_ids_for_merge(payload: dict[str, Any]) -> list[str]:
+    """Keep the declared order, including when the list is explicitly empty."""
+    raw_ids = payload.get("instance_ids")
+    if isinstance(raw_ids, list):
+        return _metadata_string_values(raw_ids)
+    # Carry legacy bindings into the list we are about to publish. Otherwise
+    # the next merge would discard them as unrelated to that list.
+    recovered: list[str] = []
+    for key in _metadata_mapping_keys(payload):
+        mapping = _sanitize_metadata_mapping(payload[key], None)
+        if mapping:
+            recovered.extend(mapping)
+    return recovered
 
 
 def _attempt_count(payload: dict[str, Any]) -> int:
