@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -217,6 +220,60 @@ class TestCoshGuideDocs(unittest.TestCase):
             self.assertTrue(self.validator.has_required_path(text, example), text)
         for text in rejected:
             self.assertFalse(self.validator.has_required_path(text, example), text)
+
+
+    def test_cli_rejects_unknown_arguments_before_validation(self) -> None:
+        for argv in (["--docs-dir=elsewhere"], ["--bogus", "x"], ["extra"]):
+            with self.subTest(argv=argv):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), *argv],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("usage:", result.stderr)
+                self.assertIn("unrecognized arguments:", result.stderr)
+
+        with patch.object(self.validator, "validate") as mock_validate:
+            stderr = io.StringIO()
+            with patch.object(sys, "stderr", stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.validator.main(["--docs-dir=elsewhere"])
+            self.assertEqual(ctx.exception.code, 2)
+            mock_validate.assert_not_called()
+            self.assertIn("usage:", stderr.getvalue())
+
+    def test_cli_help_prints_usage_and_exits_zero(self) -> None:
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), flag],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, "")
+                self.assertIn("usage:", result.stdout)
+
+    def test_cli_bare_invocation_and_in_process_main_pass(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("cosh-guide references OK", result.stdout)
+
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["validate-docs.py", "--unrelated-runner-flag"]):
+            with patch.object(sys, "stdout", stdout):
+                self.assertEqual(self.validator.main(), 0)
+        self.assertIn("cosh-guide references OK", stdout.getvalue())
 
 
 if __name__ == "__main__":

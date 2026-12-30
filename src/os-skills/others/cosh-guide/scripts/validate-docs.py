@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import os
 import stat
@@ -117,7 +118,8 @@ def _report_stdout_failure(what: str, error: OSError) -> int:
     return 1
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args([] if argv is None else argv)
     errors = validate()
     if errors:
         for error in errors:
@@ -130,5 +132,23 @@ def main() -> int:
     return 0
 
 
+def _run_cli(argv: list[str] | None = None) -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    try:
+        code = main(argv)
+    except OSError as error:
+        return _report_stdout_failure("cosh-guide validation result", error)
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            raise
+        code = 0
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except OSError as error:
+            return _report_stdout_failure("cosh-guide validation result", error)
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_cli(sys.argv[1:]))
