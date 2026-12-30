@@ -400,6 +400,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Generate per-trial JSON reports from batch evaluation results.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     parser.add_argument("--config", "-c", default=None,
                         help="Path to claw-eval config YAML (provides paths + judge model)")

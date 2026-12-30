@@ -472,6 +472,7 @@ def _run_debug_session(
 def main():
     parser = argparse.ArgumentParser(
         description="Debug mode: setup task environment without running agent",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "task",
