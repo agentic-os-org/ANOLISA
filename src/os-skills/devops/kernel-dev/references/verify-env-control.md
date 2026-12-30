@@ -13,7 +13,7 @@
 
 `setup.sh`：
 
-1. 运行内核版本无效时在 `require_kernel_release` 中直接退出。
+1. 运行内核版本探测失败或无效时（`uname -r` 返回非零或输出非法）直接退出。
 2. 路径包含控制字符时向 stderr 报告 `Kernel build directory path must not contain newlines or control characters` 并以状态 1 退出，不再检查目录或打印路径。
 3. 构建目录可用时先用 `readlink -f` 解析符号链接目标，目标路径包含控制字符时向 stderr 报告同一条消息并以状态 1 退出，不再打印解析后的路径，也不输出 `Setup Complete`。
 4. 其余情况继续检查目录、Makefile、gcc、make 和 kmod。

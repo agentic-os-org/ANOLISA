@@ -68,11 +68,25 @@ check_privileges() {
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Detect architecture
-ARCH=$(uname -m)
+if ! ARCH=$(uname -m); then
+    echo "Error: failed to detect machine architecture (uname -m failed)." >&2
+    exit 1
+fi
 
 # shellcheck source-path=SCRIPTDIR source=packages.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
-KERNEL_VER=$(require_kernel_release)
+
+# Probe and validate the running kernel release in one step, matching
+# install-deps.sh so a failed uname -r probe is never treated as success.
+if ! KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
+    echo "Error: failed to detect running kernel version (uname -r failed)." >&2
+    exit 1
+fi
+KERNEL_VER="${KERNEL_VER%$'\r'}"
+if ! is_valid_kernel_ver "$KERNEL_VER"; then
+    echo "Error: invalid running kernel version from uname -r: '$KERNEL_VER'" >&2
+    exit 1
+fi
 
 # Validate the kernel build directory before prompting or installing packages.
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"

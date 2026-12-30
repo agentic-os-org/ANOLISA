@@ -19,6 +19,7 @@ FILTER = "examples/dmesg_filter.sh"
 # their real source paths work without touching the host package manager.
 PACKAGES = r"""
 require_kernel_release() { echo 6.12.9; }
+is_valid_kernel_ver() { [[ -n $1 ]]; }
 detect_package_query_manager() { echo dnf; }
 detect_package_manager() { echo dnf; }
 set_package_lists() { COMMON_PACKAGES=(gcc make); KERNEL_PACKAGES=(kernel-devel); }
