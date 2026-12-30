@@ -1923,18 +1923,48 @@ _replace_env_file() {
     fi
 
     if [ -n "$py" ]; then
-        "$py" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst"
-        return $?
+        # Another process can finish setup while this template is being staged.
+        # Only dangling links and links to directories are replacement targets.
+        "$py" -I -c '
+import errno, os, sys
+
+src, dst = sys.argv[1:]
+if os.path.islink(dst) and (not os.path.exists(dst) or os.path.isdir(dst)):
+    os.replace(src, dst)
+else:
+    try:
+        os.link(src, dst)
+    except OSError as exc:
+        # Leave the stage for mv -n on filesystems without hard links.
+        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
+            sys.exit(str(exc))
+    else:
+        os.unlink(src)
+' "$src" "$dst" || return 1
+        [ -e "$src" ] || return 0
     fi
 
+    local option=-n
+    if [ -L "$dst" ] && { [ ! -e "$dst" ] || [ -d "$dst" ]; }; then
+        option=-f
+    fi
     if mv --version 2>/dev/null | grep -qi 'GNU'; then
-        mv -f -T "$src" "$dst"
+        mv "$option" -T "$src" "$dst" || return 1
     else
-        if [ -L "$dst" ]; then
+        # Without -T, a directory created at dst can receive the template
+        # as a child. Give it its final name privately and move to the parent.
+        local stage
+        stage="$(mktemp -d "$src.XXXXXXXX")" || return 1
+        TMP_PATHS+=("$stage")
+        mv "$src" "$stage/${dst##*/}" || return 1
+        src="$stage/${dst##*/}"
+        if [ "$option" = -f ] && [ -L "$dst" ] && { [ ! -e "$dst" ] || [ -d "$dst" ]; }; then
             rm -f "$dst" || return 1
         fi
-        mv -f "$src" "$dst"
+        mv -n "$src" "${dst%/*}/" || return 1
     fi
+    # mv -n can report success even when the destination was already occupied.
+    [ ! -e "$src" ]
 }
 
 _copy_bundled_skills() (

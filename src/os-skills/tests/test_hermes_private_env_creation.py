@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 
 SCRIPT = (
@@ -229,6 +231,59 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
             self.assertFalse(env_file.is_symlink())
             self.assertEqual(env_file.read_text(encoding="utf-8"), "FALLBACK=1\n")
             self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+
+    def test_concurrent_creation_preserves_the_new_path(self) -> None:
+        names = (".env", "config.yaml", "SOUL.md")
+        for name, backend, kind in product(names, ("python", "mv", "portable"), ("file", "dir")):
+            with self.subTest((name, backend, kind)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home, install, tools = root / "home", root / "install", root / "bin"
+                for directory in (home, install, tools):
+                    directory.mkdir()
+                for sibling in names:
+                    if sibling != name:
+                        (home / sibling).touch(mode=0o600)
+                (install / "cli-config.yaml.example").write_bytes(b"model: demo\n")
+                for tool in ("bash", "mkdir", "mktemp", "cat", "chmod", "stat", "rm", "grep"):
+                    (tools / tool).symlink_to(shutil.which(tool))
+                # Start the second writer after staging and run the real publisher.
+                with_venv = backend == "python"
+                publisher = install / "venv/bin/python" if with_venv else tools / "mv"
+                publisher.parent.mkdir(parents=True, exist_ok=True)
+                publisher.write_text(
+                    "#!/bin/sh\nset -e\n"
+                    'if [ "$1" = --version ]; then\n'
+                    '    [ "$BACKEND" != portable ] || exit 1\n'
+                    'elif [ ! -e "$DEST" ]; then\n'
+                    '    if [ "$KIND" = dir ]; then mkdir "$DEST"\n'
+                    '    else printf personal > "$DEST"; fi\n'
+                    'fi\nexec "$REAL" "$@"\n',
+                    encoding="utf-8",
+                )
+                publisher.chmod(0o755)
+                dest = home / name
+                result = _run_copy_config_templates(
+                    root,
+                    home,
+                    install,
+                    with_venv=with_venv,
+                    python_path="",
+                    env={
+                        "HOME": str(root),
+                        "PATH": str(tools),
+                        "DEST": str(dest),
+                        "KIND": kind,
+                        "BACKEND": backend,
+                        "REAL": sys.executable if with_venv else shutil.which("mv"),
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                if kind == "dir":
+                    self.assertEqual(list(dest.iterdir()), [])
+                else:
+                    self.assertEqual(dest.read_bytes(), b"personal")
+                self.assertFalse(list(home.glob(f".{name.lstrip('.')}.*")))
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_existing_regular_env_only_loses_group_and_other_permissions(self) -> None:
         for mode in (0o644, 0o640, 0o666, 0o444, 0o601, 0o600, 0o400):
