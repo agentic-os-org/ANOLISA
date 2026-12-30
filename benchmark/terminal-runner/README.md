@@ -246,6 +246,7 @@ at the end of a file name remains part of the last shell argument.
 A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
 A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 
+The agent can emphasize a negative status with underscores. Both `TASK_COMPLETE: _false_` and `TASK_COMPLETE: __no__` keep the trial open.
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 In JSON, blank lines on either side of the colon in `{"TASK_COMPLETE": false}` also leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
