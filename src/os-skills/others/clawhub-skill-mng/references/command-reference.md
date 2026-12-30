@@ -61,5 +61,6 @@ clawhub whoami
 ./scripts/clawhub.sh search -- --dir
 ```
 
-A missing or empty value for `--dir`, `--registry`, `--workdir`, or `--site` is rejected with exit 2 before invoking `clawhub`.
+A missing, empty, `-`-prefixed, or control-character value for `--dir`, `--registry`, `--workdir`, or `--site` is rejected with exit 2 before invoking `clawhub`, in both `--opt value` and `--opt=value` forms. `CLAWHUB_DIR` and `CLAWHUB_REGISTRY` are validated the same way when used as defaults; an explicit `--dir` or `--registry` overrides them and bypasses the environment check.
+When `HOME` is unset or blank, auth, version, and help commands still run; skill operations use `HOME` only when neither `CLAWHUB_DIR` nor an explicit `--dir` is provided, and otherwise exit 2 with a configuration error.
 An empty command token (`./scripts/clawhub.sh --dir DIR ""` or `./scripts/clawhub.sh "" search`) prints the usage message and exits with 2; empty arguments after a command are still forwarded to `clawhub`.
