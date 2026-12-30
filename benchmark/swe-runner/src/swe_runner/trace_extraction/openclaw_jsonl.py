@@ -1413,12 +1413,15 @@ def iter_openclaw_jsonl_traces(
     instance_ids: set[str] | None = None,
     session_ids: set[str] | None = None,
     summary_only: bool = False,
+    _recording_refs: bool = False,
 ) -> list[dict[str, Any]]:
     """Return OpenClaw JSONL traces matching explicit sessions or a time window.
 
-    ``summary_only=True`` validates and selects sessions but omits reconstructed
-    step payloads, keeping only lightweight references for later streaming.
+    ``summary_only=True`` omits steps but keeps the initial prompt and metrics.
+    The recorder needs only the session identity, path and sort key until it
+    rereads each selected transcript.
     """
+    summary_only = summary_only or _recording_refs
     traces: list[dict[str, Any]] = []
     root = resolve_trace_path(profiles_root, label="profiles_root") if profiles_root is not None else None
     # Aliases can supply different fallback session or agent IDs. Only a
@@ -1443,6 +1446,8 @@ def iter_openclaw_jsonl_traces(
         )
         if trace_data is None:
             continue
+        if _recording_refs:
+            trace_data = {name: trace_data[name] for name in ("session_id", "session_file", "first_event_at")}
         if summary_only:
             trace_data["_recording_summary"] = True
         seen.add(key)
