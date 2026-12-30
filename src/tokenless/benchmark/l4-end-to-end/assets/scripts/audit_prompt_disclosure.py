@@ -81,7 +81,8 @@ def _quoted_header_source(header: str) -> str | None:
 def gold_files(patch):
     """Paths the gold patch modifies, from its ``diff --git a/... b/...`` headers."""
     files = set()
-    for line in patch.split("\n"):
+    lines = patch.split("\n")
+    for index, line in enumerate(lines):
         if not line.startswith("diff --git "):
             continue
         header = line.rstrip("\r")
@@ -90,6 +91,34 @@ def gold_files(patch):
             if source is not None:
                 files.add(source)
             continue
+        # For ambiguous unquoted rename headers, Git's adjacent extended
+        # header records the exact endpoints. Require both names to reproduce
+        # the complete header; do not borrow metadata from another file/hunk.
+        metadata_start = index + 1
+        if (
+            metadata_start + 1 < len(lines)
+            and re.fullmatch(r"old mode [0-7]{6}", lines[metadata_start].rstrip("\r"))
+            and re.fullmatch(r"new mode [0-7]{6}", lines[metadata_start + 1].rstrip("\r"))
+        ):
+            metadata_start += 2
+        if header.count(" b/") > 1 and metadata_start + 2 < len(lines):
+            similarity, rename_from, rename_to = (
+                value.rstrip("\r") for value in lines[metadata_start:metadata_start + 3]
+            )
+            if (
+                re.fullmatch(r"similarity index (?:100|[0-9]{1,2})%", similarity)
+                and rename_from.startswith("rename from ")
+                and rename_to.startswith("rename to ")
+            ):
+                source = rename_from[len("rename from "):]
+                target = rename_to[len("rename to "):]
+                if (
+                    source and target and source != target
+                    and not any(c in header for c in "\t\r")
+                    and header == f"diff --git a/{source} b/{target}"
+                ):
+                    files.add(source)
+                    continue
         # Git leaves spaces unquoted, including the apparent " b/" separator.
         match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
         if match:
