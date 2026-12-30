@@ -25,6 +25,58 @@ case "$TARGET_OS/$TARGET_ARCH" in
     linux/x86_64 | linux/aarch64) ;;
     *) die "unsupported skillfs target: $TARGET_OS/$TARGET_ARCH" ;;
 esac
+
+validate_stage_root() {
+    local stage="$1"
+    local normalized content current parent
+    [ -n "$stage" ] || die "DESTDIR is required by stage"
+    normalized="$stage"
+    content="$(printf '%s' "$normalized" | tr -d '/')"
+    [ -n "$content" ] || die "DESTDIR must not be the filesystem root"
+    case "/$normalized/" in
+        */../* | */./*) die "DESTDIR contains dot segments: $stage" ;;
+    esac
+    case "$normalized" in
+        /*) ;;
+        *) die "DESTDIR must be an absolute path: $stage" ;;
+    esac
+    while [ "${#normalized}" -gt 1 ]; do
+        case "${normalized: -1}" in
+            /) normalized="${normalized%?}" ;;
+            *) break ;;
+        esac
+    done
+    current="$normalized"
+    while [ -n "$current" ]; do
+        if [ -L "$current" ]; then
+            if [ "$current" = "$normalized" ]; then
+                die "DESTDIR must not be a symlink"
+            fi
+            die "DESTDIR ancestor must not be a symlink: $current"
+        fi
+        if [ "$current" != "$normalized" ] && [ -e "$current" ] && [ ! -d "$current" ]; then
+            die "DESTDIR ancestor is not a directory: $current"
+        fi
+        [ "$current" = "/" ] && break
+        case "$current" in
+            */*)
+                parent="${current%/*}"
+                if [ -z "$parent" ]; then
+                    parent="/"
+                fi
+                [ "$parent" = "$current" ] && break
+                current="$parent"
+                ;;
+            *) break ;;
+        esac
+    done
+    if [ -e "$normalized" ] && [ ! -d "$normalized" ]; then
+        die "DESTDIR must be a directory"
+    fi
+}
+if [ "$COMMAND" = stage ]; then
+    validate_stage_root "${DESTDIR:-}"
+fi
 [ -x "$BIN_DIR/skillfs" ] || die "missing executable: $BIN_DIR/skillfs"
 VERSION="$(python3 "$SCRIPT_DIR/verify-release.py" "$SOURCE_ROOT" "$CONTRACT" \
     --os "$TARGET_OS" --arch "$TARGET_ARCH")"
@@ -58,7 +110,6 @@ stage_payload() {
 }
 
 if [ "$COMMAND" = stage ]; then
-    [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage"
     stage_payload "$DESTDIR"
     exit 0
 fi
