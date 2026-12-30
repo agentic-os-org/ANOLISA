@@ -256,6 +256,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_missing_exact_path_and_reads_later_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readable.txt"), "readable").unwrap();
+        let ctx = ToolContext::new(
+            dir.path().to_path_buf(),
+            "test".to_string(),
+            dir.path().to_path_buf(),
+        );
+
+        let result = ReadManyFilesTool
+            .invoke(
+                serde_json::json!({"paths": ["missing.txt", "readable.txt", "*.none"]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.is_error, "{}", result.output);
+        assert!(result.output.contains("readable.txt ---\nreadable"));
+        // A glob without matches is not a missing file and stays unlisted.
+        assert!(
+            result
+                .output
+                .ends_with("\nSkipped files:\nmissing.txt: not found\n"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
     async fn skips_unreadable_exact_file_and_reads_later_files() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -169,6 +169,8 @@ pub(super) fn expand_file_paths(
                     break;
                 }
             }
+        } else {
+            skipped.push(format!("{pattern}: not found"));
         }
         if truncated {
             break;
