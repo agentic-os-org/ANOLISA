@@ -211,6 +211,16 @@ def iter_trial_traces(directory: Path) -> Iterator[Path]:
                 yield path
 
 
+def iter_trial_reports(directory: Path) -> Iterator[Path]:
+    """Include hidden JSON reports and propagate errors listing the directory."""
+    # Missing a report here can also omit it from the summary's input protection.
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if path.match("*.json"):
+                yield path
+
+
 def trial_report_path(directory: Path, trace: Path) -> Path:
     return directory / trace.with_suffix(".json").name
 

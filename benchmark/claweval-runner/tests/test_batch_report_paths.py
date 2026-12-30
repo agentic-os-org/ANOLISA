@@ -917,6 +917,41 @@ def test_summary_refuses_to_overwrite_inputs(
         assert path.read_bytes() == content
 
 
+@pytest.mark.parametrize("script", ["summarize_results", "analyze"])
+def test_report_listing_error_preserves_trial_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    module = _script(script, monkeypatch)
+    batch = _batch(tmp_path, "batch", 100)
+    output = tmp_path / "output"
+    reports = output / "batch" / "reports"
+    reports.mkdir(parents=True)
+    trial = reports / "trial.json"
+    trial.write_text('{"trace_file":"T001.jsonl","status":"succ"}', encoding="utf-8")
+    summary = reports.parent / "summary.csv"
+    summary.write_bytes(b"previous")
+    original = trial.read_bytes()
+    args = [script, "--trace-dir", str(batch), "--output-dir", str(output)]
+    if script == "summarize_results":
+        # A known filename can still be writable when listing its parent fails.
+        source = batch / "batch_results.json"
+        args = [script, "-i", str(source), "-r", str(reports), "-o", str(trial)]
+    scan = os.scandir
+
+    def deny_listing(path):
+        if path == reports or path == str(reports):
+            raise PermissionError(errno.EACCES, "cannot list reports", str(reports))
+        return scan(path)
+
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(os, "scandir", deny_listing)
+    with pytest.raises(PermissionError, match="cannot list reports"):
+        module.main()
+
+    assert trial.read_bytes() == original
+    assert summary.read_bytes() == b"previous"
+
+
 def test_summary_replaces_unrelated_output_beside_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
