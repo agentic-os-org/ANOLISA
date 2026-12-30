@@ -139,15 +139,17 @@ _TOKEN_STOP_CHARS = set(" \t\r\n\"'`()[]{}<>,;=:")
 _QUOTE_CHARS = ("\"", "'", "`")
 _ABS_OR_DOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\])")
 _QUOTED_ROOT_PREFIX_RE = re.compile(r"^(?:/|~[/\\]|\.[/\\]|[A-Za-z]:[/\\])")
-_DIFF_HEADER_A_B_RE = re.compile(r"(?:^|(?<=\s))(diff --git|---|\+\+\+) ([ab])/")
-_DIFF_PREFIX_RE = re.compile(r"(?:^|(?<= ))[-+](?=\S)")
+_DIFF_HEADER_A_B_RE = re.compile(r"^(diff --git|---|\+\+\+) [ab]/", re.MULTILINE)
+_DIFF_PREFIX_RE = re.compile(r"^[-+](?=\S)", re.MULTILINE)
 _PATH_CONT_CHAR_RE = re.compile(r"[A-Za-z0-9_./\\-]")
 _BASENAME_LEFT_CONT_RE = re.compile(r"[A-Za-z0-9_.-]")
 
 
-def _normalize_prompt_for_paths(norm: str) -> str:
-    """Strip diff ``a/``/``b/`` header prefixes and standalone ``+``/``-`` markers."""
-    return _DIFF_PREFIX_RE.sub(" ", _DIFF_HEADER_A_B_RE.sub(r"\1 ", norm))
+def _normalize_prompt_for_paths(prompt: str) -> str:
+    """Strip line-leading diff markers before folding whitespace."""
+    # A sign after an ordinary space can belong to a filename (example -patch.md).
+    text = _DIFF_HEADER_A_B_RE.sub(r"\1 ", prompt)
+    return re.sub(r"\s+", " ", _DIFF_PREFIX_RE.sub("", text))
 
 
 def _has_checkout_root_prefix(text: str, match_start: int) -> bool:
@@ -274,11 +276,12 @@ def main():
         pf = os.path.join(args.prompts, iid)
         if not os.path.isfile(pf) or iid not in gold:
             continue
-        norm = re.sub(r"\s+", " ", _read(pf))
+        prompt = _read(pf)
+        norm = re.sub(r"\s+", " ", prompt)
         adds = added_lines(gold[iid])
         hit = sum(1 for a in adds if a in norm)
         files = gold_files(gold[iid])
-        path_norm = _normalize_prompt_for_paths(norm)
+        path_norm = _normalize_prompt_for_paths(prompt)
         # Count a full-path match and a basename-only match separately. A common
         # basename (__init__.py, setup.py, conftest.py, test_*.py) appears in
         # almost any prompt, so folding basename hits into the headline count
