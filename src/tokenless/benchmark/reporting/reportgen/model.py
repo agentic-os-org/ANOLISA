@@ -15,17 +15,30 @@ class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
 
 
+def strip_bom(raw: bytes) -> bytes:
+    """Remove a single leading UTF-8 signature."""
+    return raw.removeprefix(BOM_UTF8)
+
+
 def json_input_bytes(path: Path) -> bytes:
     """读取和识别同一采集窗口时都忽略单个 UTF-8 签名，保留其余字节。"""
-    return path.read_bytes().removeprefix(BOM_UTF8)
+    return strip_bom(path.read_bytes())
+
+
+def decode_json_bytes(raw: bytes, message: str = "输入内容不可解析") -> object:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
+        raise ReportError(f"{message}：{type(error).__name__}") from error
 
 
 def read_json(path):
     try:
-        return json.loads(json_input_bytes(Path(path)).decode("utf-8"))
-    except (OSError, ValueError) as error:
-        # 文件可能含身份信息，错误只报告类型，不展示内容或绝对路径。
+        raw = json_input_bytes(Path(path))
+    except OSError as error:
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error
+    return decode_json_bytes(raw)
 
 
 def number(value):

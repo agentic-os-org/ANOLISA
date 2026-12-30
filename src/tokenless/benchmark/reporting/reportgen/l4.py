@@ -8,7 +8,17 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, json_input_bytes, number, read_json
+from .model import (
+    ReportError,
+    Row,
+    count,
+    decode_json_bytes,
+    digest,
+    json_input_bytes,
+    number,
+    read_json,
+    strip_bom,
+)
 
 
 def valid_end_time(value: object) -> bool:
@@ -55,9 +65,9 @@ def read_predictions(path):
     try:
         # .eval-complete 绑定评分器收到的原始预测文件，独立于采集窗口的去重规则。
         raw = path.read_bytes()
-        doc = json.loads(raw)
-    except (OSError, ValueError) as error:
-        raise ReportError("L4 predictions 无法读取或解析") from error
+    except OSError as error:
+        raise ReportError(f"L4 predictions 无法读取或解析：{type(error).__name__}") from error
+    doc = decode_json_bytes(strip_bom(raw), "L4 predictions 无法读取或解析")
     if not isinstance(doc, (dict, list)):
         raise ReportError("L4 predictions 必须是对象或数组")
     # 这里只核对提交身份，空补丁的判定交给官方评分。
