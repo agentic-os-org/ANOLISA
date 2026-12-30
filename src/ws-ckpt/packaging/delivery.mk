@@ -150,3 +150,4 @@ install: delivery-check-install delivery-check-inputs ## Install all prebuilt gr
 test-packaging: ## Check file installation and RPM/raw packaging with fixtures
 	python3 "$(DELIVERY_ROOT)/tests/test_packaging_layout.py"
 	python3 -m unittest discover -s "$(DELIVERY_ROOT)/tests" -p test_raw_packaging.py -k legacy_stage
+	python3 "$(DELIVERY_ROOT)/tests/test_verify_binaries_metadata.py"
