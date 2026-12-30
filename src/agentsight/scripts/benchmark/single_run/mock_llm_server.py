@@ -481,9 +481,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validated_endpoint(host: str, port: int) -> tuple[str, int]:
+    """Reject hosts and ports that the socket layer would misinterpret.
+
+    ``port=0`` makes ``BenchmarkHTTPServer`` bind an ephemeral port while the
+    printed URL still says ``:0``, and a host with whitespace or control
+    characters only fails later inside ``ssl`` setup. Reject both before the
+    request recorder, the server or the certificate context is created.
+    """
+    if not host.strip() or host != host.strip():
+        raise SystemExit("--host must be a non-empty host without surrounding whitespace")
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in host):
+        raise SystemExit("--host must not contain whitespace or control characters")
+    if not 1 <= port <= 65535:
+        raise SystemExit("--port must be between 1 and 65535 (port 0 selects an ephemeral port)")
+    return host, port
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    args.host, args.port = _validated_endpoint(args.host, args.port)
     if (
         args.chunks < 1
         or args.chunk_bytes < 1
