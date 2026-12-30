@@ -43,6 +43,11 @@ _READERS = (
         ("verify_build_metadata", ("1.0.0", "linux", "x86_64", [])),
     ),
     (
+        "skillfs build metadata",
+        ROOT / "src/skillfs/packaging/raw/verify-binaries.py",
+        ("verify_build_metadata", ("1.0.0", "linux", "x86_64", [])),
+    ),
+    (
         "cosh-ng release",
         ROOT / "src/cosh-ng/packaging/raw/verify-release.py",
         ("read_toml", ()),
