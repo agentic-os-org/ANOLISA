@@ -426,6 +426,37 @@ def test_integration_checks_single_attempt_rate(
         assert "mean_pass_at_1" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("mode", "fields", "problem"),
+    [
+        (
+            "ce-runner",
+            {"trial_score_sum": "fsum", "task_mean_sum": "fsu", "avg_score": 0.1},
+            "task_mean_sum",
+        ),
+        ("ce-runner", {"trial_score_sum": None}, "trial_score_sum"),
+        ("ce-runner", {"task_mean_sum": "fsum", "avg_score": 0.1}, "avg_score"),
+        ("native", {"trial_score_sum": None, "avg_score": 0.1}, None),
+    ],
+)
+def test_integration_checks_sum_markers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    fields: dict,
+    problem: str | None,
+) -> None:
+    def produce(command: str) -> None:
+        rows = [{"task_id": "T001", "trials": [{"task_score": 0.8, "passed": True}]}]
+        summary = {"trials_per_task": 1, "pass_hat_1": 1, **fields}
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce) == (1 if problem else 0)
+    if problem:
+        assert problem in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("average", "exit_code"), [(0.8, 0), (1.0, 1)])
 def test_integration_checks_batch_score_even_when_all_trials_pass(
     tmp_path: Path,

@@ -217,6 +217,17 @@ def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def validate_sum_markers(summary: dict[str, Any]) -> bool:
+    """Reject unknown summation methods and report whether the batch is marked."""
+    marked = False
+    for key in ("trial_score_sum", "task_mean_sum"):
+        if key in summary:
+            if summary[key] != "fsum":
+                raise ValueError(f"unknown {key} in batch_summary.json")
+            marked = True
+    return marked
+
+
 def validate_pass_flags(data: list[dict[str, Any]]) -> None:
     """Reject ambiguous verdicts before either CLI publishes a batch report."""
     def check_error(record: dict[str, Any], field: str) -> None:
