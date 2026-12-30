@@ -435,6 +435,11 @@ The 8.0 client requests `SHOW MASTER STATUS` and the 8.4 client requests
 `SHOW BINARY LOG STATUS`. A mismatched client can fail **after** taking
 the lock. Discard the failed dump and check versions before retrying.
 
+Confirm the backup should include both table definitions and rows.
+The helper passes `--no-create-info=0 --no-data=0` to override those
+two client defaults. For a schema-only or data-only export, use a
+separately reviewed command.
+
 Set `DB` to the reviewed database and run **one** command from the checked
 dump directory. Pass `--defaults-extra-file=/path/extra.cnf` before the
 mode if needed. These commands use Oracle MySQL clients. For `filepos`

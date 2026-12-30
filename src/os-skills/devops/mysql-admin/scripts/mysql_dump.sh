@@ -129,6 +129,8 @@ build_dump_args() {
         gtid)    dump_args+=(--set-gtid-purged=ON) ;;
         filepos) dump_args+=(--source-data=2 --set-gtid-purged=OFF) ;;
     esac
+    # Option files can suppress table definitions or rows and still produce a footer.
+    dump_args+=(--no-create-info=0 --no-data=0)
     dump_args+=(--routines --triggers --events --comments --dump-date -- "$db")
 }
 
