@@ -1610,6 +1610,19 @@ Core logic: `src/ce_runner/tool_injector.py`
 - `_DENY_MEMORY_PLUGIN_TOOLS` — static list of agent-memory plugin tools to block
 - `_DENY_HOST_TOOLS` — built-ins + memory plugin tools; the deny baseline `build_agent_tools()` starts from
 
+`ToolInjector.configure()` validates `port_offset` (non-negative integer within
+TCP bounds), declared mock service ports after offset, and `sandbox_url`
+(`http`/`https` URL with a valid host/port and no control characters,
+whitespace, userinfo, query, or fragment) before running OpenClaw CLI commands
+or updating `openclaw.json`, and derives cross-server `<serverKey>__*` deny
+wildcards directly from the already-loaded config snapshot (failing closed on
+read errors instead of silently dropping isolation denies). In parallel batch
+setup, `ToolInjector.setup_parallel_workers()` validates that every slot's
+`sandbox_host_port` and shifted mock service ports stay within `1..65535` with
+no same-slot, cross-slot, or mock-vs-sandbox port collisions before mutating
+config, and closes any already-constructed `SandboxRunner` instances in reverse
+order on mid-setup failures or interrupts.
+
 ## Scripts
 
 Inspect tagged batch selections with the offline inventory:
