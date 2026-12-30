@@ -513,6 +513,11 @@ agent runs stop the trial before grading. The error names the affected list
 and shows the upload count. After fixing the transfer, use
 `--resume-from DIR --retry-failed` to retry failed batch trials.
 
+During sandbox startup, unreadable `/exec` readiness replies and invalid probe
+URLs count as failed attempts. The runner keeps the existing retry backoff and
+reports a sandbox readiness timeout if no attempt succeeds. Check the sandbox
+URL and executor logs before retrying the run.
+
 A sandbox timeout returns `exit_code: -1` even under HTTP 200. If a command
 in `env_snapshot_commands` times out, is terminated by a signal (negative
 return code) or loses its response, the grader leaves the trace unchanged
