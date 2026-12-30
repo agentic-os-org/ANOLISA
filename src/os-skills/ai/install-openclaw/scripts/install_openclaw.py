@@ -3479,6 +3479,15 @@ def parse_args():
         if value <= 0:
             parser.error(f"{flag} must be a positive integer, got {value}")
 
+    package = args.openclaw_package.strip()
+    if not package:
+        parser.error("--openclaw-package must not be empty or whitespace-only")
+    if package.startswith("-"):
+        parser.error("--openclaw-package must not start with '-'")
+    if any(ch.isspace() or _is_control_char(ch) for ch in package):
+        parser.error("--openclaw-package must not contain whitespace or control characters")
+    args.openclaw_package = package
+
     path_options = [("--gateway-log", args.gateway_log)]
     path_options.extend(("--skills-extra-dir", item) for item in args.skills_extra_dir)
     for flag, value in path_options:
