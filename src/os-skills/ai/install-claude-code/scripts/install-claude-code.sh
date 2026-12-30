@@ -651,7 +651,7 @@ try_npm_install() {
   return 1
 }
 
-_resolve_npmrc_target() {
+_resolve_file_target() {
   local path="$1"
   local max_hops=40 hops=0 target_dir raw_dir dir base safe_cur raw_link link
 
@@ -705,7 +705,7 @@ clear_nvm_conflicting_npm_prefix() {
   [[ -L "$npmrc" ]] && is_symlink=true
 
   local resolved_target="" resolve_rc=0
-  resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+  resolved_target="$(_resolve_file_target "$npmrc")" || resolve_rc=$?
   if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]]; then
     warn "Cannot safely resolve $npmrc — leaving it untouched."
     return 0
@@ -740,7 +740,7 @@ clear_nvm_conflicting_npm_prefix() {
       return 0
     fi
     resolve_rc=0
-    resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+    resolved_target="$(_resolve_file_target "$npmrc")" || resolve_rc=$?
     if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]] || [[ ! -f "$resolved_target" || -L "$resolved_target" || ! -r "$resolved_target" ]]; then
       warn "Cannot safely re-check $npmrc after npm config delete prefix — leaving it untouched."
       return 0
@@ -1364,10 +1364,15 @@ find_tokenless_adapter_dir() {
     "/usr/share/anolisa/adapters/tokenless"
     "$HOME/.local/share/anolisa/adapters/tokenless"
   )
-  # Source tree layout relative to this script
-  local script_dir
-  script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-  candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
+  # A launcher may live outside the checkout. If it cannot be resolved,
+  # keep the explicit and installed candidates, never the launcher's assets.
+  local script_path="$0" script_dir
+  if [[ -L "$script_path" ]]; then
+    script_path="$(_resolve_file_target "$script_path")" || script_path=""
+  fi
+  if [[ -n "$script_path" ]] && script_dir="$(CDPATH= cd -P -- "$(dirname -- "$script_path")" && pwd -P)"; then
+    candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
+  fi
 
   local first_incomplete=""
   for candidate in "${candidates[@]}"; do
