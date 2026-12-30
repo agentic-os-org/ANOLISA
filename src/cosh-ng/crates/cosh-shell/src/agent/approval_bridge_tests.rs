@@ -1739,6 +1739,14 @@ fn carried_system_control_defeats_trust_key_and_trust_mode() {
         "sh -c 'sudo reboot'",
         "systemctl reboot",
         "sh -c 'echo $(reboot)'",
+        "reboot > boot.log",
+        ">boot.log reboot",
+        "echo $(echo ')'; reboot)",
+        "echo $(echo $(date); reboot)",
+        "echo $(if true; then reboot; fi)",
+        "echo $(true;reboot)",
+        "reboot >boot.log # don't",
+        r"touch a\",
     ] {
         for (approval_mode, label) in [
             (CoshApprovalMode::Auto, "auto"),
@@ -1758,7 +1766,7 @@ fn carried_system_control_defeats_trust_key_and_trust_mode() {
                     run_id: "run-1".to_string(),
                     tool_id: None,
                     name: "Bash".to_string(),
-                    input: format!(r#"{{"command":"{command}"}}"#),
+                    input: serde_json::json!({ "command": command }).to_string(),
                 },
                 reason: "irrecoverable command".to_string(),
                 display_text: "irrecoverable command".to_string(),

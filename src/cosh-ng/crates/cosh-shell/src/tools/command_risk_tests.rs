@@ -734,6 +734,10 @@ fn command_risk_assessment_unknown_and_parse_failure() {
     assert_eq!(unparseable.execution, ExecutionDecision::AskUser);
     assert_eq!(unparseable.impact, RiskImpact::High);
     assert!(unparseable.reasons.contains(&"parse-failed"));
+
+    // A final escaped space is part of the argument; a bare backslash is not.
+    assert!(!auto(r"touch a\ ").reasons.contains(&"parse-failed"));
+    assert!(auto(r"touch a\").reasons.contains(&"parse-failed"));
 }
 
 fn semantics_signature(assessment: &CommandAssessment) -> String {
@@ -2203,4 +2207,98 @@ fn system_control_compound_stages_surface_in_overall_assessment() {
             assessment.reasons
         );
     }
+}
+
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+library_tests! {
+#[test]
+fn redirection_and_substitution_keep_the_system_control_gate() {
+    for command in [
+        "shutdown -h now > shutdown.log",
+        "reboot >> boot.log",
+        "echo ok > marker; reboot",
+        "sudo reboot 2> err.log",
+        "(reboot) 2>/dev/null",
+        "reboot $(echo -f)",
+        "echo $(reboot)",
+        "echo \"`shutdown -h now`\"",
+        "echo $(echo ')'; reboot)",
+        "echo \"$(echo ')'; reboot)\"",
+        "echo $(echo \")\"; reboot)",
+        "echo $(echo \\); reboot)",
+        "echo $(echo $(date); reboot)",
+        "echo $( (true); reboot)",
+        "echo $'\\'' \"$(reboot)\"",
+        "echo $\\\n(reboot)",
+        ">boot.log reboot",
+        "2>err.log reboot",
+        "&>all.log reboot",
+        "{fd}>boot.log reboot",
+        ">&2 reboot",
+        ">> \"boot log\" sudo reboot",
+        ">$(echo \"a b\") reboot",
+        "(>boot.log reboot)",
+        "echo $(>boot.log reboot)",
+        "echo `true >boot.log`; reboot",
+        "<in.txt reboot",
+        "< <(true) reboot",
+        "cat <(reboot)",
+        "echo $(if true; then reboot; fi)",
+        "echo $(if\ttrue;then\treboot;fi)",
+        "echo $(if true\nthen\nreboot\nfi)",
+        "if\ttrue;then\treboot;fi>boot.log",
+        "if true\nthen\nreboot\nfi > boot.log",
+        "if true; then reboot; fi > boot.log",
+        "case x in x) reboot;; esac > boot.log",
+        "f() { reboot; }; f > boot.log",
+        "f\t(\t)\t{\treboot;};f>boot.log",
+        "function f { reboot; }; f > boot.log",
+        "{ reboot; } > boot.log",
+        "true >a # it's\nreboot # it's",
+        "echo \"$(reboot # it's\n)\"",
+        "cat >a <<'E'\nit's\nE\nreboot\ncat >b <<'E'\nit's\nE",
+        "echo \"$(cat <<E\nit's\nE\nreboot)\"",
+        "echo \"$(reboot 'a\nb' # it's\n)\"",
+    ] {
+        let assessment = ask(command);
+        assert!(
+            assessment.side_effects.contains(&SideEffectClass::SystemControl),
+            "{command}: {:?}",
+            assessment.side_effects
+        );
+        assert!(assessment.reasons.contains(&"system-control"), "{command}");
+    }
+
+    for command in [
+        "sh -c 'echo $(reboot)' > out.log",
+        "echo $(for i in 1; do $cmd; done)",
+        "echo $(case x in x) $cmd;; esac)",
+        "cmd=reboot >a # it's\necho $(if true; then $cmd; fi) # it's",
+        "echo $(true # it's\nif true; then $cmd; fi # it's\n) > a",
+    ] {
+        let reasons = ask(command).reasons;
+        assert!(reasons.contains(&"unresolvable-launcher-chain"), "{command}");
+    }
+
+    for command in [
+        "echo reboot > notes.txt",
+        "echo ok >reboot; ls",
+        "wc -l < reboot",
+        "echo '$(reboot)' > notes.txt",
+        "echo \"\\$(reboot)\" > notes.txt",
+        "echo $(echo '$(reboot)')",
+        "echo $(date) reboot",
+        "i=$((i+1))",
+        "echo ok > notes.txt # then reboot",
+        "for i in 1 2; do echo $i; done > notes.txt",
+        "git commit -m \"$(cat <<'E'\ndon't reboot\nE\n)\"",
+    ] {
+        let assessment = ask(command);
+        assert!(
+            !assessment.side_effects.contains(&SideEffectClass::SystemControl),
+            "{command}"
+        );
+        assert!(!assessment.reasons.contains(&"unresolvable-launcher-chain"), "{command}");
+    }
+}
 }

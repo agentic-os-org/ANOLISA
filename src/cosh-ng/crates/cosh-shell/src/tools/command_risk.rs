@@ -5,6 +5,7 @@ use super::command_risk_build::{
     high_shell_syntax, interpreter_consumes_stdin_as_program, max_output_exposure,
     max_output_stability, min_confidence, network_download_effect,
 };
+use super::command_risk_carried::keep_irrecoverable_gate;
 use super::command_risk_compound::{assess_stripped_compound, compound_segments, finalize_complex};
 use super::command_risk_git::{disclose_stage_git_repo_config, git_repo_config_reason};
 use super::command_risk_launcher::launcher_payload_offset;
@@ -25,7 +26,14 @@ pub use super::command_risk_model::{
 };
 
 pub fn assess_shell_command(command: &str, policy: AssessmentPolicy) -> CommandAssessment {
-    let command = command.trim();
+    let trimmed = command.trim();
+    // A final `\ ` is an escaped space; trimming it would leave a dangling
+    // backslash, which does not parse.
+    let command = if trimmed.ends_with('\\') {
+        command.trim_start()
+    } else {
+        trimmed
+    };
     let parsed = parse_command(command);
     if command.is_empty() {
         return assessment(
@@ -75,11 +83,18 @@ pub fn assess_shell_command(command: &str, policy: AssessmentPolicy) -> CommandA
             None,
         );
     }
+    // Redirection or substitution must not hide what the command runs: Trust
+    // mode still has to stop for irrecoverable commands (#2064).
+    let syntax_verdict = |shape, reason| {
+        let mut result = high_shell_syntax(policy.source, command, shape, reason);
+        keep_irrecoverable_gate(&mut result, command);
+        result
+    };
     if parsed.shape == CommandShape::CommandSubstitution {
-        return high_shell_syntax(policy.source, command, parsed.shape, "command-substitution");
+        return syntax_verdict(parsed.shape, "command-substitution");
     }
     if parsed.shape == CommandShape::RedirectionWrite {
-        return high_shell_syntax(policy.source, command, parsed.shape, "redirection-write");
+        return syntax_verdict(parsed.shape, "redirection-write");
     }
 
     let null_redirections = parsed.null_redirections;
@@ -87,12 +102,7 @@ pub fn assess_shell_command(command: &str, policy: AssessmentPolicy) -> CommandA
         // Subshells, brace groups, and background syntax cannot be
         // reliably segmented; keep the pre-fix fail-closed classification
         // for redirection-carrying complex commands.
-        return high_shell_syntax(
-            policy.source,
-            command,
-            CommandShape::RedirectionWrite,
-            "redirection-write",
-        );
+        return syntax_verdict(CommandShape::RedirectionWrite, "redirection-write");
     }
     let mut result = if let Some(segments) = compound_segments(&parsed) {
         // Compound commands are assessed per segment and aggregated so
@@ -135,6 +145,10 @@ pub fn assess_shell_command(command: &str, policy: AssessmentPolicy) -> CommandA
     };
     if !null_redirections.is_empty() {
         apply_null_redirection_policy(&mut result);
+    }
+    if command.contains('<') {
+        // `<in reboot` and `cat <(reboot)` hide the program as well.
+        keep_irrecoverable_gate(&mut result, command);
     }
     result
 }
