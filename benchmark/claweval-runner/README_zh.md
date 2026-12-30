@@ -1322,6 +1322,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 会保留与 CSV 相同的说明，最多两条，每条最多 80 个字符。这些说明不计入失败类别
 统计。没有可用说明时，仍省略该字段。
 
+`generate_trial_reports.py` 和 `analyze.py` 的报告配置文件要求所有键均为字符串，
+包括 YAML 合并来源中的键。YAML 解析错误会指出所在文件。直接调用
+`resolve_report_configuration()` 时，目录和评判模型的覆盖参数须为字符串或 `None`。
+
 向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用且不含控制字符时展开开头的
 `~` 并保留原始路径（不裁剪首尾空格），同时将 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）锚定到当前目录；若主目录不可用、为空白或含控制字符则直接拒绝，空白值、Unicode `Cc` 控制字符（含制表符、换行符及 `U+0085` 等 C1 字符）、尾随平台路径分隔符、目录型语法（`.`、`..`、`~`）、目录、已存在的损坏符号链接、非普通文件、非目录父路径或含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
 `defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`
@@ -1395,8 +1399,9 @@ JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tas
 模式在输出任何行之前以状态码 2 退出。可使用 JSON 查看原始目录名。空筛选结果输出 `[]` JSON
 或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
 `scripts/list_tasks.py` 与 `scripts/task_index_map.py` 的 `--tasks-dir` 仅在主目录可用、非空且无控制字符时展开开头的 `~`
-（保留非空路径中的字面空格并将 `./~/...` 锚定到当前目录），遇到空白、含 NUL 字节或 Unicode `Cc` 控制字符的路径时以状态码 2 退出，不再静默扫描当前工作目录，同时拒绝非目录目标及非目录父路径；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
-避免静默输出未过滤的全局索引。
+（保留非空路径中的字面空格并将 `./~/...` 锚定到当前目录），遇到空白、含 NUL 字节或 Unicode `Cc` 控制字符的路径时以状态码 2 退出，不再静默扫描当前工作目录，同时拒绝非目录目标及非目录父路径。
+若 `--prefix` 为空白或包含 Unicode `Cc` 控制字符，`scripts/task_index_map.py`
+同样以状态码 2 退出，不输出索引。
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json

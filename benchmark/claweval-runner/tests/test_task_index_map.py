@@ -223,8 +223,8 @@ class TestScanTaskIndex:
         assert "--tasks-dir" in captured.err
         assert "Traceback" not in captured.err
 
-    @pytest.mark.parametrize("bad_prefix", ["", "   ", "\t"])
-    def test_cli_rejects_blank_prefix_instead_of_emitting_unfiltered_index(
+    @pytest.mark.parametrize("bad_prefix", ["", "   ", "\t", "T\t", "T\x85"])
+    def test_cli_rejects_invalid_prefix_before_printing_index(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -281,7 +281,7 @@ class TestScanTaskIndex:
         for bad_dir in ("", "   ", "bad\x00dir"):
             with pytest.raises(ValueError, match="--tasks-dir"):
                 scan_task_index(bad_dir)
-        for bad_prefix in ("", "   "):
+        for bad_prefix in ("", "   ", "T\x00", "T\t", "T\x85"):
             with pytest.raises(ValueError, match="--prefix"):
                 scan_task_index(home_tasks, prefix=bad_prefix)
 

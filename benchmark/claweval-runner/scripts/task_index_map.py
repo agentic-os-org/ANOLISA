@@ -40,7 +40,11 @@ TASKS_DIR = REPO_ROOT / "claw-eval" / "tasks"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from task_paths import expand_script_path, validate_dir_target  # noqa: E402
+from task_paths import (  # noqa: E402
+    expand_script_path,
+    has_control_chars,
+    validate_dir_target,
+)
 
 
 def _resolve_tasks_dir(value: str | Path) -> Path:
@@ -56,9 +60,18 @@ def _tasks_dir_value(value: str) -> str:
     return value
 
 
+def _validate_prefix(value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("--prefix must not be blank")
+    if has_control_chars(value):
+        raise ValueError("--prefix must not contain control characters")
+
+
 def _prefix_value(value: str) -> str:
-    if not value.strip():
-        raise argparse.ArgumentTypeError("prefix must not be blank")
+    try:
+        _validate_prefix(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
     return value
 
 
@@ -71,8 +84,8 @@ def scan_task_index(tasks_dir: Path | str, prefix: str | None = None) -> list[tu
     discover_tasks / --range semantics: an index printed under --prefix P can be
     fed back into `--range N-N` under the same --prefix P to select the same task.
     """
-    if prefix is not None and (not isinstance(prefix, str) or not prefix.strip()):
-        raise ValueError("--prefix must not be blank")
+    if prefix is not None:
+        _validate_prefix(prefix)
     root = _resolve_tasks_dir(tasks_dir)
     try:
         validate_dir_target(root, label="tasks directory", must_exist=True)

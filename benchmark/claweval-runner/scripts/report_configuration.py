@@ -34,11 +34,23 @@ from task_paths import (  # noqa: E402
 )
 
 
-class _DuplicateKeyError(ValueError):
+class _ReportConfigError(ValueError):
     pass
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (KeyError, ValueError, IndexError, AttributeError) as exc:
+            # PyYAML's bool, number and timestamp constructors can raise
+            # built-in exceptions for malformed explicitly tagged scalars.
+            if not isinstance(node, yaml.ScalarNode):
+                raise
+            raise _ReportConfigError(
+                f"Invalid YAML scalar at line {node.start_mark.line + 1}"
+            ) from exc
+
     def _validate_merge_node(self, node, deep, seen):
         if isinstance(node, yaml.MappingNode):
             self._validate_mapping_node(node, deep, seen)
@@ -60,22 +72,18 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                 self._validate_merge_node(value_node, deep, seen)
                 continue
             key = self.construct_object(key_node, deep=deep)
-            try:
-                hash(key)
-            except TypeError as exc:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found unacceptable key ({exc})",
-                    key_node.start_mark,
-                ) from exc
+            line = key_node.start_mark.line + 1
+            if not isinstance(key, str):
+                raise _ReportConfigError(
+                    f"Mapping keys must be strings, got {type(key).__name__} "
+                    f"at line {line}"
+                )
             if key in first_lines:
-                line = key_node.start_mark.line + 1
-                raise _DuplicateKeyError(
+                raise _ReportConfigError(
                     f"Duplicate key {key!r} at line {line} "
                     f"(first defined at line {first_lines[key]})"
                 )
-            first_lines[key] = key_node.start_mark.line + 1
+            first_lines[key] = line
 
     def construct_mapping(self, node, deep=False):
         if not isinstance(node, yaml.MappingNode):
@@ -158,8 +166,18 @@ def resolve_report_configuration(
         try:
             with config_file.open(encoding="utf-8") as handle:
                 config = yaml.load(handle, Loader=_UniqueKeyLoader)
-        except _DuplicateKeyError as exc:
-            raise ValueError(f"Invalid report configuration {config_file}: {exc}") from exc
+        except _ReportConfigError as exc:
+            raise ValueError(
+                f"Invalid report configuration {config_file}: {exc}"
+            ) from exc
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            location = (
+                f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+            )
+            raise ValueError(
+                f"Invalid report configuration {config_file}: invalid YAML{location}"
+            ) from exc
         except RecursionError as exc:
             raise ValueError(
                 f"Report configuration {config_file} is nested too deeply to load"
@@ -218,22 +236,24 @@ def resolve_report_configuration(
     if include_output_dir:
         overrides["output_dir"] = output_dir
     judge_override_keys = {"judge_model_id", "judge_base_url", "judge_api_key"}
-    path_override_keys = {"trace_dir", "tasks_dir", "output_dir"}
-    normalized_overrides = {}
     for key, value in overrides.items():
-        if not value:
+        if value is None:
             continue
-        if isinstance(value, str):
-            if key in judge_override_keys:
-                value = value.strip()
-                if not value:
-                    continue
-            elif key in path_override_keys:
-                if not has_control_chars(value) and not value.strip(" "):
-                    continue
-                value = _expand_user_path(value, f"--{key.replace('_', '-')}")
-        normalized_overrides[key] = value
-    result.update(normalized_overrides)
+        if not isinstance(value, str):
+            name = "judge_model" if key == "judge_model_id" else key
+            raise TypeError(
+                f"Report override {name} must be a string or None, "
+                f"got {type(value).__name__}"
+            )
+        if key in judge_override_keys:
+            value = value.strip()
+            if not value:
+                continue
+        else:
+            if not has_control_chars(value) and not value.strip(" "):
+                continue
+            value = _expand_user_path(value, f"--{key.replace('_', '-')}")
+        result[key] = value
 
     for key, directory in (
         ("trace_dir", "traces"),
