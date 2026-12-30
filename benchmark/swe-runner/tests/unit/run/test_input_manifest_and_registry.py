@@ -22,7 +22,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 from swe_runner.agents import input_manifest as agents_input_manifest
 from swe_runner.agents import registry
 from swe_runner.agents.input_manifest import CollectedInputManifest, collect_input_manifest
@@ -227,6 +226,37 @@ def test_openclaw_collector_ignores_blank_and_nul_paths_without_scanning_cwd_and
     assert oc_collected.sections["openclaw"]["config_redacted"] is None
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    ["prof\x85ile", "prof\u200bile", "prof\ufeffile", "prof\u2028ile", "prof\u202eile", "\tprofile", "profile\n"],
+)
+def test_openclaw_manifest_rejects_controls_before_collecting_paths(tmp_path: Path, bad_value: str) -> None:
+    metadata = dict.fromkeys(
+        (
+            "openclaw_profile",
+            "openclaw_injection_mode",
+            "openclaw_profile_dir",
+            "openclaw_config_path",
+            "openclaw_workspace_root",
+            "openclaw_agents_path",
+        ),
+        bad_value,
+    )
+    prepared = _make_prepared(tmp_path, agent_name="openclaw", metadata=metadata)
+    collected = collect_openclaw_input_manifest(prepared, prepared.metadata)
+    assert all(value is None for value in collected.sections["openclaw"].values())
+    assert collected.files == dict.fromkeys(
+        ("openclaw_agents", "openclaw_config", "openclaw_profile_dir"), {"path": None, "exists": False}
+    )
+
+
+def test_non_openclaw_control_only_metadata_does_not_emit_manifest(tmp_path: Path) -> None:
+    prepared = _make_prepared(tmp_path, agent_name="cosh", metadata={"openclaw_profile": "\x01"})
+    collected = collect_openclaw_input_manifest(prepared, prepared.metadata)
+    assert collected.files == {}
+    assert collected.sections == {}
+
+
 def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_atomic_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -252,10 +282,9 @@ def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_a
     )
 
     io_input_manifest._runner_git_info.cache_clear()
-    with patch(
-        "swe_runner.run.io.input_manifest.get_git_revision", return_value="abc1234"
-    ), patch(
-        "swe_runner.run.io.input_manifest.get_git_status_porcelain", return_value=""
+    with (
+        patch("swe_runner.run.io.input_manifest.get_git_revision", return_value="abc1234"),
+        patch("swe_runner.run.io.input_manifest.get_git_status_porcelain", return_value=""),
     ):
         prepared = _make_prepared(
             tmp_path,
@@ -288,10 +317,13 @@ def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_a
 
     # Build failure must NOT leave behind empty manifest directories
     fail_out = tmp_path / "fail_out"
-    with patch(
-        "swe_runner.run.io.input_manifest.build_input_manifest",
-        side_effect=RuntimeError("boom"),
-    ), pytest.raises(RuntimeError, match="boom"):
+    with (
+        patch(
+            "swe_runner.run.io.input_manifest.build_input_manifest",
+            side_effect=RuntimeError("boom"),
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
         write_input_manifest(fail_out, agent_name="cosh", prepared=prepared)
     assert not fail_out.exists()
 
@@ -305,8 +337,9 @@ def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_a
         original_bytes = written.read_bytes()
         assert list(written.parent.glob(".input_manifest.json.*.tmp")) == []
 
-        with patch.object(os, "replace", side_effect=OSError("replace failed")), pytest.raises(
-            OSError, match="replace failed"
+        with (
+            patch.object(os, "replace", side_effect=OSError("replace failed")),
+            pytest.raises(OSError, match="replace failed"),
         ):
             write_input_manifest(ok_out, agent_name="cosh", prepared=prepared)
 

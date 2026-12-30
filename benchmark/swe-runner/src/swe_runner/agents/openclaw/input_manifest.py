@@ -20,17 +20,13 @@ from collections.abc import Mapping
 
 from swe_runner.agents.input_manifest import CollectedInputManifest
 from swe_runner.agents.lifecycle import PreparedAgentRun
-from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, resolve_optional_path
+from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, resolve_optional_path, validated_artifact_text
 from swe_runner.run.io.manifest_records import directory_tree_record, file_record, redacted_json_file
 
 
 def _normalize_text(value: str | None) -> str | None:
-    if value is None:
-        return None
-    stripped = value.strip()
-    if not stripped or "\x00" in stripped:
-        return None
-    return stripped
+    text = validated_artifact_text(value)
+    return text.strip() if text is not None else None
 
 
 def collect_openclaw_input_manifest(

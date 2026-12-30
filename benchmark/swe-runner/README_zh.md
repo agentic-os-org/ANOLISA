@@ -1268,6 +1268,10 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 `RUN_METADATA_RESERVED_KEY_IGNORED key=<name>`）。空白或非字符串的顶层映射键、
 空白或非字符串的映射条目以及空映射在首次写入与合并运行时都会被忽略。
 
+OpenClaw 输入清单将包含 Unicode 控制字符、格式字符、行分隔符或段落分隔符的 profile、
+注入模式和资源路径视为缺失。`run_metadata.json` 不记录无效的 OpenClaw profile 路径，
+并原样保留有效路径供轨迹采集使用。
+
 ## 项目结构
 
 ```text
