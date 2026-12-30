@@ -99,6 +99,9 @@ def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
     [
         None,
         "mcporter call create",
+        "set -e\nmcporter call create",
+        "set -e\n/usr/bin/mcporter call create 2>&1",
+        "echo ready # start here\nmcporter call create",
         "mcporter --config run.json call create",
         "mcporter claw-eval-demo.create",
         "mcporter call --server claw-eval-demo --tool create",
@@ -125,6 +128,73 @@ def test_discarded_creation_cannot_credit_a_new_answer(
             preloaded_audit_data=audit if saved else None,
         )
     assert trace.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("separator", ["\n", " && ", "; ", " || ", " | "])
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_audit_checks_the_write_after_a_read_in_one_exec(
+    tmp_path: Path, separator: str, rewrite: bool
+) -> None:
+    task = dict(
+        TASK,
+        tools=[*TASK["tools"], {"name": "lookup"}],
+        tool_endpoints=[
+            *TASK["tool_endpoints"],
+            {"tool_name": "lookup", "url": "http://localhost:9101/calendar/list"},
+        ],
+    )
+    command = f"mcporter call lookup{separator}mcporter call create title:Sync"
+    event = {"event_id": "one", "title": "Sync"}
+    write = {
+        "endpoint": CREATE,
+        "request_body": {"title": "Sync"},
+        "response_body": {"status": "created", "event": event},
+    }
+    audit = {"calendar": {"calls": [write], "created_events": [event]}}
+    session = _session(tmp_path, command=command, rewrite=rewrite)
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous")
+    if not rewrite:
+        with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+            converter.convert_session_to_trace(
+                session, task, str(trace), preloaded_audit_data=audit
+            )
+        assert trace.read_bytes() == b"previous"
+        return
+
+    converter.convert_session_to_trace(
+        session, task, str(trace), preloaded_audit_data=audit
+    )
+    rows = [json.loads(line) for line in trace.read_bytes().splitlines()]
+    assert rows[-2]["audit_data"] == audit["calendar"]
+    # One shell result cannot establish a second successful dispatch.
+    assert sum(row["type"] == "tool_dispatch" for row in rows) == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'note; mcporter call create'",
+        "echo ';' mcporter call create",
+        r"echo \; mcporter call create",
+        "echo '&&' mcporter call create",
+        'echo "note\nmcporter call create"',
+        r"echo note\; mcporter call create",
+        "echo note\\\n mcporter call create",
+        "echo note # example; mcporter call create",
+        "cat <<EOF\nmcporter call create\nEOF",
+    ],
+)
+def test_shell_data_is_not_a_discarded_write(tmp_path: Path, command: str) -> None:
+    audit = {"calls": [{"endpoint": CREATE}], "created_events": [{"event_id": "one"}]}
+    trace = tmp_path / "trace.jsonl"
+    converter.convert_session_to_trace(
+        _session(tmp_path, command=command),
+        TASK,
+        str(trace),
+        preloaded_audit_data={"calendar": audit},
+    )
+    assert json.loads(trace.read_bytes().splitlines()[-2])["audit_data"] == audit
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -468,8 +538,9 @@ def test_unknown_required_action_keeps_endpoint_fallback(
     ("quantity", "active"), [(2, 3), (3, 3), (9, 3), (None, 3), (2, 2)]
 )
 @pytest.mark.parametrize("structured", [True, False])
+@pytest.mark.parametrize("prefix", ["", "set -e\n"])
 def test_mcporter_write_requires_matching_active_request(
-    tmp_path: Path, quantity: int | None, active: int, structured: bool
+    tmp_path: Path, quantity: int | None, active: int, structured: bool, prefix: str
 ) -> None:
     path = "/inventory/orders/create"
     task = {
@@ -498,6 +569,7 @@ def test_mcporter_write_requires_matching_active_request(
 
     old["arguments"] = arguments(2)
     current = dict(old, id="next", arguments=arguments(active))
+    current["arguments"]["command"] = prefix + current["arguments"]["command"]
     rows.insert(-1, _call_entry(current))
     rows[-1]["parentId"] = "active"
     session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
