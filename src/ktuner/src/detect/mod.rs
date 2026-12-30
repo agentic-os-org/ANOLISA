@@ -2069,36 +2069,49 @@ fn read_cmdline_from(path: &str) -> Option<String> {
 }
 
 fn read_processes() -> Result<Vec<ProcessInfo>> {
+    read_processes_from("/proc", read_cmdline_from)
+}
+
+fn read_processes_from(
+    proc_dir: &str,
+    mut read_cmdline: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<ProcessInfo>> {
     let mut procs = Vec::new();
-    let proc_dir = "/proc";
 
     if let Ok(entries) = fs::read_dir(proc_dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             let fname = entry.file_name().to_string_lossy().to_string();
             if fname.parse::<u32>().is_ok() {
-                let comm_path = format!("/proc/{fname}/comm");
+                let comm_path = format!("{proc_dir}/{fname}/comm");
                 if let Some(comm) = read_comm_from(&comm_path) {
+                    // Read the command line once and share it across the
+                    // collector, client-tool, and runtime-service checks so
+                    // they cannot observe different programs for one PID.
+                    let cmdline = read_cmdline(&format!("{proc_dir}/{fname}/cmdline"));
+                    let cmdline = cmdline.as_deref();
                     // A metrics exporter shares its target's name prefix
                     // ("postgres_exporter"), so keeping it in the process list
                     // makes the database rules fire on a host that only scrapes
                     // metrics. It is not the workload, so drop it here rather
                     // than teaching every rule about exporters.
-                    if is_monitoring_helper(&fname) {
+                    if is_monitoring_helper_snapshot(&comm, cmdline) {
                         continue;
                     }
                     // A client tool names the service it talks to, not the
                     // service: `clickhouse-client` and `kafka-topics.sh` are
                     // not a database or a broker, and only the host that runs
                     // the daemon should get the daemon's rules.
-                    if is_service_tool(&fname) {
+                    if cmdline.is_some_and(cmdline_names_service_tool) {
                         continue;
                     }
                     // For a JVM the name is just "java" (likewise
                     // "python"/"node"/"beam.smp"), so the actual service is
                     // invisible. Recover it from cmdline.
                     if is_generic_runtime(&comm) {
-                        if let Some(svc) = detect_runtime_service(&fname) {
-                            procs.push(ProcessInfo { name: svc });
+                        if let Some(svc) = cmdline.and_then(runtime_service_from_cmdline) {
+                            procs.push(ProcessInfo {
+                                name: svc.to_string(),
+                            });
                         }
                     }
                     procs.push(ProcessInfo { name: comm });
@@ -2147,14 +2160,20 @@ pub(crate) fn is_monitoring_helper_name(name: &str) -> bool {
 /// `postgres_export` and is then indistinguishable from a real PostgreSQL
 /// server by name alone. The command line keeps the full name the process was
 /// started with, so it decides when the truncated name does not.
+#[cfg(test)]
 pub(crate) fn is_monitoring_helper(pid: &str) -> bool {
     let comm = read_comm_from(&format!("/proc/{pid}/comm")).unwrap_or_default();
-    if is_monitoring_helper_name(&comm) {
-        return true;
-    }
-    read_cmdline_from(&format!("/proc/{pid}/cmdline"))
-        .map(|cmdline| cmdline_names_helper(cmdline.split('\0')))
-        .unwrap_or(false)
+    let cmdline = read_cmdline_from(&format!("/proc/{pid}/cmdline"));
+    is_monitoring_helper_snapshot(&comm, cmdline.as_deref())
+}
+
+/// Whether one process snapshot's `comm` and `cmdline` describe a metrics
+/// collector. Callers scanning `/proc` pass a single command-line read here
+/// so the collector, client-tool, and runtime checks classify the same
+/// observation of the process.
+fn is_monitoring_helper_snapshot(comm: &str, cmdline: Option<&str>) -> bool {
+    is_monitoring_helper_name(comm)
+        || cmdline.is_some_and(|cmdline| cmdline_names_helper(cmdline.split('\0')))
 }
 
 /// Whether a command line names a metrics collector. Only the program being
@@ -2374,9 +2393,9 @@ fn program_names_service_tool(program: &str) -> bool {
     })
 }
 
-/// Whether `pid` runs a service tool instead of the workload.
+/// Whether a snapshotted `cmdline` runs a service tool instead of the workload.
 ///
-/// Like [`is_monitoring_helper`], the program decides: argv[0] for a binary
+/// Like the collector filter, the program decides: argv[0] for a binary
 /// (a multi-call tool is started under its own name), and — because the kernel
 /// runs a script under its interpreter — the script path in the argument after
 /// argv[0] when that is a shell. `/proc/<pid>/comm` keeps the script's own
@@ -2386,13 +2405,6 @@ fn program_names_service_tool(program: &str) -> bool {
 /// vendor documents the subcommand form as well as the symlinks, and `clickhouse
 /// client` carries the same argv[0] and the same comm as `clickhouse server`, so
 /// only the subcommand separates a client session from the daemon.
-fn is_service_tool(pid: &str) -> bool {
-    read_cmdline_from(&format!("/proc/{pid}/cmdline"))
-        .is_some_and(|cmdline| cmdline_names_service_tool(&cmdline))
-}
-
-/// Pure core of [`is_service_tool`], assertable against a synthetic command
-/// line the way [`runtime_service_from_cmdline`] is.
 fn cmdline_names_service_tool(cmdline: &str) -> bool {
     let mut args: Vec<&str> = cmdline
         .split('\0')
@@ -2500,6 +2512,7 @@ fn is_generic_runtime(comm: &str) -> bool {
 /// Map a JVM/interpreter process to the concrete service it runs by scanning
 /// its cmdline (main class / jar / script). Returns a canonical service name
 /// that matches the has_process() checks used by rules and classification.
+#[cfg(test)]
 fn detect_runtime_service(pid: &str) -> Option<String> {
     let cmdline = read_cmdline_from(&format!("/proc/{pid}/cmdline"))?;
     runtime_service_from_cmdline(&cmdline).map(str::to_string)
@@ -6485,6 +6498,56 @@ mod tests {
             !filtered,
             "the program's parent directory is not its identity"
         );
+    }
+
+    #[test]
+    fn read_processes_uses_one_cmdline_snapshot_per_process() {
+        let root =
+            std::env::temp_dir().join(format!("ktuner_proc_snapshot_{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let pid_dir = root.join("123");
+        fs::create_dir_all(&pid_dir).expect("create private proc fixture");
+        fs::write(pid_dir.join("comm"), b"clickhouse\n").expect("write comm");
+        let proc_dir = root.to_str().expect("temporary proc path is UTF-8");
+
+        let scan_with_changing_cmdline = |first: &[u8], second: &[u8]| {
+            fs::write(pid_dir.join("cmdline"), first).expect("write initial cmdline");
+            let mut reads = 0;
+            let procs = read_processes_from(proc_dir, |path| {
+                reads += 1;
+                let bytes = fs::read(path).ok()?;
+                if reads == 1 {
+                    fs::write(path, second).expect("replace cmdline after first read");
+                }
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .expect("scan private proc fixture");
+            let names: Vec<String> = procs.into_iter().map(|proc| proc.name).collect();
+            (reads, names)
+        };
+
+        let (reads, names) =
+            scan_with_changing_cmdline(b"clickhouse\0client\0", b"clickhouse_exporter\0");
+        assert_eq!(reads, 1, "one cmdline read must feed every filter");
+        assert!(
+            names.is_empty(),
+            "client-then-collector must not invent ClickHouse: {names:?}"
+        );
+
+        let (reads, names) =
+            scan_with_changing_cmdline(b"clickhouse\0server\0", b"clickhouse\0client\0");
+        assert_eq!(reads, 1, "one cmdline read must feed every filter");
+        assert_eq!(names, vec!["clickhouse"], "server must stay the workload");
+
+        let (reads, names) =
+            scan_with_changing_cmdline(b"clickhouse\0client\0", b"clickhouse\0server\0");
+        assert_eq!(reads, 1, "one cmdline read must feed every filter");
+        assert!(
+            names.is_empty(),
+            "client-then-server must stay a client tool: {names:?}"
+        );
+
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
