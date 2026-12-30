@@ -243,10 +243,9 @@ def _stage_existing_venv_backup(venv_dir: Path, *, force: bool = True) -> Path |
     backup_dir = venv_dir.parent / f".{venv_dir.name}.backup.{os.getpid()}"
     if _is_link_or_junction(backup_dir):
         raise OSError(f"refusing to use symlinked backup path: {backup_dir}")
+    # A reused PID can name the only working copy left by an interrupted rebuild.
     if backup_dir.exists():
-        if not force:
-            raise OSError(f"refusing to overwrite previous backup: {backup_dir}")
-        _remove_venv_entry(backup_dir)
+        raise OSError(f"refusing to overwrite previous backup: {backup_dir}")
     os.replace(venv_dir, backup_dir)
     return backup_dir
 

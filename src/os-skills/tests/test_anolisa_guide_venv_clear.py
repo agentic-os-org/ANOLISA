@@ -146,14 +146,16 @@ setup_env.main(sys.argv[2:])
             mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
             mock.patch.object(setup_env, "CACHE_DIR", self.cache_dir),
             mock.patch.object(setup_env, "create_venv") as create,
-            contextlib.redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit) as result,
         ):
-            setup_env.main([])
-        self.assertEqual(result.exception.code, 1)
-        create.assert_not_called()
-        self.assertTrue(venv_python.is_symlink())
-        self.assertEqual((backup / "keep").read_bytes(), b"previous")
+            for args in ([], ["--force"]):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as result:
+                        setup_env.main(args)
+                    self.assertEqual(result.exception.code, 1)
+                    create.assert_not_called()
+                    self.assertTrue(venv_python.is_symlink())
+                    self.assertEqual((backup / "keep").read_bytes(), b"previous")
+                    self.assertIn(str(backup), errors.getvalue())
 
     def test_main_recovers_broken_venv_without_force_flag(self) -> None:
         venv_python, out, real_run = self._seed_broken_venv(), io.StringIO(), subprocess.run
