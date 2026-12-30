@@ -648,7 +648,7 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
 
 
 def _ensure_provider_models(
-    raw_existing_models: Any, model_id: str
+    raw_existing_models: Any, model_id: str, provider_api: Any = None
 ) -> list[dict[str, Any]]:
     """Keep valid model declarations and append *model_id* when absent."""
     existing_models: list[dict[str, Any]] = []
@@ -659,10 +659,11 @@ def _ensure_provider_models(
                 existing_models.append(entry)
     existing_ids = {entry["id"] for entry in existing_models}
     if model_id not in existing_ids:
+        api = provider_api.strip() if isinstance(provider_api, str) else ""
         existing_models.append({
             "id": model_id,
             "name": model_id,
-            "api": "openai-completions",
+            "api": api or "openai-completions",
         })
     return existing_models
 
@@ -1280,14 +1281,15 @@ class OpenClawExternalAgent(BaseAgent):
             # (e.g. ``custom``) require this; bundled providers (e.g.
             # ``openai``) tolerate it and benefit from the explicit
             # ``api`` field for OpenAI-compatible endpoints.
-            raw_existing_models = prov.get("models")
+            declaration = prov
             if provider_api_key and provider_name not in providers:
                 # Filtering removed a provider without a host key. The trial
                 # supplies its own credentials, so recover model declarations
                 # without importing the discarded endpoint or provider headers.
-                declared = _dict_or_empty(raw_providers).get(provider_name)
-                raw_existing_models = _dict_or_empty(declared).get("models")
-            prov["models"] = _ensure_provider_models(raw_existing_models, model_id)
+                declaration = _dict_or_empty(_dict_or_empty(raw_providers).get(provider_name))
+            prov["models"] = _ensure_provider_models(
+                declaration.get("models"), model_id, declaration.get("api")
+            )
 
             providers[provider_name] = prov
             self.logger.info(
@@ -1306,7 +1308,9 @@ class OpenClawExternalAgent(BaseAgent):
                 raw_models["providers"] = providers
                 prov = copy.deepcopy(host_provider)
                 prov["apiKey"] = provider_api_key
-                prov["models"] = _ensure_provider_models(prov.get("models"), model_id)
+                prov["models"] = _ensure_provider_models(
+                    prov.get("models"), model_id, prov.get("api")
+                )
                 providers[provider_name] = prov
                 self.logger.info(
                     "%s: updated provider '%s' apiKey (baseUrl=%s, model=%s)",
