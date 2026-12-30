@@ -326,6 +326,13 @@ If Harbor cancels a trial during an OpenClaw call or its retry, the external
 agent stops that call and waits for the worker to finish cleanup before
 propagating cancellation. A call still queued for a worker is skipped.
 
+During `setup()`, host `docker ps` and `docker inspect` calls are bounded by
+`DOCKER_INSPECT_TIMEOUT` (default 30 seconds). If a Docker CLI call times out
+or `setup()` is cancelled, the runner terminates and reaps the subprocess (and
+its POSIX process group) before reporting the timeout or propagating
+cancellation. Non-UTF-8 bytes in `docker inspect` image or workdir output are
+decoded with replacement characters instead of failing setup.
+
 ### Command feedback limits
 
 The runner sends command results as one `--message` argument of at most
@@ -394,6 +401,7 @@ so the reader can see how it uses the heredoc input.
 | `OPENCLAW_MAX_ITERATIONS` | `0` | Max agent-loop iterations (0 = unlimited). |
 | `OPENCLAW_MAX_STDOUT_BYTES` | `102400` | Kill OpenClaw subprocess if stdout exceeds this (infinite-generation guard). |
 | `DOCKER_EXEC_TIMEOUT` | `600` | Per-command `environment.exec()` timeout in seconds. |
+| `DOCKER_INSPECT_TIMEOUT` | `30` | Per-call timeout (s) for host `docker ps` and `docker inspect` subprocesses during `setup()`. |
 | `DATASET_DIR` | `dataset` | Path to the task dataset directory (used to locate `skill.md` / `solution/solve.sh`). |
 | `SKILL_FROM_SOLUTION` | `0` | Set to `1` to enable auto-generated skill hints from `solution/solve.sh`. |
 

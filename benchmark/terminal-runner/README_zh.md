@@ -267,6 +267,8 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 如果 Harbor 在 OpenClaw 首次调用或重试期间取消试验，外部代理会终止本次调用，等工作线程完成清理后再向调用方返回取消状态。仍在排队等待工作线程的调用会被跳过。
 
+在 `setup()` 阶段，宿主机上的 `docker ps` 和 `docker inspect` 调用受 `DOCKER_INSPECT_TIMEOUT`（默认 30 秒）限制。若 Docker CLI 调用超时或 `setup()` 被取消，运行器会先终止并回收子进程（及其 POSIX 进程组），再报告超时或传播取消状态；`docker inspect` 镜像名与工作目录输出中的非 UTF-8 字节会使用替换字符解码，避免初始化崩溃。
+
 ### 命令反馈长度限制
 
 运行器用一个 `--message` 参数发送命令结果，最多 131,071 个 UTF-8 字节。如果 OpenClaw
@@ -326,6 +328,7 @@ Skill 提示按优先级从高到低加载：
 | `OPENCLAW_MAX_ITERATIONS` | `0` | 最大 agent 循环迭代次数（0 = 不限）。 |
 | `OPENCLAW_MAX_STDOUT_BYTES` | `102400` | stdout 超过该字节数时杀死 OpenClaw 子进程（无限生成守卫）。 |
 | `DOCKER_EXEC_TIMEOUT` | `600` | 单条命令 `environment.exec()` 超时（秒）。 |
+| `DOCKER_INSPECT_TIMEOUT` | `30` | `setup()` 阶段宿主机 `docker ps` 与 `docker inspect` 子进程单次调用超时（秒）。 |
 | `DATASET_DIR` | `dataset` | 任务数据集目录路径（用于定位 `skill.md` / `solution/solve.sh`）。 |
 | `SKILL_FROM_SOLUTION` | `0` | 设为 `1` 启用从 `solution/solve.sh` 自动生成 skill 提示。 |
 
