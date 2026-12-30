@@ -16,15 +16,17 @@
 
 import csv
 import io
+import json
 import math
 import ntpath
 import os
 import posixpath
 import sys
 import unicodedata
+from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Callable, TextIO
 
 
 def same_report_value(first: Any, second: Any) -> bool:
@@ -216,6 +218,44 @@ def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(result) != len(pairs):
         raise ValueError("duplicate field in report JSON object")
     return result
+
+
+class _BatchFloat(float):
+    """Keep a JSON number's spelling until the decoder knows its field name."""
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+
+
+def _batch_result_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Decode whole token counts exactly without changing score arithmetic."""
+    fields = unique_batch_fields(pairs)
+    for key, value in pairs:
+        if not isinstance(value, _BatchFloat):
+            continue
+        fields[key] = float(value)
+        if key not in ("input_tokens", "output_tokens") or not value.is_integer():
+            continue
+        # A fractional count can round to a whole float, including zero.
+        # Leave invalid counts for trial_totals to identify by task and trial.
+        try:
+            count = Decimal(value.literal)
+        except InvalidOperation as exc:
+            raise ValueError(f"{key} exceeds the supported decimal range") from exc
+        fields[key] = int(count) if count == count.to_integral_value() else count
+    return fields
+
+
+def load_batch_results(
+    stream: TextIO, *, parse_constant: Callable[[str], Any] | None = None
+) -> Any:
+    """Read a batch with the caller's policy for nonstandard JSON constants."""
+    return json.load(
+        stream,
+        object_pairs_hook=_batch_result_fields,
+        parse_float=_BatchFloat,
+        parse_constant=parse_constant,
+    )
 
 
 def validate_sum_markers(summary: dict[str, Any]) -> bool:

@@ -75,6 +75,27 @@ def test_bad_usage_keeps_previous_summary(tmp_path, field, value, format_name):
     assert output.read_bytes() == b"prior"
 
 
+@pytest.mark.parametrize("format_name", ["csv", "table"])
+def test_summary_checks_token_digits_before_replacing_output(
+    tmp_path: Path, format_name: str
+) -> None:
+    source = tmp_path / "batch_results.json"
+    output = tmp_path / "summary"
+    args = ("--input", str(source), "--format", format_name, "--output", str(output))
+    batch = '[{"task_id":"T","trials":[{"input_tokens":9007199254740993.0,"output_tokens":8e0}]}]'
+    source.write_text(batch, encoding="utf-8-sig")
+    result = run_summary(*args)
+    assert result.returncode == 0, result.stderr
+    before = output.read_bytes()
+    assert b"9007199254740993" in before
+    source.write_text(batch.replace("8e0", "7.9999999999999999"), encoding="utf-8")
+    result = run_summary(*args)
+    assert result.returncode == 1
+    assert b"task[0].trials[0].output_tokens" in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert output.read_bytes() == before
+
+
 def test_summary_keeps_unknown_usage_distinct_from_zero(tmp_path):
     source = tmp_path / "batch_results.json"
     trials = [{"input_tokens": 8.0, "output_tokens": None}, {"output_tokens": 0}]
