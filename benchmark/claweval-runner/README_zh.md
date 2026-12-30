@@ -956,9 +956,13 @@ HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 如果归档回复的详情中缺少重复的服务名或工具名，可重新转换会话以恢复明确
 记录的 HTTP 错误。调用与回复须指向本任务模拟服务上同一项已声明的工具，
 详情中须保留错误标记和 4xx 或 5xx 状态码，已有的名称也须一致。
-调用 `helpdesk_update_ticket`、`todo_update_task` 或 `scheduler_job_history`
-时，即使请求的 ID 不存在，模拟服务也可能返回 HTTP 200。如果响应仅含与该 ID
-匹配的记录不存在错误，评分时会将这次调用计为失败。可对保存的轨迹重新评分以更正旧分数。
+请求的 ID 不存在时，模拟服务仍可能返回 HTTP 200。例如，`scheduler_update_job`
+可能只返回 `Job JOB-03 not found` 错误，实际没有修改任何定时任务。若响应
+仅含与请求 ID 完全匹配的记录不存在错误，评分时会将该调用计为失败。
+此规则同样适用于 `scheduler_job_history`、`helpdesk_update_ticket`、
+`todo_update_task`、更新文章和集成配置、关闭工单，以及删除日程、待办或
+定时任务。评分器仍能看到尝试过的操作，重试成功仍可获得恢复分。
+对已保存的轨迹重新评分即可更新分数。
 对于 `gmail_get_message`、`notes_get` 等查询，如果固定版本的模拟服务
 只返回与请求 ID 完全匹配的记录不存在错误，首次评分和重新评分都会把
 这次查询计为失败。后续查询成功仍可获得恢复分。轨迹保留原始 HTTP 响应。

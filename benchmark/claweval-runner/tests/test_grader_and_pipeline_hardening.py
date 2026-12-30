@@ -180,6 +180,13 @@ def sample_trace(tmp_path: Path) -> Path:
         ("helpdesk_update_ticket", "ticket_id", "Ticket"),
         ("todo_update_task", "task_id", "Task"),
         ("scheduler_job_history", "job_id", "Job"),
+        ("calendar_delete_event", "event_id", "Event"),
+        ("config_update_integration", "integration_id", "Integration"),
+        ("helpdesk_close_ticket", "ticket_id", "Ticket"),
+        ("kb_update_article", "article_id", "Article"),
+        ("scheduler_delete_job", "job_id", "Job"),
+        ("scheduler_update_job", "job_id", "Job"),
+        ("todo_delete_task", "task_id", "Task"),
     ],
 )
 def test_missing_record_does_not_earn_success_credit(
@@ -212,6 +219,9 @@ def test_missing_record_does_not_earn_success_credit(
 
     attempts = grader_env.grade_calls[0]["dispatches"]
     assert [call.response_status for call in attempts] == [404, 200]
+    # Failed writes must still be visible to graders that check attempts.
+    assert attempts[0].tool_name == tool
+    assert attempts[0].request_body == {field: "007"}
     assert lookup.response_status == 200 and lookup.response_body == raw
     assert attempts[1] is found
 

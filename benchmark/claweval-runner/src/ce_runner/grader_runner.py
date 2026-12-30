@@ -790,21 +790,28 @@ def _response_object(body: Any, *, raw_lookup: bool = False) -> dict | None:
 
 
 _LOOKUP_RESOURCES = {
+    "calendar_delete_event": "Event",
     "calendar_get_event": "Event",
     "config_get_integration": "Integration",
+    "config_update_integration": "Integration",
     "contacts_get": "Contact",
     "crm_get_customer": "Customer",
     "finance_get_transaction": "Transaction",
     "gmail_get_message": "Message",
+    "helpdesk_close_ticket": "Ticket",
     "helpdesk_get_ticket": "Ticket",
     "helpdesk_update_ticket": "Ticket",
     "inventory_get_item": "Product",
     "inventory_get_product": "Product",
     "kb_get_article": "Article",
+    "kb_update_article": "Article",
     "notes_get": "Note",
     "rss_get_article": "Article",
+    "scheduler_delete_job": "Job",
     "scheduler_get_job": "Job",
     "scheduler_job_history": "Job",
+    "scheduler_update_job": "Job",
+    "todo_delete_task": "Task",
     "todo_update_task": "Task",
 }
 
