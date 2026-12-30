@@ -1188,6 +1188,31 @@ def test_limited_history_keeps_reply_after_record_on_same_line(runner: Any) -> N
     )
 
 
+def test_clipped_log_lines_do_not_rescan_the_tail(
+    runner: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = runner.OpenClawExternalAgent
+    reads = 0
+
+    class CountedText(str):
+        def strip(self, chars=None):
+            return CountedText(super().strip(chars))
+
+        def __getitem__(self, index):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(index)
+
+    # Count scanner work rather than asserting a wall-clock limit.
+    monkeypatch.setattr(agent, "_strip_ansi", staticmethod(CountedText))
+    prefix = '[warn] {"detail":\n'
+    history = '[{"payloads":[{"text":"TASK_COMPLETE"}]},]\n'
+    _, reply, _ = _reply("current")
+    log = prefix * 64 + history + reply
+    assert agent._try_parse_json(log) == json.loads(reply)
+    assert reads <= 3 * len(log)
+
+
 def test_limited_history_truncated_before_a_new_line_preserves_recovery(
     runner: Any,
 ) -> None:
