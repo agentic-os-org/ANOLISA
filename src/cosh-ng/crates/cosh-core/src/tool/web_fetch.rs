@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use encoding_rs::Encoding;
 use futures::StreamExt;
 use hyper_util::client::proxy::matcher::Matcher as ProxyMatcher;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -319,13 +320,26 @@ impl Tool for WebFetchTool {
 
         let mut output = format!(
             "Source: {url}\nContent-Type: {content_type}\n\n{}",
-            String::from_utf8_lossy(&body)
+            decode_body(&body, &content_type)
         );
         if truncated {
             output.push_str("\n\n[response truncated at 524288 bytes]");
         }
         Ok(ToolResult::success(output))
     }
+}
+
+/// Decodes with the charset declared in Content-Type, else as UTF-8. A byte
+/// order mark wins over the header.
+fn decode_body(body: &[u8], content_type: &str) -> String {
+    let encoding = content_type
+        .split(';')
+        .skip(1)
+        .filter_map(|parameter| parameter.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+        .and_then(|(_, value)| Encoding::for_label(value.trim().trim_matches('"').as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(body).0.into_owned()
 }
 
 fn is_textual_content_type(content_type: &str) -> bool {
@@ -395,6 +409,65 @@ mod tests {
         assert!(!result.is_error);
         assert!(result.output.contains("Content-Type: text/plain"));
         assert!(result.output.ends_with("hello"));
+    }
+
+    #[tokio::test]
+    async fn decodes_the_declared_charset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=\"GBK\"\r\n\
+                      Content-Length: 4\r\n\r\n\xd6\xd0\xce\xc4",
+                )
+                .await
+                .unwrap();
+        });
+        let ctx = ToolContext::new(
+            PathBuf::from("/tmp"),
+            "test".to_string(),
+            PathBuf::from("/tmp"),
+        );
+
+        let result = WebFetchTool::without_target_guard()
+            .invoke(
+                serde_json::json!({"url": format!("http://{address}/")}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert!(
+            result.output.ends_with("\u{4e2d}\u{6587}"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[test]
+    fn an_unknown_charset_is_decoded_as_utf8() {
+        let text = "\u{4e2d}\u{6587} caf\u{e9}";
+
+        assert_eq!(
+            decode_body(text.as_bytes(), "text/plain; charset=x-unknown"),
+            text
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_wins_over_the_declared_charset() {
+        let text = "\u{4e2d}\u{6587}";
+        let body = format!("\u{feff}{text}");
+
+        assert_eq!(
+            decode_body(body.as_bytes(), "text/plain; charset=GBK"),
+            text
+        );
     }
 
     #[tokio::test]
