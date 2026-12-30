@@ -51,3 +51,4 @@ description: Copilot Shell (cosh) CLI 用户指南和帮助文档。用于回答
 5. 维护参考文档时运行 `python scripts/validate-docs.py`，检查命令、功能和配置三份文档是否齐全，并核对示例路径。
    必需示例必须写成完整路径，`es.json`、`es.js.bak` 这类更长的文件名不会被当作 `~/.copilot-shell/locales/es.js`。
    参考目录和 Markdown 文件不能是符号链接或 Windows junction。
+   标准输出写入失败（例如管道断开）时，脚本向 stderr 输出 `error: cannot write cosh-guide validation result: ...` 并以状态 1 退出，不再抛出 `BrokenPipeError`。

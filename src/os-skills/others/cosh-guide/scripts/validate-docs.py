@@ -101,13 +101,32 @@ def validate(reference_dir: Path = REFERENCE_DIR) -> list[str]:
     return errors
 
 
+def _report_stdout_failure(what: str, error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
+
+
 def main() -> int:
     errors = validate()
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
-    print("cosh-guide references OK")
+    try:
+        print("cosh-guide references OK", flush=True)
+    except OSError as error:
+        return _report_stdout_failure("cosh-guide validation result", error)
     return 0
 
 

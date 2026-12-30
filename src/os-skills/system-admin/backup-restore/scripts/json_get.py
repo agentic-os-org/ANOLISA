@@ -3,6 +3,7 @@
 """Read a dotted JSON field from stdin without eval."""
 
 import json
+import os
 import re
 import sys
 
@@ -34,6 +35,22 @@ def configure_streams():
             reconfigure(encoding=encoding, errors=errors)
         except (ValueError, OSError, AttributeError):
             continue
+
+
+def _report_stdout_failure(what, error):
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
 
 
 def write_output(output):
@@ -104,7 +121,10 @@ def format_value(value):
 def main(argv):
     configure_streams()
     if len(argv) == 2 and argv[1] in ("-h", "--help"):
-        write_output("Usage: json_get.py <dotted.path>  (reads JSON from stdin)")
+        try:
+            write_output("Usage: json_get.py <dotted.path>  (reads JSON from stdin)")
+        except OSError as exc:
+            return _report_stdout_failure("usage text", exc)
         return 0
     if len(argv) != 2:
         print("Usage: json_get.py <dotted.path>  (reads JSON from stdin)", file=sys.stderr)
@@ -116,10 +136,13 @@ def main(argv):
         # stdout may allow surrogateescape, silently producing invalid UTF-8.
         if re.search(r"[\ud800-\udfff]", output):
             raise ValueError("unpaired surrogate in field value")
-        write_output(output)
     except (ValueError, RecursionError) as exc:
         print(f"json_get: {exc}", file=sys.stderr)
         return 1
+    try:
+        write_output(output)
+    except OSError as exc:
+        return _report_stdout_failure("JSON value", exc)
     return 0
 
 

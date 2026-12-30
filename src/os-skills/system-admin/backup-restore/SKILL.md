@@ -147,7 +147,7 @@ lsblk
 8. **不推荐冗余备份** — 高层面已包含低层面时，主动告知用户无需重复
 9. **密码和密钥不硬编码** — 使用密码文件（`--password-file`）或环境变量，不在脚本中写明文密码
 10. **建议用户定期做恢复测试** — 备份完成后提醒用户验证恢复流程
-11. **辅助脚本使用 UTF-8 处理标准输入输出** — `scripts/json_get.py` 会强制把标准输入和输出切到 UTF-8，即使调用方环境设置了 `PYTHONIOENCODING=ascii` 或 GBK locale，也能正确读取含中文/emoji 的 JSON 字段；输入不是合法 UTF-8 时按 JSON 解析失败处理（状态 1、无 Traceback）
+11. **辅助脚本使用 UTF-8 处理标准输入输出** — `scripts/json_get.py` 会强制把标准输入和输出切到 UTF-8，即使调用方环境设置了 `PYTHONIOENCODING=ascii` 或 GBK locale，也能正确读取含中文/emoji 的 JSON 字段；输入不是合法 UTF-8 时按 JSON 解析失败处理（状态 1、无 Traceback）；标准输出写入失败（例如管道断开）时向标准错误输出 `error: cannot write JSON value: ...`（`--help` 为 `error: cannot write usage text: ...`）并以状态 1 退出
 
 ---
 
