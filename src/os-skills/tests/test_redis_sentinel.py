@@ -1,6 +1,8 @@
 """Exercise the read-only Sentinel checks shipped with redis-admin."""
 
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -179,3 +181,82 @@ class SentinelTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("Sentinel", result.stderr)
+
+
+SENTINEL = SKILL / "scripts" / "redis_sentinel.py"
+
+
+def run_closed_stdout(args: list, reply: bytes) -> subprocess.CompletedProcess:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(SENTINEL), *args],
+            stdin=subprocess.PIPE,
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            cwd=SKILL,
+        )
+    finally:
+        os.close(write_fd)
+    _, err = proc.communicate(reply)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, b"", err)
+
+
+def run_after_closing_fd1(args: list, reply: bytes) -> subprocess.CompletedProcess:
+    wrapper = (
+        "import os, runpy, sys; os.close(1); sys.argv = sys.argv[1:]; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", wrapper, str(SENTINEL), *args],
+        cwd=SKILL,
+        input=reply,
+        capture_output=True,
+        timeout=5,
+    )
+
+
+def run_with_fd1_closed_at_start(args: list, reply: bytes) -> subprocess.CompletedProcess:
+    command = "exec 1>&-; exec %s -B %s%s" % (
+        shlex.quote(sys.executable),
+        shlex.quote(str(SENTINEL)),
+        "".join(" " + shlex.quote(arg) for arg in args),
+    )
+    return subprocess.run(
+        ["bash", "-c", command],
+        cwd=SKILL,
+        input=reply,
+        capture_output=True,
+        timeout=5,
+    )
+
+
+class SentinelStdoutFailureTests(unittest.TestCase):
+    REPLY = json.dumps([record("m1")]).encode("utf-8")
+    ADDRESS = json.dumps(["192.0.2.1", "6379"]).encode("utf-8")
+
+    def assert_reported(self, result: subprocess.CompletedProcess) -> None:
+        errors = result.stderr.decode("utf-8", "replace")
+        self.assertEqual(result.returncode, 1, errors)
+        self.assertEqual(errors.count("error: cannot write Sentinel summary:"), 1, errors)
+        self.assertNotIn("Traceback", errors)
+        self.assertNotIn("Exception ignored", errors)
+
+    @unittest.skipUnless(os.name == "posix", "closing stdout needs POSIX descriptors")
+    def test_closed_stdout_pipe_reports_failure_in_both_modes(self) -> None:
+        for args, reply in (([], self.REPLY), (["--master-addr"], self.ADDRESS)):
+            with self.subTest(args=args):
+                self.assert_reported(run_closed_stdout(args, reply))
+
+    @unittest.skipUnless(os.name == "posix", "closing stdout needs POSIX descriptors")
+    def test_fd1_closed_after_startup_reports_failure_in_both_modes(self) -> None:
+        for args, reply in (([], self.REPLY), (["--master-addr"], self.ADDRESS)):
+            with self.subTest(args=args):
+                self.assert_reported(run_after_closing_fd1(args, reply))
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_fd1_closed_at_start_reports_failure_in_both_modes(self) -> None:
+        for args, reply in (([], self.REPLY), (["--master-addr"], self.ADDRESS)):
+            with self.subTest(args=args):
+                self.assert_reported(run_with_fd1_closed_at_start(args, reply))

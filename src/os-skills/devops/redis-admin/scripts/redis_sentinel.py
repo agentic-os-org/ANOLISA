@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from typing import Dict, Sequence
 
@@ -65,6 +66,58 @@ def master_address(reply: object) -> str:
     return f"{host}\n{port}"
 
 
+def _report_stdout_failure(error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write Sentinel summary: %s\n" % error)
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status. When fd 1 is already
+    # closed, os.open() returns fd 1 itself, so keep it open as devnull.
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
+
+
+def _write_lines(lines: Sequence[str]) -> int:
+    try:
+        if sys.stdout is None:
+            raise OSError("stdout is unavailable")
+        for line in lines:
+            print(line)
+        sys.stdout.flush()
+    except OSError as error:
+        return _report_stdout_failure(error)
+    return 0
+
+
+def _run_cli(argv: Sequence[str] | None = None) -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    try:
+        code = main(() if argv is None else argv)
+    except OSError as error:
+        return _report_stdout_failure(error)
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            raise
+        code = 0
+    if code != 0:
+        return code
+    if sys.stdout is None:
+        return _report_stdout_failure(OSError("stdout is unavailable"))
+    try:
+        sys.stdout.flush()
+    except OSError as error:
+        return _report_stdout_failure(error)
+    return code
+
+
 def main(argv: Sequence[str] = ()) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
@@ -78,29 +131,31 @@ def main(argv: Sequence[str] = ()) -> int:
             if reply is None:
                 print("Sentinel reported an unknown master name", file=sys.stderr)
                 return 1
-            print(master_address(reply))
-            return 0
-        if not isinstance(reply, list):
+            address = master_address(reply)
+        elif not isinstance(reply, list):
             raise ValueError
-        # Check every row before displaying a bounded view of the reply.
-        for fields in reply:
-            row = instance(fields)
-            flags = row["flags"].split(",")
-            if ALERTS.intersection(flags) or row.get("master-link-status") == "err":
-                alerts.append(row)
-            else:
-                others.append(row)
+        else:
+            address = None
+            # Check every row before displaying a bounded view of the reply.
+            for fields in reply:
+                row = instance(fields)
+                flags = row["flags"].split(",")
+                if ALERTS.intersection(flags) or row.get("master-link-status") == "err":
+                    alerts.append(row)
+                else:
+                    others.append(row)
     except (ValueError, OSError, RecursionError):
         kind = "master address" if args.master_addr else "list"
         print(f"Expected a Sentinel {kind} from redis-cli -2 --json", file=sys.stderr)
         return 1
 
+    if address is not None:
+        return _write_lines([address])
     shown = (alerts + others)[:LIMIT]
-    print(f"total={len(reply)} flagged={len(alerts)} omitted={len(reply) - len(shown)}")
-    for row in shown:
-        print(json.dumps(row))
-    return 0
+    lines = [f"total={len(reply)} flagged={len(alerts)} omitted={len(reply) - len(shown)}"]
+    lines.extend(json.dumps(row) for row in shown)
+    return _write_lines(lines)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(_run_cli(sys.argv[1:]))
