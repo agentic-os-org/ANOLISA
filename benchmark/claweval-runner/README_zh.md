@@ -981,6 +981,16 @@ Python 参数名的字符串标识符（且不是关键字、不以 `_` 开头�
 `model_config`），`input_schema.required` 若提供必须是列表。非法工具定义会以
 状态码 2 退出并指出出错的条目或属性，而不是在注册 FastMCP 工具时抛出堆栈。
 
+`MockServiceManager` 在 POSIX 系统上会以独立会话与进程组启动每个模拟服务
+（`start_new_session=True`，Windows 上使用 `CREATE_NEW_PROCESS_GROUP`），并
+记录经校验的自有进程组（`pgid == pid > 1` 且不同于调用方进程组）。在正常关闭或
+启动失败回滚时，`stop_all()` 按自有进程组清理（发送 `SIGTERM`、有限等待并在
+支持时通过 `waitid(WNOWAIT)` 保持未回收的 `Popen` 领头进程占住 PGID，再执行
+`SIGKILL` 清扫与回收），防止工作子孙进程成为孤儿继续占住端口，同时始终避开
+调用方自身进程组及 `<= 1` 的 PGID。`stop_all()` 同样具备 `BaseException` 安全
+性：即使清理中途收到 `KeyboardInterrupt`，仍会继续终止并回收其余所有服务进程组、
+清空已跟踪句柄，最后重新抛出首个中断异常。
+
 沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
 仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
 对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，
