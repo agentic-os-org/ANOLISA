@@ -205,3 +205,98 @@ def test_gold_files_does_not_guess_ambiguous_unquoted_rename(audit: ModuleType) 
         "+diff --git a/not a header.py b/not a header.py\n"
     )
     assert audit.gold_files(patch) == {"real.py"}
+
+
+@pytest.mark.parametrize(
+    ("source", "destination"),
+    [
+        ("old b/pkg.py", "new.py"),
+        ("old.py", "new b/pkg.py"),
+        ("old b/pkg.py", "new b/pkg.py"),
+    ],
+)
+def test_gold_files_recovers_real_ambiguous_rename(
+    audit: ModuleType, tmp_path: Path, source: str, destination: str
+) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True)
+
+    git("init", "-q")
+    (tmp_path / source).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / destination).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / source).write_text("def calculate_total():\n    return 42\n")
+    git("add", "--", source)
+    git(
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "fixture",
+    )
+    git("mv", "--", source, destination)
+    patch = git(
+        "diff", "--cached", "--find-renames", "--no-ext-diff",
+        "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+    )
+    assert f"diff --git a/{source} b/{destination}\n" in patch
+    assert f"rename from {source}\nrename to {destination}\n" in patch
+    assert git("diff", "--cached", "--name-status", "--find-renames").strip() == (
+        f"R100\t{source}\t{destination}"
+    )
+    assert audit.gold_files(patch) == {source}
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "similarity index 100%\nrename from old b/pkg.py\n",
+        "similarity index 100%\nrename from unrelated.py\nrename to new.py\n",
+        "similarity index 100%\nrename from old b/pkg.py\nrename to unrelated.py\n",
+        "@@ -1 +1 @@\n+rename from old b/pkg.py\n+rename to new.py\n",
+        "similarity index 100%\ndiff --git a/real.py b/real.py\n"
+        "rename from old b/pkg.py\nrename to new.py\n",
+    ],
+)
+def test_gold_files_does_not_infer_from_unmatched_rename_metadata(
+    audit: ModuleType, metadata: str
+) -> None:
+    patch = (
+        "diff --git a/old b/pkg.py b/new.py\n"
+        + metadata
+        + "diff --git a/real.py b/real.py\n"
+    )
+    assert audit.gold_files(patch) == {"real.py"}
+
+
+@pytest.mark.parametrize("change", ["mode", "content"])
+def test_gold_files_recovers_rename_with_extended_metadata(
+    audit: ModuleType, tmp_path: Path, change: str
+) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True)
+
+    source, destination = "old b/pkg.py", "new.py"
+    git("init", "-q")
+    git("config", "core.fileMode", "true")
+    (tmp_path / source).parent.mkdir()
+    original = "".join(f"line {i:02d}: example data\n" for i in range(40))
+    (tmp_path / source).write_text(original)
+    git("add", "--", source)
+    git(
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "fixture",
+    )
+    git("mv", "--", source, destination)
+    if change == "mode":
+        git("update-index", "--chmod=+x", "--", destination)
+    else:
+        (tmp_path / destination).write_text(original.replace("line 00", "line xx"))
+        git("add", "--", destination)
+    patch = git(
+        "diff", "--cached", "--find-renames", "--no-ext-diff",
+        "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+    )
+    if change == "mode":
+        assert "old mode 100644\nnew mode 100755\nsimilarity index 100%\n" in patch
+    else:
+        assert "similarity index " in patch and "similarity index 100%" not in patch
+        assert "@@" in patch
+    assert f"rename from {source}\nrename to {destination}\n" in patch
+    assert audit.gold_files(patch) == {source}
