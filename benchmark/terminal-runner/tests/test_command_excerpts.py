@@ -171,3 +171,20 @@ def test_uneven_encoded_widths_do_not_repeat_the_marker(
     assert prompts[1].count("[truncated]") == 2
     assert prompts[1].count("FIRST") == prompts[1].count("LAST") == 2
     assert len(prompts[1].encode()) < 8192
+
+
+@pytest.mark.parametrize("echo", [None, "STDOUT", "STDERR"])
+def test_surrogate_output_can_reach_the_next_turn(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, echo: str | None
+) -> None:
+    out, err = "file-\udcff.txt", "bad \ud800 line"
+    prompts, records = _trial(
+        runner, tmp_path, monkeypatch,
+        [SimpleNamespace(return_code=1, stdout=out, stderr=err)], echo=echo,
+    )
+    assert len(prompts) == 2
+    prompts[1].encode("utf-8")
+    assert r"file-\udcff.txt" in prompts[1]
+    assert r"bad \ud800 line" in prompts[1]
+    assert records[0]["stdout"] == out
+    assert records[0]["stderr"] == err
