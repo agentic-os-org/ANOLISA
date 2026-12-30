@@ -22,6 +22,40 @@ from reportgen.semantic import attach
 from reportgen.statistics import summary
 
 
+@pytest.mark.parametrize("layer", ["l1", "l4"])
+@pytest.mark.parametrize("failure", [RecursionError, ValueError])
+def test_json_decoder_limits_keep_reports_private_and_intact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], layer: str, failure: type[Exception]
+) -> None:
+    from reportgen.l4 import read_predictions
+    from reportgen.model import read_json
+
+    source = tmp_path / "private-input"
+    path = source if layer == "l1" else source / "out/repeat-1/arm-b/run/preds.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}", encoding="utf-8")
+    reader = read_json if layer == "l1" else read_predictions
+    out = tmp_path / "public"
+    out.mkdir()
+    previous = out / "tokenless-report_zh.md"
+    previous.write_bytes(b"previous")
+
+    # Decoder depth and digit limits vary between Python builds.
+    with patch("json.loads", side_effect=failure("private-marker")):
+        with pytest.raises(ReportError) as caught:
+            reader(path)
+        assert isinstance(caught.value.__cause__, failure)
+        assert main([f"--{layer}", str(source), "--out", str(out)]) == 2
+
+    stderr = capsys.readouterr().err
+    assert layer.upper() in stderr
+    assert "Traceback" not in stderr
+    assert str(tmp_path) not in stderr
+    assert "private-marker" not in stderr
+    assert list(out.iterdir()) == [previous]
+    assert previous.read_bytes() == b"previous"
+
+
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     l1_file = save(
         tmp_path / "legacy-l1.json",
