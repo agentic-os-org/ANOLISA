@@ -67,6 +67,7 @@ if __name__ == "__main__" and not __package__:
     from grader_paths import load_env_snapshot_file, validate_grader_file_path
     from mcporter_output import bridge_error_status, output_lines
     from mcporter_output import unwrap_raw_mcporter as _unwrap_raw_mcporter
+    from redaction import redact_url
     from session_order import INTERRUPTED_STOP_REASONS, decode_event
     from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
@@ -74,6 +75,7 @@ else:
     from ce_runner.grader_paths import load_env_snapshot_file, validate_grader_file_path
     from ce_runner.mcporter_output import bridge_error_status, output_lines
     from ce_runner.mcporter_output import unwrap_raw_mcporter as _unwrap_raw_mcporter
+    from ce_runner.redaction import redact_url
     from ce_runner.session_order import INTERRUPTED_STOP_REASONS, decode_event
     from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
@@ -1165,7 +1167,8 @@ def grade_trace(
                 base_url=normalized_judge["base_url"],
             )
             print(
-                f"[grader]   judge: {normalized_judge['model_id'] or '?'} @ {normalized_judge['base_url'] or '?'}",
+                f"[grader]   judge: {normalized_judge['model_id'] or '?'} @ "
+                f"{redact_url(normalized_judge['base_url']) if normalized_judge['base_url'] else '?'}",
                 file=sys.stderr,
             )
         except Exception as exc:
