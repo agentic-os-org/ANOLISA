@@ -1651,6 +1651,16 @@ fn read_network_info() -> Result<Vec<NetInfo>> {
 /// path no longer resolved — the interface was reported with speed 0.
 /// `net_dir` is a parameter so tests can build a fake sysfs tree.
 fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
+    read_network_info_from_with_driver_query(net_dir, query_ethtool_driver)
+}
+
+fn read_network_info_from_with_driver_query<F>(
+    net_dir: &Path,
+    mut driver_query: F,
+) -> Result<Vec<NetInfo>>
+where
+    F: FnMut(&OsStr) -> Option<String>,
+{
     let mut nets = Vec::new();
     // The interfaces this pass dropped as plumbing, and the ones that survived
     // it together with the devices they report the link state of. A device
@@ -1708,7 +1718,7 @@ fn read_network_info_from(net_dir: &Path) -> Result<Vec<NetInfo>> {
             // prefixes above cannot be the whole guard. Skip on the marker,
             // like the tun marker above.
             let speed_mbps = read_speed_mbps(&entry.path());
-            let is_veth_end = is_veth_end(&entry.path(), speed_mbps);
+            let is_veth_end = is_veth_end_with_driver_query(&entry.path(), speed_mbps, &mut driver_query);
             // The link shapes that derive a reading from another device (a VLAN
             // its parent, a bridge port its bridge, an attached tunnel the
             // device it runs over) are told apart by `iflink`: one that names
@@ -1926,17 +1936,12 @@ fn read_speed_mbps(dir: &Path) -> u64 {
 /// (`netdev_upper_dev_link()`, v6.6 net/core/dev.c:7509-7510), and no veth code
 /// creates one (`drivers/net/veth.c` never calls it), so a device with a
 /// `lower_` link reports the lower device's reading and is not a pair end.
-fn is_veth_end(dir: &Path, speed_mbps: u64) -> bool {
+fn is_veth_end_with_driver_query<F>(dir: &Path, speed_mbps: u64, driver_query: F) -> bool
+where
+    F: FnOnce(&OsStr) -> Option<String>,
+{
     if speed_mbps != VETH_SPEED_MBPS || dir.join("device").exists() || has_lower_link(dir) {
         return false;
-    }
-    if let (Some(ifindex), Some(iflink)) = (
-        read_sysfs_u64(&dir.join("ifindex")),
-        read_sysfs_u64(&dir.join("iflink")),
-    ) {
-        if iflink == ifindex {
-            return false;
-        }
     }
     // The uevent embeds the interface name in its `INTERFACE=` line, and a
     // name the kernel accepts may be non-UTF-8 (`dev_valid_name` rejects only
@@ -1947,13 +1952,113 @@ fn is_veth_end(dir: &Path, speed_mbps: u64) -> bool {
     // link speed. Decode lossily, like every other reader of kernel-provided
     // text — the marker tested below is an ASCII line prefix, which a lossy
     // decode keeps.
-    match fs::read(dir.join("uevent")) {
+    let has_no_devtype = match fs::read(dir.join("uevent")) {
         Ok(bytes) => !String::from_utf8_lossy(&bytes)
             .lines()
             .any(|line| line.starts_with("DEVTYPE=")),
         // An unreadable uevent is not evidence of a veth end.
         Err(_) => false,
+    };
+    if !has_no_devtype {
+        return false;
     }
+    if let (Some(ifindex), Some(iflink)) = (
+        read_sysfs_u64(&dir.join("ifindex")),
+        read_sysfs_u64(&dir.join("iflink")),
+    ) {
+        if iflink == ifindex {
+            // A cross-namespace veth peer can happen to hold the same numeric
+            // ifindex as the local end (e.g. 37 / 37), making sysfs look
+            // identical to a genuine self-linked 10 Gbps virtual device such
+            // as a team. Resolve only this ambiguous case with a read-only
+            // ETHTOOL_GDRVINFO ioctl.
+            return dir
+                .file_name()
+                .and_then(driver_query)
+                .is_some_and(|driver| driver == "veth");
+        }
+    }
+    true
+}
+
+/// Query an interface's kernel driver name via read-only `SIOCETHTOOL`
+/// (`ETHTOOL_GDRVINFO`). Returns `None` if the interface cannot be queried.
+#[cfg(target_os = "linux")]
+fn query_ethtool_driver(name: &OsStr) -> Option<String> {
+    const SIOCETHTOOL: libc::Ioctl = 0x8946;
+    const ETHTOOL_GDRVINFO: u32 = 0x0000_0003;
+
+    #[repr(C)]
+    struct EthtoolDrvinfo {
+        cmd: u32,
+        driver: [u8; 32],
+        version: [u8; 32],
+        fw_version: [u8; 32],
+        bus_info: [u8; 32],
+        erom_version: [u8; 32],
+        reserved2: [u8; 12],
+        n_priv_flags: u32,
+        n_stats: u32,
+        testinfo_len: u32,
+        eedump_len: u32,
+        regdump_len: u32,
+    }
+
+    #[repr(C)]
+    struct EthtoolIfreq {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_data: *mut EthtoolDrvinfo,
+        _pad: [u8; 16],
+    }
+
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ || bytes.contains(&0) {
+        return None;
+    }
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+
+    let mut drvinfo = EthtoolDrvinfo {
+        cmd: ETHTOOL_GDRVINFO,
+        driver: [0; 32],
+        version: [0; 32],
+        fw_version: [0; 32],
+        bus_info: [0; 32],
+        erom_version: [0; 32],
+        reserved2: [0; 12],
+        n_priv_flags: 0,
+        n_stats: 0,
+        testinfo_len: 0,
+        eedump_len: 0,
+        regdump_len: 0,
+    };
+    let mut ifr = EthtoolIfreq {
+        ifr_name: [0; libc::IFNAMSIZ],
+        ifr_data: &mut drvinfo,
+        _pad: [0; 16],
+    };
+    ifr.ifr_name[..bytes.len()].copy_from_slice(bytes);
+
+    let rc = unsafe { libc::ioctl(fd, SIOCETHTOOL, &mut ifr) };
+    unsafe { libc::close(fd) };
+    if rc < 0 {
+        return None;
+    }
+
+    let end = drvinfo
+        .driver
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(drvinfo.driver.len());
+    Some(String::from_utf8_lossy(&drvinfo.driver[..end]).into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn query_ethtool_driver(_name: &OsStr) -> Option<String> {
+    None
 }
 
 /// Whether `dir` lists a `lower_<name>` adjacency link: the kernel's record
@@ -4712,6 +4817,100 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// When a veth peer in another network namespace happens to share the exact
+    /// same numeric ifindex as the local end (e.g. 37 / 37), sysfs reports
+    /// `iflink == ifindex`. Resolving that ambiguous case via the driver query
+    /// keeps the veth out of `system.network` while preserving genuine
+    /// self-linked 10 Gbps devices such as a team.
+    #[test]
+    fn network_info_ignores_equal_index_veth_and_keeps_self_linked_team() {
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_net_veth_equal_idx_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+
+        let eth0 = dir.join("eth0");
+        fs::create_dir_all(&eth0).expect("create eth0");
+        fs::write(eth0.join("speed"), "1000\n").expect("write speed");
+        fs::write(eth0.join("ifindex"), "2\n").expect("write ifindex");
+        fs::write(eth0.join("iflink"), "2\n").expect("write iflink");
+        fs::create_dir_all(eth0.join("device")).expect("create bus device");
+        fs::write(eth0.join("uevent"), "INTERFACE=eth0\nIFINDEX=2\n").expect("write uevent");
+
+        let cali = dir.join("caliPort");
+        fs::create_dir_all(&cali).expect("create equal-index veth");
+        fs::write(cali.join("speed"), "10000\n").expect("write speed");
+        fs::write(cali.join("ifindex"), "37\n").expect("write ifindex");
+        fs::write(cali.join("iflink"), "37\n").expect("write iflink");
+        fs::write(cali.join("uevent"), "INTERFACE=caliPort\nIFINDEX=37\n").expect("write uevent");
+
+        // Control: equal-index veth is skipped when the driver reports "veth".
+        let mut queried = Vec::new();
+        let mut info = info_with_processes(&[]);
+        info.network = read_network_info_from_with_driver_query(&dir, |name| {
+            queried.push(name.to_string_lossy().into_owned());
+            (name == "caliPort").then(|| "veth".to_string())
+        })
+        .expect("read fake sysfs tree");
+        let names: Vec<&str> = info.network.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(queried, vec!["caliPort"]);
+        assert!(
+            !names.contains(&"caliPort"),
+            "equal-index veth must stay out of system.network: {names:?}"
+        );
+        assert_eq!(info.max_net_speed(), 1000);
+
+        // Control: a genuine self-linked 10 Gbps device (e.g. team) stays.
+        let team = dir.join("team0");
+        fs::create_dir_all(&team).expect("create self-linked 10G team");
+        fs::write(team.join("speed"), "10000\n").expect("write speed");
+        fs::write(team.join("ifindex"), "38\n").expect("write ifindex");
+        fs::write(team.join("iflink"), "38\n").expect("write iflink");
+        fs::write(team.join("uevent"), "INTERFACE=team0\nIFINDEX=38\n").expect("write uevent");
+
+        let mut info_with_team = info_with_processes(&[]);
+        info_with_team.network = read_network_info_from_with_driver_query(&dir, |name| {
+            if name == "caliPort" {
+                Some("veth".to_string())
+            } else if name == "team0" {
+                Some("team".to_string())
+            } else {
+                None
+            }
+        })
+        .expect("read fake sysfs tree with team");
+        let names_with_team: Vec<&str> = info_with_team
+            .network
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert!(!names_with_team.contains(&"caliPort"));
+        assert!(
+            names_with_team.contains(&"team0"),
+            "genuine self-linked 10 Gbps team must remain in system.network: {names_with_team:?}"
+        );
+        assert_eq!(info_with_team.max_net_speed(), 10_000);
+
+        // Control: when driver query fails (returns None), keep the device conservatively.
+        let conservative = read_network_info_from_with_driver_query(&dir, |_| None)
+            .expect("read fake sysfs tree without driver info");
+        let conservative_names: Vec<&str> =
+            conservative.iter().map(|n| n.name.as_str()).collect();
+        assert!(conservative_names.contains(&"team0"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ethtool_driver_query_handles_invalid_and_missing_names() {
+        assert_eq!(query_ethtool_driver(OsStr::new("")), None);
+        assert_eq!(query_ethtool_driver(OsStr::new("0123456789abcdef")), None);
+        assert_eq!(query_ethtool_driver(OsStr::new("bad\0name")), None);
+        assert_eq!(query_ethtool_driver(OsStr::new("ktuner_no_if0")), None);
     }
 
     /// `dev_valid_name` accepts any interface name without `/`, `:` or
