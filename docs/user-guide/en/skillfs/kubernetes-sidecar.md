@@ -167,9 +167,13 @@ skillfs-supervisor
 ```
 
 `SKILLFS_DISCOVER_ROOT` and `SKILLFS_EXTRA_ARGS` add optional mount arguments.
-Do not add `--managed`; the container supervisor owns worker recovery and
-forwards shutdown signals. Passing command arguments to the image replaces
-this lifecycle completely, so the version smoke check needs no `/dev/fuse`.
+`SKILLFS_EXTRA_ARGS` must not include `--foreground`, `--allow-other`,
+`--managed`, `--skill-discover-root`, or `--config` (including `--flag=value`
+forms); the entrypoint rejects those with exit status 2 and a stderr
+diagnostic before starting the supervisor. The container supervisor owns
+worker recovery and forwards shutdown signals. Passing command arguments to
+the image replaces this lifecycle completely, so the version smoke check
+needs no `/dev/fuse`.
 
 ## Automatic mount recovery
 
@@ -311,7 +315,7 @@ your volume paths or probe skill differ.
 | `SKILLFS_SOURCE` | `/var/lib/skillfs/source` | Writable physical skill source root |
 | `SKILLFS_MOUNTPOINT` | `/var/lib/skillfs/shared/mount` | FUSE mountpoint inside the shared volume |
 | `SKILLFS_DISCOVER_ROOT` | `/var/lib/skillfs/shared/mount/skills` | Reader-visible root advertised by `skill-discover` |
-| `SKILLFS_EXTRA_ARGS` | Empty | Additional whitespace-separated `skillfs mount` arguments |
+| `SKILLFS_EXTRA_ARGS` | Empty | Additional whitespace-separated `skillfs mount` arguments; reserved options are rejected |
 | `SKILLFS_PROBE_FILE` | `skills/skillfs-container-example/SKILL.md` | Stable, non-empty file read through FUSE by the health probe |
 | `SKILLFS_PROBE_TIMEOUT` | `5` | Per-read health probe timeout in seconds |
 | `RUST_LOG` | `info` | SkillFS log filter |

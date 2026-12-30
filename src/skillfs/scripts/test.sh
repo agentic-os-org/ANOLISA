@@ -18,6 +18,7 @@ for arg in "$@"; do
 done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 "$REPO_ROOT/tests/test_entrypoint_args.py"
 BIN="$REPO_ROOT/target/$PROFILE/skillfs"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/skillfs-e2e.XXXXXX")"
 SOURCE_DIR="$TMP_ROOT/source"

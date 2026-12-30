@@ -148,9 +148,11 @@ skillfs-supervisor
 ```
 
 `SKILLFS_DISCOVER_ROOT` 和 `SKILLFS_EXTRA_ARGS` 可以追加可选 mount argument。
-不要加入 `--managed`；容器 supervisor 负责 worker 恢复和关停信号转发。给镜像
-传入 command argument 会完全替换这套生命周期，因此版本 smoke check 不需要
-`/dev/fuse`。
+`SKILLFS_EXTRA_ARGS` 不能包含 `--foreground`、`--allow-other`、`--managed`、
+`--skill-discover-root` 或 `--config`（包括 `--flag=value` 形式）；entrypoint
+会在启动 supervisor 前以退出码 2 和 stderr 诊断拒绝这些选项。容器 supervisor
+负责 worker 恢复和关停信号转发。给镜像传入 command argument 会完全替换这套
+生命周期，因此版本 smoke check 不需要 `/dev/fuse`。
 
 ## 自动恢复挂载
 
@@ -281,7 +283,7 @@ Ready 后重新打开文件。
 | `SKILLFS_SOURCE` | `/var/lib/skillfs/source` | 可写的物理 Skill source 根目录 |
 | `SKILLFS_MOUNTPOINT` | `/var/lib/skillfs/shared/mount` | 共享 Volume 内的 FUSE mountpoint |
 | `SKILLFS_DISCOVER_ROOT` | `/var/lib/skillfs/shared/mount/skills` | `skill-discover` 提供给读取方的可见根目录 |
-| `SKILLFS_EXTRA_ARGS` | 空 | 追加给 `skillfs mount` 的参数，以空白字符分隔 |
+| `SKILLFS_EXTRA_ARGS` | 空 | 追加给 `skillfs mount` 的参数，以空白字符分隔；保留选项会被拒绝 |
 | `SKILLFS_PROBE_FILE` | `skills/skillfs-container-example/SKILL.md` | Health probe 通过 FUSE 读取的稳定非空文件 |
 | `SKILLFS_PROBE_TIMEOUT` | `5` | 每次 probe 读取的超时时间，单位为秒 |
 | `RUST_LOG` | `info` | SkillFS 日志过滤规则 |

@@ -24,6 +24,19 @@ log() {
 	printf '[skillfs-entrypoint] %s\n' "$*" >&2
 }
 
+reserved_extra_option() {
+	case "$1" in
+		--foreground | --allow-other | --managed | --config | --skill-discover-root | \
+			--foreground=* | --allow-other=* | --managed=* | --config=* | \
+			--skill-discover-root=*)
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
 # Escape hatch for debugging: `command: ["/usr/local/bin/skillfs-sidecar-entrypoint"]`
 # plus `args: ["sleep", "3600"]` runs that command instead of the mount.
 if (($# > 0)); then
@@ -48,6 +61,14 @@ log "uid=$(id -u) gid=$(id -g) source=${SOURCE_DIR:-<unset>} mountpoint=${MOUNTP
 
 # Normalize whitespace because read stops at the first newline.
 read -r -a extra <<<"${EXTRA_ARGS//[[:space:]]/ }"
+if ((${#extra[@]} > 0)); then
+	for token in "${extra[@]}"; do
+		if reserved_extra_option "$token"; then
+			log "FAIL: SKILLFS_EXTRA_ARGS must not set fixed mount option '$token'"
+			exit 2
+		fi
+	done
+fi
 
 # `--foreground` keeps SkillFS as a direct child that this container's PID 1
 # supervisor can stop, reap, and restart. The detached `--managed` mode and its
