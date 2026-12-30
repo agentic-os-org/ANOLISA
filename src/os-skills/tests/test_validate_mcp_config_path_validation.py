@@ -199,6 +199,42 @@ class TestValidateMcpConfigPathValidation(unittest.TestCase):
             self.assertEqual(rechecked.returncode, 0, rechecked.stdout + rechecked.stderr)
             self.assertIn(f"OK: 1 server(s) in {target}", rechecked.stdout)
 
+    def test_invalid_utf8_reports_config_path_in_both_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "settings.json"
+            raw = b'{"theme":"\xff"}\n'
+            path.write_bytes(raw)
+
+            for mode, args in (("--check", ()), ("--merge", (VALID_PAYLOAD,))):
+                with self.subTest(mode=mode):
+                    result = _run_cli(root, *args, mode, str(path))
+                    self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                    self.assertIn(f"ERROR: Cannot decode {path} as UTF-8:", result.stderr)
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertFalse(path.with_suffix(".json.bak").exists())
+
+    def test_utf8_bom_config_checks_and_merges_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "settings.json"
+            existing = {"theme": "café", "mcpServers": {"keep": {"command": "npx"}}}
+            raw = json.dumps(existing, ensure_ascii=False).encode("utf-8-sig")
+            path.write_bytes(raw)
+
+            checked = _run_cli(root, "--check", str(path))
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertIn("OK: 1 server(s)", checked.stdout)
+            self.assertEqual(path.read_bytes(), raw)
+
+            merged = _run_cli(root, VALID_PAYLOAD, "--merge", str(path))
+            self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["theme"], existing["theme"])
+            self.assertEqual(saved["mcpServers"]["keep"], existing["mcpServers"]["keep"])
+            self.assertEqual(saved["mcpServers"]["added"], {"command": "uvx", "args": []})
+            self.assertFalse(path.with_suffix(".json.bak").exists())
+
     def test_valid_path_with_internal_spaces_merges_and_checks_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

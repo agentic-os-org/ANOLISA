@@ -1615,7 +1615,12 @@ def _merge_config_locked(
                 parse_constant=_reject_nonfinite,
                 parse_float=_finite_float,
             )
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except UnicodeDecodeError as exc:
+            raise SystemExit(
+                f"Cannot decode {config_path} as UTF-8: {exc}. "
+                "Fix the file, then rerun the installer."
+            ) from exc
+        except json.JSONDecodeError as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         except ValueError as exc:
             # Rewriting would lose or corrupt a value. The reason names no
