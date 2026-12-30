@@ -220,6 +220,65 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("other than /", result.stderr)
 
+    def test_rejects_root_path_aliases(self) -> None:
+        for destdir in ("//", "///", " // "):
+            with self.subTest(destdir=destdir):
+                result = self.make("check-layout", destdir=destdir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("other than /", result.stderr)
+        for name, value in (
+            ("PREFIX", "/"),
+            ("PREFIX", "//"),
+            ("DATADIR", "//"),
+            ("SKILLS_DIR", "/"),
+            ("SKILLS_DIR", "//"),
+            ("COMPONENT_DIR", "//"),
+            ("MANIFEST", "//"),
+        ):
+            with self.subTest(name=name, value=value):
+                result = self.make("check-layout", **{name: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must not resolve to /", result.stderr)
+
+    def test_install_rejects_root_path_aliases(self) -> None:
+        for name in ("PREFIX", "DATADIR", "SKILLS_DIR", "COMPONENT_DIR", "MANIFEST"):
+            with self.subTest(name=name):
+                result = self.make(**{name: "//"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must not resolve to /", result.stderr)
+                self.assertFalse(self.installed("example").exists())
+
+    def test_rejects_empty_required_install_paths(self) -> None:
+        for name in ("DATADIR", "SKILLS_DIR", "COMPONENT_DIR", "MANIFEST"):
+            with self.subTest(name=name):
+                result = self.make("check-layout", **{name: ""})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Installation path must be absolute", result.stderr)
+                result = self.make(**{name: ""})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Installation path must be absolute", result.stderr)
+                self.assertFalse(self.installed("example").exists())
+
+    def test_empty_prefix_and_destdir_pass_check_layout(self) -> None:
+        result = self.make("check-layout", INSTALL_PROFILE="system", PREFIX="", destdir="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_uninstall_rejects_root_skill_directory_alias(self) -> None:
+        for skills_dir in ("/", "//"):
+            with self.subTest(skills_dir=skills_dir):
+                skill = self.installed("example")
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text("keep\n")
+                manifest = self.manifest()
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("# skills_dir=/\nexample\n")
+                result = self.make("uninstall", SKILLS_DIR=skills_dir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must not resolve to /", result.stderr)
+                self.assertTrue(skill.is_dir())
+                self.assertTrue(manifest.is_file())
+                shutil.rmtree(self.stage)
+
     def test_empty_namespace_selects_native_system_collection(self) -> None:
         self.assert_install("/usr/local/share/cosh-ng/skills", AWPRJ="")
 
@@ -604,6 +663,50 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertIn("not a regular file", result.stderr)
         self.assertFalse(self.installed(directory).exists())
 
+    def test_install_rejects_a_symlink_receipt(self) -> None:
+        directory = self.root / "custom skills"
+        manifest = self.manifest()
+        manifest.parent.mkdir(parents=True)
+        target = self.root / "external-receipt"
+        target.write_text(f"# skills_dir={directory}\n")
+        manifest.symlink_to(target)
+        result = self.make(SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(target.read_text(), f"# skills_dir={directory}\n")
+        self.assertFalse(self.installed(directory).exists())
+
+    def test_install_rejects_dangling_symlink_receipt(self) -> None:
+        directory = self.root / "custom skills"
+        manifest = self.manifest()
+        manifest.parent.mkdir(parents=True)
+        manifest.symlink_to(self.root / "missing-receipt")
+        result = self.make(SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertTrue(manifest.is_symlink())
+        self.assertFalse(self.installed(directory).exists())
+
+    def test_uninstall_rejects_a_symlink_receipt(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        victim = self.installed(directory) / "victim"
+        victim.mkdir()
+        (victim / "SKILL.md").write_text("keep\n")
+        target = self.root / "external-receipt"
+        target.write_text(f"# skills_dir={directory}\nexample\nvictim\n")
+        manifest = self.manifest()
+        manifest.unlink()
+        manifest.symlink_to(target)
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(victim.is_dir())
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(target.read_text(), f"# skills_dir={directory}\nexample\nvictim\n")
+
     def test_receipt_directory_may_contain_spaces(self) -> None:
         directory = self.root / "custom skills"
         receipt = "/custom receipts/receipt-a"
@@ -659,6 +762,39 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertEqual(entries[0], f"# skills_dir={directory}")
         self.assertEqual(entries[1:], ["example", "second"])
 
+    def test_install_merges_unterminated_receipt_entry(self) -> None:
+        directory = self.root / "custom skills"
+        self.assert_install(directory, SKILLS_DIR=directory)
+        self.manifest().write_text(f"# skills_dir={directory}\nexample")
+        second = self.source / "category/second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("---\nname: second\n---\n")
+        self.catalog.write_text("category/example\ncategory/second\n")
+        result = self.make(SKILLS_DIR=directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        entries = self.manifest().read_text().splitlines()
+        self.assertIn("example", entries)
+        self.assertIn("second", entries)
+
+    def test_install_rolls_back_when_receipt_sort_fails(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        (skill / "SKILL.md").write_text("old content\n")
+        manifest_before = self.manifest().read_text()
+        (self.tools / "sort").write_text("#!/bin/sh\nexit 1\n")
+        (self.tools / "sort").chmod(0o755)
+        second = self.source / "category/second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("---\nname: second\n---\n")
+        self.catalog.write_text("category/example\ncategory/second\n")
+        result = self.make(SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install failed", result.stderr)
+        self.assertEqual((skill / "SKILL.md").read_text(), "old content\n")
+        self.assertEqual(self.manifest().read_text(), manifest_before)
+        self.assertFalse((self.installed(directory) / "second").exists())
+        self.assert_no_staging_leftovers(directory)
+
     def test_uninstall_fails_on_an_entry_it_cannot_remove(self) -> None:
         directory = self.root / "custom skills"
         skill = self.assert_install(directory, SKILLS_DIR=directory)
@@ -669,6 +805,34 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertIn("unreadable receipt entry", result.stderr)
         self.assertTrue(skill.is_dir())
         self.assertTrue(self.manifest().is_file())
+
+    def test_uninstall_rejects_unterminated_invalid_entry(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        self.manifest().write_text(f"# skills_dir={directory}\nexample\n../escape")
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unreadable receipt entry", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(self.manifest().is_file())
+
+    def test_uninstall_removes_final_entry_without_newline(self) -> None:
+        second = self.source / "category/second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("---\nname: second\n---\n")
+        self.catalog.write_text("category/example\ncategory/second\n")
+        directory = self.root / "custom skills"
+        result = self.make(SKILLS_DIR=directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        skills = self.installed(directory)
+        self.assertTrue((skills / "example/SKILL.md").is_file())
+        self.assertTrue((skills / "second/SKILL.md").is_file())
+        self.manifest().write_text(f"# skills_dir={directory}\nexample\nsecond")
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((skills / "example").exists())
+        self.assertFalse((skills / "second").exists())
+        self.assertFalse(self.manifest().exists())
 
     def test_uninstall_keeps_another_collections_receipt(self) -> None:
         first_dir = self.root / "first skills"

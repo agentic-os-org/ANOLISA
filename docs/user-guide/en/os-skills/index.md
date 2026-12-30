@@ -41,7 +41,8 @@ use the same value when uninstalling. Start a new cosh session and run
 `INSTALL_PROFILE=user` derives its default paths from `HOME`; when `HOME` is
 unset, empty, relative or `/`, the install fails instead of writing under `/`.
 Pass `PREFIX`, `DATADIR` and `SKILLS_DIR` explicitly to install without a home
-directory.
+directory. A `DESTDIR` that resolves to `/` after collapsing repeated slashes,
+such as `//` or `///`, is also rejected as a staging root.
 
 Local system copies take precedence over RPM copies in
 `/usr/share/anolisa/skills/` when their skill names match. Use one delivery
@@ -52,7 +53,10 @@ set `SKILLS_DIR` to its original directory.
 `make install` in `<datadir>/anolisa/components/os-skills/install-manifest`.
 A collection without that manifest is left untouched and the target exits
 non-zero, so it never removes a same-name skill directory that os-skills did
-not install. `make install` follows the same rule in the other direction: a
+not install. The manifest must be a regular file: both `make install` and
+`make uninstall` refuse a symlink at that path so uninstall never follows a
+link to another file. `make uninstall` still processes a final recorded skill
+name when the receipt has no trailing newline. `make install` follows the same rule in the other direction: a
 same-name directory it did not create is refused unless you pass
 `REPLACE_UNOWNED=1`, which replaces it and records it for later removal. Only
 `1` enables this; `0` or an unset value keeps the refusal, and any other value
