@@ -37,6 +37,23 @@ def is_link_or_junction(path: Path) -> bool:
         return False
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+
+
+def is_windows_reserved_name(value: str) -> bool:
+    """Return whether *value* names a Windows device, with or without an extension."""
+    return value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+
+
 def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
     return path.is_dir() if stat.S_ISLNK(st.st_mode) else stat.S_ISDIR(st.st_mode)
 

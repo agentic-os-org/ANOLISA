@@ -20,7 +20,12 @@ import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
+from swe_runner.common.path_validation import (
+    has_control_chars,
+    is_windows_reserved_name,
+    resolve_directory_path,
+    resolve_file_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +79,10 @@ def validate_instance_id(instance_id: str) -> str:
         or windows_path.is_absolute()
         or bool(windows_path.drive)
         or bool(windows_path.root)
-        or any(part in ("", ".", "..") or not part.strip() for part in instance_id.split("/"))
+        or any(
+            part in ("", ".", "..") or not part.strip() or part.endswith(".") or is_windows_reserved_name(part)
+            for part in instance_id.split("/")
+        )
     ):
         raise ValueError(f"Invalid instance_id: {instance_id!r}")
     return instance_id
