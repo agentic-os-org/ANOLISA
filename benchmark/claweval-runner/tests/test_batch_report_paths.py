@@ -196,6 +196,47 @@ def test_analysis_chooses_batch_before_judge_validation(
     assert not (output_base / "batch").exists()
 
 
+@pytest.mark.parametrize("script", ["analyze", "generate_trial_reports"])
+@pytest.mark.parametrize("failure", [errno.EACCES, errno.EIO])
+def test_failed_trace_scan_is_not_an_empty_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+    failure: int,
+) -> None:
+    module = _script(script, monkeypatch)
+    batch = _batch(tmp_path, "batch", 100)
+    (batch / "T001_case_a.jsonl").write_text("{}", encoding="utf-8")
+    output = tmp_path / "output"
+    saved = output / "batch" / "report.json"
+    if script == "generate_trial_reports":
+        saved = output / "T001_case_a.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"previous report")
+    scan = os.scandir
+
+    def unreadable(path):
+        if path == batch or path == str(batch):
+            raise OSError(failure, "cannot list traces", str(batch))
+        return scan(path)
+
+    args = [script, "--trace-dir", str(batch), "--output-dir", str(output)]
+    if script == "generate_trial_reports":
+        args.append("--no-llm")
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(os, "scandir", unreadable)
+
+    with pytest.raises(SystemExit) as caught:
+        module.main()
+
+    assert caught.value.code == 1
+    error = capsys.readouterr().err
+    assert "cannot list traces" in error and str(batch) in error
+    assert saved.read_bytes() == b"previous report"
+    assert list(saved.parent.iterdir()) == [saved]
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_archived_batch_renders_summary_without_judge(
     tmp_path: Path,

@@ -1412,6 +1412,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+`generate_trial_reports.py` 和 `analyze.py` 无法列出轨迹目录时，会在写入报告前
+以状态码 1 退出。请恢复目录读取权限后重试。能正常读取且没有原始轨迹的归档
+仍可离线分析。
+
 `generate_trial_reports.py` 在写入报告或调用评分模型前，会检查所选试验的输出路径。
 若输出与选中的轨迹或显式指定的 `--config` 指向同一文件，请改用新的 `--output-dir`。
 只有未选中任务的报告与输入同名时，不影响导出。

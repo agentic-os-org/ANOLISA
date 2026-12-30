@@ -85,6 +85,7 @@ from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
     has_control_chars,
+    iter_trial_traces,
     report_fs_path,
     report_path_text,
     reserve_export_directory,
@@ -160,14 +161,6 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
 
-def _trial_files(directory: Path):
-    """Match the standalone reporter, including for offline archives."""
-    return (
-        path for path in directory.glob("*.jsonl")
-        if not path.name.startswith(".") and path.is_file()
-    )
-
-
 def _report_metadata(task: dict) -> dict:
     """Keep YAML-only objects out of both the cache key and the report."""
     metadata = {}
@@ -187,7 +180,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      *, trace_files: list[Path] | None = None):
     """Generate per-trial JSON reports. Returns count of processed files."""
     if trace_files is None:
-        trace_files = sorted(_trial_files(Path(trace_dir)))
+        trace_files = sorted(iter_trial_traces(Path(trace_dir)))
     if not trace_files:
         print(f"No .jsonl trace files found in: {trace_dir}", file=sys.stderr)
         return 0
@@ -891,7 +884,11 @@ Examples:
         parser.error("a filesystem root cannot supply a trace directory name")
 
     # Generate exactly the reports whose destinations passed preflight.
-    trace_files = sorted(_trial_files(trace_path))
+    try:
+        trace_files = sorted(iter_trial_traces(trace_path))
+    except OSError as error:
+        print(f"Error: failed to scan --trace-dir {trace_dir}: {error}", file=sys.stderr)
+        sys.exit(1)
     if trace_files:
         if not settings["judge_api_key"]:
             print(
