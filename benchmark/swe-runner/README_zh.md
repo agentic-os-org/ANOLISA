@@ -247,6 +247,27 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 过滤后保留的 Git diff 必须是有效的 UTF-8 文本。如果含有无法解码的字节，
 该实例会报告后处理错误，不会提交字节被改写或仅包含部分修改的 prediction。
 
+### 预览执行计划
+
+```bash
+swe-runner run --agent cosh --subset lite --slice 0:3 --output ./out --retry-failed --dry-run
+```
+
+启动 agent 之前可先查看标准输出中的 JSON。若第一项已成功、第二项失败、第三项尚未运行，
+则预览如下（示例简写了实例 ID）。
+
+```json
+{"selected_count": 3, "pending_ids": ["second", "third"], "skipped_ids": ["first"]}
+```
+
+`selected_count` 是按 ID、正则和切片筛选后、续跑判断前的数量。待执行和跳过的 ID
+分别保持数据集顺序。本例中默认续跑会跳过前两项，`--redo` 会重新执行全部三项。
+预览同样检查重复 ID、结果路径冲突和已有结果的兼容性。
+
+预览会加载数据集，可能下载数据或写入数据集缓存。它不创建运行产物或日志，不检查
+Docker，也不启动 agent。预览不会预留任务或保证运行环境可用，正式执行时会重新检查
+当前选择和已有结果。
+
 ### 续跑与重跑
 
 每个选中的实例都需要独立的结果路径。例如，`team/case` 和 `team//case`
@@ -463,6 +484,7 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--seed` | 无 | 采样随机种子覆盖值（需温度大于 `0` 才生效），当前仅 `openclaw` 支持 |
 | `--redo` | `false` | 重新运行已经有 result 文件的实例 |
 | `--retry-failed` | `false` | 重试已有的失败运行并运行新实例，保留已有的成功运行 |
+| `--dry-run` | `false` | 以 JSON 输出筛选和续跑计划，不启动任务 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
 
 agent 专属参数（`--tokenless`、`--headroom`、`--base-config`、`--temperature`、
