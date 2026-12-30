@@ -79,6 +79,77 @@ def test_invalid_timing_preserves_output(
     assert collector_output.read_text(encoding="utf-8") == "previous measurements\n"
 
 
+def test_directory_output_is_rejected_before_sampling(
+    collector_output: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "metrics-dir"
+    directory.mkdir()
+    monkeypatch.setattr(
+        collect_metrics, "sample", lambda *args: pytest.fail("validation was skipped")
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["collect_metrics.py", "--pid=123", f"--output={directory}"]
+    )
+
+    with pytest.raises(SystemExit, match="--output must be a file path, not a directory"):
+        collect_metrics.main()
+    assert collector_output.read_text(encoding="utf-8") == "previous measurements\n"
+
+
+def test_directory_safety_output_is_rejected(
+    collector_output: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "safety-dir"
+    directory.mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "collect_metrics.py",
+            "--pid=123",
+            f"--output={collector_output}",
+            "--load-pid=123",
+            f"--results-root={tmp_path}",
+            f"--safety-output={directory}",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="--safety-output must be a file path, not a directory"):
+        collect_metrics.main()
+
+
+def test_missing_output_parent_is_rejected(
+    collector_output: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "missing" / "metrics.csv"
+    monkeypatch.setattr(
+        sys, "argv", ["collect_metrics.py", "--pid=123", f"--output={missing}"]
+    )
+
+    with pytest.raises(SystemExit, match="--output parent directory does not exist"):
+        collect_metrics.main()
+
+
+def test_safety_output_keeps_creating_its_missing_parent(
+    collector_output: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(collect_metrics, "safety_violation", lambda *args: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "collect_metrics.py",
+            "--pid=123",
+            f"--output={collector_output}",
+            "--load-pid=123",
+            f"--results-root={tmp_path}",
+            f"--safety-output={tmp_path / 'new' / 'sub' / 'safety.json'}",
+        ],
+    )
+
+    assert collect_metrics.main() == 0
+
+
 @pytest.mark.parametrize("duration", ["0", "1"])
 def test_valid_timing_collects_samples(
     collector_output: Path, monkeypatch: pytest.MonkeyPatch, duration: str

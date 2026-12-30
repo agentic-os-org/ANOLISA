@@ -289,6 +289,25 @@ def safety_violation(
     return None
 
 
+def _validated_output_path(
+    value: str | Path, *, option: str, require_parent: bool
+) -> Path:
+    """Reject output targets that would only fail once sampling has started.
+
+    A directory passed to ``--output`` raises ``IsADirectoryError`` when the
+    CSV handle is opened, and its parent directory must already exist because
+    the collector never creates it. ``--safety-output`` is written later by
+    ``write_json``, which still creates any missing parent, so only the
+    directory case is rejected there.
+    """
+    path = Path(value)
+    if path.is_dir():
+        raise SystemExit(f"{option} must be a file path, not a directory: {path}")
+    if require_parent and path.parent and not path.parent.is_dir():
+        raise SystemExit(f"{option} parent directory does not exist: {path.parent}")
+    return path
+
+
 def write_json(path: Path, value: dict[str, object]) -> None:
     """Atomically save a safety stop record."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -396,6 +415,11 @@ def main() -> int:
         raise SystemExit("load-pid must be positive")
     if args.results_root is not None and not args.results_root.is_dir():
         raise SystemExit(f"results-root does not exist: {args.results_root}")
+    args.output = _validated_output_path(args.output, option="--output", require_parent=True)
+    if args.safety_output is not None:
+        args.safety_output = _validated_output_path(
+            args.safety_output, option="--safety-output", require_parent=False
+        )
     if not Path(f"/proc/{args.pid}").exists():
         raise SystemExit(f"process {args.pid} does not exist")
     identity = read_process_identity(args.pid)
