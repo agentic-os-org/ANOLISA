@@ -87,7 +87,7 @@ from .sandbox import (
     save_env_snapshot,
     trial_error_message,
 )
-from .sandbox_helpers import resolve_sandbox_image, validate_sandbox_image
+from .sandbox_helpers import resolve_sandbox_image
 from .session_trace_converter import fetch_audit_data
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
@@ -500,13 +500,8 @@ def _run_batch(
         log(f"[ERROR] {error}")
         sys.exit(1)
 
-    raw_sandbox_image = getattr(args, "sandbox_image", None)
     try:
-        sandbox_image = (
-            None
-            if raw_sandbox_image is None
-            else validate_sandbox_image(raw_sandbox_image)
-        )
+        sandbox_image = resolve_sandbox_image(getattr(args, "sandbox_image", None))
     except ValueError as error:
         log(f"[ERROR] Invalid --sandbox-image: {error}")
         sys.exit(1)
@@ -739,6 +734,7 @@ def _run_batch(
                 task_meta=task_meta,
                 judge_model=judge_config["model"],
                 model_id=model_config.get("model_id"),
+                sandbox_image=sandbox_image,
             )
             _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:
@@ -1045,6 +1041,8 @@ def _run_batch(
             model_id = model_config.get("model_id")
             if not entry["error"] and model_id:
                 recorded_trial["model_id"] = model_id
+            if not entry["error"]:
+                recorded_trial["sandbox_image"] = sandbox_image
             with results_lock:
                 batch_results.append(recorded_trial)
             del grade_futures[fut]
@@ -1124,6 +1122,10 @@ def _run_batch(
 
             sandbox_host_port = slot["sandbox_host_port"]
             sandbox_image_slot = resolve_sandbox_image(slot.get("sandbox_image"))
+            if sandbox_image_slot != sandbox_image:
+                raise ValueError(
+                    "Worker sandbox image differs from the batch selection"
+                )
             run_id = f"{task_id}-t{trial}-{int(time.time())}"
             try:
                 handle = start_sandbox_container(

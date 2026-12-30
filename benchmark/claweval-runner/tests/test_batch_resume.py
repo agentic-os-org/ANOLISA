@@ -499,6 +499,19 @@ def test_resume_rejects_non_text_trial_errors(
     assert path.name in str(exc.value)
 
 
+@pytest.mark.parametrize("invalid", [None, 7, " "])
+def test_resume_rejects_invalid_saved_sandbox_image(
+    tmp_path: Path, invalid: Any
+) -> None:
+    entry = _trial_entry("T001", 1)
+    entry["sandbox_image"] = invalid
+    checkpoint = {"schema_version": 1, "trials_per_task": 1, "entries": [entry]}
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid sandbox_image"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
 def test_load_resume_state_falls_back_to_legacy_batch_results_json(tmp_path: Path) -> None:
     legacy_results = [
         {
@@ -876,6 +889,7 @@ def _patch_batch_env(
                 "agent_id": f"agent-{idx}",
                 "port_offset": idx * 100,
                 "sandbox_host_port": 9000 + idx,
+                "sandbox_image": sandbox_image,
                 "sandbox_url": f"http://127.0.0.1:{9000 + idx}",
                 "sandbox_runner": _DummyRunner(),
                 "task_def": {},

@@ -70,7 +70,7 @@ def test_serp_dev_key_preflight_skips_non_dict_services(
                     "agent_id": "agent-t1",
                     "port_offset": 0,
                     "sandbox_host_port": 18080,
-                    "sandbox_image": "img:latest",
+                    "sandbox_image": sandbox_image,
                     "sandbox_runner": MagicMock(),
                     "sandbox_url": "http://127.0.0.1:18080",
                     "task_def": SimpleNamespace(),
@@ -97,6 +97,10 @@ def test_serp_dev_key_preflight_skips_non_dict_services(
         patch.object(batch_runner, "cleanup_parallel_workers"),
         patch.object(batch_runner, "reap_orphan_agent_processes"),
         patch.object(batch_runner, "run_agent", return_value=None),
+        patch(
+            "ce_runner.sandbox_helpers.start_sandbox_container",
+            side_effect=RuntimeError("offline fixture"),
+        ),
     ):
         batch_runner.run_batch(
             args,

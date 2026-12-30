@@ -487,6 +487,7 @@ def load_resume_state(
     task_meta: Mapping[str, Mapping[str, Any]] | None = None,
     judge_model: str | None = None,
     model_id: str | None = None,
+    sandbox_image: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -627,6 +628,11 @@ def load_resume_state(
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{checkpoint_path}: invalid model_id")
                 entry["model_id"] = model
+            if "sandbox_image" in item:
+                image = item["sandbox_image"]
+                if not isinstance(image, str) or not image.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid sandbox_image")
+                entry["sandbox_image"] = image
             if "judge_model" in item:
                 judge = item["judge_model"]
                 if not isinstance(judge, str) or not judge.strip():
@@ -726,6 +732,16 @@ def load_resume_state(
             raise ValueError(
                 f"Model mismatch for {key[0]} trial {key[1]}. "
                 "Restore the original model or start a new trace directory."
+            )
+        if (
+            sandbox_image is not None
+            and "sandbox_image" in entry
+            and not entry["trial"].get("error")
+            and entry["sandbox_image"] != sandbox_image
+        ):
+            raise ValueError(
+                f"Sandbox image mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original --sandbox-image or start a new trace directory."
             )
         # Only retained evidence needs to match. A task with no completed
         # trials, or only discarded errors, can start with a new definition.
@@ -982,6 +998,12 @@ def write_batch_checkpoint(
             **(
                 {"model_id": item["model_id"]}
                 if "model_id" in item
+                else {}
+            ),
+            # A retry must not assign its image to an older, unidentified grade.
+            **(
+                {"sandbox_image": item["sandbox_image"]}
+                if "sandbox_image" in item
                 else {}
             ),
             "web_real_warned": (
