@@ -238,6 +238,18 @@ class BackupRotationTests(unittest.TestCase):
                     self.assertEqual(calls[1:], [["-tzf", calls[0][1]]] if data else [])
                     self.assertIsNone(published)
 
+    def test_memberless_archive_stops_publication_and_rotation(self) -> None:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz"):
+            pass
+        for name in JOBS:
+            with self.subTest(job=name):
+                result, calls, published, _ = self.run_job(name, buffer.getvalue())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("校验", result.stderr)
+                self.assertEqual(calls[1:], [["-tzf", calls[0][1]]])
+                self.assertIsNone(published)
+
     def test_cleanup_failure_reaches_the_scheduler(self) -> None:
         for name in JOBS:
             with self.subTest(job=name):

@@ -373,9 +373,11 @@ fail() {
 trap 'fail "$?" "备份在第 $LINENO 行失败"' ERR
 
 verify_archive() {
-    # Some tar implementations accept a zero-byte file as an empty archive.
+    local members
     [[ -f "$1" && -s "$1" ]] || return 1
-    tar -tzf "$1" > /dev/null
+    # A valid gzip file can hold a tar archive with no members.
+    members=$(tar -tzf "$1" | wc -l) || return $?
+    (( members > 0 ))
 }
 
 rotate_backups() {
