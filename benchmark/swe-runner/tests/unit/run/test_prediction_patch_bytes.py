@@ -26,6 +26,7 @@ from swe_runner.agents import PreparedAgentRun
 from swe_runner.common.models import AgentResult, Prediction, Settings, SWEInstance
 from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.workspace.git import get_git_revision, get_git_status_porcelain
 from swe_runner.run.workspace.patches import extract_patch
 
 
@@ -121,6 +122,47 @@ def test_saved_prediction_ignores_git_overrides(
     assert (checkout / source).read_bytes() == after
     assert (checkout / "tests/check.py").read_bytes() == b"original\n"
     assert not (checkout / "pkg/notes.md").exists()
+
+
+@pytest.mark.parametrize("override", ["repository", "worktree", "index"])
+def test_saved_prediction_uses_the_selected_worktree(
+    repository: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    (repository / "module.py").write_bytes(b"old\n")
+    git(repository, "add", ".")
+    git(repository, "commit", "--quiet", "-m", "base")
+    base = git(repository, "rev-parse", "HEAD").decode().strip()
+    workspace = tmp_path / "task"
+    git(repository, "worktree", "add", "--quiet", "--detach", str(workspace), base)
+    (workspace / "module.py").write_bytes(b"task edit\n")
+
+    # The caller has its own HEAD, staged content and an unstaged change.
+    git(repository, "commit", "--quiet", "--allow-empty", "-m", "caller")
+    (repository / "caller.py").write_bytes(b"staged\n")
+    git(repository, "add", "caller.py")
+    (repository / "module.py").write_bytes(b"caller edit\n")
+    index = repository / ".git" / "index"
+    original = index.read_bytes()
+    overrides = {
+        "repository": {"GIT_DIR": repository / ".git", "GIT_WORK_TREE": repository},
+        "worktree": {"GIT_WORK_TREE": repository},
+        "index": {"GIT_INDEX_FILE": index},
+    }[override]
+    with monkeypatch.context() as environment:
+        for key, path in overrides.items():
+            environment.setenv(key, str(path))
+        revision = get_git_revision(workspace)
+        status = get_git_status_porcelain(workspace)
+        patch = extract_patch(workspace, instance_id="case-a", base_revision=revision)
+        assert all(os.environ[key] == str(path) for key, path in overrides.items())
+
+    assert index.read_bytes() == original
+    assert revision == base
+    assert status == " M module.py"
+    assert patch is not None
+    checkout = _apply_saved_prediction(repository, tmp_path, base, patch)
+    assert (checkout / "module.py").read_bytes() == b"task edit\n"
+    assert not (checkout / "caller.py").exists()
 
 
 def _apply_saved_prediction(repository: Path, tmp_path: Path, base: str, patch: str) -> Path:

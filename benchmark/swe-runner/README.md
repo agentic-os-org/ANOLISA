@@ -157,6 +157,11 @@ configuration (`pyproject.toml`, `setup.py`, `Makefile`, `Dockerfile`,
 Root-level behavior, binary and gitlink stripping, and `REPO_EXCLUDE_RULES`
 are unchanged.
 
+When you start the runner from a Git hook, it reads the revision and
+status of the selected checkout and stages edits in the task workspace.
+Those Git commands ignore inherited paths to another repository, worktree,
+index or object store. The caller's environment stays unchanged.
+
 The runner uses Git's default file order for `model_patch`. A personal
 `diff.orderFile` can point to a file missing from the instance workspace.
 Patch extraction ignores that setting without changing your Git configuration.
