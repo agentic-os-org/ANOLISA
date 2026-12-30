@@ -51,7 +51,7 @@ These must be installed **before** running `setup_env.py`:
 | 9 | Install `mcporter` via npm (required for MCP tool dispatch) |
 | 10 | Save the first `claw-eval/Dockerfile.agent` as `.bak` and remove TUNA mirror lines. Both writes are staged. Setup preserves the first backup and stops if it detects an intervening edit. After a failed write, fix the cause and retry. |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
-| 12 | Download + extract task fixtures from Hugging Face (videos, etc.; `--skip-fixtures` to skip) |
+| 12 | Download + extract task fixtures from Hugging Face (videos, etc.; `--skip-fixtures` to skip). Fixture downloads validate HTTP 200/206 `Content-Length` and `Content-Range` bounds (continuing bounded multi-range 206 transfers until the declared total), reject empty, truncated, overlong, or unknown-total (`/*`) responses, flush and `fsync`, and verify the on-disk `.part` byte size before atomically publishing the archive (keeping non-empty `.part` files for resume and removing empty `.part` files on failure). |
 | 13 | Verify: `ce-runner --help`, `claw-eval --help`, `openclaw gateway status`, Docker, env cleanliness |
 
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.

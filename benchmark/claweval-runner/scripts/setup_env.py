@@ -1089,61 +1089,115 @@ from pathlib import Path
 url = {url!r}
 archive = Path({archive!r})
 hf_dataset = {hf_dataset!r}
+MAX_RANGE_REQUESTS = 4096
 
 part = archive.with_suffix(archive.suffix + ".part")
 resume_from = part.stat().st_size if part.exists() else 0
 
-base_headers = {{}}
+base_headers = {{"Accept-Encoding": "identity"}}
 token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 if token:
     base_headers["Authorization"] = f"Bearer {{token}}"
-headers = dict(base_headers)
 if resume_from:
-    headers["Range"] = f"bytes={{resume_from}}-"
     print(f"  Resuming download from {{resume_from / 1e6:.1f}} MB...", flush=True)
 else:
     print(f"  Downloading fixtures archive (~2.7 GB) from {{hf_dataset}}...", flush=True)
 
 
-def content_length(resp):
-    raw = resp.headers.get("content-length", "")
-    return int(raw) if raw.isdigit() else 0
+def cleanup_empty_part():
+    if part.exists() and part.stat().st_size == 0:
+        part.unlink(missing_ok=True)
 
 
-def parse_range_start(value):
-    if not value.startswith("bytes "):
+def fail(message, keep_hint=False):
+    cleanup_empty_part()
+    print(f"  \\u274c download failed: {{message}}", flush=True)
+    if keep_hint and part.exists() and part.stat().st_size > 0:
+        print("     Partial file kept for resume; re-run to continue.", flush=True)
+    sys.exit(1)
+
+
+def is_uint(text):
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def parse_content_length(resp):
+    hdrs = resp.headers
+    raw_values = (
+        hdrs.get_list("content-length")
+        if hasattr(hdrs, "get_list")
+        else ([hdrs["content-length"]] if "content-length" in hdrs else [])
+    )
+    if not raw_values:
+        return True, None
+    parsed = set()
+    for raw in raw_values:
+        for item in raw.split(","):
+            val = item.strip()
+            if not is_uint(val):
+                return False, None
+            parsed.add(int(val))
+    return (True, next(iter(parsed))) if len(parsed) == 1 else (False, None)
+
+
+def parse_content_range(value):
+    if not value:
         return None
-    spec = value[6:].split("/", 1)[0].strip()
-    start, sep, _end = spec.partition("-")
-    return int(start) if sep and start.isdigit() else None
+    unit, sp, rest = value.strip().partition(" ")
+    if sp != " " or unit.lower() != "bytes":
+        return None
+    range_spec, sep, total_str = rest.partition("/")
+    start_str, dash, end_str = range_spec.partition("-")
+    if not (sep and dash and is_uint(start_str) and is_uint(end_str) and is_uint(total_str)):
+        return None
+    start, end, total = int(start_str), int(end_str), int(total_str)
+    return (start, end, total) if 0 <= start <= end < total else None
 
 
 def parse_range_total(value):
-    if not value.startswith("bytes "):
+    if not value:
         return None
-    _spec, sep, total = value[6:].partition("/")
-    total = total.strip()
-    return int(total) if sep and total.isdigit() else None
+    unit, sp, rest = value.strip().partition(" ")
+    spec, sep, total_str = rest.partition("/")
+    if sp != " " or unit.lower() != "bytes" or not sep or spec != "*" or not is_uint(total_str):
+        return None
+    total = int(total_str)
+    return total if total > 0 else None
 
 
-for attempt in range(2):
+expected_total = None
+restarted_from_zero = False
+complete = False
+part_synced = False
+next_mark = 5
+
+for _ in range(MAX_RANGE_REQUESTS):
+    headers = dict(base_headers)
+    if resume_from:
+        headers["Range"] = f"bytes={{resume_from}}-"
     try:
         with httpx.stream("GET", url, headers=headers,
                           follow_redirects=True, timeout=60.0) as resp:
             status = resp.status_code
             if status == 416:
                 total_size = parse_range_total(resp.headers.get("content-range", ""))
-                if attempt == 0 and resume_from and total_size == resume_from:
+                if resume_from and total_size == resume_from and (
+                    expected_total is None or total_size == expected_total
+                ):
+                    expected_total = total_size
+                    complete = True
                     break
-                if attempt == 0 and resume_from:
+                if not restarted_from_zero and resume_from and expected_total is None:
                     print("  Partial file does not match the remote archive; "
                           "restarting from byte 0...", flush=True)
                     part.unlink(missing_ok=True)
                     resume_from = 0
-                    headers = dict(base_headers)
+                    restarted_from_zero = True
+                    next_mark = 5
                     continue
                 print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
                 print(f"     URL: {{url}}", flush=True)
+                cleanup_empty_part()
                 sys.exit(1)
             if status not in (200, 206):
                 print(f"  \\u274c download failed: HTTP {{status}}", flush=True)
@@ -1152,44 +1206,109 @@ for attempt in range(2):
                     print("     Hint: the dataset may be gated \\u2014 set HF_TOKEN and "
                           f"accept the terms at "
                           f"https://huggingface.co/datasets/{{hf_dataset}}", flush=True)
+                cleanup_empty_part()
                 sys.exit(1)
+
+            cl_ok, declared_length = parse_content_length(resp)
+            if not cl_ok:
+                fail(f"invalid Content-Length ({{resp.headers.get('content-length', '')!r}})")
+
             if status == 206:
-                start = parse_range_start(resp.headers.get("content-range", ""))
+                raw_range = resp.headers.get("content-range", "")
+                parsed = parse_content_range(raw_range)
+                if parsed is None:
+                    fail(f"invalid HTTP 206 Content-Range ({{raw_range!r}})")
+                start, end, range_total = parsed
                 if start != resume_from:
-                    if attempt == 0 and resume_from:
+                    if not restarted_from_zero and resume_from and expected_total is None:
                         print("  Server returned an unexpected byte range; "
                               "restarting from byte 0...", flush=True)
                         part.unlink(missing_ok=True)
                         resume_from = 0
-                        headers = dict(base_headers)
+                        restarted_from_zero = True
+                        next_mark = 5
                         continue
-                    print(f"  \\u274c download failed: unexpected HTTP 206 range "
-                          f"({{resp.headers.get('content-range', '')!r}})", flush=True)
-                    sys.exit(1)
-                mode = "ab" if resume_from else "wb"
-                downloaded = resume_from
-                total = content_length(resp) + resume_from
+                    fail(f"unexpected HTTP 206 range ({{raw_range!r}}; expected start {{resume_from}})")
+                if expected_total is not None and range_total != expected_total:
+                    fail(f"remote archive size changed mid-download ({{expected_total}} -> {{range_total}})",
+                         keep_hint=True)
+                range_len = end - start + 1
+                if declared_length is not None and declared_length != range_len:
+                    fail(f"HTTP 206 Content-Length ({{declared_length}}) != Content-Range length ({{range_len}})")
+                mode, downloaded, expected_total, expected_chunk_bytes = (
+                    ("ab" if resume_from else "wb"), resume_from, range_total, range_len
+                )
             else:
-                mode = "wb"
-                downloaded = 0
-                total = content_length(resp)
+                if declared_length == 0:
+                    fail("server returned empty HTTP 200 response (Content-Length: 0)")
+                mode, downloaded, expected_total, expected_chunk_bytes, next_mark = (
+                    "wb", 0, declared_length, declared_length, 5
+                )
 
-            next_mark = 5
+            bytes_received = 0
+            overlong = False
             with open(part, mode) as f:
                 for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                    if not chunk:
+                        continue
+                    if expected_chunk_bytes is not None and bytes_received + len(chunk) > expected_chunk_bytes:
+                        overlong = True
+                        break
                     f.write(chunk)
+                    bytes_received += len(chunk)
                     downloaded += len(chunk)
-                    if total:
-                        pct = downloaded * 100 // total
+                    if expected_total:
+                        pct = min(downloaded * 100 // expected_total, 100)
                         if pct >= next_mark:
                             print(f"    {{pct:3d}}%  ({{downloaded / 1e9:.2f}}/"
-                                  f"{{total / 1e9:.2f}} GB)", flush=True)
+                                  f"{{expected_total / 1e9:.2f}} GB)", flush=True)
                             next_mark = pct - (pct % 5) + 5
+                f.flush()
+                os.fsync(f.fileno())
+                part_synced = True
+
+            if overlong:
+                fail(f"server sent more bytes than declared (expected {{expected_chunk_bytes}})", keep_hint=True)
+            if bytes_received == 0:
+                fail("server returned empty response body")
+            if expected_chunk_bytes is not None and bytes_received != expected_chunk_bytes:
+                fail(f"truncated response body (expected {{expected_chunk_bytes}} bytes, received {{bytes_received}})",
+                     keep_hint=True)
+
+            actual_size = part.stat().st_size
+            if actual_size != downloaded:
+                fail(f"partial file size mismatch on disk (expected {{downloaded}} bytes, got {{actual_size}})",
+                     keep_hint=True)
+            if status == 206:
+                resume_from = actual_size
+                if downloaded < expected_total:
+                    continue
+                if downloaded > expected_total:
+                    fail(f"downloaded archive exceeded Content-Range total ({{downloaded}} > {{expected_total}})")
+            complete = True
             break
     except httpx.HTTPError as e:
+        cleanup_empty_part()
         print(f"  \\u274c download error: {{e}}", flush=True)
-        print("     Partial file kept for resume; re-run to continue.", flush=True)
+        if part.exists() and part.stat().st_size > 0:
+            print("     Partial file kept for resume; re-run to continue.", flush=True)
         sys.exit(1)
+
+if not complete:
+    fail(f"incomplete fixture archive after {{MAX_RANGE_REQUESTS}} range requests "
+         f"(downloaded {{resume_from}} of {{expected_total}} bytes)", keep_hint=True)
+if not part.exists():
+    fail("partial archive file missing before publish")
+actual_size = part.stat().st_size
+if actual_size <= 0:
+    fail("downloaded archive is empty (0 bytes)")
+if expected_total is not None and actual_size != expected_total:
+    fail(f"archive size mismatch on disk (expected {{expected_total}} bytes, got {{actual_size}})",
+         keep_hint=True)
+if not part_synced:
+    with open(part, "rb+") as f:
+        f.flush()
+        os.fsync(f.fileno())
 
 part.replace(archive)
 print(f"  \\u2705 downloaded: {{archive}} "
