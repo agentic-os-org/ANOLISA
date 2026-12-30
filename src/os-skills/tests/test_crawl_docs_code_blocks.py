@@ -183,6 +183,46 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         self.assertEqual(len(view.find_all("hr")), 1)
         self.assertEqual(view.pre.code.get_text(), "~~~sh\n---\n")
 
+    def test_bare_quote_text_keeps_literal_markers_and_nested_blocks(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+
+            for package in ("markdownify", "requests"):
+                importlib.import_module(package)
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        markdown = MarkdownIt("commonmark")
+        for source, literal in (
+            ("# systemctl restart", "# systemctl restart"),
+            ("1. literal", "1. literal"),
+            ("<span>~</span><!-- split -->~~", "~~~"),
+            ("&gt; output", "> output"),
+            ("[note]: /local", "[note]: /local"),
+        ):
+            with self.subTest(source=source):
+                page = f'<div class="markdown-body"><blockquote>{source}<br>Next</blockquote></div>'
+                result = crawler.extract_markdown(page, "/guide")
+                quote = BeautifulSoup(
+                    markdown.render(result["content"]), "html.parser"
+                ).blockquote
+                self.assertEqual(quote.get_text().strip(), literal + "\nNext")
+                self.assertEqual([tag.name for tag in quote.find_all()], ["p", "br"])
+
+        page = (
+            '<div class="markdown-body"><blockquote><h2>Steps</h2>'
+            "<ol><li>Run</li></ol><pre># example</pre></blockquote></div>"
+        )
+        result = crawler.extract_markdown(page, "/guide")
+        quote = BeautifulSoup(
+            markdown.render(result["content"]), "html.parser"
+        ).blockquote
+        self.assertEqual(quote.h2.get_text(), "Steps")
+        self.assertEqual(quote.ol.li.get_text(), "Run")
+        self.assertEqual(quote.pre.code.get_text().strip(), "# example")
+
     def test_literal_list_item_markers_keep_their_text_and_link(self) -> None:
         try:
             from bs4 import BeautifulSoup
