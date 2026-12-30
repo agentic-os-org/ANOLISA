@@ -67,6 +67,46 @@ def test_read_metrics_ignores_extra_csv_columns(tmp_path: Path, csv_text: str) -
     assert columns["rss_mb"] == [100.0, 101.0]
 
 
+@pytest.mark.parametrize(
+    ("samples", "summary", "safety_stop", "expected"),
+    [
+        (["1", "1", "0", "0"], None, False, "未存活"),
+        (["1", "0", "1"], None, False, "未存活"),
+        (["1", "", "1"], None, False, "存活"),
+        (["1", "0"], True, False, "存活"),
+        (["1", "1"], False, False, "未存活"),
+        (["1", "1"], True, True, "未存活"),
+    ],
+)
+def test_process_status_in_metrics_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    samples: list[str],
+    summary: bool | None,
+    safety_stop: bool,
+    expected: str,
+) -> None:
+    import plot_metrics
+
+    metrics = tmp_path / "metrics.csv"
+    metrics.write_text(
+        "monotonic_timestamp,rss_mb,process_alive\n"
+        + "".join(f"{i},100,{sample}\n" for i, sample in enumerate(samples)),
+        encoding="utf-8",
+    )
+    if summary is not None:
+        (tmp_path / "run-summary.json").write_text(
+            json.dumps({"process_survived": summary}), encoding="utf-8"
+        )
+    if safety_stop:
+        (tmp_path / "safety-stop.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["plot_metrics.py", str(metrics)])
+
+    output = plot_metrics.render(plot_metrics.parse_args())
+
+    assert f'<div class="value">{expected}</div>' in output.read_text(encoding="utf-8")
+
+
 def test_render_succeeds_with_extra_csv_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

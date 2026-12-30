@@ -1152,8 +1152,9 @@ def render(args: argparse.Namespace) -> Path:
     if isinstance(process_survived, bool):
         survived = process_survived and not safety_stop
     else:
-        alive = columns.get("process_alive")
-        survived = (first_value(alive) == 1.0 if alive else True) and not safety_stop
+        # Match the summary's minimum across samples, including exits after startup.
+        alive = columns.get("process_alive", [])
+        survived = not safety_stop and all(value >= 1 for value in alive if value is not None)
 
     sent = report.get("sent")
     complete = report.get("complete")
