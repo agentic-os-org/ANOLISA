@@ -9,11 +9,36 @@ import tomllib
 from pathlib import Path
 
 
-SEMVER = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
+CORE_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+IDENTIFIER_RE = re.compile(r"[0-9A-Za-z-]+")
+
+
+def valid_semver_identifiers(value: str, *, prerelease: bool) -> bool:
+    for identifier in value.split("."):
+        if IDENTIFIER_RE.fullmatch(identifier) is None:
+            return False
+        if (
+            prerelease
+            and identifier.isdigit()
+            and len(identifier) > 1
+            and identifier[0] == "0"
+        ):
+            return False
+    return True
+
+
+def is_semver(version: object) -> bool:
+    if not isinstance(version, str):
+        return False
+    core, separator, build = version.partition("+")
+    if separator and not valid_semver_identifiers(build, prerelease=False):
+        return False
+    core, separator, prerelease = core.partition("-")
+    if separator and not valid_semver_identifiers(prerelease, prerelease=True):
+        return False
+    return CORE_VERSION_RE.fullmatch(core) is not None
+
+
 REQUIRED_SOURCES = {
     "bin/cosh-cli",
     "bin/cosh",
@@ -91,7 +116,7 @@ def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> 
     workspace = cargo.get("workspace")
     package = workspace.get("package") if isinstance(workspace, dict) else None
     source_version = package.get("version") if isinstance(package, dict) else None
-    if not isinstance(source_version, str) or SEMVER.fullmatch(source_version) is None:
+    if not is_semver(source_version):
         raise SystemExit(f"ERROR: {root / 'Cargo.toml'} has no valid workspace version")
     verify_lockfile(root, workspace_member_names(root, workspace), source_version)
 
@@ -114,7 +139,7 @@ def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> 
         if isinstance(contract_spec, dict)
         else None
     )
-    if not isinstance(minimum_version, str) or SEMVER.fullmatch(minimum_version) is None:
+    if not is_semver(minimum_version):
         raise SystemExit(
             f"ERROR: {contract_path} has no valid component.contract.min_anolisa_version"
         )
