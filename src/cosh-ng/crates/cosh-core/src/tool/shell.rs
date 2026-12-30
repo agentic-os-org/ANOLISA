@@ -284,7 +284,10 @@ fn format_shell_output(output: crate::process::BoundedOutput) -> ToolResult {
              chunks.]\n\n"
         ));
     }
-    if truncated || output.drain_timed_out {
+    let has_output = !stdout.is_empty() || !stderr.is_empty();
+    if truncated || output.drain_timed_out || (has_output && !output.status.success()) {
+        // The provider message has no error flag, so this text is the only
+        // place the model can learn that the command failed.
         result_text.push_str(&format!("[exit code: {exit_code}]\n"));
     }
     if !stdout.is_empty() {
@@ -522,6 +525,40 @@ mod tests {
         assert!(result.is_error);
     }
 
+    /// The provider message carries only the text, so a failure that printed
+    /// something must state its status there, ahead of the output the
+    /// engine-level truncator may cut.
+    #[tokio::test]
+    async fn shell_failure_with_output_reports_exit_code_first() {
+        for (command, expected) in [
+            (
+                "echo out; echo err >&2; exit 3",
+                "[exit code: 3]\nout\n\n[stderr]\nerr\n",
+            ),
+            // Death by signal has no exit code; `run_command` prints -1 too.
+            ("echo out; kill -9 $$", "[exit code: -1]\nout\n"),
+            // Already reported before: must not be printed twice.
+            ("exit 3", "(exit code: 3)"),
+        ] {
+            let result = ShellTool
+                .invoke(serde_json::json!({"command": command}), &test_ctx())
+                .await
+                .unwrap();
+            assert!(result.is_error, "{command}");
+            assert_eq!(result.output, expected, "{command}");
+        }
+
+        let success = ShellTool
+            .invoke(
+                serde_json::json!({"command": "echo out; echo err >&2"}),
+                &test_ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(!success.is_error);
+        assert_eq!(success.output, "out\n\n[stderr]\nerr\n");
+    }
+
     #[tokio::test]
     async fn shell_stderr() {
         let tool = ShellTool;
@@ -599,6 +636,7 @@ mod tests {
             "expected truncation notice, got: {head}"
         );
         assert!(result.output.contains("tail -c"));
+        assert_eq!(result.output.matches("[exit code: ").count(), 1);
         // The tool hands the engine the full collected head (each pipe is
         // capped at MAX_PIPE_OUTPUT_BYTES) and lets the engine-level
         // truncator apply the context budget uniformly.
