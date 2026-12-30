@@ -482,15 +482,15 @@ def _relocate_evidence(
                 continue
 
 
-def _trace_identities(root: str, link: str) -> Iterator[PurePath | tuple[int, int]]:
-    """Always compare map paths, plus the file ID for available local traces."""
+def _evidence_identities(root: str, link: str, prefix: str) -> Iterator[PurePath | tuple[int, int]]:
+    """Compare map paths and, for local evidence, the underlying files."""
     recorded = _recorded_path(link)
     path = recorded if recorded.is_absolute() else Path(link)
     yield path
 
-    # Only the runner's own layout has a single name beside the checkpoint.
-    # Do not probe arbitrary paths recorded for external or foreign traces.
-    if path.name != link or link == "..":
+    # Only inspect files next to the checkpoint or directly in sessions/.
+    # External references and paths from another platform stay path-only.
+    if not path.name or path.name == ".." or link != prefix + path.name:
         return
     try:
         info = os.stat(os.path.join(root, link))
@@ -861,24 +861,26 @@ def load_resume_state(
         ]
 
     _relocate_evidence(root, recorded_dir, retained_entries)
-    # Compare the links the session map will publish. A moved batch can
-    # collapse two different recorded paths onto the same local trace.
+    # Relocating a batch can collapse two recorded paths onto one file.
     owners: dict[PurePath | tuple[int, int], tuple[str, int]] = {}
     trace_root = os.path.join(os.path.abspath(root), "")
     for entry in retained_entries:
         trial = entry["trial"]
-        trace = trial.get("trace_file")
-        if trial.get("error") or not isinstance(trace, str) or not trace:
+        if trial.get("error"):
             continue
-        link = _session_map_path(trace, trace_root)
         owner = (entry["task_id"], trial["trial"])
-        for identity in _trace_identities(trace_root, link):
-            if identity in owners:
-                raise ValueError(
-                    f"{source_path}: trace_file {link!r} is shared by "
-                    f"{owners[identity]!r} and {owner!r}. Restore the original trials."
-                )
-            owners[identity] = owner
+        for field, prefix in (("trace_file", ""), ("session_archive_file", "sessions/")):
+            value = trial.get(field)
+            if not isinstance(value, str) or not value:
+                continue
+            link = _session_map_path(value, trace_root)
+            for identity in _evidence_identities(trace_root, link, prefix):
+                previous = owners.setdefault(identity, owner)
+                if previous != owner:
+                    raise ValueError(
+                        f"{source_path}: {field} {link!r} is shared by "
+                        f"{previous!r} and {owner!r}. Restore the original trials."
+                    )
     return retained_entries, pending_trials_by_task
 
 

@@ -602,21 +602,24 @@ def test_resume_rejects_inconsistent_completed_runs(tmp_path, count):
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("other_task", [False, True])
 @pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
-def test_resume_cannot_credit_the_same_trace_twice(
-    tmp_path: Path, legacy: bool, other_task: bool, alias: str
+@pytest.mark.parametrize("field", ["trace_file", "session_archive_file"])
+def test_resume_cannot_credit_the_same_file_twice(
+    tmp_path: Path, legacy: bool, other_task: bool, alias: str, field: str
 ) -> None:
     previous = tmp_path / "old"
-    trace = tmp_path / "T001_a.jsonl"
+    folder = Path("sessions") if field == "session_archive_file" else Path()
+    trace = tmp_path / folder / "T001_a.jsonl"
+    trace.parent.mkdir(exist_ok=True)
     trace.write_text('{"type":"trace_start"}\n', encoding="utf-8")
-    other = trace if alias == "same" else tmp_path / "T001_b.jsonl"
+    other = trace if alias == "same" else trace.with_name("T001_b.jsonl")
     if alias == "hardlink":
         other.hardlink_to(trace)
     elif alias == "symlink":
         other.symlink_to(trace.name)
-    first = _trial_entry("T001", 1, trace_file=str(previous / trace.name))
-    second = _trial_entry(
-        "T002" if other_task else "T001", 1 if other_task else 2, trace_file=str(other)
-    )
+    first = _trial_entry("T001", 1)
+    second = _trial_entry("T002" if other_task else "T001", 1 if other_task else 2)
+    first["trial"][field] = str(previous / folder / trace.name)
+    second["trial"][field] = str(other)
     if legacy:
         batch_resume.atomic_write_json(tmp_path / "session_map.json", {"trace_dir": str(previous)})
         rows = [{"task_id": "T001", "trials": [first["trial"]]}]
@@ -636,7 +639,7 @@ def test_resume_cannot_credit_the_same_trace_twice(
                 "entries": [first, second],
             },
         )
-    with pytest.raises(ValueError, match="trace_file.*T001"):
+    with pytest.raises(ValueError, match=f"{field}.*T001"):
         batch_resume.load_resume_state(tmp_path, ["T001", "T002"], 2)
 
 
@@ -655,7 +658,12 @@ def test_resume_keeps_distinct_files_with_identical_contents(tmp_path: Path) -> 
     for number in (1, 2):
         trace = tmp_path / f"T001_{number}.jsonl"
         trace.write_text('{"type":"trace_start"}\n', encoding="utf-8")
-        trials.append(_trial_entry("T001", number, trace_file=str(trace))["trial"])
+        archive = tmp_path / "sessions" / f"T001_{number}.session.jsonl"
+        archive.parent.mkdir(exist_ok=True)
+        archive.write_text("{}\n", encoding="utf-8")
+        row = _trial_entry("T001", number, trace_file=str(trace), session_archive_file=str(archive))["trial"]
+        row["session_origin_file"] = "reused-worker-path.jsonl"
+        trials.append(row)
     batch_resume.atomic_write_json(
         tmp_path / "batch_results.json", [{"task_id": "T001", "trials": trials}]
     )

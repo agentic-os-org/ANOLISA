@@ -506,6 +506,25 @@ def find_pairs(run_dir: Path, *, csv_inputs: set[Path] | None = None):
     return pairs
 
 
+def _shared_pair_files(pairs: list[tuple]) -> set[Path]:
+    """Find complete pairs that reuse evidence under different names."""
+    seen: dict[tuple[int, int], Path] = {}
+    shared: set[Path] = set()
+    for _, session, trace in pairs:
+        if session is None or trace is None:
+            continue
+        for path in (session, trace):
+            info = path.stat()
+            if not info.st_ino:
+                continue
+            key = (info.st_dev, info.st_ino)
+            if key in seen:
+                shared.update((seen[key], path))
+            else:
+                seen[key] = path
+    return shared
+
+
 def _check_csv_target(
     target: Path, display_name: str, sources: set[Path], ap: argparse.ArgumentParser
 ) -> os.stat_result | None:
@@ -648,6 +667,7 @@ def main():
     for run_dir in runs:
         try:
             pairs = find_pairs(run_dir, csv_inputs=sources if csv_target is not None else None)
+            shared = _shared_pair_files(pairs)
         except OSError as exc:
             ap.error(f"cannot scan run {run_dir}: {exc}")
         if not pairs:
@@ -669,7 +689,12 @@ def main():
                 rows.append((run_dir.name, stem, srow, None, "missing_trace"))
                 continue
             trow = trace_totals(trace, turns=turns)
-            if not srow["has_usage_evidence"] or not trow["has_usage_evidence"]:
+            if (
+                sess in shared
+                or trace in shared
+                or not srow["has_usage_evidence"]
+                or not trow["has_usage_evidence"]
+            ):
                 summary["insufficient_evidence"] += 1
                 rows.append((run_dir.name, stem, srow, trow, "insufficient_evidence"))
                 continue

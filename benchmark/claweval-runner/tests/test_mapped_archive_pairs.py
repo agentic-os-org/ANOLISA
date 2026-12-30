@@ -221,6 +221,41 @@ def test_same_stem_pair_needs_no_worker_suffix(tmp_path):
     assert row["status"] == "ok"
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("shared", ["session", "trace"])
+def test_audit_cannot_confirm_two_pairs_from_one_file(tmp_path, mapped, shared):
+    run = _mapped(tmp_path)
+    first = run / "sessions/T001_t1_saved.session.jsonl"
+    trace = run / "T001_converted.jsonl"
+    if not mapped:
+        trace = trace.rename(run / "T001_t1_saved.jsonl")
+    second = run / "sessions/T001_t2_other.session.jsonl"
+    other = run / ("T001_other.jsonl" if mapped else "T001_t2_other.jsonl")
+    if shared == "session":
+        second.hardlink_to(first)
+        _trace(other)
+    else:
+        _session(second)
+        other.symlink_to(trace.name)
+    if mapped:
+        mapping = run / "session_map.json"
+        data = json.loads(mapping.read_bytes())
+        data["entries"].append({
+            "task_id": "T001", "trial": 2, "session_file": f"sessions/{second.name}",
+            "trace_file": other.name,
+        })
+        mapping.write_text(json.dumps(data), encoding="utf-8")
+    _session(run / "sessions/independent.session.jsonl")
+    _trace(run / "independent.jsonl")
+
+    rows = {row["trial"]: row for row in _rows(run)}
+    assert rows.pop("independent")["status"] == "ok"
+    assert set(rows) == {trace.stem, other.stem}
+    for row in rows.values():
+        assert row["status"] == "insufficient_evidence"
+        assert row["session_input"] == row["trace_input"] == "11"
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)
