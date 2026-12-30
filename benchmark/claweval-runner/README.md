@@ -542,6 +542,12 @@ agent runs stop the trial before grading. The error names the affected list
 and shows the upload count. After fixing the transfer, use
 `--resume-from DIR --retry-failed` to retry failed batch trials.
 
+ClawEval rejects sandbox replies with duplicate JSON keys, non-finite
+numbers or decimals that would change value when saved. Check the
+container response before retrying. Snapshot writes reject non-finite
+numbers before replacing the JSON file. Phase 2 also checks both batch
+artifacts for non-finite numbers, including fields outside the scores.
+
 A sandbox timeout returns `exit_code: -1` even under HTTP 200. If a command
 in `env_snapshot_commands` times out, is terminated by a signal (negative
 return code) or loses its response, the grader leaves the trace unchanged

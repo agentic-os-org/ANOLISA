@@ -33,6 +33,7 @@ import httpx
 
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
+from .json_validation import loads_for_rewrite
 from .sandbox_helpers import resolve_sandbox_image
 from .snapshot_images import sandbox_reference_paths
 from .worker_paths import has_control_chars, validate_dir_path, validate_file_path
@@ -52,7 +53,7 @@ def _atomic_write_json(path: Path, payload: object) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+            json.dump(payload, f, indent=2, ensure_ascii=False, allow_nan=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
@@ -83,7 +84,7 @@ def _decode_json_object(resp: httpx.Response, endpoint: str) -> tuple[dict | Non
     """Decode *resp* as a JSON dict and surface HTTP >= 400 or schema errors cleanly."""
     status_code = getattr(resp, "status_code", 200)
     try:
-        payload = resp.json()
+        payload = loads_for_rewrite(resp.content)
     except Exception as exc:
         if isinstance(status_code, int) and status_code >= 400:
             return None, f"{endpoint} returned HTTP {status_code}: {exc}"

@@ -40,8 +40,10 @@ from urllib.parse import urlsplit
 from mcp.types import ImageContent, TextContent
 
 if __package__:
+    from .json_validation import loads_for_rewrite
     from .worker_paths import has_control_chars, validate_file_path
 else:  # Also support running mcp_sandbox_tools.py directly.
+    from json_validation import loads_for_rewrite
     from worker_paths import (  # type: ignore[no-redef]
         has_control_chars,
         validate_file_path,
@@ -184,8 +186,8 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
             with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
-                    body = resp.json()
-                except ValueError:
+                    body = loads_for_rewrite(resp.content)
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     snippet = (resp.text or "").strip()[:_MAX_ERROR_BODY_CHARS]
                     return json.dumps(
                         {
@@ -195,6 +197,10 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                             )
                         }
                     )
+                except (ValueError, RecursionError):
+                    return json.dumps({
+                        "error": f"Invalid container JSON (HTTP {resp.status_code})"
+                    })
                 if resp.status_code >= 400:
                     if isinstance(body, dict) and body.get("error"):
                         return json.dumps(body, ensure_ascii=False, indent=2)
@@ -260,8 +266,8 @@ def _build_media_result(raw: str) -> list | None:
         (index, timestamp, mime_type, frame_count, ...).
     """
     try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        data = loads_for_rewrite(raw)
+    except (ValueError, TypeError, RecursionError):
         return None
 
     if not isinstance(data, dict):
@@ -344,8 +350,8 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
     if isinstance(max_frames, bool) or not isinstance(max_frames, int):
         return None
     try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        data = loads_for_rewrite(raw)
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -386,8 +392,8 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
 def _format_browser_screenshot_result(raw: str) -> list:
     """Format a BrowserScreenshot container response as MCP content blocks."""
     try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        data = loads_for_rewrite(raw)
+    except (ValueError, TypeError, RecursionError):
         return [TextContent(type="text", text=raw)]
 
     if not isinstance(data, dict):
