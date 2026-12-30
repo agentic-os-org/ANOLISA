@@ -32,8 +32,57 @@ validate_token_ttl() {
   fi
 }
 
+UNICODE_SPACES=$'\xc2\x85\n\xc2\xa0\n\xe1\x9a\x80\n\xe2\x80\x80\n\xe2\x80\x81\n\xe2\x80\x82\n\xe2\x80\x83\n\xe2\x80\x84\n\xe2\x80\x85\n\xe2\x80\x86\n\xe2\x80\x87\n\xe2\x80\x88\n\xe2\x80\x89\n\xe2\x80\x8a\n\xe2\x80\xa8\n\xe2\x80\xa9\n\xe2\x80\xaf\n\xe2\x81\x9f\n\xe3\x80\x80'
+
+has_control_or_space_chars() {
+  local value="$1"
+  local LC_ALL=C
+  [[ "$value" == *[$'\x01'-$'\x20'$'\x7f']* ]] && return 0
+  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+  local i=0 len=${#value} byte need=0 first_need=0 lead=""
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in
+        [$'\x80'-$'\xbf']) ;;
+        *) return 0 ;;
+      esac
+      if [ "$first_need" -eq 1 ]; then
+        case "$lead" in
+          $'\xe0') [[ "$byte" == [$'\xa0'-$'\xbf'] ]] || return 0 ;;
+          $'\xed') [[ "$byte" == [$'\x80'-$'\x9f'] ]] || return 0 ;;
+          $'\xf0') [[ "$byte" == [$'\x90'-$'\xbf'] ]] || return 0 ;;
+          $'\xf4') [[ "$byte" == [$'\x80'-$'\x8f'] ]] || return 0 ;;
+        esac
+        first_need=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x20'-$'\x7e']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lead=$byte; first_need=1 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lead=$byte; first_need=1 ;;
+        $'\xf0') need=3; lead=$byte; first_need=1 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lead=$byte; first_need=1 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] || return 0
+  local sequence
+  while IFS= read -r sequence; do
+    [[ "$value" == *"$sequence"* ]] && return 0
+  done <<< "$UNICODE_SPACES"
+  return 1
+}
+
 validate_token() {
-  if [ -z "$1" ] || [[ $1 == *[[:space:][:cntrl:]]* ]]; then
+  if [ -z "$1" ] || has_control_or_space_chars "$1"; then
     printf 'Failed to obtain valid IMDSv2 token\n' >&2
     return 1
   fi
@@ -42,7 +91,7 @@ validate_token() {
 has_invalid_url_chars() {
   local url="$1"
   [[ "$url" == -* ]] ||
-    [[ "$url" == *[[:space:][:cntrl:]]* ]] ||
+    has_control_or_space_chars "$url" ||
     [[ "$url" == *\\* ]]
 }
 
@@ -112,7 +161,7 @@ validate_path() {
       return 1
       ;;
   esac
-  if [[ $path == *[[:space:][:cntrl:]]* || $path == *[?#%]* || $path == *\\* ]]; then
+  if has_control_or_space_chars "$path" || [[ $path == *[?#%]* || $path == *\\* ]]; then
     printf 'Invalid metadata path: %s\n' "$path" >&2
     return 1
   fi

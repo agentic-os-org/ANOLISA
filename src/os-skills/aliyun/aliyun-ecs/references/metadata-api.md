@@ -81,14 +81,14 @@ curl http://100.100.100.200/latest/meta-data/
 ./scripts/get-metadata.sh --v2 instance-id
 ```
 
-路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符、`?`、`#`、`%`、反斜杠或 curl 通配符 `[`、`]`、`{`、`}`；否则脚本在调用 `curl` 前以退出码 2 拒绝。脚本调用 `curl` 时始终传入 `-g`（`--globoff`），因此 `METADATA_BASE` 或 `TOKEN_URL` 中的通配符字符也按字面处理。
+路径必须非空，且不能包含前导 `/`、`..`、空白或控制字符（含 C1 控制字符、Unicode 空白与非法 UTF-8）、`?`、`#`、`%`、反斜杠或 curl 通配符 `[`、`]`、`{`、`}`；否则脚本在调用 `curl` 前以退出码 2 拒绝。脚本调用 `curl` 时始终传入 `-g`（`--globoff`），因此 `METADATA_BASE` 或 `TOKEN_URL` 中的通配符字符也按字面处理。
 
 ```bash
 # 路径中的通配符字符会在请求前被拒绝
 ./scripts/get-metadata.sh 'foo[1-2]'   # exit 2: Invalid metadata path
 ```
 
-脚本调用 `curl` 时始终使用 `--noproxy '*'` 绕过环境代理并限制连接/总超时（`CONNECT_TIMEOUT` 默认 `2`、`MAX_TIME` 默认 `5`，均须为正整数），会自动去除 `METADATA_BASE` 末尾 `/`（为空时退出码 2）；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝，URL 始终位于 `--` 之后；`--v2` 模式还会校验 `TOKEN_URL` 为 `http://` 或 `https://` URL（V1 忽略未使用的 `TOKEN_URL`）并校验 `TOKEN_TTL` 为 `1`–`21600` 的整数，若 token 请求失败或未取得有效单行 token（响应在行尾换行之外还含多余换行或空行时同样视为无效），则打印 `Failed to obtain valid IMDSv2 token` 并以退出码 1 失败且不降级为 V1。
+脚本调用 `curl` 时始终使用 `--noproxy '*'` 绕过环境代理并限制连接/总超时（`CONNECT_TIMEOUT` 默认 `2`、`MAX_TIME` 默认 `5`，均须为正整数），会自动去除 `METADATA_BASE` 末尾 `/`（为空时退出码 2）；`METADATA_BASE` 必须是 `http://` 或 `https://` URL，选项形式、空白/控制字符（含 C1 控制字符、Unicode 空白与非法 UTF-8）、反斜杠以及 `?`/`#` 会在调用 `curl` 前以退出码 2 拒绝，URL 始终位于 `--` 之后；`--v2` 模式还会校验 `TOKEN_URL` 为 `http://` 或 `https://` URL（V1 忽略未使用的 `TOKEN_URL`）并校验 `TOKEN_TTL` 为 `1`–`21600` 的整数，若 token 请求失败或未取得有效单行 token（响应在行尾换行之外还含多余换行、空行、C1 控制字符、Unicode 空白或非法 UTF-8 时同样视为无效），则打印 `Failed to obtain valid IMDSv2 token` 并以退出码 1 失败且不降级为 V1。
 
 ---
 
