@@ -162,7 +162,7 @@ print_install_hint() {
     if [ ${#MISSING[@]} -gt 0 ]; then
         echo "  sudo $PKG_MGR install -y ${MISSING[*]}"
     fi
-    if [ "$BUILD_DIR_MISSING" = true ] && ! contains_package "$DEVEL_PKG" "${MISSING[@]}"; then
+    if [ "$BUILD_DIR_MISSING" = true ] && [ "$BUILD_DIR_INVALID" = false ] && ! contains_package "$DEVEL_PKG" "${MISSING[@]}"; then
         echo "  sudo $PKG_MGR install -y $DEVEL_PKG"
     fi
 }
@@ -192,7 +192,7 @@ else
         echo "    - $GCC_ERROR"
         echo "      Check which gcc is selected on PATH."
     fi
-    if [ ${#MISSING[@]} -gt 0 ] || [ "$BUILD_DIR_MISSING" = true ]; then
+    if [ ${#MISSING[@]} -gt 0 ] || { [ "$BUILD_DIR_MISSING" = true ] && [ "$BUILD_DIR_INVALID" = false ]; }; then
         echo ""
         echo -e "${YELLOW}To install missing packages, run:${NC}"
         echo ""
