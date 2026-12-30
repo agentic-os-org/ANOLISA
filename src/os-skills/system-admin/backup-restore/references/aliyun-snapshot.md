@@ -400,7 +400,18 @@ echo "[OK] 挂载请求已提交。确认云盘 $NEW_DISK_ID 已挂载到实例�
 
 镜像包含系统盘 + 所有数据盘快照，可用于创建完全相同的新实例。
 
+从 `backup-restore` 技能目录运行。请先确认地域和实例。只有 [CreateImage](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createimage) 命令成功且返回有效的镜像 ID 时，才查询镜像状态。提交后仍需等待镜像可用。
+
 ```bash
+set -euo pipefail
+: "${REGION:?请先确认地域}" "${INSTANCE_ID:?请先确认实例 ID}"
+if ! command -v python3 >/dev/null ||
+    [[ ! -f scripts/ecs_backup_id.py || ! -r scripts/ecs_backup_id.py ||
+       ! -f scripts/json_get.py || ! -r scripts/json_get.py ]]; then
+    echo "请安装 Python 3 并从 backup-restore 技能目录运行" >&2
+    exit 1
+fi
+
 IMAGE_NAME="image-$(hostname)-$(date +%Y%m%d)"
 
 echo "即将基于当前实例创建整机镜像（含系统盘快照）"
@@ -410,13 +421,16 @@ echo "确认执行？[y/N]"
 read -r CONFIRM
 [ "$CONFIRM" != "y" ] && echo "已取消" && exit 0
 
-IMAGE_RESULT=$(aliyun ecs CreateImage \
+IMAGE_ID=$(aliyun ecs CreateImage \
     --region "$REGION" \
     --InstanceId "$INSTANCE_ID" \
     --ImageName "$IMAGE_NAME" \
-    --Description "整机备份 $(date '+%Y-%m-%d %H:%M:%S')")
+    --Description "整机备份 $(date '+%Y-%m-%d %H:%M:%S')" \
+    | python3 -B scripts/ecs_backup_id.py CreateImage) || {
+    echo "无法确认镜像创建请求，请先核对实例 $INSTANCE_ID 的镜像 $IMAGE_NAME" >&2
+    exit 1
+}
 
-IMAGE_ID=$(echo "$IMAGE_RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['ImageId'])")
 echo "[OK] 镜像创建请求已提交"
 echo "  镜像 ID：$IMAGE_ID（创建完成前状态为 Creating）"
 
@@ -432,9 +446,18 @@ aliyun ecs DescribeImages \
 
 ## 快照跨地域复制
 
-用于异地容灾备份：
+从 `backup-restore` 技能目录运行。请将示例值替换为已确认的源快照和目标地域。[CopySnapshot](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-copysnapshot) 返回目标快照 ID 后，仍需在目标地域核对复制状态。
 
 ```bash
+set -euo pipefail
+: "${REGION:?请先确认源地域}"
+if ! command -v python3 >/dev/null ||
+    [[ ! -f scripts/ecs_backup_id.py || ! -r scripts/ecs_backup_id.py ||
+       ! -f scripts/json_get.py || ! -r scripts/json_get.py ]]; then
+    echo "请安装 Python 3 并从 backup-restore 技能目录运行" >&2
+    exit 1
+fi
+
 SOURCE_SNAPSHOT_ID="s-bp1xxxxxxxxxxxx"
 TARGET_REGION="cn-beijing"
 
@@ -443,16 +466,21 @@ echo "跨地域复制会产生额外费用，确认执行？[y/N]"
 read -r CONFIRM
 [ "$CONFIRM" != "y" ] && echo "已取消" && exit 0
 
-COPY_RESULT=$(aliyun ecs CopySnapshot \
+COPY_NAME="cross-region-$(date +%Y%m%d)"
+COPY_ID=$(aliyun ecs CopySnapshot \
     --region "$REGION" \
     --SnapshotId "$SOURCE_SNAPSHOT_ID" \
     --DestinationRegionId "$TARGET_REGION" \
-    --DestinationSnapshotName "cross-region-$(date +%Y%m%d)" \
-    --DestinationSnapshotDescription "跨地域复制 $(date '+%Y-%m-%d %H:%M:%S')")
+    --DestinationSnapshotName "$COPY_NAME" \
+    --DestinationSnapshotDescription "跨地域复制 $(date '+%Y-%m-%d %H:%M:%S')" \
+    | python3 -B scripts/ecs_backup_id.py CopySnapshot) || {
+    echo "无法确认快照 $SOURCE_SNAPSHOT_ID 的复制请求，请先核对 $TARGET_REGION 中的 $COPY_NAME" >&2
+    exit 1
+}
 
 echo "[OK] 跨地域复制已提交"
 echo "  目标地域：$TARGET_REGION"
-echo "$COPY_RESULT" | python3 -c "import sys,json; d=json.load(sys.stdin); print(f'  目标快照 ID：{d.get(\"SnapshotId\", \"见返回结果\")}')" 2>/dev/null || true
+echo "  目标快照 ID：$COPY_ID"
 ```
 
 ---
