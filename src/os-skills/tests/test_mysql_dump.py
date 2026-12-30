@@ -152,3 +152,82 @@ class MysqlDumpTests(unittest.TestCase):
         self.assertEqual(args[:2], [defaults, "--single-transaction"])
         self.assertIn("--source-data=2", args)
         self.assertIn("--set-gtid-purged=OFF", args)
+
+    def test_truncated_or_malformed_completion_footer_is_rejected(self):
+        stub = self.root / "mysqldump"
+        stub.write_text(
+            "#!/bin/bash\n"
+            'printf "INSERT INTO items VALUES (42);\\n%s" "$FOOTER"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+
+        def run_with_footer(footer):
+            return subprocess.run(
+                ["bash", str(SCRIPT), "gtid", "sales"],
+                cwd=self.out,
+                env={
+                    "PATH": f"{self.root}:/usr/bin:/bin",
+                    "FOOTER": footer,
+                },
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+
+        bad_footers = (
+            "-- Dump completed on ",
+            "-- Dump completed on 202",
+            "-- Dump completed on 2026-01-",
+            "-- Dump completed on 2026-01-01 12:3",
+            "-- Dump completed on 2026-01-01 12:34:5\n",
+            "-- Dump completed on 2026-01-01 trailing\n",
+            "-- Dump completed on 2026-13-01 00:00:00\n",
+            "-- Dump completed on 2026-02-29 00:00:00\n",
+            "-- Dump completed on 2026-04-31 00:00:00\n",
+            "-- Dump completed on 2026-01-01 25:00:00\n",
+        )
+        for footer in bad_footers:
+            with self.subTest(bad_footer=footer):
+                result = run_with_footer(footer)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("missing completion footer", result.stderr)
+                self.assertEqual(list(self.out.iterdir()), [])
+
+        # Embedded NUL after an otherwise valid timestamp must also be rejected.
+        stub.write_text(
+            "#!/bin/bash\n"
+            'printf "INSERT INTO items VALUES (42);\\n-- Dump completed on 2026-04-14 09:05:01\\0bad\\n"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        nul_result = run_with_footer("")
+        self.assertEqual(nul_result.returncode, 1, nul_result.stdout + nul_result.stderr)
+        self.assertEqual(nul_result.stdout, "")
+        self.assertIn("missing completion footer", nul_result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        stub.write_text(
+            "#!/bin/bash\n"
+            'printf "INSERT INTO items VALUES (42);\\n%s" "$FOOTER"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+
+        good_footers = (
+            "-- Dump completed on 2026-01-01\n",
+            "-- Dump completed on 2026-01-01",
+            "-- Dump completed on 2026-01-01\r\n",
+            "-- Dump completed on 2024-02-29 12:00:00\n",
+            "-- Dump completed on 2026-04-14  9:05:01\n",
+            "-- Dump completed on 2026-04-14 09:05:01\r\n",
+            "-- Dump completed on 2026-12-31 23:59:59\n",
+        )
+        for idx, footer in enumerate(good_footers, 1):
+            with self.subTest(good_footer=footer):
+                result = run_with_footer(footer)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                published = self.out / result.stdout.rstrip("\n")
+                self.assertTrue(published.is_file())
+                self.assertEqual(len(list(self.out.iterdir())), idx)

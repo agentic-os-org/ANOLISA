@@ -135,8 +135,31 @@ build_dump_args() {
 }
 
 verify_footer() {
-    # Let grep drain the pipe so pipefail can report errors from tail.
-    if ! tail -n 1 -- "$tmp" | grep '^-- Dump completed on ' >/dev/null; then
+    local footer year month day max_day cr=$'\r'
+    # Let grep drain the pipe so pipefail can report errors from tail, and
+    # force text mode (-a) so a NUL byte after the timestamp cannot match.
+    # Allow a single optional trailing CR for CRLF client output.
+    if ! footer=$(tail -n 1 -- "$tmp" | LC_ALL=C grep -aE "^-- Dump completed on [0-9]{4}-[0-9]{2}-[0-9]{2}([[:blank:]]+([01]?[0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60))?${cr}?$"); then
+        echo 'mysql_dump: missing completion footer' >&2
+        exit 1
+    fi
+    footer=${footer%"$cr"}
+    footer=${footer#'-- Dump completed on '}
+    footer=${footer%%[[:blank:]]*}
+    IFS=- read -r year month day <<< "$footer"
+    case "$month" in
+        01|03|05|07|08|10|12) max_day=31 ;;
+        04|06|09|11)          max_day=30 ;;
+        02)
+            if (( (10#$year % 4 == 0 && 10#$year % 100 != 0) || 10#$year % 400 == 0 )); then
+                max_day=29
+            else
+                max_day=28
+            fi
+            ;;
+        *) max_day=0 ;;
+    esac
+    if (( 10#$day < 1 || 10#$day > max_day )); then
         echo 'mysql_dump: missing completion footer' >&2
         exit 1
     fi
