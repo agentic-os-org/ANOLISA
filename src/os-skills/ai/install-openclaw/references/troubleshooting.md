@@ -6,8 +6,9 @@ Use this when non-interactive OpenClaw installation or Alibaba Cloud Model Studi
 
 If you link `scripts/install-openclaw.sh` into a directory on `PATH` as
 `install-openclaw`, run `install-openclaw --help` to verify the link offline.
-The wrapper uses `readlink -f` to find its target. Keep `install_openclaw.py`
-beside the original wrapper.
+The wrapper follows each link with plain `readlink`. Keep `install_openclaw.py`
+beside the original wrapper. If the wrapper cannot locate itself, check that
+the chain reaches a regular file within 40 links.
 
 If the script reports `OpenClaw config busy`, wait until the other installer
 finishes before retrying. If it reports `Cannot lock OpenClaw config`, check
