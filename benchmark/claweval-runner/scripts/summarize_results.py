@@ -170,9 +170,15 @@ def resolve_input(args) -> Path:
     sys.exit(1)
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def load_data(path):
     with open(path, encoding="utf-8-sig") as f:
-        return json.load(f, object_pairs_hook=unique_batch_fields)
+        return json.load(
+            f, object_pairs_hook=unique_batch_fields, parse_constant=_reject_constant
+        )
 
 
 def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -> dict:
@@ -193,7 +199,11 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     for rp in rd.glob("*.json"):
         try:
             with open(rp, encoding="utf-8-sig") as f:
-                report = json.load(f, object_pairs_hook=unique_batch_fields)
+                report = json.load(
+                    f,
+                    object_pairs_hook=unique_batch_fields,
+                    parse_constant=_reject_constant,
+                )
             if not isinstance(report, dict):
                 continue
             if "trace_file" not in report:

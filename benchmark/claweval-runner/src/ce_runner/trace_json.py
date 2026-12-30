@@ -31,12 +31,18 @@ from typing import Any, BinaryIO
 _UTF8_BOM = b"\xef\xbb\xbf"
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def parse_trace_event(raw_line: bytes) -> dict[str, Any] | None:
     """Return the JSON object on one trace line, dropping a leading UTF-8 BOM."""
     if raw_line.startswith(_UTF8_BOM):
         raw_line = raw_line[len(_UTF8_BOM):]
     try:
-        event = json.loads(raw_line.decode("utf-8"))
+        event = json.loads(
+            raw_line.decode("utf-8"), parse_constant=_reject_constant
+        )
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None

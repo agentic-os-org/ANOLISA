@@ -170,6 +170,10 @@ def validate_grader_file_path(raw_path: str | os.PathLike[str], *, label: str, m
     return candidate
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def load_env_snapshot_file(raw_path: str | os.PathLike[str], *, label: str = "--env-snapshot") -> dict[str, Any]:
     """Validate and load a JSON object from ``--env-snapshot``."""
     snapshot_path = validate_grader_file_path(raw_path, label=label, must_exist=True)
@@ -186,7 +190,9 @@ def load_env_snapshot_file(raw_path: str | os.PathLike[str], *, label: str = "--
 
     try:
         with open(snapshot_path, encoding="utf-8-sig") as handle:
-            payload = json.load(handle, object_pairs_hook=unique_fields)
+            payload = json.load(
+                handle, object_pairs_hook=unique_fields, parse_constant=_reject_constant
+            )
     except RecursionError as exc:
         raise ValueError(
             f"Failed to read {label} {snapshot_path}: JSON nesting exceeds the decoder limit"

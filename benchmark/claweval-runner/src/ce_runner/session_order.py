@@ -175,6 +175,10 @@ def active_entries(
     yield from reversed(branch)
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
 def decode_event(line: str, line_number: int) -> Any:
     """Reject repeated fields before a session or trace loses evidence."""
 
@@ -185,7 +189,9 @@ def decode_event(line: str, line_number: int) -> Any:
             raise InvalidHistory(f"Duplicate JSON field at line {line_number}")
         return fields
 
-    return json.loads(line, object_pairs_hook=unique_fields)
+    return json.loads(
+        line, object_pairs_hook=unique_fields, parse_constant=_reject_constant
+    )
 
 
 def decode_session_event(line: str, line_number: int) -> Any:
