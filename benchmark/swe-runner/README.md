@@ -801,8 +801,10 @@ launch-time error classification, prompt and skill resource resolution
 (`resolve_builtin_skill_path`, `resolve_custom_prompt_path`, and
 `validate_prompt_resources`) rejects non-directory skill subdirectories,
 directory file targets, and in-bounds broken symlinks, `write_input_manifest`
-rejects file/directory collisions under `input-manifests` before running git
-metadata probes, `load_dataset` validates local broken symlinks and `*/.` /
+rejects file/directory collisions under `input-manifests` and refuses symlinks
+or Windows junctions at the output directory, `input-manifests`, its instance
+directory, or the manifest file before running git metadata probes,
+`load_dataset` validates local broken symlinks and `*/.` /
 `*/..` subset paths and rejects a missing local `.json`, `.jsonl`, or
 `.parquet` path before calling HuggingFace `datasets`, `openclaw_sqlite`
 usage readers (`read_store_usage`, `find_agent_stores`, `read_profiles_usage`,
