@@ -338,7 +338,8 @@ Per-instance result files must stay inside `<output>/run/results/`. Before
 writing a result or mutating `run/preds.json`, the runner validates
 `instance_id` with `ValueError`—rejecting blank or untrimmed values, Unicode
 control characters, backslashes, absolute or Windows drive-qualified paths,
-empty or whitespace-only slash segments, and `.` or `..` traversal segments—and
+empty or whitespace-only slash segments, `.` or `..` traversal segments,
+segments ending with a dot, and Windows-reserved device names—and
 refuses symlinks or junctions at `results/`, nested parent directories, or the
 target JSON file. Standard SWE-bench IDs (for example `django__django-11099` or
 `foo.bar-1_2`) and relative slash-namespaced IDs (for example
@@ -1059,7 +1060,7 @@ Evaluation rejects overflow before replacing the normalized predictions.
 `evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
 `--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
 `--split`, single-component `--run-id` values (no path separators, `..`,
-or surrounding whitespace), and `--namespace` (`none` for local builds, or a
+trailing dots, Windows-reserved device names, or surrounding whitespace), and `--namespace` (`none` for local builds, or a
 valid Docker image namespace with an optional registry `host[:port]` and
 lowercase repository path segments) before creating evaluation logs or
 prediction snapshots.

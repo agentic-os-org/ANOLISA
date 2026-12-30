@@ -27,7 +27,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path
-from swe_runner.common.path_validation import has_control_chars
+from swe_runner.common.path_validation import has_control_chars, is_windows_reserved_name
 
 
 def _path_separators() -> tuple[str, ...]:
@@ -423,10 +423,15 @@ class EvaluationConfig(BaseModel):
             or value in (".", "..")
             or "/" in value
             or "\\" in value
+            or value.endswith(".")
+            or is_windows_reserved_name(value)
         )
         candidate = Path(value) if not invalid else None
         if invalid or candidate is None or candidate.is_absolute() or candidate.name != value or len(candidate.parts) != 1:
-            raise ValueError("must be a single path component without separators or surrounding whitespace")
+            raise ValueError(
+                "must be a single path component without separators, surrounding whitespace, "
+                "trailing dots, or Windows-reserved names"
+            )
         return value
 
     @field_validator("namespace")
