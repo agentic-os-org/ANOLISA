@@ -192,7 +192,7 @@ run_backup() {
     derive_snapshot_lv
     timestamp="$(date +%Y%m%d_%H%M%S)"
     backup_file="${BACKUP_DIR}/${BACKUP_PREFIX}_${timestamp}.tar.gz"
-    $SUDO mkdir -p "$BACKUP_DIR"
+    $SUDO mkdir -p -- "$BACKUP_DIR"
     SETUP_IN_PROGRESS=1
     $SUDO lvcreate -L "$SNAPSHOT_SIZE" -s -n "$SNAPSHOT_NAME" "$SOURCE_LV"
     SNAPSHOT_CREATED=1
@@ -206,7 +206,7 @@ run_backup() {
     # Stage into a private temporary file so a failed tar never publishes a
     # partial archive at the final path. Run tar asynchronously and wait so
     # HUP/INT/TERM traps fire immediately instead of blocking until tar ends.
-    TMP_BACKUP="$($SUDO mktemp "${BACKUP_DIR}/.${BACKUP_PREFIX}_${timestamp}.XXXXXX")"
+    TMP_BACKUP="$($SUDO mktemp -- "${BACKUP_DIR}/.${BACKUP_PREFIX}_${timestamp}.XXXXXX")"
     # Bash gives the asynchronous job its own process group before exec.
     # Defer traps until we have recorded the leader, as for snapshot setup.
     SETUP_IN_PROGRESS=1
