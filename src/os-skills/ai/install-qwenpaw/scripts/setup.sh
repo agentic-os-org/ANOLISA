@@ -172,8 +172,15 @@ if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+# Resolve a linked launcher before looking for the bundled reference files.
+setup_path="${BASH_SOURCE[0]}"
+if [[ -L "$setup_path" ]]; then
+  setup_path="$(python3 -I -c 'from pathlib import Path
+import sys
+print(Path(sys.argv[1]).resolve(strict=True))' "$setup_path")"
+fi
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$setup_path")" && pwd -P)"
+SKILL_DIR="$(CDPATH= cd -P -- "$SCRIPT_DIR/.." && pwd -P)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
