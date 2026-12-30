@@ -279,6 +279,7 @@ class SnapshotRestoreTests(unittest.TestCase):
 
 
 RECORD_ALIYUN_STUB = r"""
+hostname() { echo test-host; }
 aliyun() {
     "$TEST_PYTHON" -c '
 import json, sys
@@ -295,9 +296,11 @@ with open(sys.argv[1], "a", encoding="utf-8") as fh:
         DescribeAutoSnapshotPolicyEx)
             echo 'AutoSnapshotPolicyId | Status'
             ;;
-        CopySnapshot)
-            echo '{"SnapshotId":"s-copied"}'
+        CreateImage|CopySnapshot)
+            printf '%s\n' "$TEST_REPLY"
+            return "$TEST_STATUS"
             ;;
+        DescribeImages) return 0 ;;
         *)
             echo "unexpected api: $2" >&2
             return 2
@@ -338,9 +341,15 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
         *,
         answer: str = "",
         extra_env: dict[str, str] | None = None,
+        standalone: bool = False,
+        with_reader: bool = True,
     ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         script = _extract_bash_block(heading)
+        # Standalone examples must detect pipeline failures on their own.
+        options = "" if standalone else "set -euo pipefail\n"
         with tempfile.TemporaryDirectory() as tmp:
+            if with_reader:
+                Path(tmp, "scripts").symlink_to(DOC.parents[1] / "scripts")
             calls_file = Path(tmp) / "calls.jsonl"
             calls_file.touch()
             env = {
@@ -348,12 +357,15 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
                 "PATH": os.environ["PATH"],
                 "TEST_PYTHON": sys.executable,
                 "CALLS_FILE": str(calls_file),
+                "INSTANCE_ID": "i-local",
+                "TEST_REPLY": '{"SnapshotId":"s-copied"}',
+                "TEST_STATUS": "0",
                 "REGION": "cn-hangzhou",
             }
             if extra_env:
                 env.update(extra_env)
             result = subprocess.run(
-                ["bash", "-c", "set -euo pipefail\n" + RECORD_ALIYUN_STUB + script],
+                ["bash", "-c", options + RECORD_ALIYUN_STUB + script],
                 cwd=tmp,
                 input=answer,
                 capture_output=True,
@@ -368,6 +380,73 @@ class SnapshotPolicyAndCopyCliTests(unittest.TestCase):
                 if line.strip()
             ]
             return result, calls
+
+    SUBMISSIONS = (
+        ("镜像备份（整机备份）", "CreateImage", "ImageId", "m-valid"),
+        ("快照跨地域复制", "CopySnapshot", "SnapshotId", "s-valid"),
+    )
+
+    def test_cancel_or_missing_reader_never_submits_a_request(self) -> None:
+        for heading, action, _, _ in self.SUBMISSIONS:
+            with self.subTest(action=action):
+                result, calls = self._run_section(
+                    heading, answer="n\n", standalone=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [])
+                result, calls = self._run_section(
+                    heading, answer="y\n", standalone=True, with_reader=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("backup-restore", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_unconfirmed_submissions_stop_before_status_queries(self) -> None:
+        for heading, action, field, value in self.SUBMISSIONS:
+            for status, reply in (
+                (9, json.dumps({field: value})),
+                (0, "not JSON"),
+                (0, "{}"),
+                (0, "[]"),
+                (0, json.dumps({field: None})),
+                (0, json.dumps({field: "d-wrong"})),
+                (0, json.dumps({field: value + "\n"})),
+                (0, f'{{"{field}":"{value}","{field}":"{value}"}}'),
+                (0, f'{{"{field}":"{value}","other":NaN}}'),
+            ):
+                with self.subTest(action=action, status=status, reply=reply):
+                    result, calls = self._run_section(
+                        heading,
+                        answer="y\n",
+                        standalone=True,
+                        extra_env={"TEST_REPLY": reply, "TEST_STATUS": str(status)},
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual([call[1] for call in calls], [action])
+                    self.assertNotIn("[OK]", result.stdout)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn("核对", result.stderr)
+
+    def test_confirmed_submissions_report_the_returned_resource(self) -> None:
+        for heading, action, field, value in self.SUBMISSIONS:
+            with self.subTest(action=action):
+                result, calls = self._run_section(
+                    heading,
+                    answer="y\n",
+                    standalone=True,
+                    extra_env={"TEST_REPLY": "\ufeff" + json.dumps({field: value})},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(value, result.stdout)
+                self.assertIn("[OK]", result.stdout)
+                self.assertEqual(calls[0][:2], ["ecs", action])
+                if action == "CreateImage":
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1][:2], ["ecs", "DescribeImages"])
+                    flags = _parse_flags(calls[1][2:])
+                    self.assertEqual(flags.get("--ImageId"), [value])
+                else:
+                    self.assertEqual(len(calls), 1)
 
     def test_create_auto_snapshot_policy_passes_required_region_id(self) -> None:
         result, calls = self._run_section("创建自动快照策略")
