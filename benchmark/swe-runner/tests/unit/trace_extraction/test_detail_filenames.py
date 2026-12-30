@@ -23,12 +23,13 @@ from swe_runner.trace_extraction.export import _detail_filenames, write_trace_an
 
 
 def _traces(root: Path, names: list[str]) -> None:
-    for index, name in enumerate(names):
+    for index, name in enumerate(names, start=1):
         directory = root / name
-        directory.mkdir(parents=True)
-        (directory / "trace1.json").write_text(
-            json.dumps({"session_id": name, "total_input_tokens": index + 1}), encoding="utf-8"
-        )
+        # Case variants can share a directory. Keep both numbered traces and
+        # the original IDs, just as the OpenClaw recorder does.
+        directory.mkdir(parents=True, exist_ok=True)
+        trace = {"source": "openclaw-jsonl", "issue_id": name, "session_id": name, "total_input_tokens": index}
+        (directory / f"trace{index}.json").write_text(json.dumps(trace), encoding="utf-8")
 
 
 def _details(output: Path) -> dict[str, list[dict[str, str]]]:
@@ -47,9 +48,11 @@ def test_distinct_case_details_survive_filename_collisions(tmp_path: Path, names
     write_trace_analysis_csvs(root, output)
     details = _details(output)
     assert len(details) == len(names)
-    assert sorted(rows[0]["用例ID"] for rows in details.values()) == sorted(names)
     assert len({name.casefold() for name in details}) == len(names)
-    assert sorted(int(rows[0]["总输入Token数"]) for rows in details.values()) == [1, 2]
+    assert all(len(rows) == 1 for rows in details.values())
+    assert {rows[0]["用例ID"]: int(rows[0]["总输入Token数"]) for rows in details.values()} == {
+        name: index for index, name in enumerate(names, start=1)
+    }
 
 
 def test_allocation_is_stable_across_exports(tmp_path: Path) -> None:
@@ -65,7 +68,7 @@ def test_allocation_is_stable_across_exports(tmp_path: Path) -> None:
 
 
 def test_generated_names_do_not_overwrite_an_ordinary_name(tmp_path: Path) -> None:
-    digest = sha256("case one".encode()).hexdigest()[:12]
+    digest = sha256(b"case one").hexdigest()[:12]
     ordinary = f"case_one-{digest}"
     root = tmp_path / "traces"
     output = tmp_path / "report"
