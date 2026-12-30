@@ -32,6 +32,9 @@ sudo yum install -y rsync gnupg2
 ### 方法一：完整家目录归档
 
 本示例和自动化用户备份脚本使用 GNU tar，按字面路径排除家目录顶层的缓存、回收站和下载目录。
+归档同时记录 POSIX ACL 和 `user.*` 扩展属性，恢复时一并还原；备份端和恢复端都需要
+支持 `--acls` 和 `--xattrs` 的 GNU tar，文件系统也要支持相应属性。旧归档没有记录的
+属性无法在恢复时补回。
 若 `HOME` 本身是符号链接，直接归档只会保存链接。请先核对目标目录和恢复路径，
 再为本次备份指定实际目录。家目录内部的符号链接仍按链接保存。
 
@@ -57,7 +60,7 @@ TMP_BACKUP=$(mktemp "${DEST}/.home_${USER}_${TIMESTAMP}.XXXXXX")
 trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # 排除缓存、回收站、下载目录（按需调整）
-tar -czf "$TMP_BACKUP" \
+tar -czf "$TMP_BACKUP" --acls --xattrs --xattrs-include='user.*' \
     --no-unquote --anchored --no-wildcards \
     --exclude="$HOME_DIR/.cache" \
     --exclude="$HOME_DIR/.local/share/Trash" \
@@ -110,7 +113,7 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
     trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
     # 在家目录内归档相对路径，读取失败时不要发布残缺的备份
-    tar -czf "$TMP_BACKUP" -- "${files[@]}" || exit $?
+    tar -czf "$TMP_BACKUP" --acls --xattrs --xattrs-include='user.*' -- "${files[@]}" || exit $?
     mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE" || exit 1
     TMP_BACKUP=""
     echo "dotfiles 备份完成：$BACKUP_FILE"
@@ -276,7 +279,7 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
 
     mkdir -p -- "$RESTORE_TO" || exit 1
     stage=$(mktemp -d "$RESTORE_TO/home.XXXXXX") || exit 1
-    tar -xzf "$BACKUP" -C "$stage" || exit 1
+    tar -xzf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C "$stage" || exit 1
 
     printf '已解压到暂存目录：%s\n' "$stage"
     stage=""
@@ -293,7 +296,7 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
         echo "归档校验失败或没有可恢复的条目，未改动现有文件" >&2
         exit 1
     }
-    tar -xzf "$BACKUP" -C / || {
+    tar -xzf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C / || {
         echo "恢复未完成，部分文件可能已被覆盖。排除故障后请重新运行" >&2
         exit 1
     }
@@ -321,10 +324,10 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
         exit 1
     }
     stage=$(mktemp -d) || exit 1
-    tar -xzf "$BACKUP" -C "$stage" || exit 1
+    tar -xzf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C "$stage" || exit 1
 
     # 路径为 .bashrc 等相对家目录的形式
-    tar -xzf "$BACKUP" -C ~ || {
+    tar -xzf "$BACKUP" --acls --xattrs --xattrs-include='user.*' -C ~ || {
         echo "恢复未完成，部分文件可能已被覆盖。排除故障后请重新运行" >&2
         exit 1
     }
@@ -439,7 +442,7 @@ umask 077
 TMP_BACKUP=$(mktemp "${DEST}/.home_${USER}_${TIMESTAMP}.XXXXXX")
 trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
-tar -czf "$TMP_BACKUP" \
+tar -czf "$TMP_BACKUP" --acls --xattrs --xattrs-include='user.*' \
     --no-unquote --anchored --no-wildcards \
     --exclude="$HOME_DIR/.cache" \
     --exclude="$HOME_DIR/.local/share/Trash" \
