@@ -421,9 +421,13 @@ def _join_worker_copies(
         if not isinstance(task, str) or not task or type(trial) is not int or trial < 1:
             continue
         # Batch worker and converter choose independent random suffixes.
+        worker, _, session_suffix = sessions[source][0].rpartition("_")
+        owner, _, trace_suffix = traces[target][0].rpartition("_")
         if (
-            sessions[source][0].rsplit("_", 1)[0] == f"{task}_t{trial}"
-            and traces[target][0].rsplit("_", 1)[0] == task
+            session_suffix
+            and trace_suffix
+            and worker == f"{task}_t{trial}"
+            and owner == task
             and header_tasks.get(target, task) == task
         ):
             # A retry can leave two complete pairs with distinct filenames.

@@ -190,6 +190,37 @@ def test_worker_mapping_needs_a_unique_positive_trial(tmp_path, trial):
         assert rows["T001_converted"] == "ok"
 
 
+@pytest.mark.parametrize(
+    "field,short_name",
+    [
+        ("trace_file", "T001.jsonl"),
+        ("trace_file", "T001_.jsonl"),
+        ("session_file", "sessions/T001_t1_.session.jsonl"),
+    ],
+)
+def test_mapped_pair_requires_both_filename_suffixes(tmp_path, field, short_name):
+    run = _mapped(tmp_path)
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_bytes())
+    entry = data["entries"][0]
+    (run / entry[field]).rename(run / short_name)
+    entry[field] = short_name
+    mapping.write_text(json.dumps(data), encoding="utf-8")
+
+    rows = {row["status"]: row for row in _rows(run)}
+    assert set(rows) == {"missing_session", "missing_trace"}
+    assert rows["missing_session"]["trace_input"] == "11"
+    assert rows["missing_trace"]["session_input"] == "11"
+
+
+def test_same_stem_pair_needs_no_worker_suffix(tmp_path):
+    run = tmp_path / "run"
+    _session(run / "sessions/T001.session.jsonl")
+    _trace(run / "T001.jsonl")
+    (row,) = _rows(run)
+    assert row["status"] == "ok"
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)
