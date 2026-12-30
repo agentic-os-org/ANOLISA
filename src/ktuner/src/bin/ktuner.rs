@@ -2921,6 +2921,37 @@ mod tests {
     }
 
     #[test]
+    fn inert_exclusion_preserves_the_preview_and_verdict() {
+        fn preview(
+            in_scope: &[Recommendation],
+            selection: Selection<'_>,
+        ) -> (serde_json::Value, i32) {
+            let applicable: Vec<_> = in_scope
+                .iter()
+                .filter(|rec| skip_reason(rec, selection).is_none())
+                .cloned()
+                .collect();
+            if let Some((body, code)) = tune_short_circuit(in_scope, applicable.len(), selection) {
+                return (dry_run_preview(body, in_scope, selection), code);
+            }
+            (dry_run_output(in_scope, &applicable, selection), 0)
+        }
+
+        let recs = [rec("vm.swappiness", false), rec("fs.file-max", true)];
+        let missing = ["no_such_ktuner_parameter".to_string()];
+        // The same recommendations produce optimal, blocked and planned previews.
+        for scope in [&recs[..0], &recs[..1], &recs[..]] {
+            let plain = preview(scope, Selection::All);
+            let (mut report, code) = preview(scope, Selection::Except(&missing));
+            assert_eq!(
+                report.as_object_mut().unwrap().remove("unmatched_exclude"),
+                Some(json!(missing))
+            );
+            assert_eq!((report, code), plain);
+        }
+    }
+
+    #[test]
     fn an_empty_plan_reports_every_exclude_name_as_inert() {
         // The optimal shape follows the same one rule as every other shape:
         // an --exclude name that removed nothing from this run's plan is
