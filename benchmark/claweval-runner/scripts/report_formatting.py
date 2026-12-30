@@ -664,7 +664,18 @@ def _display_width(text: str) -> int:
 
 def _cell_lines(cell: str) -> list[str]:
     # Keep empty cells and trailing blank lines in the physical row count.
-    return str(cell).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = str(cell).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for index, line in enumerate(lines):
+        if "\t" not in line:
+            continue
+        # Each tab lands on a multiple of eight relative to the cell.
+        # Count display columns since the last stop, including wide text.
+        parts = line.split("\t")
+        lines[index] = (
+            "".join(part + " " * (8 - _display_width(part) % 8) for part in parts[:-1])
+            + parts[-1]
+        )
+    return lines
 
 
 def col_widths(rows: list[list[str]]) -> list[int]:
