@@ -16,13 +16,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -89,6 +93,244 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
         return ""
 
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+_SUBPROCESS_TIMEOUT_EXPIRED = subprocess.TimeoutExpired
+_SUBPROCESS_COMPLETED_PROCESS = subprocess.CompletedProcess
+_POPEN_CLASS = subprocess.Popen
+_TERMINATE_GRACE_SECONDS = 0.2
+_KILL_WAIT_SECONDS = 2.0
+
+
+def _is_proc_running(proc: object) -> bool:
+    poll = getattr(proc, "poll", None)
+    return callable(poll) and poll() is None
+
+
+def _close_process_pipes(proc: object) -> None:
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, name, None)
+        close = getattr(stream, "close", None)
+        if callable(close):
+            with contextlib.suppress(OSError, ValueError):
+                close()
+
+
+def _caller_pgid() -> int | None:
+    getpgrp = getattr(os, "getpgrp", None)
+    if not callable(getpgrp):
+        return None
+    try:
+        pgid = getpgrp()
+    except OSError:
+        return None
+    return pgid if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0 else None
+
+
+def _safe_owned_pgid(pgid: int | None) -> int | None:
+    """Return *pgid* only when it is a safe POSIX PGID (> 1 and != caller)."""
+    if os.name != "posix" or not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+        return None
+    caller = _caller_pgid()
+    if caller is None or pgid == caller:
+        return None
+    return pgid
+
+
+def _capture_owned_pgid(proc: object) -> int | None:
+    """Capture *proc*'s isolated POSIX process group ID immediately after spawn."""
+    if os.name != "posix":
+        return None
+    getpgid = getattr(os, "getpgid", None)
+    pid = getattr(proc, "pid", None)
+    if not callable(getpgid) or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    try:
+        pgid = getpgid(pid)
+    except OSError:
+        return None
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid != pid:
+        return None
+    return _safe_owned_pgid(pgid)
+
+
+def _wait_unreaped(proc: object, timeout: float) -> bool | None:
+    """Wait for *proc* to exit without reaping so its PGID stays kernel-pinned."""
+    if not isinstance(proc, _POPEN_CLASS):
+        return None
+    waitid = getattr(os, "waitid", None)
+    consts = tuple(getattr(os, name, None) for name in ("P_PID", "WEXITED", "WNOWAIT", "WNOHANG"))
+    if not callable(waitid) or not all(isinstance(c, int) for c in consts):
+        return None
+    p_pid, wexited, wnowait, wnohang = consts
+    flags = wexited | wnowait | wnohang
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.005
+    while True:
+        try:
+            res = waitid(p_pid, proc.pid, flags)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return True
+        except OSError as exc:
+            return None if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL) else True
+        if res is not None and getattr(res, "si_pid", 1) != 0:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
+def _wait_pgid_gone(killpg, pgid: int, timeout: float) -> None:
+    """Poll ``killpg(pgid, 0)`` briefly until no processes remain in *pgid*."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.005
+    while True:
+        try:
+            killpg(pgid, 0)
+        except (ProcessLookupError, OSError):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
+def _signal_tree(
+    proc: object,
+    target_pgid: int | None,
+    sig: int | None,
+    *,
+    killpg,
+    escalate: bool,
+) -> None:
+    signaled_group = False
+    if target_pgid is not None and callable(killpg) and sig is not None:
+        try:
+            killpg(target_pgid, sig)
+            signaled_group = True
+        except ProcessLookupError:
+            signaled_group = True
+        except OSError:
+            signaled_group = False
+    if (not signaled_group or escalate) and _is_proc_running(proc):
+        action = getattr(proc, "kill" if escalate else "terminate", None)
+        if callable(action):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                action()
+
+
+def _terminate_process_group(
+    proc: object,
+    owned_pgid: int | None,
+    *,
+    grace_seconds: float = _TERMINATE_GRACE_SECONDS,
+) -> None:
+    """Terminate *proc* and any isolated POSIX descendants, then reap *proc*."""
+    target_pgid = _safe_owned_pgid(owned_pgid)
+    killpg = getattr(os, "killpg", None) if target_pgid is not None else None
+    sigterm = getattr(signal, "SIGTERM", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    clamped_grace = max(0.0, grace_seconds)
+
+    try:
+        _signal_tree(proc, target_pgid, sigterm, killpg=killpg, escalate=False)
+        if clamped_grace > 0:
+            waited = _wait_unreaped(proc, clamped_grace) if target_pgid is not None else None
+            if waited is None and _is_proc_running(proc):
+                with contextlib.suppress(_SUBPROCESS_TIMEOUT_EXPIRED, OSError):
+                    proc.wait(timeout=clamped_grace)
+    finally:
+        try:
+            _signal_tree(proc, target_pgid, sigkill, killpg=killpg, escalate=True)
+        finally:
+            _close_process_pipes(proc)
+            if _is_proc_running(proc):
+                with contextlib.suppress(_SUBPROCESS_TIMEOUT_EXPIRED, OSError):
+                    proc.wait(timeout=_KILL_WAIT_SECONDS)
+            if target_pgid is not None and callable(killpg) and isinstance(proc, _POPEN_CLASS):
+                _wait_pgid_gone(killpg, target_pgid, _KILL_WAIT_SECONDS)
+
+
+def _run_isolated_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float | None,
+    capture_output: bool = False,
+    stdout: object = None,
+    stderr: object = None,
+    text: bool = False,
+    encoding: str | None = None,
+    errors: str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool | None = None,
+) -> subprocess.CompletedProcess:
+    """Run *cmd* in an isolated process group and reap descendants on timeout or abort."""
+    common_kwargs: dict[str, object] = {}
+    if text:
+        common_kwargs["text"] = True
+    if encoding is not None:
+        common_kwargs["encoding"] = encoding
+    if errors is not None:
+        common_kwargs["errors"] = errors
+    if env is not None:
+        common_kwargs["env"] = env
+
+    if getattr(subprocess, "run", None) is not _STDLIB_SUBPROCESS_RUN:
+        run_kwargs: dict[str, object] = {**common_kwargs, "timeout": timeout}
+        if check is not None:
+            run_kwargs["check"] = check
+        if capture_output:
+            run_kwargs["capture_output"] = True
+        else:
+            if stdout is not None:
+                run_kwargs["stdout"] = stdout
+            if stderr is not None:
+                run_kwargs["stderr"] = stderr
+        return subprocess.run(cmd, **run_kwargs)
+
+    popen_kwargs: dict[str, object] = dict(common_kwargs)
+    if capture_output:
+        popen_kwargs["stdout"] = subprocess.PIPE
+        popen_kwargs["stderr"] = subprocess.PIPE
+    else:
+        if stdout is not None:
+            popen_kwargs["stdout"] = stdout
+        if stderr is not None:
+            popen_kwargs["stderr"] = stderr
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        create_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", None)
+        if create_pg is not None:
+            popen_kwargs["creationflags"] = create_pg
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    owned_pgid: int | None = None
+    try:
+        owned_pgid = _capture_owned_pgid(proc)
+        if capture_output:
+            stdout_data, stderr_data = proc.communicate(timeout=timeout)
+        else:
+            proc.wait(timeout=timeout)
+            stdout_data, stderr_data = None, None
+    except BaseException:
+        if owned_pgid is None:
+            owned_pgid = _capture_owned_pgid(proc)
+        _terminate_process_group(proc, owned_pgid)
+        raise
+    finally:
+        _close_process_pipes(proc)
+
+    returncode = proc.returncode if proc.returncode is not None else proc.wait()
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd, output=stdout_data, stderr=stderr_data)
+    return _SUBPROCESS_COMPLETED_PROCESS(cmd, returncode, stdout=stdout_data, stderr=stderr_data)
+
+
 _CONVERT_TIMEOUT = 120
 
 
@@ -144,7 +386,7 @@ def phase_convert(
         if dialogue.done:
             cmd.append("--user-agent-done")
     try:
-        r = subprocess.run(
+        r = _run_isolated_subprocess(
             cmd,
             capture_output=True,
             text=True,
@@ -152,7 +394,7 @@ def phase_convert(
             errors="replace",
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
+    except _SUBPROCESS_TIMEOUT_EXPIRED:
         log(f"  [ERROR] trace converter timed out after {timeout}s")
         return False
     if r.returncode != 0:
@@ -438,7 +680,7 @@ def phase_grade(
     trace_before, trace_id = _grading_source(resolved_trace)
     try:
         with open(err_log, "wb") as ef:
-            rc = subprocess.run(
+            rc = _run_isolated_subprocess(
                 cmd,
                 check=False,
                 stdout=subprocess.DEVNULL,
@@ -446,7 +688,7 @@ def phase_grade(
                 env=grader_env,
                 timeout=grade_timeout,
             ).returncode
-    except subprocess.TimeoutExpired:
+    except _SUBPROCESS_TIMEOUT_EXPIRED:
         timeout_label = _format_timeout_seconds(grade_timeout)
         timeout_msg = f"grader subprocess timed out after {timeout_label}s"
         log(f"  [ERROR] {timeout_msg}; see {err_log}")
