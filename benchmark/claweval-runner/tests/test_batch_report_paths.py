@@ -617,6 +617,82 @@ def test_analysis_undoes_partial_publication(
     assert snapshot() == before
 
 
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("after", [False, True])
+def test_interrupted_report_rename_keeps_one_complete_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int, after: bool
+) -> None:
+    module = _script("analyze", monkeypatch)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    targets = [tmp_path / name for name in ("summary.txt", "summary.csv", "report.json")]
+    for target in targets:
+        (stage / target.name).write_bytes(b"new")
+    targets[0].write_bytes(b"previous")
+    targets[2].write_bytes(b"previous")
+    replace = Path.replace
+
+    def interrupt(src, dest):
+        if src.parent == stage and dest == targets[index]:
+            if after:
+                replace(src, dest)
+            raise KeyboardInterrupt
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        module._publish_aggregates(stage, targets)
+
+    values = [path.read_bytes() if path.exists() else None for path in targets]
+    if after and index == len(targets) - 1:
+        assert values == [b"new"] * 3
+    else:
+        assert values == [b"previous", None, b"previous"]
+    assert not list(tmp_path.glob(".report-backup-*"))
+
+
+@pytest.mark.parametrize(
+    ("publish_error", "restore_error"),
+    [
+        (OSError(errno.ENOSPC, "publication failed"), KeyboardInterrupt()),
+        (KeyboardInterrupt(), OSError(errno.EIO, "restore failed")),
+    ],
+)
+def test_interrupted_rollback_retains_the_previous_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    publish_error: BaseException,
+    restore_error: BaseException,
+) -> None:
+    module = _script("analyze", monkeypatch)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    first, last = tmp_path / "summary.txt", tmp_path / "summary.csv"
+    first.write_bytes(b"previous")
+    (stage / first.name).write_bytes(b"new")
+    (stage / last.name).write_bytes(b"new")
+    replace = Path.replace
+
+    def interrupt_restore(src, dest):
+        if dest == last:
+            raise publish_error
+        if src.parent != stage:
+            raise restore_error
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", interrupt_restore)
+    with pytest.raises(KeyboardInterrupt):
+        module._publish_aggregates(stage, [first, last])
+
+    (copy,) = tmp_path.glob(".report-backup-*/summary.txt")
+    assert copy.read_bytes() == b"previous"
+    message = capsys.readouterr().err
+    assert str(copy.parent) in message
+    if isinstance(restore_error, OSError):
+        assert "restore failed" in message and first.name in message
+
+
 def test_analysis_keeps_backups_and_continues_after_restore_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
