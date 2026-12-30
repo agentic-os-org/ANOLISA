@@ -836,7 +836,25 @@ class _SessionHeader(NamedTuple):
     session_id: str | None
 
 
-def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None] | None:
+def _usage_counts(usage: dict[str, Any]) -> tuple[int, int, int] | None:
+    inp = _token_count(usage.get("input", 0))
+    out = _token_count(usage.get("output", 0))
+    cache = _token_count(usage.get("cacheRead", 0))
+    if inp is None or out is None or cache is None:
+        return None
+    return inp, out, cache
+
+
+def _reply_usage(reply: dict[str, Any] | None) -> tuple[int, int, int] | None:
+    meta = _dict_or_empty((reply or {}).get("meta"))
+    agent_meta = _dict_or_empty(meta.get("agentMeta"))
+    usage = _dict_or_empty(agent_meta.get("usage"))
+    if not any(key in usage for key in ("input", "output", "cacheRead")):
+        return None
+    return _usage_counts(usage)
+
+
+def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, int, str | None] | None:
     """Decode once, retaining only the header ID or validated round counts."""
     try:
         event = json.loads(
@@ -862,16 +880,15 @@ def _session_record(line: bytes) -> _SessionHeader | tuple[int, int, str | None]
     usage = _dict_or_empty(message.get("usage"))
     if not _token_count(usage.get("totalTokens")):
         return None
-    inp = _token_count(usage.get("input", 0))
-    out = _token_count(usage.get("output", 0))
-    if inp is None or out is None:
+    counts = _usage_counts(usage)
+    if counts is None:
         return None
     event_id = event.get("id")
     if event_id is _DUPLICATE_FIELD:
         return None
     if not isinstance(event_id, str) or not event_id.strip():
         event_id = None
-    return inp, out, event_id
+    return *counts, event_id
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -1244,11 +1261,14 @@ class OpenClawExternalAgent(BaseAgent):
         current_instruction = self._build_initial_instruction(instruction, container_id)
         iteration = 0
         oc_session_id: str | None = None
+        session_iterations = reply_rounds = 0
+        reply_input = reply_output = reply_cache = 0
         stdout_text = stderr_text = ""
         parsed: dict[str, Any] | None = None
 
         while not max_iterations or iteration < max_iterations:
             iteration += 1
+            previous_session_id = oc_session_id
 
             cmd = [
                 "openclaw", "--profile", profile_name,
@@ -1333,6 +1353,18 @@ class OpenClawExternalAgent(BaseAgent):
                     _LOG_PREFIX,
                     oc_session_id[:12],
                 )
+
+            if previous_session_id and previous_session_id != oc_session_id:
+                session_iterations = reply_rounds = 0
+                reply_input = reply_output = reply_cache = 0
+            session_iterations += 1
+            counts = _reply_usage(parsed)
+            if counts is not None:
+                inp, out, cache = counts
+                reply_rounds += 1
+                reply_input += inp
+                reply_output += out
+                reply_cache += cache
 
             if returncode != 0 or _turn_failed(parsed):
                 final_result = self._build_result(
@@ -1477,6 +1509,18 @@ class OpenClawExternalAgent(BaseAgent):
         )
         if session_token_report:
             final_result["session_tokens"] = session_token_report
+        # Do not add overlapping measurements. Prefer CLI only when there
+        # is no usable transcript or every active turn has a CLI measurement
+        # and the transcript has fewer usable rounds.
+        if reply_rounds and (
+            not session_token_report
+            or reply_rounds == session_iterations > session_token_report["num_rounds"]
+        ):
+            final_result["reply_token_totals"] = {
+                "total_input": reply_input,
+                "total_output": reply_output,
+                "total_cache_read": reply_cache,
+            }
 
         # Record profile directory for traceability.
         final_result["openclaw_profile_dir"] = profile_config_dir
@@ -1499,6 +1543,7 @@ class OpenClawExternalAgent(BaseAgent):
         rounds: list[dict[str, Any]] = []
         total_input = 0
         total_output = 0
+        total_cache_read = 0
         prev_input = 0
         seen_event_ids: set[str] = set()
         expected_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
@@ -1521,7 +1566,7 @@ class OpenClawExternalAgent(BaseAgent):
                             if len(header_ids) > 1:
                                 return None
                         continue
-                    inp, out, event_id = record
+                    inp, out, cache, event_id = record
                     if event_id is not None:
                         if event_id in seen_event_ids:
                             continue
@@ -1529,6 +1574,7 @@ class OpenClawExternalAgent(BaseAgent):
                     delta = inp - prev_input
                     total_input += inp
                     total_output += out
+                    total_cache_read += cache
                     prev_input = inp
                     rounds.append(
                         {
@@ -1555,6 +1601,7 @@ class OpenClawExternalAgent(BaseAgent):
             "num_rounds": len(rounds),
             "total_input": total_input,
             "total_output": total_output,
+            "total_cache_read": total_cache_read,
             "total_tokens": total_input + total_output,
             "final_input": rounds[-1]["input"],
             "avg_input_delta": (
@@ -2625,6 +2672,13 @@ class OpenClawExternalAgent(BaseAgent):
         session_tokens = execution.get("session_tokens")
         if session_tokens:
             metadata["session_tokens"] = session_tokens
+
+        token_totals = execution.get("reply_token_totals") or session_tokens
+        if token_totals:
+            cache = token_totals["total_cache_read"]
+            self._safe_setattr(context, "n_input_tokens", token_totals["total_input"] + cache)
+            self._safe_setattr(context, "n_cache_tokens", cache)
+            self._safe_setattr(context, "n_output_tokens", token_totals["total_output"])
 
         parsed = execution.get("parsed_json")
         if isinstance(parsed, dict):

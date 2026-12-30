@@ -14,9 +14,12 @@
 
 """Check that only complete usage records advance the trial's token counters."""
 
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -39,11 +42,11 @@ def test_decode_each_session_row_once(
 ) -> None:
     rows = [
         b'\xef\xbb\xbf{"type":"session","id":"trial"}',
-        _message(input=10, output=2, totalTokens=12),
+        _message(input=10, output=2, cacheRead=3, totalTokens=15),
         b'{"type":"message",',
         b'{"type":"message","message":{"role":"user"}}',
         b'{"type":"session","id":"trial"}',
-        _message(input=8, output=1, totalTokens=9),
+        _message(input=8, output=1, cacheRead=2, totalTokens=11),
     ]
     loads = json.loads
     decoded = []
@@ -58,6 +61,7 @@ def test_decode_each_session_row_once(
 
     assert report is not None
     assert report["total_tokens"] == 21
+    assert report["total_cache_read"] == 5
     assert [row["input_delta"] for row in report["rounds"]] == [10, -2]
     lines = b"\n".join(rows).splitlines(keepends=True)
     assert decoded == [line.decode("utf-8-sig") for line in lines]
@@ -69,6 +73,8 @@ def test_decode_each_session_row_once(
         _message(input=1000, output="bad", totalTokens=10),
         _message(input=-1, output=1, totalTokens=10),
         _message(input=1, output=True, totalTokens=10),
+        _message(input=1000, cacheRead=-1, totalTokens=1000),
+        _message(input=1000, cacheRead=True, totalTokens=1000),
         _message(input=1, output=1, totalTokens=True),
         _message(input=1.5, output=1, totalTokens=10),
         _message(input=float("nan"), output=1, totalTokens=10),
@@ -153,9 +159,9 @@ def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
     report = _collect(
         runner,
         tmp_path,
-        event("a", input=7, output=3, totalTokens=10),
+        event("a", input=7, output=3, cacheRead=4, totalTokens=14),
         event("b", input=7, output=3, totalTokens=10),
-        event("a", input=7, output=3, totalTokens=10),
+        event("a", input=7, output=3, cacheRead=4, totalTokens=14),
         _message(input=7, output=3, totalTokens=10),
         _message(input=7, output=3, totalTokens=10),
     )
@@ -163,6 +169,7 @@ def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
     assert report["num_rounds"] == 4
     assert report["total_input"] == 28
     assert report["total_output"] == 12
+    assert report["total_cache_read"] == 4
     assert report["total_tokens"] == 40
     assert [r["round"] for r in report["rounds"]] == [1, 2, 3, 4]
 
@@ -177,6 +184,7 @@ def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
         (b'"usage":', b'"usage":{}'),
         (b'"input":', b'"in\\u0070ut":7'),
         (b'"output":', b'"output":0'),
+        (b'"cacheRead":', b'"cacheRead":0'),
         (b'"totalTokens":', b'"totalTokens":0'),
     ],
 )
@@ -186,7 +194,7 @@ def test_ambiguous_usage_does_not_consume_event_id(
     first = _message(input=8, output=2, totalTokens=10)
     event = (
         b'{"type":"message","id":"b","message":{"role":"assistant",'
-        b'"usage":{"input":997,"output":3,"totalTokens":1000}}}'
+        b'"usage":{"input":997,"output":3,"cacheRead":4,"totalTokens":1004}}}'
     )
     damaged = event.replace(field, extra + b"," + field)
     good = (
@@ -238,3 +246,96 @@ def test_decimal_session_counts_are_exact(runner: Any, tmp_path: Path) -> None:
     report = _collect(runner, tmp_path, row)
     assert report is not None
     assert report["total_tokens"] == 9007199254741013
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "transcript",
+        "cli",
+        "both",
+        "partial-transcript",
+        "partial-cli",
+        "wrong-header",
+        "conflicting-headers",
+        "neither",
+        "zero",
+        "switch",
+    ],
+)
+def test_trial_populates_harbor_token_fields(runner: Any, source: str) -> None:
+    agent = runner.OpenClawExternalAgent()
+    cli_usage = [
+        {"input": 48, "cacheRead": 12, "cacheWrite": 5, "output": 7},
+        {"input": 100, "cacheRead": 20, "output": 3},
+    ]
+    if source == "neither":
+        cli_usage = [{"input": True, "output": -1}, {"totalTokens": 50}]
+    elif source == "zero":
+        cli_usage = [{"input": 0}, {"output": 0}]
+    elif source == "partial-cli":
+        cli_usage = [{"input": 9000}, {"cacheRead": -1}]
+    replies = ["```bash\nprintf done\n```", "TASK_COMPLETE"]
+
+    async def invoke(
+        _cmd: list[str], extra_env: dict[str, str]
+    ) -> tuple[int, str, str]:
+        index = 2 - len(replies)
+        if index == 0 and source in {
+            "transcript",
+            "both",
+            "partial-transcript",
+            "partial-cli",
+            "wrong-header",
+            "conflicting-headers",
+            "switch",
+        }:
+            session = (
+                Path(extra_env["OPENCLAW_STATE_DIR"])
+                / "agents/main/sessions/trial.jsonl"
+            )
+            session.parent.mkdir(parents=True)
+            rows = [
+                _message(input=48, cacheRead=12, output=7, totalTokens=67),
+                _message(input=100, cacheRead=20, output=3, totalTokens=123),
+            ]
+            if source == "partial-transcript":
+                rows[-1] = b'{"type":"message",'
+            if source in {"wrong-header", "conflicting-headers"}:
+                rows[0] = _message(input=9000, totalTokens=9000)
+                rows.insert(0, b'{"type":"session","id":"other"}')
+                if source == "conflicting-headers":
+                    rows.insert(0, b'{"type":"session","id":"trial"}')
+            session.write_bytes(b"\n".join(rows))
+        session_id = "new" if index == 1 and source == "switch" else "trial"
+        meta: dict[str, Any] = {"sessionId": session_id}
+        if source != "transcript":
+            meta["usage"] = cli_usage[index]
+        reply = {"meta": {"agentMeta": meta}, "payloads": [{"text": replies.pop(0)}]}
+        return 0, json.dumps(reply), ""
+
+    agent._run_openclaw = invoke
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0))
+    context = SimpleNamespace(
+        n_input_tokens=None, n_cache_tokens=None, n_output_tokens=None
+    )
+    asyncio.run(agent.run("Print done", SimpleNamespace(exec=execute), context))
+    execute.assert_awaited_once_with("printf done")
+
+    expected = {
+        "neither": (None, None, None),
+        "zero": (0, 0, 0),
+        "switch": (120, 20, 3),
+    }
+    observed = (context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens)
+    assert observed == expected.get(source, (180, 32, 10))
+    report = context.metadata.get("session_tokens")
+    if source in {"transcript", "both", "partial-cli"}:
+        assert report["total_input"] == 148
+        assert report["total_tokens"] == 158
+        assert report["total_cache_read"] == 32
+    elif source == "partial-transcript":
+        assert report["num_rounds"] == 1
+        assert report["total_cache_read"] == 12
+    else:
+        assert report is None
