@@ -6,7 +6,9 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -130,6 +132,24 @@ class KernelDevValidateDocsSymlinkTests(unittest.TestCase):
             self.write_valid_docs(docs)
             errors = self.validator.validate(docs)
         self.assertEqual(errors, [])
+
+    def test_unexpected_cli_arguments_are_rejected(self):
+        for arguments in (
+            ("--docs-dir=elsewhere",),
+            ("elsewhere",),
+            ("--", "--help"),
+            ("-",),
+        ):
+            with self.subTest(arguments=arguments):
+                with (
+                    mock.patch("sys.stderr", new_callable=StringIO) as stderr,
+                    mock.patch.object(self.validator, "validate", return_value=[]) as validate,
+                    self.assertRaises(SystemExit) as exit_error,
+                ):
+                    self.validator.main(list(arguments))
+                self.assertEqual(exit_error.exception.code, 2)
+                self.assertIn(f"unrecognized arguments: {' '.join(arguments)}", stderr.getvalue())
+                validate.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -160,14 +160,14 @@ class TestKernelDevDocsCommands(unittest.TestCase):
             with mock.patch.object(
                 self.validator, "validate", side_effect=lambda: original_validate(docs)
             ), redirect_stderr(stderr):
-                returncode = self.validator.main()
+                returncode = self.validator.main([])
         self.assertEqual(returncode, 1)
         self.assertIn(
             "build-performance.md: cannot read file: invalid UTF-8", stderr.getvalue()
         )
 
     def test_main_returns_zero_for_repository_docs(self) -> None:
-        self.assertEqual(self.validator.main(), 0)
+        self.assertEqual(self.validator.main([]), 0)
 
 
 if __name__ == "__main__":

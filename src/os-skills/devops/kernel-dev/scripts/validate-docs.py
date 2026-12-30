@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import stat
 import sys
@@ -116,7 +117,8 @@ def validate(docs_dir: Path = DOCS_DIR) -> list[str]:
     return errors
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args([] if argv is None else argv)
     errors = validate()
     if errors:
         for error in errors:
@@ -127,4 +129,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
