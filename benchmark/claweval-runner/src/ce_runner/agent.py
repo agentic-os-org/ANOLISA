@@ -1466,9 +1466,12 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     Returns session file path.
     """
     task = load_task_yaml(task_yaml)
-    ua_task_cfg = task.get("user_agent", {})
-    persona = ua_task_cfg.get("persona", "")
-    max_rounds = ua_task_cfg.get("max_rounds", 8)
+    raw_ua = task.get("user_agent")
+    ua_task_cfg = raw_ua if isinstance(raw_ua, dict) else {}
+    raw_persona = ua_task_cfg.get("persona")
+    persona = raw_persona if isinstance(raw_persona, str) else ""
+    raw_max_rounds = ua_task_cfg.get("max_rounds")
+    max_rounds = 8 if raw_max_rounds is None else raw_max_rounds
 
     # Step 1: Initial run
     log(f"  [user-agent] Starting multi-round dialogue (max_rounds={max_rounds})")

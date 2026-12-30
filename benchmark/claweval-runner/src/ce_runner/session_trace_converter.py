@@ -1434,7 +1434,8 @@ def convert_session_to_trace(
     last_stop_reason = None
     dialogue = task.get("user_agent") or {}
     enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
-    max_rounds = dialogue.get("max_rounds", 8) if enabled else 0
+    raw_max_rounds = dialogue.get("max_rounds") if enabled else 0
+    max_rounds = (8 if raw_max_rounds is None else raw_max_rounds) if enabled else 0
     if user_agent_rounds is not None and not 0 <= user_agent_rounds <= max_rounds:
         raise ValueError("UserAgent reply count outside the task's round limit")
     observed_replies = 0
