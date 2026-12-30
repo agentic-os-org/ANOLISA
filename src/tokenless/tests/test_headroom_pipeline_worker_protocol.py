@@ -134,6 +134,19 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("pure_stage", responses[0]["variants"])
         self.assertIn("router", responses[0]["variants"])
 
+    def test_deep_and_huge_request_lines_and_followup(self) -> None:
+        lines = [
+            "[" * 20000 + "]" * 20000,
+            "[" + "9" * 5000 + "]",
+            json.dumps(self._valid_request()),
+        ]
+        responses = self._run_lines(lines)
+        self.assertIs(responses[1]["ok"], False)
+        self.assertIn("bad request json", responses[1]["error"])
+        self.assertIs(responses[2]["ok"], False)
+        self.assertIn("bad request json", responses[2]["error"])
+        self.assertIs(responses[3]["ok"], True)
+
     def test_unparseable_request_and_followup(self) -> None:
         responses = self._run_lines(["{not json", json.dumps(self._valid_request())])
         self.assertIs(responses[1]["ok"], False)

@@ -49,6 +49,13 @@ class FactRules(unittest.TestCase):
         case = {"facts": ["Disk Full"]}
         self.assertEqual(worker.check_facts(case, "disk full on /var")["passed"], 0)
 
+    def test_search_records_ignore_deep_and_huge_headers(self):
+        deep = "File=" + "[" * 20000 + "]" * 20000
+        huge = "File=[" + "9" * 5000 + "]"
+        output = deep + "\nsrc/a.rs:1:match\n" + huge + "\nsrc/a.rs:2:after\n"
+        case = {"facts": ["src/a.rs:1:match", "src/a.rs:2:after"], "search_records": True}
+        self.assertEqual(worker.check_facts(case, output)["passed"], 2)
+
     def test_search_records_bind_shared_headers(self):
         case = {"facts": ["src/a.rs:3:fn main() {}", "src/a.rs:9:fn other() {}"], "search_records": True}
         shared = (
