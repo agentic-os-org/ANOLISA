@@ -146,16 +146,21 @@ NETWORK_INSPECT_FORMAT = (
 )
 
 
-def _network_inspect_command():
+def _network_inspect_command() -> str:
     """Return a read-only inspection loop for the custom networks just listed."""
+    # Only a successful lookup by full ID can distinguish a removal from an
+    # inspect error. Keep the failure status even if later inspections succeed.
     return (
-        "ids=$(docker network ls --filter type=custom --format '{{.ID}}') || exit $?; "
-        "for network_id in $ids; do "
+        "(ids=$(docker network ls --filter type=custom --no-trunc --format '{{.ID}}') "
+        "|| exit $?; inspect_rc=0; for network_id in $ids; do "
         "docker network inspect --format '"
         + NETWORK_INSPECT_FORMAT
-        + "' \"$network_id\" || "
-        "printf 'network %s disappeared before inspection\\n' \"$network_id\" >&2; "
-        "done"
+        + "' \"$network_id\" || { rc=$?; "
+        "present=$(docker network ls -q --filter \"id=$network_id\") || exit $?; "
+        "if [ -n \"$present\" ]; then "
+        "printf 'cannot inspect network %s\\n' \"$network_id\" >&2; inspect_rc=$rc; "
+        "else printf 'network %s disappeared before inspection\\n' \"$network_id\" >&2; "
+        "fi; }; done; exit \"$inspect_rc\")"
     )
 
 
@@ -170,6 +175,7 @@ def _network_review_notes(until=None):
         "# Review custom networks before the first prune step",
         "# Check each network's endpoint count, scope, driver, and attachment flags.",
         "# The list is a candidate inventory; do not assume every listed network is unused.",
+        "# Stop before pruning if the network inventory command fails.",
     ]
     if until:
         notes.append(
