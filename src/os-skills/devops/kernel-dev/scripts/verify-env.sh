@@ -110,7 +110,6 @@ printf '%bStep 1: System Information%b\n' "$BLUE" "$NC"
 ARCH=""
 ARCH_OK=0
 if ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
-    ARCH="${ARCH%%$'\n'*}"
     ARCH="${ARCH%$'\r'}"
     [[ "$ARCH" =~ [^[:space:]] ]] && ARCH_OK=1
 fi

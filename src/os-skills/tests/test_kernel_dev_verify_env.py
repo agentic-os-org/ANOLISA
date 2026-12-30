@@ -148,15 +148,18 @@ def run_verify_env(
     rpm_missing=(),
     env_extra=None,
     uname_release=None,
+    uname_machine=None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
-    if uname_release is not None:
+    if uname_release is not None or uname_machine is not None:
         uname = bindir / "uname"
+        machine = "x86_64" if uname_machine is None else uname_machine
+        release = KERNEL_VER if uname_release is None else uname_release
         uname.write_text(
             "#!/bin/sh\n"
             'case "$1" in\n'
-            "  -m) echo x86_64 ;;\n"
-            f"  -r) printf '%s\\n' {shlex.quote(uname_release)} ;;\n"
+            f"  -m) printf '%s\\n' {shlex.quote(machine)} ;;\n"
+            f"  -r) printf '%s\\n' {shlex.quote(release)} ;;\n"
             "  *)  echo Linux ;;\n"
             "esac\n",
             encoding="utf-8",

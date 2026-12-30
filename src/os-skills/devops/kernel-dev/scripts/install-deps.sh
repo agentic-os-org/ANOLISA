@@ -42,7 +42,6 @@ if ! ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
     echo "Error: failed to detect host architecture (uname -m failed)." >&2
     exit 1
 fi
-ARCH="${ARCH%%$'\n'*}"
 ARCH="${ARCH%$'\r'}"
 if [[ ! "$ARCH" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "Error: invalid host architecture from uname -m: '$ARCH'" >&2
