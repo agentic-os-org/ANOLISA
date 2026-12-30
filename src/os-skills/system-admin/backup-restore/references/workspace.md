@@ -152,7 +152,12 @@ bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" 
 客户端只读打开源库，避免路径拼错时创建空库。`.backup` 会包含已提交到 WAL
 的数据，但也可能复制损坏的数据页。发布前对快照运行
 [`PRAGMA quick_check`](https://sqlite.org/pragma.html#pragma_quick_check)，
-这会额外读取一次快照，不能替代恢复演练。只有校验通过后才会替换同一秒的旧备份。
+这会额外读取一次快照，不能替代恢复演练。
+
+备份期间请勿让其他进程打开或写入同名目标库。校验通过后，若目标旁还有
+`-wal`、`-shm` 或 `-journal` 文件，脚本会停止并保留原文件，避免新快照
+[误用旧库的日志](https://sqlite.org/howtocorrupt.html#mispairing_database_files_and_hot_journals)。
+请换用新的备份目录或时间戳重试，勿手动删除这些文件。没有上述文件时，仍可替换同一秒的旧备份。
 
 ```bash
 (
@@ -172,6 +177,13 @@ bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" 
     sqlite3 -batch -bail -init /dev/null -readonly "$SOURCE" ".backup $TMP_BACKUP" || exit 1
     check=$(sqlite3 -batch -bail -init /dev/null -readonly "$TMP_BACKUP" 'PRAGMA quick_check;') || exit 1
     [[ "$check" = ok ]] || { echo "SQLite 快照校验失败" >&2; exit 1; }
+    for suffix in -wal -shm -journal; do
+        sidecar="$BACKUP_FILE$suffix"
+        if [[ -e "$sidecar" || -L "$sidecar" ]]; then
+            printf '目标库仍有配套文件 %s，请换用新的备份路径\n' "$sidecar" >&2
+            exit 1
+        fi
+    done
     mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE" || exit 1
     printf '%s/%s\n' "$PWD" "$BACKUP_FILE"
 )
