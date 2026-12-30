@@ -507,11 +507,13 @@ without repeating the agent run. No grade is produced for a failed conversion.
 
 Single and batch inputs must declare nonempty, single-segment `task_id` values
 without leading/trailing whitespace, path separators, drive/colon prefixes,
-control characters, or leading dots; batch runs also require each task YAML and
-`task_id` to be unique. Duplicate selections (including directory aliases),
-invalid or path-escaping IDs, and unreadable or malformed task YAMLs fail before
-trace directory creation, gateway checks, or worker setup. Use `--trials` to
-execute a task repeatedly.
+control characters, Unicode surrogates, or leading/trailing dots. Use names
+valid on Windows even on POSIX: for example, `NUL.txt` and `task?1` are
+rejected. Batch runs also require each task YAML and `task_id` to be unique.
+Duplicate selections (including directory aliases), invalid or path-escaping
+IDs, and unreadable or malformed task YAMLs fail before trace directory
+creation, gateway checks, or worker setup. Use `--trials` to execute a task
+repeatedly.
 
 Before each batch trial, every declared `reset_endpoint` must return HTTP 2xx.
 If a reset fails, the runner records a trial error in `batch_results.json`
@@ -733,6 +735,14 @@ If the checkpoint contains `completed_runs`, it must match the number of
 entries before retry filtering or deduplication. On a mismatch, restore
 the original checkpoint before resuming to avoid repeating completed work.
 Older checkpoints without the count remain usable.
+
+Resume rejects non-integer checkpoint versions, blank or malformed recorded
+trace paths, and blank recorded tool-order digests. Older checkpoints can
+still omit the path and digest. A retained grade needs both a boolean `passed`
+and a finite numeric `task_score`; a trial with an execution error may omit
+both. Restore the original checkpoint or legacy results if a retained grade
+is incomplete. JSON reports reject non-finite numbers without replacing the
+previous file.
 
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
