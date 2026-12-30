@@ -782,6 +782,26 @@ def extract_markdown(html, url, final_url=None):
         ):
             anchor.string = " ".join(label.split())
 
+    # A playable video without a poster or fallback produces an empty
+    # link. Keep source elements intact and escape the name as ordinary
+    # fallback text during conversion.
+    for video in markdown_body.find_all("video"):
+        label = " ".join((video.get("aria-label") or "").split())
+        if (
+            not label
+            or video.get("poster")
+            or video.get_text(strip=True)
+            or video.find("img")
+        ):
+            continue
+        source = video.find("source", attrs={"src": True})
+        target = video.get("src") or (source.get("src") if source else "")
+        if target.strip() and not any(
+            (node.get("aria-hidden") or "").strip().lower() == "true"
+            for node in (video, *video.parents)
+        ):
+            video.append(label)
+
     # Separators and breaks can produce nonempty Markdown even when the
     # response contains no instructions. Keep an existing cache in that case.
     if not markdown_body.get_text(strip=True) and not any(
