@@ -152,19 +152,33 @@ def elf_needed(blob: bytes) -> list[str]:
     return names
 
 
-def verify_elf(path: Path, arch: str) -> None:
-    """Verify one 64-bit little-endian ELF binary's architecture and linkage."""
-    blob = path.read_bytes()
-    header = blob[:ELF64_HEADER_SIZE]
+def validate_elf_header(header: bytes, path: Path) -> int:
+    """Validate ELF identity fields and return the file machine."""
     if len(header) < 20 or header[:4] != b"\x7fELF":
         raise ValueError("not an ELF binary")
     if header[4] != 2:
         raise ValueError("not a 64-bit ELF binary")
     if header[5] != 1:
         raise ValueError("not a little-endian ELF binary")
-    if len(blob) < ELF64_HEADER_SIZE:
+    if len(header) < ELF64_HEADER_SIZE:
         raise ValueError("ELF header is truncated")
-    machine = struct.unpack_from("<H", header, 18)[0]
+    if header[6] != 1:
+        raise ValueError("invalid ELF identification version")
+    e_type = struct.unpack_from("<H", header, 16)[0]
+    if e_type not in (2, 3):
+        raise ValueError(f"not an executable ELF type: {e_type}")
+    e_version = struct.unpack_from("<I", header, 20)[0]
+    e_ehsize = struct.unpack_from("<H", header, 52)[0]
+    if e_version != 1 or e_ehsize != 64:
+        raise ValueError("invalid ELF header version or size")
+    return struct.unpack_from("<H", header, 18)[0]
+
+
+def verify_elf(path: Path, arch: str) -> None:
+    """Verify one 64-bit little-endian ELF binary's architecture and linkage."""
+    blob = path.read_bytes()
+    header = blob[:ELF64_HEADER_SIZE]
+    machine = validate_elf_header(header, path)
     if machine != ELF_MACHINES[arch]:
         raise ValueError(f"ELF machine {machine} does not match {arch}")
     linked = [

@@ -95,10 +95,11 @@ os_name, arch, destination, version = sys.argv[1:]
 if os_name == "linux":
     machine = {"x86_64": 62, "aarch64": 183}[arch]
     header = bytearray(64)
-    header[:6] = b"\x7fELF\x02\x01"
+    header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<H", header, 16, 2)
     struct.pack_into("<H", header, 18, machine)
     struct.pack_into("<I", header, 20, 1)
+    struct.pack_into("<H", header, 52, 64)
     content = bytes(header)
 else:
     cpu = {"aarch64": 0x0100000C, "x86_64": 0x01000007}[arch]
@@ -217,10 +218,11 @@ strtab_offset = 0x1000
 dynamic_offset = strtab_offset + len(strings)
 
 header = bytearray(64)
-header[:6] = b"\x7fELF\x02\x01"
+header[:7] = b"\x7fELF\x02\x01\x01"
 struct.pack_into("<H", header, 16, 2)
 struct.pack_into("<H", header, 18, 62)
 struct.pack_into("<I", header, 20, 1)
+struct.pack_into("<H", header, 52, 64)
 struct.pack_into("<Q", header, 32, 64)
 struct.pack_into("<HH", header, 54, 56, 2)
 

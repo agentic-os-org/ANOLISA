@@ -12,6 +12,12 @@ and macOS Mach-O binaries before raw packaging accepts them.
 - The file must contain a complete 64-byte ELF64 header. A valid ELF64
   prefix shorter than 64 bytes fails with `ELF header is truncated`, and
   the machine must match the requested target architecture.
+- The ELF identification version must be current (`1`), otherwise the
+  verifier reports `invalid ELF identification version`. Only executable
+  types `ET_EXEC` and `ET_DYN` are accepted; other types fail with
+  `not an executable ELF type: <n>`.
+- The header's `e_version` must be `1` and `e_ehsize` must be 64; failures
+  report `invalid ELF header version or size`.
 - When `e_phnum` is zero, `e_phoff` and `e_phentsize` must both be zero;
   otherwise validation fails with `program header table is missing`.
 - When program headers are present, `e_phentsize` must be exactly 56,

@@ -36,10 +36,11 @@ def _elf_header(
     arch: str = "x86_64", *, phoff: int = 0, phentsize: int = 0, phnum: int = 0
 ) -> bytearray:
     header = bytearray(64)
-    header[:6] = b"\x7fELF\x02\x01"
+    header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<H", header, 16, 2)
     struct.pack_into("<H", header, 18, _ELF_MACHINES[arch])
     struct.pack_into("<I", header, 20, 1)
+    struct.pack_into("<H", header, 52, 64)
     struct.pack_into("<Q", header, 32, phoff)
     struct.pack_into("<HH", header, 54, phentsize, phnum)
     return header
@@ -341,6 +342,34 @@ class VerifyBinariesHeaderTests(unittest.TestCase):
             with self.assertRaises(ValueError) as error:
                 module.verify_elf(path, "x86_64")
             self.assertIn("ELF machine", str(error.exception))
+
+    def test_verify_elf_rejects_non_executable_type(self) -> None:
+        module = _load()
+        blob = _elf_header()
+        struct.pack_into("<H", blob, 16, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "relocatable", bytes(blob))
+            with self.assertRaises(ValueError) as error:
+                module.verify_elf(path, "x86_64")
+            self.assertIn("not an executable ELF type", str(error.exception))
+
+    def test_verify_elf_rejects_bad_header_identity(self) -> None:
+        module = _load()
+        for offset, value, message in (
+            (6, 0, "identification version"),
+            (20, 2, "header version"),
+            (52, 32, "header version"),
+        ):
+            blob = _elf_header()
+            if offset in (6, 52):
+                struct.pack_into("<H", blob, offset, value)
+            else:
+                struct.pack_into("<I", blob, offset, value)
+            with self.subTest(offset=offset), tempfile.TemporaryDirectory() as tmp:
+                path = _write(Path(tmp), "bad-header", bytes(blob))
+                with self.assertRaises(ValueError) as error:
+                    module.verify_elf(path, "x86_64")
+                self.assertIn(message, str(error.exception))
 
     def test_verify_macho_accepts_thin_64_bit_headers(self) -> None:
         module = _load()
