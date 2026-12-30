@@ -2515,6 +2515,41 @@ def test_legacy_damaged_summary_keeps_latest_duplicate_trial(tmp_path: Path) -> 
     assert pending == {"T001": []}
 
 
+def test_resume_keeps_an_escaped_session_path_without_repeating_work(tmp_path, monkeypatch):
+    tasks = tmp_path / "tasks"
+    for tid in ("T001", "T002"):
+        _make_task_dir(tasks, tid, tid)
+    run = tmp_path / "run"
+    run.mkdir()
+    # POSIX filenames can contain bytes that Python represents with surrogateescape.
+    origin = "worker/\udcff.session.jsonl"
+    trial = _trial_entry("T001", 1, trace_file=str(run / "first.jsonl"))["trial"]
+    trial["session_origin_file"] = origin
+    results = run / "batch_results.json"
+    results.write_text(json.dumps([{"task_id": "T001", "trials": [trial]}]), encoding="utf-8")
+    calls = []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=[], gateway_calls=[], score_by_call={}
+    )
+    monkeypatch.setattr("ce_runner._common._agent_sessions_dir", lambda _: str(tmp_path / "worker"))
+
+    for _ in range(2):
+        batch_runner.run_batch(
+            _make_batch_args(tasks, resume_from=str(run)),
+            lambda _: {"model": "judge", "base_url": "mock"},
+            lambda _: {"model_id": "agent", "base_url": "mock"},
+            lambda _: {},
+            run_task.discover_tasks,
+        )
+        assert calls == [("T002", 1)]
+        saved, pending = batch_resume.load_resume_state(run, ["T001", "T002"], 1)
+        assert pending == {"T001": [], "T002": []}
+        assert saved[0]["trial"] == trial
+        assert json.loads(results.read_text(encoding="utf-8"))[0]["trials"] == [trial]
+        mapping = json.loads((run / "session_map.json").read_text(encoding="utf-8"))
+        assert mapping["entries"][0]["original_session_path"] == origin
+
+
 def test_run_batch_resumes_legacy_batch_with_damaged_summary(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

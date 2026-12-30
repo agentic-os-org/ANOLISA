@@ -576,6 +576,8 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
 每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
 可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
+若 POSIX 路径中含有 Python 无法解码的字节，评测会将其转义后写入 JSON。
+在同一环境读回检查点时可恢复原路径。普通文本仍使用 UTF-8。
 
 报告命令同样接受以 UTF-8 字节顺序标记（BOM）开头的 trace JSONL 文件，与会话转换一致：
 只忽略文件最开头的 BOM，记录流内部出现的 BOM 仍然无效。
