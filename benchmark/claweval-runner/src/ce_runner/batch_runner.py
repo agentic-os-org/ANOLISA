@@ -78,6 +78,7 @@ from .preflight import (
     find_missing_fixtures,
     run_preflight_checks,
 )
+from .redaction import redact_url
 from .sandbox import (
     _read_local_grader_file,
     attach_local_grader_files,
@@ -799,8 +800,8 @@ def _run_batch(
             f"{pending_runs} pending trial(s) across {len(pending_task_yamls)} task(s)")
     if gateway_port:
         log(f"Gateway running on port {gateway_port}")
-    log(f"Model: {model_config['model_id']} @ {model_config['base_url']}")
-    log(f"Judge: {judge_config['model']} @ {judge_config['base_url']}")
+    log(f"Model: {model_config['model_id']} @ {redact_url(model_config['base_url'])}")
+    log(f"Judge: {judge_config['model']} @ {redact_url(judge_config['base_url'])}")
     log(f"Total task runs: {total_runs} ({len(task_dirs)} tasks x {trials} trials)")
     log(f"Parallel workers: {parallel}")
     log(f"Chunk size: {chunk_size} ({n_chunks} chunks)")

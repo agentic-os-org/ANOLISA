@@ -218,6 +218,11 @@ If even that fails, the error names the private `.restore` copy. Recover the
 original from that path before retrying. Treat it as a config containing
 credentials.
 
+Model probe output, batch logs, and grader logs show base URLs with embedded
+userinfo credentials masked as `***@host`. A URL such as
+`https://user:secret@example.com/v1` is printed as
+`https://***@example.com/v1`, including when it appears in a failed probe.
+
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence. With `--non-interactive`, the script never prompts and also reads the key from `MODEL_API_KEY`.
 `--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
