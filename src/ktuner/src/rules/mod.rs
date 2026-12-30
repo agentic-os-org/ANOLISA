@@ -3767,6 +3767,13 @@ fn dir_has_bond(dir: &std::path::Path) -> bool {
         for e in entries.filter_map(|e| e.ok()) {
             let name = e.file_name();
             if name == *"bonding_masters" {
+                // A master can have any name. Its presence in the list is
+                // enough even when /proc/net/bonding is unavailable.
+                if std::fs::read(e.path())
+                    .is_ok_and(|names| names.iter().any(|b| !b.is_ascii_whitespace()))
+                {
+                    return true;
+                }
                 continue;
             }
             if name.to_string_lossy().starts_with("bond") {
@@ -13446,6 +13453,21 @@ mod tests {
         // file `bonding_masters` alongside real interfaces.
         let dir = NetDir::new(&["bonding_masters", "eth0/", "eth1/", "lo/"]);
         assert!(!dir_has_bond(&dir.0));
+    }
+
+    #[test]
+    fn arp_tuning_guard_recognizes_listed_bonds_without_a_name_prefix() {
+        let net = NetDir::new(&["uplink0/", "eth0/", "eth1/"]);
+        let list = net.0.join("bonding_masters");
+        std::fs::write(&list, b"uplink0\n").unwrap();
+        assert!(arp_tuning_skipped(3, dir_has_bond(&net.0)));
+
+        // Kernel interface names are byte strings. No decoding is needed
+        // to distinguish a populated list from an empty one.
+        std::fs::write(&list, b"nic\xff\n").unwrap();
+        assert!(dir_has_bond(&net.0));
+        std::fs::write(&list, b"\n").unwrap();
+        assert!(!dir_has_bond(&net.0));
     }
 
     #[test]
