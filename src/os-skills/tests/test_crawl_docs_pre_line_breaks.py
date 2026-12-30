@@ -276,6 +276,51 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         for text in ("- old value", "+ new value", "1) Check", "12. Restart"):
             self.assertIn(text, rendered)
 
+    def test_literal_reference_definitions_remain_visible_paragraphs(self) -> None:
+        plain = self._saved("<p>Select [arch] now.</p><p>[arch]: x86_64</p>")
+        self.assertIn(r"\[arch]: x86\_64", plain)
+        marked = self._saved(
+            '<p><span>[mode]</span>: auto</p><p><a href="/docs">docs</a>: read</p>'
+            "<p><code>[mode]: manual</code></p><p>[optional] flag</p>"
+        )
+        self.assertIn(r"\[mode]: auto", marked)
+        self.assertIn("[docs](", marked)
+        self.assertIn("`[mode]: manual`", marked)
+        self.assertIn("[optional] flag", marked)
+
+    def test_reference_escape_keeps_real_links_and_literal_definitions(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        from bs4 import BeautifulSoup
+
+        markdown = MarkdownIt("commonmark")
+        for prefix, label, text in (
+            ("<p>", "a]: b", "a]: b"),
+            ("<p><br>", "a]: b", "a]: b"),
+            ("<p>Run<br>", r"a\]: b", r"a\]: b"),
+            ("<p></p><p>", "a]: b", "a]: b"),
+            ("<p>", "<code>a]: b</code>", "a]: b"),
+            ("<p>", "see <code>a]: b</code>", "see a]: b"),
+        ):
+            with self.subTest(prefix=prefix, label=label):
+                saved = self._saved(f'{prefix}<a href="/x">{label}</a></p>')
+                view = BeautifulSoup(markdown.render(saved), "html.parser")
+                self.assertEqual(len(view.find_all("a")), 1)
+                self.assertEqual(view.a["href"], "https://help.aliyun.com/x")
+                self.assertEqual(view.a.get_text(), text)
+                if "<code>" in label:
+                    self.assertEqual(view.a.code.get_text(), "a]: b")
+
+        saved = self._saved(r"<p>Run in [test] mode.</p><p>[test]: optional</p><p>[end\]: value</p>")
+        view = BeautifulSoup(markdown.render(saved), "html.parser")
+        self.assertIsNone(view.find("a"))
+        self.assertEqual(
+            [p.get_text() for p in view.find_all("p")][-3:],
+            ["Run in [test] mode.", "[test]: optional", r"[end\]: value"],
+        )
+
     def test_real_lists_and_non_markers_keep_their_markdown(self) -> None:
         content = self._saved(
             "<ul><li>Install</li></ul><ol><li>Run</li></ol>"
