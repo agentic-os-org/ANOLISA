@@ -121,6 +121,22 @@ def test_resolve_optional_path_rejects_control_characters(tmp_path: Path) -> Non
         assert resolve_optional_path(bad_path) is None, bad_path
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    (
+        "bad\x85path",  # C1 control
+        "bad\u200bpath",  # zero-width space
+        "bad\ufeffpath",  # byte-order mark
+        "bad\u2028path",  # line separator
+        "bad\u202epath",  # right-to-left override
+        "\tprofile",
+        "profile\n",
+    ),
+)
+def test_resolve_optional_path_rejects_unicode_and_edge_controls_before_trimming(bad_path: str) -> None:
+    assert resolve_optional_path(bad_path) is None
+
+
 def test_safe_session_component_bounds_overlong_ids_without_collisions() -> None:
     assert safe_session_component("django/django#13448") == "django-django-13448"
     assert safe_session_component("   ") == "instance"
