@@ -22,6 +22,8 @@
 use std::ffi::CString;
 use std::path::{Component, Path, PathBuf};
 
+use skillfs_core::backing::BackingPath;
+
 use super::active::ActiveTarget;
 
 /// The only `schemaVersion` accepted by A1.
@@ -317,7 +319,10 @@ fn validate_activation_target(raw: &str) -> Result<PathBuf, ActivationError> {
 
 /// Open a single path component relative to an open directory fd without
 /// following symlinks, requiring a directory.
-fn open_dir_nofollow_at(parent: &std::fs::File, component: &str) -> std::io::Result<std::fs::File> {
+pub(super) fn open_dir_nofollow_at(
+    parent: &std::fs::File,
+    component: &str,
+) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
     let c_name =
@@ -360,12 +365,20 @@ fn is_symlink_at(parent: &std::fs::File, component: &str) -> bool {
 }
 
 /// Open `skill_dir` itself without following a final symlink component.
-fn open_skill_dir_nofollow(skill_dir: &Path) -> std::io::Result<std::fs::File> {
+///
+/// Strips trailing `/` bytes (preserving `"/"`) so POSIX trailing-slash
+/// symlink resolution cannot bypass `O_NOFOLLOW`.
+pub(super) fn open_skill_dir_nofollow(skill_dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::OsStr;
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    let c_path = CString::new(skill_dir.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut raw = skill_dir.as_os_str().as_bytes();
+    while raw.len() > 1 && raw.ends_with(b"/") {
+        raw = &raw[..raw.len() - 1];
+    }
+    let normalized = Path::new(OsStr::from_bytes(raw));
+    let c_path = CString::new(raw).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -375,7 +388,7 @@ fn open_skill_dir_nofollow(skill_dir: &Path) -> std::io::Result<std::fs::File> {
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ENOTDIR)
-            && std::fs::symlink_metadata(skill_dir).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::symlink_metadata(normalized).is_ok_and(|m| m.file_type().is_symlink())
         {
             return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
         }
@@ -385,28 +398,58 @@ fn open_skill_dir_nofollow(skill_dir: &Path) -> std::io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-/// Read `<skill_dir>/.skill-meta/activation.json` without following symlinks on
-/// `skill_dir`, `.skill-meta`, or `activation.json`, and rejecting non-regular files.
-///
-/// Symlinks and non-regular files return [`ActivationError::UnsafeActivationFile`]
-/// rather than [`ActivationError::Io`] so poll-based reload treats them as a
-/// deterministic fail-safe error instead of a transient `ENOENT` race.
-fn read_activation_file_nofollow(skill_dir: &Path) -> Result<String, ActivationError> {
-    use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
+/// Open `skill_dir` under `source_root` without following symlinks at any
+/// component below `source_root`.
+pub(super) fn open_skill_dir_under_root(
+    source_root: &Path,
+    skill_dir: &Path,
+) -> std::io::Result<std::fs::File> {
+    BackingPath::new(source_root, skill_dir).open(libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
 
-    let mut cur_fd = open_skill_dir_nofollow(skill_dir).map_err(|e| match e.raw_os_error() {
+fn map_skill_dir_open_error(
+    skill_dir: &Path,
+    err: std::io::Error,
+    under_root: bool,
+) -> ActivationError {
+    match err.raw_os_error() {
         Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
             path: skill_dir.to_path_buf(),
-            reason: "skill directory is a symbolic link".to_string(),
+            reason: if under_root {
+                "skill path contains a symbolic link under source root".to_string()
+            } else {
+                "skill directory is a symbolic link".to_string()
+            },
         },
         Some(libc::ENOTDIR) => ActivationError::UnsafeActivationFile {
             path: skill_dir.to_path_buf(),
-            reason: "skill directory is not a directory".to_string(),
+            reason: if under_root {
+                "skill path contains a symbolic link or non-directory component under source root"
+                    .to_string()
+            } else {
+                "skill directory is not a directory".to_string()
+            },
         },
-        _ => ActivationError::Io(e),
-    })?;
+        Some(libc::EXDEV) | Some(libc::EINVAL) if under_root => {
+            ActivationError::SnapshotEscapesSkillDir {
+                path: skill_dir.to_path_buf(),
+            }
+        }
+        _ => ActivationError::Io(err),
+    }
+}
 
+/// Read `<skill_dir>/.skill-meta/activation.json` relative to an already-pinned
+/// `skill_fd` without following symlinks on `.skill-meta` or `activation.json`,
+/// and rejecting non-regular files.
+fn read_activation_file_from_dir_fd(
+    skill_fd: &std::fs::File,
+    skill_dir: &Path,
+) -> Result<String, ActivationError> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut owned_fd: Option<std::fs::File> = None;
     let mut components = Path::new(ACTIVATION_FILE).components().peekable();
     let mut cur_path = skill_dir.to_path_buf();
     let file_name = loop {
@@ -422,24 +465,28 @@ fn read_activation_file_nofollow(skill_dir: &Path) -> Result<String, ActivationE
         if components.peek().is_none() {
             break seg_str;
         }
-        cur_fd = open_dir_nofollow_at(&cur_fd, seg_str).map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
-                path: cur_path.clone(),
-                reason: format!("'{seg_str}' is a symbolic link"),
-            },
-            Some(libc::ENOTDIR) => ActivationError::UnsafeActivationFile {
-                path: cur_path.clone(),
-                reason: format!("'{seg_str}' is not a directory"),
-            },
-            _ => ActivationError::Io(e),
-        })?;
+        let parent_fd = owned_fd.as_ref().unwrap_or(skill_fd);
+        let next_fd =
+            open_dir_nofollow_at(parent_fd, seg_str).map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP) => ActivationError::UnsafeActivationFile {
+                    path: cur_path.clone(),
+                    reason: format!("'{seg_str}' is a symbolic link"),
+                },
+                Some(libc::ENOTDIR) => ActivationError::UnsafeActivationFile {
+                    path: cur_path.clone(),
+                    reason: format!("'{seg_str}' is not a directory"),
+                },
+                _ => ActivationError::Io(e),
+            })?;
+        owned_fd = Some(next_fd);
     };
 
+    let parent_fd = owned_fd.as_ref().unwrap_or(skill_fd);
     let c_file = CString::new(file_name)
         .map_err(|_| ActivationError::Io(std::io::Error::from_raw_os_error(libc::EINVAL)))?;
     let fd = unsafe {
         libc::openat(
-            cur_fd.as_raw_fd(),
+            parent_fd.as_raw_fd(),
             c_file.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
@@ -455,7 +502,30 @@ fn read_activation_file_nofollow(skill_dir: &Path) -> Result<String, ActivationE
                 path: cur_path,
                 reason: format!("'{file_name}' is not a regular file"),
             },
-            _ => ActivationError::Io(err),
+            Some(libc::ENOENT) => ActivationError::Io(err),
+            _ => {
+                // An unreadable (e.g. mode 0o000) FIFO or directory fails
+                // `openat` with `EACCES` before `file.metadata()` runs; check
+                // `fstatat(AT_SYMLINK_NOFOLLOW)` so non-regular tampering still
+                // maps deterministically to `UnsafeActivationFile`.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        parent_fd.as_raw_fd(),
+                        c_file.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    ActivationError::UnsafeActivationFile {
+                        path: cur_path,
+                        reason: format!("'{file_name}' is not a regular file"),
+                    }
+                } else {
+                    ActivationError::Io(err)
+                }
+            }
         });
     }
     // SAFETY: `fd` was just returned by `openat(2)` and is uniquely owned here.
@@ -481,9 +551,19 @@ fn read_activation_file_nofollow(skill_dir: &Path) -> Result<String, ActivationE
 /// [`ActiveTarget::Hidden`] — this function does **not** do that
 /// automatically so the caller can log the diagnostic reason.
 pub fn load_activation(skill_dir: &Path) -> Result<ActiveTarget, ActivationError> {
-    let content = read_activation_file_nofollow(skill_dir)?;
+    let skill_fd = open_skill_dir_nofollow(skill_dir)
+        .map_err(|e| map_skill_dir_open_error(skill_dir, e, false))?;
+    load_activation_from_dir_fd(None, &skill_fd, skill_dir)
+}
+
+fn load_activation_from_dir_fd(
+    source_root: Option<&Path>,
+    skill_fd: &std::fs::File,
+    skill_dir: &Path,
+) -> Result<ActiveTarget, ActivationError> {
+    let content = read_activation_file_from_dir_fd(skill_fd, skill_dir)?;
     let record = ActivationRecord::from_json_str(&content)?;
-    resolve_activation(skill_dir, &record)
+    resolve_activation_from_dir_fd(source_root, skill_fd, skill_dir, &record)
 }
 
 /// Convert a parsed [`ActivationRecord`] into an [`ActiveTarget`],
@@ -507,7 +587,7 @@ pub fn resolve_activation(
             let snapshot_dir = skill_dir.join(&validated_rel);
 
             // Reject a symlinked `skill_dir` before traversing its children.
-            let mut cur_fd = match open_skill_dir_nofollow(skill_dir) {
+            let skill_fd = match open_skill_dir_nofollow(skill_dir) {
                 Ok(fd) => fd,
                 Err(e) => {
                     return match e.raw_os_error() {
@@ -525,10 +605,35 @@ pub fn resolve_activation(
                 }
             };
 
+            resolve_activation_from_dir_fd(None, &skill_fd, skill_dir, record)
+        }
+    }
+}
+
+fn resolve_activation_from_dir_fd(
+    source_root: Option<&Path>,
+    skill_fd: &std::fs::File,
+    skill_dir: &Path,
+    record: &ActivationRecord,
+) -> Result<ActiveTarget, ActivationError> {
+    match &record.target {
+        None => Ok(ActiveTarget::Hidden {
+            reason: "activation target is null".to_string(),
+        }),
+        Some(rel_target) => {
+            let raw_target = rel_target
+                .to_str()
+                .ok_or_else(|| ActivationError::InvalidTarget {
+                    reason: "target must be valid UTF-8".to_string(),
+                })?;
+            let validated_rel = validate_activation_target(raw_target)?;
+            let snapshot_dir = skill_dir.join(&validated_rel);
+
             // Step through `.skill-meta` -> `versions` -> `<version>.snapshot`
-            // with O_DIRECTORY | O_NOFOLLOW so an intra-skill symlink (such as
-            // `v000001.snapshot -> ../..` back to live source or `..` to
-            // `.skill-meta`) cannot pass containment.
+            // with O_DIRECTORY | O_NOFOLLOW relative to the pinned skill fd so
+            // an intra-skill symlink (such as `v000001.snapshot -> ../..` back
+            // to live source or `..` to `.skill-meta`) cannot pass containment.
+            let mut owned_fd: Option<std::fs::File> = None;
             let mut cur_path = skill_dir.to_path_buf();
             for comp in validated_rel.components() {
                 let Component::Normal(name_os) = comp else {
@@ -542,8 +647,9 @@ pub fn resolve_activation(
                         reason: "target must be valid UTF-8".to_string(),
                     })?;
                 cur_path.push(name);
-                match open_dir_nofollow_at(&cur_fd, name) {
-                    Ok(next_fd) => cur_fd = next_fd,
+                let parent_fd = owned_fd.as_ref().unwrap_or(skill_fd);
+                match open_dir_nofollow_at(parent_fd, name) {
+                    Ok(next_fd) => owned_fd = Some(next_fd),
                     Err(e) => {
                         return match e.raw_os_error() {
                             Some(libc::ENOENT) => {
@@ -562,9 +668,20 @@ pub fn resolve_activation(
             }
 
             // Defense in depth: require exact canonical placement under
-            // `<skill_canon>/.skill-meta/versions/<version>.snapshot`, not
-            // merely `starts_with(&skill_canon)`.
+            // `<skill_canon>/.skill-meta/versions/<version>.snapshot` (and,
+            // when root-scoped, under `<root_canon>/<rel_skill>`).
             let skill_canon = skill_dir.canonicalize().map_err(ActivationError::Io)?;
+            if let Some(root) = source_root {
+                let rel_skill = skill_dir.strip_prefix(root).map_err(|_| {
+                    ActivationError::SnapshotEscapesSkillDir {
+                        path: skill_dir.to_path_buf(),
+                    }
+                })?;
+                let root_canon = root.canonicalize().map_err(ActivationError::Io)?;
+                if skill_canon != root_canon.join(rel_skill) {
+                    return Err(ActivationError::SnapshotEscapesSkillDir { path: skill_canon });
+                }
+            }
             let snapshot_canon = snapshot_dir.canonicalize().map_err(ActivationError::Io)?;
             let expected_canon = skill_canon.join(&validated_rel);
 
@@ -594,23 +711,33 @@ pub fn resolve_activation(
 /// A2 entry point: load activation state for a single skill, preferring
 /// the xattr source with `activation.json` as a fallback.
 ///
-/// Strategy:
-///
-/// 1. Try reading `ACTIVATION_XATTR` from `skill_dir` (no-follow).
-/// 2. If xattr is absent (`ENODATA`) or unsupported (`ENOTSUP` /
-///    `EOPNOTSUPP`), fall back to `activation.json`.
-/// 3. If `lgetxattr` returned an unexpected error (e.g. `EACCES`,
-///    `EIO`, `ERANGE`), fail-safe hidden — do **not** fall back to
-///    `activation.json`, which may be stale.
-/// 4. If xattr is present but invalid (bad JSON, bad schema, bad target),
-///    return `XattrInvalid` immediately — **no** fallback, fail-safe hidden.
-/// 5. If xattr is present and valid, and `activation.json` also exists and
-///    is valid, check that both agree on the `target` field. Disagreement
-///    returns `XattrJsonMismatch` — fail-safe hidden.
-/// 6. If xattr is present and valid, and `activation.json` is missing or
-///    unreadable, use the xattr record.
+/// Pins `skill_dir` once via `O_NOFOLLOW | O_DIRECTORY` so the xattr read,
+/// `activation.json` consistency check, and snapshot walk operate on the
+/// same directory inode.
 pub fn load_activation_prefer_xattr(skill_dir: &Path) -> Result<ActiveTarget, ActivationError> {
-    match read_activation_xattr(skill_dir) {
+    let skill_fd = open_skill_dir_nofollow(skill_dir)
+        .map_err(|e| map_skill_dir_open_error(skill_dir, e, false))?;
+    load_activation_prefer_xattr_from_dir_fd(None, &skill_fd, skill_dir)
+}
+
+/// Root-anchored A2 entry point: pins every component below `source_root`
+/// without following symlinks, then loads activation from the pinned
+/// directory fd (xattr primary, `activation.json` fallback).
+pub fn load_activation_prefer_xattr_under_root(
+    source_root: &Path,
+    skill_dir: &Path,
+) -> Result<ActiveTarget, ActivationError> {
+    let skill_fd = open_skill_dir_under_root(source_root, skill_dir)
+        .map_err(|e| map_skill_dir_open_error(skill_dir, e, true))?;
+    load_activation_prefer_xattr_from_dir_fd(Some(source_root), &skill_fd, skill_dir)
+}
+
+fn load_activation_prefer_xattr_from_dir_fd(
+    source_root: Option<&Path>,
+    skill_fd: &std::fs::File,
+    skill_dir: &Path,
+) -> Result<ActiveTarget, ActivationError> {
+    match read_activation_xattr_fd(skill_fd) {
         XattrReadOutcome::Present(xattr_str) => {
             let xattr_record = ActivationRecord::from_json_str(&xattr_str).map_err(|e| {
                 ActivationError::XattrInvalid {
@@ -620,21 +747,29 @@ pub fn load_activation_prefer_xattr(skill_dir: &Path) -> Result<ActiveTarget, Ac
 
             // Check whether activation.json also exists and agrees (without
             // following symlinks or blocking on non-regular files).
-            if let Ok(json_content) = read_activation_file_nofollow(skill_dir) {
-                if let Ok(json_record) = ActivationRecord::from_json_str(&json_content) {
-                    if xattr_record.target != json_record.target {
-                        return Err(ActivationError::XattrJsonMismatch {
-                            xattr_target: xattr_record.target,
-                            json_target: json_record.target,
-                        });
+            match read_activation_file_from_dir_fd(skill_fd, skill_dir) {
+                Ok(json_content) => {
+                    if let Ok(json_record) = ActivationRecord::from_json_str(&json_content) {
+                        if xattr_record.target != json_record.target {
+                            return Err(ActivationError::XattrJsonMismatch {
+                                xattr_target: xattr_record.target,
+                                json_target: json_record.target,
+                            });
+                        }
                     }
+                    // json invalid is fine — xattr is authoritative.
                 }
-                // json invalid or missing is fine — xattr is authoritative.
+                Err(e @ ActivationError::UnsafeActivationFile { .. }) => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    // json missing or unreadable is fine — xattr is authoritative.
+                }
             }
 
-            resolve_activation(skill_dir, &xattr_record)
+            resolve_activation_from_dir_fd(source_root, skill_fd, skill_dir, &xattr_record)
         }
-        XattrReadOutcome::Absent => load_activation(skill_dir),
+        XattrReadOutcome::Absent => load_activation_from_dir_fd(source_root, skill_fd, skill_dir),
         XattrReadOutcome::OsError(errno) => Err(ActivationError::XattrReadError { errno }),
     }
 }
@@ -671,6 +806,56 @@ pub fn classify_xattr_errno(errno: i32) -> XattrReadOutcome {
         XattrReadOutcome::Absent
     } else {
         XattrReadOutcome::OsError(errno)
+    }
+}
+
+/// Read the `user.agent_sec.skill_ledger.activation` xattr from an already
+/// pinned directory fd using `fgetxattr`.
+fn read_activation_xattr_fd(skill_fd: &std::fs::File) -> XattrReadOutcome {
+    use std::os::fd::AsRawFd;
+
+    let c_name = match CString::new(ACTIVATION_XATTR) {
+        Ok(c) => c,
+        Err(_) => return XattrReadOutcome::OsError(libc::EINVAL),
+    };
+
+    let needed = unsafe {
+        libc::fgetxattr(
+            skill_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed < 0 {
+        let e = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return classify_xattr_errno(e);
+    }
+    let needed = needed as usize;
+    if needed == 0 {
+        return XattrReadOutcome::Present(String::new());
+    }
+    let mut buf = vec![0u8; needed];
+    let got = unsafe {
+        libc::fgetxattr(
+            skill_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if got < 0 {
+        let e = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return classify_xattr_errno(e);
+    }
+    buf.truncate(got as usize);
+    match String::from_utf8(buf) {
+        Ok(s) => XattrReadOutcome::Present(s),
+        Err(_) => XattrReadOutcome::Present(String::new()),
     }
 }
 
@@ -904,7 +1089,7 @@ pub fn bootstrap_activation(
     let mut results = Vec::with_capacity(skill_names.len());
     for name in skill_names {
         let skill_dir = resolver.skill_dir_under(source_root, name);
-        let outcome = load_activation_prefer_xattr(&skill_dir);
+        let outcome = load_activation_prefer_xattr_under_root(source_root, &skill_dir);
         let target = match &outcome {
             Ok(t) => t.clone(),
             Err(e) => fail_safe_hidden(e),
@@ -2189,6 +2374,227 @@ mod tests {
                 Some(ActiveTarget::Hidden { .. })
             ),
             "existing Snapshot mapping must be replaced with Hidden on symlinked .skill-meta"
+        );
+    }
+
+    #[test]
+    fn bootstrap_and_reload_reject_symlinked_intermediate_category_under_source_root() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::activation_reload::{ActivationReloadController, ReloadOutcome};
+        use super::super::active::ActiveSkillResolver;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        // Seed a real categorized Hermes skill under source_root.
+        let real_skill = source.path().join("cat/demo");
+        std::fs::create_dir_all(real_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(real_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        std::fs::write(real_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+
+        // Seed an attacker-controlled outside category with a valid activation record & snapshot.
+        let evil_skill = outside.path().join("demo");
+        std::fs::create_dir_all(evil_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(evil_skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        std::fs::write(evil_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+
+        // Swap the intermediate `<category>` directory to a symlink pointing outside source_root.
+        std::fs::remove_dir_all(source.path().join("cat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), source.path().join("cat")).unwrap();
+
+        // 1. Startup bootstrap must fail-safe hide instead of loading outside's snapshot.
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path().to_path_buf()));
+        let results = bootstrap_activation(source.path(), &["cat/demo".to_string()], &resolver);
+        assert!(
+            results[0].1.is_err(),
+            "bootstrap_activation must reject symlinked category, got {:?}",
+            results[0].1
+        );
+        assert!(
+            matches!(resolver.get("cat/demo"), Some(ActiveTarget::Hidden { .. })),
+            "symlinked category must be installed as Hidden"
+        );
+
+        // 2. Reload controller must also fail-safe hide.
+        let controller = ActivationReloadController::new(
+            source.path().to_path_buf(),
+            Arc::clone(&resolver),
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+        );
+        let outcome = controller.reload_skill_once("cat/demo");
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "reload_skill_once must fail-safe hide symlinked category, got {outcome:?}"
+        );
+
+        // 3. Direct under-root loader rejects out-of-root paths and works through
+        // a symlinked source_root alias while still rejecting symlinked categories.
+        let alias = tempfile::tempdir().unwrap();
+        let root_alias = alias.path().join("source-alias");
+        std::os::unix::fs::symlink(source.path(), &root_alias).unwrap();
+
+        let err =
+            load_activation_prefer_xattr_under_root(&root_alias, &root_alias.join("cat/demo"))
+                .unwrap_err();
+        assert!(
+            matches!(err, ActivationError::UnsafeActivationFile { .. }),
+            "symlinked category under root alias must fail with UnsafeActivationFile, got {err:?}"
+        );
+
+        let err = load_activation_prefer_xattr_under_root(source.path(), &evil_skill).unwrap_err();
+        assert!(
+            matches!(err, ActivationError::SnapshotEscapesSkillDir { .. }),
+            "out-of-root skill_dir must fail with SnapshotEscapesSkillDir, got {err:?}"
+        );
+
+        let real_under_alias = source.path().join("real-cat/demo");
+        std::fs::create_dir_all(real_under_alias.join(".skill-meta/versions/v000001.snapshot"))
+            .unwrap();
+        std::fs::write(
+            real_under_alias.join(".skill-meta/activation.json"),
+            valid_json,
+        )
+        .unwrap();
+        let target =
+            load_activation_prefer_xattr_under_root(&root_alias, &root_alias.join("real-cat/demo"))
+                .unwrap();
+        assert!(
+            matches!(target, ActiveTarget::Snapshot { ref version, .. } if version == "v000001.snapshot"),
+            "real skill under symlinked source_root alias must load cleanly, got {target:?}"
+        );
+    }
+
+    #[test]
+    fn poll_reload_hides_existing_snapshot_when_intermediate_category_becomes_symlink() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::activation_reload::{ActivationReloadController, ReloadOutcome};
+        use super::super::active::ActiveSkillResolver;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        // Create outside directory FIRST so its timestamps are older than source.
+        let evil_skill = outside.path().join("demo");
+        std::fs::create_dir_all(evil_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(evil_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+
+        let real_skill = source.path().join("cat/demo");
+        std::fs::create_dir_all(real_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(real_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+
+        let resolver = Arc::new(ActiveSkillResolver::new(source.path().to_path_buf()));
+        let results = bootstrap_activation(source.path(), &["cat/demo".to_string()], &resolver);
+        assert!(matches!(results[0].1, Ok(ActiveTarget::Snapshot { .. })));
+
+        let controller = ActivationReloadController::new(
+            source.path().to_path_buf(),
+            Arc::clone(&resolver),
+            Duration::from_millis(10),
+            Duration::from_millis(250),
+        );
+        let baseline = controller.snapshot_freshness("cat/demo");
+        assert!(!baseline.is_unsafe_path());
+
+        // Replace `cat` with a symlink pointing at the older outside directory.
+        std::fs::remove_dir_all(source.path().join("cat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), source.path().join("cat")).unwrap();
+
+        let current = controller.snapshot_freshness("cat/demo");
+        assert!(current.is_unsafe_path());
+        assert!(baseline.has_advanced(&current));
+
+        let outcome = controller.poll_reload_skill("cat/demo", baseline);
+        assert!(
+            matches!(outcome, ReloadOutcome::FailSafeHidden { .. }),
+            "poll_reload_skill must fail-safe hide symlinked category, got {outcome:?}"
+        );
+        assert!(matches!(
+            resolver.get("cat/demo"),
+            Some(ActiveTarget::Hidden { .. })
+        ));
+    }
+
+    #[test]
+    fn prefer_xattr_under_root_rejects_symlinked_activation_json_even_with_valid_xattr() {
+        let td = match xattr_capable_tempdir() {
+            Some(d) => d,
+            None => {
+                eprintln!("SKIP: no xattr-capable filesystem for symlinked activation.json test");
+                return;
+            }
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+        let skill_dir = td.path().join("cat/demo");
+        std::fs::create_dir_all(skill_dir.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        set_activation_xattr(&skill_dir, valid_json);
+
+        let outside_json = outside.path().join("activation.json");
+        std::fs::write(&outside_json, valid_json).unwrap();
+        std::os::unix::fs::symlink(&outside_json, skill_dir.join(".skill-meta/activation.json"))
+            .unwrap();
+
+        let err = load_activation_prefer_xattr_under_root(td.path(), &skill_dir).unwrap_err();
+        assert!(
+            matches!(err, ActivationError::UnsafeActivationFile { .. }),
+            "symlinked activation.json must fail-safe even with valid xattr, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn nofollow_rejects_trailing_slash_symlink_and_unreadable_non_regular_activation_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_json =
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#;
+
+        // 1. Trailing slash on a symlinked skill_dir must still be rejected by O_NOFOLLOW.
+        let evil_skill = outside.path().join("demo");
+        std::fs::create_dir_all(evil_skill.join(".skill-meta/versions/v000001.snapshot")).unwrap();
+        std::fs::write(evil_skill.join(".skill-meta/activation.json"), valid_json).unwrap();
+        let sym_skill = source.path().join("sym-demo");
+        std::os::unix::fs::symlink(&evil_skill, &sym_skill).unwrap();
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_skill.display()));
+
+        assert!(matches!(
+            load_activation(&sym_with_slash),
+            Err(ActivationError::UnsafeActivationFile { .. })
+        ));
+        assert!(matches!(
+            load_activation_prefer_xattr(&sym_with_slash),
+            Err(ActivationError::UnsafeActivationFile { .. })
+        ));
+        assert!(
+            super::super::activation_reload::ActivationFreshness::snapshot(&sym_with_slash)
+                .is_unsafe_path()
+        );
+
+        // 2. Non-regular activation.json (directory with mode 0o000) maps to UnsafeActivationFile.
+        let dir_skill = source.path().join("dir-act");
+        let act_path = dir_skill.join(".skill-meta/activation.json");
+        std::fs::create_dir_all(&act_path).unwrap();
+        std::fs::set_permissions(&act_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = load_activation_prefer_xattr_under_root(source.path(), &dir_skill);
+        // Restore permissions before tempdir cleanup.
+        let _ = std::fs::set_permissions(&act_path, std::fs::Permissions::from_mode(0o700));
+        assert!(
+            matches!(result, Err(ActivationError::UnsafeActivationFile { .. })),
+            "directory activation.json with mode 0o000 must map to UnsafeActivationFile, got {result:?}"
         );
     }
 }

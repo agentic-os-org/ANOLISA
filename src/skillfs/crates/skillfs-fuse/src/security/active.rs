@@ -369,9 +369,22 @@ impl ActiveSkillResolver {
         skill_dir: &Path,
         target: ActiveTarget,
     ) -> Result<(), ActiveMappingError> {
+        self.set_for_skill_dir_under(&self.target_root, skill_id, skill_dir, target)
+            .map(|_| ())
+    }
+
+    /// Atomically verify directory ownership under `root`, insert `target`,
+    /// and return the previous mapping.
+    pub(super) fn set_for_skill_dir_under(
+        &self,
+        root: &Path,
+        skill_id: &str,
+        skill_dir: &Path,
+        target: ActiveTarget,
+    ) -> Result<Option<ActiveTarget>, ActiveMappingError> {
         if let Some(store) = &self.store {
             let store = store.read();
-            let expected = self.skill_dir_from_store(Some(&store), &self.target_root, skill_id);
+            let expected = self.skill_dir_from_store(Some(&store), root, skill_id);
             if skill_dir != expected {
                 return Err(ActiveMappingError::StaleSkillDir {
                     skill_name: skill_id.to_owned(),
@@ -379,11 +392,10 @@ impl ActiveSkillResolver {
                     actual: skill_dir.to_owned(),
                 });
             }
-            self.set(skill_id, target);
+            Ok(self.entries.write().insert(skill_id.to_owned(), target))
         } else {
-            self.set(skill_id, target);
+            Ok(self.entries.write().insert(skill_id.to_owned(), target))
         }
-        Ok(())
     }
 
     /// Insert or replace the target for `skill_name`. Pure setter — no
