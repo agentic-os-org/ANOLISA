@@ -136,32 +136,58 @@ fn bench_syscall_overhead() -> Result<BenchResult> {
 }
 
 fn bench_context_switch() -> Result<BenchResult> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let iterations = 100_000u64;
-    let (mut sock1, mut sock2) = UnixStream::pair()?;
-    let buf = [0u8; 1];
-
-    let child = std::thread::spawn(move || {
-        let mut rbuf = [0u8; 1];
-        for _ in 0..iterations {
-            sock2.read_exact(&mut rbuf).ok();
-            sock2.write_all(&buf).ok();
-        }
-    });
-
-    let start = Instant::now();
-    let mut rbuf = [0u8; 1];
-    for _ in 0..iterations {
-        sock1.write_all(&buf)?;
-        sock1.read_exact(&mut rbuf)?;
-    }
-    let elapsed = start.elapsed();
-
-    child.join().unwrap();
-
+    let iterations = 100_000;
+    let (client, peer) = std::os::unix::net::UnixStream::pair()?;
+    let elapsed = measure_round_trips(client, peer, 0, iterations, "context switch")?;
     Ok(context_switch_result(elapsed, iterations))
+}
+
+fn measure_round_trips<S>(
+    mut client: S,
+    mut peer: S,
+    warmup: u64,
+    iterations: u64,
+    name: &str,
+) -> Result<std::time::Duration>
+where
+    S: std::io::Read + std::io::Write + Send + 'static,
+{
+    let worker = std::thread::Builder::new()
+        .spawn(move || -> std::io::Result<()> {
+            let mut byte = [0];
+            for _ in 0..warmup + iterations {
+                peer.read_exact(&mut byte)?;
+                peer.write_all(&byte)?;
+            }
+            Ok(())
+        })
+        .with_context(|| format!("start {name} benchmark worker"))?;
+
+    let elapsed = (|| -> std::io::Result<_> {
+        let mut byte = [0];
+        let mut round_trip = || {
+            client.write_all(&byte)?;
+            client.read_exact(&mut byte)
+        };
+        for _ in 0..warmup {
+            round_trip()?;
+        }
+        let start = Instant::now();
+        for _ in 0..iterations {
+            round_trip()?;
+        }
+        Ok(start.elapsed())
+    })();
+
+    // On an early client error the peer may still be waiting for a byte.
+    // Close our endpoint before joining, including on that error path.
+    drop(client);
+    let reply = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("{name} benchmark worker panicked"))?;
+    let elapsed = elapsed.with_context(|| format!("measure {name} round trips"))?;
+    reply.with_context(|| format!("{name} benchmark worker"))?;
+    Ok(elapsed)
 }
 
 /// Label the unix-socket ping-pong cost. One iteration is a full round-trip
@@ -348,42 +374,17 @@ fn io_throughput_result(total_bytes: u64, elapsed: std::time::Duration) -> Bench
 }
 
 fn bench_net_latency() -> Result<BenchResult> {
-    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let iterations = 50_000u64;
-
-    let child = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 1];
-        for _ in 0..iterations {
-            stream.read_exact(&mut buf).ok();
-            stream.write_all(&buf).ok();
-        }
-    });
-
-    let mut stream = TcpStream::connect(addr)?;
+    let stream = TcpStream::connect(listener.local_addr()?)?;
     stream.set_nodelay(true)?;
-    let buf = [0u8; 1];
-    let mut rbuf = [0u8; 1];
+    let (peer, _) = listener.accept()?;
+    drop(listener);
 
-    // Warm up
-    for _ in 0..100 {
-        stream.write_all(&buf)?;
-        stream.read_exact(&mut rbuf)?;
-    }
-
-    let measure_iterations = iterations - 100;
-    let start = Instant::now();
-    for _ in 0..measure_iterations {
-        stream.write_all(&buf)?;
-        stream.read_exact(&mut rbuf)?;
-    }
-    let elapsed = start.elapsed();
-
-    child.join().unwrap();
+    let warmup = 100;
+    let measure_iterations = 50_000 - warmup;
+    let elapsed = measure_round_trips(stream, peer, warmup, measure_iterations, "TCP latency")?;
 
     let us_per_rtt = elapsed.as_micros() as f64 / measure_iterations as f64;
 
@@ -400,6 +401,68 @@ mod collision_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_worker_start_failure_is_an_io_error() {
+        // Lower the soft task limit only in a private test process. Changing
+        // it in this harness would affect unrelated tests running in parallel.
+        const CHILD: &str = "KTUNER_TEST_WORKER_LIMIT";
+        if std::env::var_os(CHILD).is_none() || !std::env::args_os().any(|a| a == "--exact") {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bench::tests::benchmark_worker_start_failure_is_an_io_error",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && output.contains("1 passed"),
+                "{output}"
+            );
+            return;
+        }
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls use a valid rlimit for this process only.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NPROC, &mut limit), 0);
+            limit.rlim_cur = 0;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NPROC, &limit), 0);
+        }
+        // Linux exempts privileged callers from RLIMIT_NPROC.
+        if let Ok(probe) = std::thread::Builder::new().spawn(|| {}) {
+            probe.join().unwrap();
+            return;
+        }
+        for result in [bench_context_switch(), bench_net_latency()] {
+            let err = result.unwrap_err();
+            let cause = err.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(cause.raw_os_error(), Some(libc::EAGAIN));
+        }
+    }
+
+    #[test]
+    fn worker_error_disqualifies_a_completed_measurement() {
+        use std::io::Cursor;
+
+        // The client can finish one exchange, but its peer has no input.
+        let client = Cursor::new(vec![0; 2]);
+        let peer = Cursor::new(Vec::new());
+        let err = measure_round_trips(client, peer, 0, 1, "test").unwrap_err();
+        let cause = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn socket_worker_handles_warmup_before_timing() {
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        measure_round_trips(client, peer, 2, 3, "test").unwrap();
+    }
 
     #[test]
     fn scratch_is_unlinked_before_writes_and_stays_usable() {
