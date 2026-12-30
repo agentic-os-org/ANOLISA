@@ -1792,6 +1792,11 @@ pub fn apply_import_reporting_boot_unit(
 const NONSYSCTL_SCRIPT_PATH: &str = "/etc/ktuner/apply-nonsysctl.sh";
 const NONSYSCTL_SERVICE_PATH: &str = "/etc/systemd/system/ktuner-nonsysctl.service";
 
+/// Quote a value for a POSIX shell single-quoted literal.
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Render the persisted file bodies from the rollback ledger, which is the
 /// single source of truth for everything ktuner has applied. Returns
 /// `(sysctl_conf, nonsysctl_script)`; `None` when a file would be empty.
@@ -1834,9 +1839,10 @@ fn render_persistence(
             // boot for a skip this renderer chose. An if-statement carries no
             // status for the skip, so only a write that really fails sets the
             // accumulator, and `exit $rc` is the unit's verdict.
+            let quoted_path = shell_single_quote(&entry.path);
+            let quoted_value = shell_single_quote(&entry.applied);
             nonsysctl_script.push_str(&format!(
-                "if [ -f '{}' ]; then echo '{}' > '{}' || rc=1; fi\n",
-                entry.path, entry.applied, entry.path
+                "if [ -f {quoted_path} ]; then printf '%s\\n' {quoted_value} > {quoted_path} || rc=1; fi\n"
             ));
             has_nonsysctl = true;
         } else if param.contains('.') || param.contains('/') {
@@ -4613,6 +4619,75 @@ mod tests {
             "2048",
             "the recorded value must reach the node"
         );
+    }
+
+    #[test]
+    fn nonsysctl_script_escapes_single_quotes_in_path_and_value() {
+        let dir = AtomicTestDir::new("nonsysctl-quote");
+        let node = dir.0.join("quote's-node");
+        fs::write(&node, "old").unwrap();
+        let marker = dir.0.join("pwned");
+        let crafted = format!("1'; touch '{}'; #", marker.display());
+        let entries = BTreeMap::from([(
+            "block/sda/read_ahead_kb".to_string(),
+            RollbackEntry {
+                previous_nr_requests: None,
+                previous: "128".to_string(),
+                applied: crafted.clone(),
+                path: node.to_str().unwrap().to_string(),
+                category: None,
+            },
+        )]);
+        let script = render_persistence(&entries)
+            .1
+            .expect("a block entry renders the boot script");
+        assert!(
+            script.contains("printf '%s\\n'"),
+            "rendered script must use printf: {script}"
+        );
+        let path = dir.0.join("apply-nonsysctl.sh");
+        fs::write(&path, &script).unwrap();
+
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "escaped script must run: {script}");
+        assert_eq!(
+            fs::read_to_string(&node).unwrap().trim_end_matches('\n'),
+            crafted,
+            "the exact recorded value must be written"
+        );
+        assert!(
+            !marker.exists(),
+            "single quote broke out of the literal: {script}"
+        );
+    }
+
+    #[test]
+    fn nonsysctl_script_writes_dash_leading_values_literally() {
+        let dir = AtomicTestDir::new("nonsysctl-dash");
+        let node = dir.0.join("read_ahead_kb");
+        fs::write(&node, "128\n").unwrap();
+        let entries = BTreeMap::from([(
+            "block/sda/read_ahead_kb".to_string(),
+            RollbackEntry {
+                previous_nr_requests: None,
+                previous: "128".to_string(),
+                applied: "-n".to_string(),
+                path: node.to_str().unwrap().to_string(),
+                category: None,
+            },
+        )]);
+        let script = render_persistence(&entries).1.expect("block script");
+        let path = dir.0.join("apply-nonsysctl.sh");
+        fs::write(&path, &script).unwrap();
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
+        assert_eq!(fs::read_to_string(&node).unwrap(), "-n\n");
     }
 
     /// Control for the skip tests: a write that really fails must still fail
