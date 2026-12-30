@@ -66,6 +66,46 @@ fn full_compaction_preserves_cells_headers_and_order() {
 }
 
 #[test]
+fn compaction_keeps_quoted_empty_strings_distinct_from_missing_fields() {
+    for separator in [",", "\t"] {
+        let input = concat!(
+            "\"id\",\"note\",\"label\",\"value\"\r\n",
+            "\"001\",,\"\",\"west\"\r\n",
+            "\"002\",\"\",\"two\r\nlines\",\r\n",
+            ",\"\",\"a \"\"quote\"\"\",\"\"\r\n",
+            "\"\",\"end\",,\"\"",
+        )
+        .replace(',', separator);
+        // A string-only CSV reader decodes both empty forms as the same value.
+        let expected = concat!(
+            "id,note,label,value\n",
+            "001,,\"\",west\n",
+            "002,\"\",\"two\r\nlines\",\n",
+            ",\"\",\"a \"\"quote\"\"\",\"\"\n",
+            "\"\",end,,\"\"",
+        )
+        .replace(',', separator);
+        let outcome = TabularCompressor.compress(&input);
+        assert_eq!(outcome.output, expected);
+        assert_eq!(outcome.operations, [TabularOperation::Compaction]);
+        assert_eq!(outcome.metrics.retained_rows, 4);
+        assert_eq!(outcome.recoverability, crate::Recoverability::Lossless);
+        assert!(outcome.stash_writes.is_empty());
+    }
+}
+
+#[test]
+fn empty_string_quotes_alone_are_not_savings() {
+    for separator in [",", "\t"] {
+        let input = "id,note\n1,\"\"\n2,\n3,\"\"".replace(',', separator);
+        let outcome = TabularCompressor.compress(&input);
+        assert_eq!(outcome.output, input);
+        assert!(outcome.operations.is_empty());
+        assert!(outcome.stash_writes.is_empty());
+    }
+}
+
+#[test]
 fn full_compaction_keeps_a_leading_bom_inside_the_first_cell() {
     for delimiter in *b",\t" {
         for prefix in ["", "\u{feff}", "\n\r\n"] {
