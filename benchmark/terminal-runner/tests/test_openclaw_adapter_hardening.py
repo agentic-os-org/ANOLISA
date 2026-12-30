@@ -878,3 +878,18 @@ def test_trial_profiles_only_write_finite_numbers(
     else:
         assert not trial.exists()
     assert source.read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize("name", ["", "   ", None])
+def test_unidentified_trial_does_not_adopt_another_container(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, name: str | None
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    env = types.SimpleNamespace(environment_name=name, session_id=None)
+    output = b"other unrelated__abc-main-1\n"
+    listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(output, b"")))
+    inspect = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+    docker = AsyncMock(side_effect=[listing, inspect])
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+    assert asyncio.run(agent._detect_harbor_container(env)) is None
+    assert docker.await_count <= 1
