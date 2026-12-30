@@ -1,6 +1,6 @@
 use super::*;
 
-use super::acp_command::{abandoned_permission_fields, prompt_exit_code};
+use super::acp_command::{abandoned_permission_fields, agent_message_text, prompt_exit_code};
 use super::control::verify_expected_workspace;
 
 #[cfg(not(target_os = "linux"))]
@@ -24,6 +24,18 @@ fn prompt_stop_reasons_map_to_stable_exit_codes() {
     ] {
         assert_eq!(prompt_exit_code(reason), EXIT_AGENT);
     }
+}
+
+#[test]
+fn only_agent_message_chunks_are_answer_text() {
+    let update =
+        |kind: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": "x"}});
+    assert_eq!(
+        agent_message_text(&update("agent_message_chunk")),
+        Some("x")
+    );
+    assert_eq!(agent_message_text(&update("agent_thought_chunk")), None);
+    assert_eq!(agent_message_text(&update("user_message_chunk")), None);
 }
 
 #[test]

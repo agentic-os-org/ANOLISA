@@ -158,11 +158,7 @@ fn handle_observation(
             report("session_opened", json!({"session_id":session_id}))?;
         }
         AcpV1Observation::SessionUpdate { session_id, update } => {
-            let text = update
-                .get("content")
-                .and_then(|content| content.get("text"))
-                .and_then(Value::as_str);
-            if let Some(text) = text {
+            if let Some(text) = agent_message_text(&update) {
                 report(
                     "session_update",
                     json!({"session_id":session_id, "text":text}),
@@ -237,6 +233,14 @@ fn handle_observation(
         }
     }
     Ok(None)
+}
+
+/// Returns the answer text of an update; thoughts and user echoes are not answers.
+pub(super) fn agent_message_text(update: &Value) -> Option<&str> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    update.pointer("/content/text").and_then(Value::as_str)
 }
 
 pub(super) fn abandoned_permission_fields(
