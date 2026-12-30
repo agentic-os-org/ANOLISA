@@ -43,6 +43,9 @@ diagnostics.
       in SKILL.md's backup section): `ON` only for a fresh or
       empty-`gtid_executed` target on MySQL 8.0.32+; otherwise `OFF`
       with `--source-data=2` - the user confirmed the choice
+- [ ] Confirm both table definitions and rows are in scope before using
+      `scripts/mysql_dump.sh`. It overrides `no-create-info` and `no-data`
+      in option files. Check other filters against the intended scope.
 - [ ] Dump file name carries the date and scope; it lands on a filesystem
       with retention (not `/tmp`). Run `scripts/mysql_dump.sh` in that
       directory and record its output path only on exit 0. On
@@ -58,9 +61,9 @@ diagnostics.
 
 - [ ] Target database named explicitly - never restore blind on top of an
       existing production schema
-- [ ] Dump completeness verified: mysqldump exit code 0 AND the trailing
-      `-- Dump completed on` line present - a dump cut short by a full
-      disk or a killed connection is never used for restore
+- [ ] Verify mysqldump exited 0 and the trailing `-- Dump completed on`
+      line is present. Also check the expected tables and data against
+      the backup scope. A partial export can still have a completion line.
 - [ ] Dump header inspected (`grep -n -m5 -E '^(CREATE DATABASE|USE|DROP TABLE)'
       dump.sql`) for `CREATE DATABASE`, `USE`, and `DROP TABLE` statements -
       the user knows what the dump will overwrite (`head` is unreliable on

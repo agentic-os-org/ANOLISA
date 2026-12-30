@@ -67,6 +67,19 @@ class MysqlDumpTests(unittest.TestCase):
                 self.assertIn(b"INSERT INTO items", dump.read_bytes())
         self.assertEqual(len(list(self.out.iterdir())), 3)
 
+    def test_both_modes_override_partial_dump_defaults_before_database_name(self):
+        # A defaults file can suppress rows or DDL without changing the footer.
+        extra = "--defaults-extra-file=/etc/mysql/my settings.cnf"
+        for mode in ("gtid", "filepos"):
+            for defaults in ((), (extra,)):
+                with self.subTest(mode=mode, defaults=defaults):
+                    result = self.dump(*defaults, mode, "sales")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    args = (self.root / "args").read_text().splitlines()
+                    options = args[: args.index("--")]
+                    self.assertIn("--no-create-info=0", options)
+                    self.assertIn("--no-data=0", options)
+
     def test_failed_or_incomplete_dump_leaves_only_prior_backup(self):
         first = self.dump("gtid", "sales")
         self.assertEqual(first.returncode, 0, first.stderr)
