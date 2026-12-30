@@ -785,6 +785,11 @@ Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
 estimate usage from requests, even if a read later fails. The script shipped
 with v0.6.1 only checks shell commands.
 
+The script reads each session's workspace and skill requests from one open
+file. If a new log replaces that file during the scan, the next run reads
+the replacement. This does not freeze the contents of a log being edited
+in place.
+
 For JSON export with the script in this source tree, set `--output` to a
 separate report file. The script replaces an existing report but rejects
 `openclaw.json`, session logs and links to those inputs, including a hard
