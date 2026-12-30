@@ -142,14 +142,12 @@ def _coerce_timeout(value):
     if isinstance(value, float):
         return int(value) if value.is_integer() else None
     if isinstance(value, str):
-        text = value.strip()
-        try:
-            return int(text)
-        except ValueError:
-            pass
-        if re.match(r"^[+-]?[\d_]+\.[0]+$", text):
+        # Python int() accepts non-ASCII digits that the timeout model rejects.
+        # Keep optional signs, digit separators and zero fractional parts.
+        match = re.fullmatch(r"([+-]?[0-9_]+)(?:\.0+)?", value.strip())
+        if match:
             try:
-                return int(text.split(".", 1)[0])
+                return int(match.group(1))
             except ValueError:
                 return None
     return None

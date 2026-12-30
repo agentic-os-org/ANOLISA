@@ -336,6 +336,32 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("heartbeat." + field, result.stdout)
 
+    def test_cli_rejects_non_ascii_timeout_digits(self) -> None:
+        config = self.workspace / "agent.json"
+        for field, value in (
+            ("timeoutSeconds", "３００"),
+            ("timeout_seconds", "٣٠٠"),
+            ("timeoutSeconds", "3０0.0"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.set_heartbeat({"enabled": True, field: value})
+                original = config.read_bytes()
+                result = self.run_workspace_cli("--working-dir", str(self.root))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("heartbeat." + field, result.stdout)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(config.read_bytes(), original)
+
+    def test_timeout_digit_rule_does_not_apply_to_schedules(self) -> None:
+        for every, timeout in (("١h", " +3_00.0 "), ("0 ٩ * * *", "\u3000300\u3000")):
+            with self.subTest(every=every):
+                self.set_heartbeat({
+                    "enabled": True, "every": every,
+                    "timeoutSeconds": timeout, "timeout_seconds": "３００",
+                })
+                problems, _ = self.mod.check_heartbeat(str(self.root), "default")
+                self.assertEqual(problems, [])
+
     def test_model_names_keep_coercion_and_active_window_warnings(self):
         self.set_heartbeat({
             "enabled": True, "timeout_seconds": "300.0", "active_hours": {"end": "25:00"},

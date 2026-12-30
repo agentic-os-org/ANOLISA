@@ -80,6 +80,8 @@ tags: ["qwenpaw"]
 }
 ```
 
+建议将 `timeoutSeconds` 写成 JSON 整数，例如 `300`。如果使用数字字符串，请用半角数字 `0` 至 `9`。QwenPaw 能读入 `"300"` 和 `"300.0"`，但会拒绝 `"３００"`。此限制同样适用于 `timeout_seconds`。
+
 Python 模型导出的配置可能使用 `timeout_seconds` 和 `active_hours`。两种写法并存时，QwenPaw 和检查脚本都优先读取 `timeoutSeconds` 和 `activeHours`。例如 `"activeHours": null` 会关闭时段限制，即使 `active_hours` 中还保留着时间。
 
 **3. 生效方式**
