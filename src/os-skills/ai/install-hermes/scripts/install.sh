@@ -1329,6 +1329,11 @@ clone_repo() {
             exit 1
         fi
     else
+        local install_parent
+        install_parent="$(dirname -- "$INSTALL_DIR")"
+        if [ -n "$install_parent" ] && [ "$install_parent" != "." ]; then
+            mkdir -p -- "$install_parent"
+        fi
         # Try SSH first (for private repo access), fall back to HTTPS
         # GIT_SSH_COMMAND disables interactive prompts and sets a short timeout
         # so SSH fails fast instead of hanging when no key is configured.
