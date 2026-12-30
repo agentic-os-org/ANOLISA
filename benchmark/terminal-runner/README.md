@@ -335,6 +335,9 @@ reply (`OPENCLAW_MAX_STDOUT_BYTES` or `OPENCLAW_MAX_STDERR_BYTES`). It reserves
 the previous reply's non-prompt bytes, then uses up to seven eighths of the
 remaining space for feedback. This leaves room for a longer next reply.
 Larger increases can still hit the limit.
+If a diagnostic on the other stream repeats the same prompt, the runner
+uses the selected reply's stream limit and JSON escaping to size the next
+message.
 
 For each command the next turn receives up to 2,000 characters of stdout
 and 500 of stderr, including any omission marker. The runner takes both
