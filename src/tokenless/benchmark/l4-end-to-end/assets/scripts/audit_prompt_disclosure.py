@@ -92,11 +92,17 @@ def gold_files(patch):
             continue
         # Git leaves spaces unquoted, including the apparent " b/" separator.
         match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
-        if not match:
-            # Preserve the original source-path convention for renames.
-            match = re.fullmatch(r"diff --git a/(\S+) b/\S+", header)
         if match:
             files.add(match.group(1))
+            continue
+        # Git also leaves spaces in renamed paths unquoted. Accept distinct
+        # paths only when the header has one unambiguous separator; otherwise
+        # do not guess which " b/" belongs to a filename. Keep the source path.
+        prefix = "diff --git a/"
+        if header.startswith(prefix) and header.count(" b/") == 1:
+            source, target = header[len(prefix):].split(" b/", 1)
+            if source and target and not any(c in header for c in "\t\r"):
+                files.add(source)
     return files
 
 
