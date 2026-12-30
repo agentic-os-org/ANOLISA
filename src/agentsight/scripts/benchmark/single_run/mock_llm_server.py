@@ -457,6 +457,19 @@ def send_h2_body(connection: Any, stream_id: int, body: bytes, content_type: str
     connection.send_data(stream_id, body, end_stream=True)
 
 
+def validate_listen_endpoint(host: str, port: int) -> None:
+    """Reject unusable bind hosts and ports before any server resource is created."""
+    if not 1 <= port <= 65535:
+        raise ValueError("--port must be between 1 and 65535")
+    if not host or any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127
+        for character in host
+    ):
+        raise ValueError(
+            "--host must not be empty or contain whitespace or control characters"
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -484,6 +497,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    try:
+        validate_listen_endpoint(args.host, args.port)
+    except ValueError as error:
+        parser.error(str(error))
     if (
         args.chunks < 1
         or args.chunk_bytes < 1
