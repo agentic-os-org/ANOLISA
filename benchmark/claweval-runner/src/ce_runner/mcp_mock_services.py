@@ -479,6 +479,7 @@ class MockServiceManager:
         self.processes: list[subprocess.Popen] = []
         self._process_pgids: dict[int, int] = {}
         self._audit_log: list[dict] = []
+        self._audit_lock = threading.RLock()
 
         # Build tool -> endpoint map (first-match wins, apply port offset to URLs)
         tools = _validate_tools_list(self.task.get("tools"))
@@ -848,16 +849,22 @@ class MockServiceManager:
     def _prune_audit_ports(self, ports: set[int]) -> None:
         if not ports:
             return
-        kept: list[dict] = []
-        for entry in self._audit_log:
-            url = entry.get("url") or ""
-            try:
-                entry_port = urlsplit(url).port
-            except ValueError:
-                entry_port = None
-            if entry_port not in ports:
-                kept.append(entry)
-        self._audit_log = kept
+        with self._get_audit_lock():
+            kept: list[dict] = []
+            for entry in self._audit_log:
+                if not isinstance(entry, dict):
+                    kept.append(entry)
+                    continue
+                url = entry.get("url")
+                if not isinstance(url, str):
+                    url = ""
+                try:
+                    entry_port = urlsplit(url).port
+                except ValueError:
+                    entry_port = None
+                if entry_port not in ports:
+                    kept.append(entry)
+            self._audit_log = kept
 
     def _reset_single_endpoint(self, svc_name: str, url: str) -> None:
         try:
@@ -897,7 +904,8 @@ class MockServiceManager:
             reset_ports.update(svc_ports)
 
         if not errors:
-            self._audit_log.clear()
+            with self._get_audit_lock():
+                self._audit_log.clear()
             return
 
         self._prune_audit_ports(reset_ports - failed_ports)
@@ -938,16 +946,33 @@ class MockServiceManager:
 
         return True
 
+    def _get_audit_lock(self) -> threading.RLock:
+        lock = getattr(self, "_audit_lock", None)
+        if lock is None:
+            with _AUDIT_LOCK_INIT_GUARD:
+                lock = getattr(self, "_audit_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._audit_lock = lock
+        return lock
+
     def get_audit_data(self) -> dict[str, Any]:
         """Build audit data in claw-eval format for grading.
 
         Returns dict keyed by service name, each containing:
         - calls: list of tool calls with endpoint, request_body, response_body, timestamp
         """
+        with self._get_audit_lock():
+            entries = list(self._audit_log)
+
         # Group audit entries by service
         service_calls: dict[str, dict[str, list[dict[str, Any]]]] = {}
-        for entry in self._audit_log:
-            url = entry.get("url") or ""
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            url = entry.get("url")
+            if not isinstance(url, str) or not url:
+                continue
             try:
                 parsed = urlsplit(url)
                 url_port = parsed.port
@@ -960,18 +985,20 @@ class MockServiceManager:
             for svc in self.services:
                 if not isinstance(svc, dict):
                     continue
+                svc_name = svc.get("name")
+                if not isinstance(svc_name, str) or not svc_name.strip():
+                    continue
                 port = svc.get("port")
                 if isinstance(port, int) and not isinstance(port, bool):
                     actual_port = port + self.port_offset
                     if url_port == actual_port:
-                        svc_name = svc["name"]
                         bucket = service_calls.setdefault(svc_name, {"calls": []})
                         # Convert to claw-eval audit format
                         bucket["calls"].append({
                             "endpoint": endpoint,
                             "request_body": entry.get("request", {}),
                             "response_body": entry.get("response"),
-                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(entry["timestamp"])),
+                            "timestamp": _format_audit_timestamp(entry.get("timestamp")),
                         })
                         break
 
@@ -1020,8 +1047,14 @@ class MockServiceManager:
 
     async def _call_tool(self, tool_name: str, **kwargs: Any) -> tuple[str, int]:
         """Return the response and status together, even for concurrent calls."""
-        ep_map = {t["name"]: t for t in self.tool_endpoints}
-        ep = ep_map.get(tool_name)
+        ep = next(
+            (
+                t
+                for t in self.tool_endpoints
+                if isinstance(t, dict) and t.get("name") == tool_name
+            ),
+            None,
+        )
         if not ep:
             return json.dumps({"error": f"Unknown tool: {tool_name}"}), 500
 
@@ -1041,10 +1074,28 @@ class MockServiceManager:
             if isinstance(inner, str):
                 # kwargs might be a JSON string
                 try:
-                    inner = json.loads(inner)
-                except (json.JSONDecodeError, TypeError):
-                    inner = {}
-            kwargs = inner if isinstance(inner, dict) else {}
+                    inner = json.loads(
+                        inner,
+                        parse_constant=_reject_non_finite_json_constant,
+                    )
+                except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
+                    return (
+                        json.dumps({"error": f"Invalid kwargs JSON for {tool_name}: {exc}"}),
+                        400,
+                    )
+            if not isinstance(inner, dict):
+                return (
+                    json.dumps(
+                        {
+                            "error": (
+                                f"Invalid kwargs for {tool_name}: expected a JSON object, "
+                                f"got {type(inner).__name__}"
+                            )
+                        }
+                    ),
+                    400,
+                )
+            kwargs = inner
 
         try:
             async with httpx.AsyncClient(
@@ -1062,23 +1113,78 @@ class MockServiceManager:
                 else:
                     try:
                         result = resp.json()
-                    except (json.JSONDecodeError, ValueError):
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         result = {
                             "status_code": resp.status_code,
                             "body": resp.text,
                         }
-                self._audit_log.append({
-                    "tool": tool_name, "url": url, "method": method,
-                    "request": kwargs, "response": result, "status": resp.status_code,
-                    "timestamp": time.time(),
-                })
+                with self._get_audit_lock():
+                    self._audit_log.append({
+                        "tool": tool_name, "url": url, "method": method,
+                        "request": kwargs, "response": result, "status": resp.status_code,
+                        "timestamp": time.time(),
+                    })
                 return json.dumps(result, ensure_ascii=False, indent=2), resp.status_code
         except Exception as e:
             return json.dumps({"error": f"Call failed: {e}"}), 500
 
     @property
     def audit_log(self) -> list[dict]:
-        return list(self._audit_log)
+        with self._get_audit_lock():
+            return list(self._audit_log)
+
+
+_AUDIT_LOCK_INIT_GUARD = threading.Lock()
+_MAX_POST_BODY_BYTES = 1024 * 1024
+
+
+def _format_audit_timestamp(raw_ts: Any) -> str:
+    """Format a finite numeric epoch timestamp as UTC ISO-8601, or '' if invalid."""
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return ""
+    if not math.isfinite(raw_ts):
+        return ""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(raw_ts))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _validate_http_port(port: Any, *, label: str = "port") -> int:
+    """Validate a TCP listen port (0 for ephemeral, or 1..65535)."""
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError(f"{label} must be an integer in 0..65535, got {port!r}")
+    if not 0 <= port <= 65535:
+        raise ValueError(f"{label} must be in 0..65535, got {port!r}")
+    return port
+
+
+def _sanitize_json_value(value: Any, _seen: set[int] | None = None) -> Any:
+    """Recursively replace non-finite floats with None for strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        raise ValueError("Circular reference detected")
+    seen.add(obj_id)
+    try:
+        if isinstance(value, dict):
+            out: dict[Any, Any] = {}
+            for k, v in value.items():
+                if isinstance(k, float) and not math.isfinite(k):
+                    raise ValueError(f"Non-finite float key not allowed: {k!r}")
+                out[k] = _sanitize_json_value(v, seen)
+            return out
+        return [_sanitize_json_value(item, seen) for item in value]
+    finally:
+        seen.remove(obj_id)
 
 
 class AuditHTTPServer:
@@ -1086,15 +1192,103 @@ class AuditHTTPServer:
 
     def __init__(self, manager: MockServiceManager, port: int = 17090):
         self.manager = manager
-        self.port = port
+        self.port = _validate_http_port(port, label="port")
         self.server = None
         self.thread = None
+        self._lifecycle_lock = threading.Lock()
 
     def _create_handler(self):
         """Create handler class with closure over manager."""
         manager = self.manager
 
         class AuditHandler(BaseHTTPRequestHandler):
+            def _drain_fail(self, code: int, message: str) -> tuple[int, str]:
+                self.close_connection = True
+                return code, message
+
+            def _drain_chunked_body(self) -> tuple[int, str] | None:
+                total = 0
+                try:
+                    while True:
+                        line = self.rfile.readline(65537)
+                        if not line or len(line) > 65536:
+                            return self._drain_fail(400, "invalid chunked request body")
+                        raw_size = line.split(b";", 1)[0].strip()
+                        try:
+                            size_str = raw_size.decode("ascii")
+                            if not size_str or not all(c in "0123456789abcdefABCDEF" for c in size_str):
+                                raise ValueError("non-hex chunk size")
+                            chunk_size = int(size_str, 16)
+                        except (UnicodeDecodeError, ValueError):
+                            return self._drain_fail(400, "invalid chunked request body")
+                        if chunk_size == 0:
+                            trailer_bytes = 0
+                            while True:
+                                trailer = self.rfile.readline(65537)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    return None
+                                trailer_bytes += len(trailer)
+                                if trailer_bytes > 65536:
+                                    return self._drain_fail(400, "chunked request trailers too large")
+                        total += chunk_size
+                        if total > _MAX_POST_BODY_BYTES:
+                            return self._drain_fail(
+                                413, f"request body too large (>{_MAX_POST_BODY_BYTES} bytes)"
+                            )
+                        remaining = chunk_size
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(remaining, 65536))
+                            if not chunk:
+                                return self._drain_fail(400, "truncated chunked request body")
+                            remaining -= len(chunk)
+                        if self.rfile.readline(4) not in (b"\r\n", b"\n"):
+                            return self._drain_fail(400, "invalid chunked request body")
+                except OSError:
+                    return self._drain_fail(400, "failed to read chunked request body")
+
+            def _drain_request_body(self) -> tuple[int, str] | None:
+                encodings = [
+                    v.strip().lower()
+                    for v in (self.headers.get_all("Transfer-Encoding") or [])
+                    if v.strip()
+                ]
+                if encodings:
+                    if self.headers.get_all("Content-Length"):
+                        return self._drain_fail(
+                            400, "conflicting Transfer-Encoding and Content-Length headers"
+                        )
+                    if any("chunked" in te for te in encodings):
+                        return self._drain_chunked_body()
+                    return self._drain_fail(400, "unsupported Transfer-Encoding")
+
+                raw_lengths = self.headers.get_all("Content-Length") or []
+                if not raw_lengths:
+                    return None
+                parsed_lengths: set[int] = set()
+                for raw_len in raw_lengths:
+                    token = raw_len.strip()
+                    if not token or not (token.isascii() and token.isdigit()):
+                        return self._drain_fail(400, f"invalid Content-Length: {raw_len!r}")
+                    parsed_lengths.add(int(token))
+                if len(parsed_lengths) != 1:
+                    return self._drain_fail(400, "conflicting Content-Length headers")
+                remaining = next(iter(parsed_lengths))
+                if remaining > _MAX_POST_BODY_BYTES:
+                    return self._drain_fail(
+                        413,
+                        f"request body too large ({remaining} > {_MAX_POST_BODY_BYTES} bytes)",
+                    )
+                try:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 65536))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    return self._drain_fail(400, "failed to read request body")
+                return None
+
             def do_GET(self):
                 path = urlsplit(self.path).path
                 if path == "/audit":
@@ -1114,6 +1308,10 @@ class AuditHTTPServer:
                         self._send_json(404, {"error": "not found"})
 
             def do_POST(self):
+                drain_err = self._drain_request_body()
+                if drain_err is not None:
+                    self._send_json(drain_err[0], {"error": drain_err[1]})
+                    return
                 path = urlsplit(self.path).path
                 if path == "/reset":
                     try:
@@ -1145,11 +1343,26 @@ class AuditHTTPServer:
                     else:
                         self._send_json(404, {"error": "not found"})
 
-            def _send_json(self, status_code: int, data: dict):
+            def _send_json(self, status_code: int, data: Any):
+                try:
+                    sanitized = _sanitize_json_value(data)
+                    body = json.dumps(
+                        sanitized,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                except (TypeError, ValueError, RecursionError) as exc:
+                    status_code = 500
+                    body = json.dumps(
+                        {"error": f"Failed to serialize response JSON: {type(exc).__name__}: {exc}"},
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    ).encode("ascii")
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(json.dumps(data).encode())
+                self.wfile.write(body)
 
             def log_message(self, format, *args):
                 # Suppress default logging
@@ -1159,23 +1372,43 @@ class AuditHTTPServer:
 
     def start(self):
         """Start HTTP server in background thread."""
-        handler = self._create_handler()
-        self.server = HTTPServer(("127.0.0.1", self.port), handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        print(f"[mcp-mock] Audit HTTP server started on http://127.0.0.1:{self.port}", file=sys.stderr)
+        with self._lifecycle_lock:
+            if self.server is not None:
+                raise RuntimeError(
+                    f"AuditHTTPServer is already running on 127.0.0.1:{self.port}"
+                )
+            prev_port = self.port
+            handler = self._create_handler()
+            server = HTTPServer(("127.0.0.1", self.port), handler)
+            self.server = server
+            self.port = server.server_port
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            self.thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self.server = None
+                self.thread = None
+                self.port = prev_port
+                server.server_close()
+                raise
+        print(
+            f"[mcp-mock] Audit HTTP server started on http://127.0.0.1:{self.port}",
+            file=sys.stderr,
+        )
 
     def stop(self):
         """Stop HTTP server."""
-        server = self.server
-        self.server = None
+        with self._lifecycle_lock:
+            server = self.server
+            self.server = None
+            thread = self.thread
+            self.thread = None
         if server is not None:
             try:
                 server.shutdown()
             finally:
                 server.server_close()
-        thread = self.thread
-        self.thread = None
         if thread is not None:
             try:
                 thread.join(timeout=3)
@@ -1190,10 +1423,24 @@ def main():
         except ValueError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from None
 
+    def _http_port_arg(value: str) -> int:
+        token = value.strip()
+        if not token or not (
+            (token[0] in "+-" and len(token) > 1 and token[1:].isascii() and token[1:].isdigit())
+            or (token.isascii() and token.isdigit())
+        ):
+            raise argparse.ArgumentTypeError(
+                f"--http-port must be an integer in 0..65535, got {value!r}"
+            )
+        try:
+            return _validate_http_port(int(token), label="--http-port")
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-yaml", required=True, type=_task_yaml_arg)
-    parser.add_argument("--http-port", type=int, default=17090,
-                        help="Port for audit HTTP server (default: 17090)")
+    parser.add_argument("--http-port", type=_http_port_arg, default=17090,
+                        help="Port for audit HTTP server (default: 17090, 0 for ephemeral)")
     parser.add_argument("--mcp-only", action="store_true",
                         help="Run MCP server only (no audit HTTP server)")
     parser.add_argument("--no-start-services", action="store_true",

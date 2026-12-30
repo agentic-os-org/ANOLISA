@@ -1024,6 +1024,17 @@ Python 参数名的字符串标识符（且不是关键字、不以 `_` 开头�
 性：即使清理中途收到 `KeyboardInterrupt`，仍会继续终止并回收其余所有服务进程组、
 清空已跟踪句柄，最后重新抛出首个中断异常。
 
+`AuditHTTPServer` 会校验 `--http-port` / `port`（`0..65535`，传入 `0` 时在
+`start()` 后将 `port` 更新为实际绑定的临时端口并拒绝重复 `start()`），在
+`POST` 请求中按 1 MiB 上限排空请求体（非法 `Content-Length` 返回 HTTP 400，
+超限请求体返回 HTTP 413），并输出精确的 `Content-Length` 响应头与严格
+RFC 8259 JSON（`allow_nan=False`，将非有限浮点数清理为 `null`，遇到不可序列化
+负载时返回结构化 HTTP 500 错误）。`MockServiceManager` 通过内部 `RLock` 保护
+跨线程审计日志的追加、快照与清空，`get_audit_data()` 会安全容忍缺失或非法服务名
+及时间戳，`_call_tool()` 则保持工具定义首次匹配优先，在调用后端前即以 HTTP 400
+拒绝非法或非对象包装 `kwargs` JSON，并在 `resp.json()` 触发 `RecursionError`
+时安全回退。
+
 沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
 仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
 对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，

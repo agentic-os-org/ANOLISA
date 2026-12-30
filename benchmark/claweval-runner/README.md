@@ -1330,6 +1330,19 @@ survive as orphans while always sparing the caller's process group and PGID
 arrives mid-teardown, it still terminates and reaps every remaining service
 process group, clears tracked handles, and re-raises the first interrupt.
 
+`AuditHTTPServer` validates `--http-port` / `port` (`0..65535`, updating `port`
+to the bound ephemeral port when `0` is passed and guarding against double
+`start()`), drains `POST` request bodies up to 1 MiB (rejecting malformed
+`Content-Length` with HTTP 400 and oversized bodies with HTTP 413), and emits
+exact `Content-Length` headers with strict RFC 8259 JSON (`allow_nan=False`,
+sanitizing non-finite floats to `null` and returning a structured HTTP 500 error
+on unserializable payloads). `MockServiceManager` synchronizes cross-thread
+audit log appends, snapshots, and resets under an internal `RLock`, tolerates
+malformed service/timestamp records in `get_audit_data()`, and in `_call_tool()`
+preserves first-match-wins tool lookup, rejects malformed or non-object wrapped
+`kwargs` JSON with HTTP 400 before contacting the backend, and falls back
+cleanly when `resp.json()` raises `RecursionError`.
+
 The sandbox bridge retries connection setup failures. If the connection
 resets or the HTTP response breaks after delivery, it only retries `Read`,
 `ReadMedia`, `Glob`, `Grep` and `Download` automatically. For `Bash`, `Edit`,
