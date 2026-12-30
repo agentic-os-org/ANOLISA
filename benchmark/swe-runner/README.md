@@ -412,9 +412,9 @@ Run settings expand home prefixes such as `~/` in `output.output_dir`,
 profiles, logs, results, and reports use the same expanded paths. Relative paths
 retain their working-directory meaning, HuggingFace dataset IDs stay unchanged,
 and tilde characters inside names stay literal. Leading `~` expansion in run
-settings, dataset resolution, and disk-space checks requires a non-blank
-available home directory (failing fast before logging or environment checks when
-home is empty or unavailable), rejects blank or NUL-byte paths, keeps `./~/...`
+settings, dataset resolution, and disk-space checks requires a non-blank,
+absolute home directory (failing fast before logging or environment checks when
+home is empty, relative, or unavailable), rejects blank or NUL-byte paths, keeps `./~/...`
 anchored to the working directory without expanding `~`, and preserves literal
 spaces. CLI summaries and diagnostics across `run`, `evaluate`,
 `analyze-traces`, and `token-report` render dynamic paths, instance IDs, and
@@ -702,7 +702,7 @@ either slash or backslash. IDs such as `org/repo__1` and `.v1-test` remain valid
 rejecting blank values, control characters (including Unicode `Cc`), bare `~`,
 trailing-separator or `.`/`..` directory paths, and explicit paths pointing to
 an existing directory (for example `./openclaw` when that directory exists in
-the working directory). Leading `~/` expands against a non-blank home directory,
+the working directory). Leading `~/` expands against a non-blank absolute home directory,
 `./~/...` stays anchored to the current working directory without expanding `~`,
 and bare command names such as `openclaw` still resolve via `PATH` even if a
 same-named directory exists locally.
@@ -764,7 +764,7 @@ isolated child environment that removes inherited `OPENCLAW_CONFIG_PATH`,
 profile config and directory without mutating the parent environment.
 
 Leading `~` paths and default `~/.openclaw` or home profile-link roots require a
-non-blank available home directory (failing before workspace preparation instead
+non-blank absolute home directory (failing before workspace preparation instead
 of falling back to `/`), reject Unicode control characters, and keep relative
 `./~/...` paths anchored under the current working directory. Host extension and
 Tokenless helper discovery resolves home paths lazily rather than freezing

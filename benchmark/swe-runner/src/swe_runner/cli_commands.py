@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import datetime
-import importlib
 import logging
 import os
 import re
@@ -35,6 +34,7 @@ from swe_runner.agents.registry import (
     requested_agent_run_options,
     validate_agent_run_options,
 )
+from swe_runner.common.dataset_registry import _has_available_home
 from swe_runner.common.dataset_splits import local_dataset_files
 from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
@@ -509,36 +509,6 @@ def analyze_traces_command(
         summary_csv=summary_csv,
         trace_metrics_csv=analyze_output / "trace_metrics" / "trace_metrics.csv",
     )
-
-
-def _has_available_home(raw: str) -> bool:
-    """Return True if the home directory referenced by a leading '~' is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
-    if os.name == "nt":
-        if "USERPROFILE" in os.environ:
-            return bool(os.environ["USERPROFILE"].strip())
-        if "HOMEPATH" in os.environ:
-            return bool(os.environ["HOMEPATH"].strip())
-        return is_current_user and bool(os.environ.get("HOME", "").strip())
-    if is_current_user:
-        if "HOME" in os.environ:
-            return bool(os.environ["HOME"].strip())
-        try:
-            pwd = importlib.import_module("pwd")
-            getuid = getattr(os, "getuid", None)
-            if getuid is None:
-                return False
-            return bool(pwd.getpwuid(getuid()).pw_dir.strip())
-        except (ImportError, KeyError, AttributeError):
-            return False
-    sep_index = raw.find("/")
-    username = raw[1:] if sep_index < 0 else raw[1:sep_index]
-    try:
-        pwd = importlib.import_module("pwd")
-        return bool(pwd.getpwnam(username).pw_dir.strip())
-    except (ImportError, KeyError, AttributeError):
-        return False
 
 
 def _contains_control_chars(raw: str) -> bool:
