@@ -65,7 +65,7 @@ large output and never open an interactive shell or run `MONITOR`.
 | `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline and cumulative delayed fsync count |
 | `redis-cli --raw INFO stats \| grep -E 'latest_fork_usec\|total_forks'` | Fork cost and frequency |
 | `redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync` | Persistence file locations from the server, not a guessed path |
-| `dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"` | Free space on the persistence filesystem; the helper prints an absolute dir for a local connection and exits non-zero with a specific diagnostic for a relative dir (2), auth failure (3), CONFIG denied/unknown (4), CLI/connection/reply validation failure (5), a remote host (6 - run `df -h` there), or usage error (64) |
+| `dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"` | Free space on the persistence filesystem; the helper prints an absolute dir for a local connection and exits non-zero with a specific diagnostic for a relative dir (2), auth failure (3), CONFIG denied/unknown (4), CLI/connection/reply validation failure (5), a remote host (6 - run `df -h` there), a usage error (64), or a failed stdout write (1, reported as `error: cannot write persistence directory: ...`) |
 | `redis-cli --raw CONFIG GET logfile` | Server log location for error follow-up |
 | `redis-cli --raw LASTSAVE` | Epoch of the last successful RDB save |
 

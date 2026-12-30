@@ -67,6 +67,9 @@ and return to read-only diagnostics.
       - `6` — The printed directory belongs to the remote server. Run the
         check on the host named on stderr. A matching path on the client
         gives no evidence of free space on that server.
+      - `1` — stdout could not be written (for example a broken pipe); the
+        helper reports `error: cannot write persistence directory: ...` on
+        stderr. Fix the output redirection before using the directory.
       - Any other status — Stop and resolve the reported path, authentication,
         ACL, connection, reply or argument error before proceeding.
 - [ ] Compare available space on the verified filesystem with the dataset

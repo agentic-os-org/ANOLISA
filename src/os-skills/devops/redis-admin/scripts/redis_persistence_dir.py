@@ -6,14 +6,16 @@ separates a usable absolute path from authentication, ACL, connection,
 and remote-host failures. Put ``--for-df`` before connection options when
 capturing the directory with shell command substitution.
 
-Exit codes: 0 absolute local dir; 2 relative dir; 3 auth required/failed;
-4 CONFIG denied/unavailable; 5 redis-cli missing/connection failed/unexpected
-reply; 6 remote host (run df on the server); 64 usage error (password flag,
-URI password, invalid percent-encoding, unsupported URI scheme, or unexpected
-argument).
+Exit codes: 0 absolute local dir; 1 stdout write failed; 2 relative dir; 3 auth
+required/failed; 4 CONFIG denied/unavailable; 5 redis-cli missing/connection
+failed/unexpected reply; 6 remote host (run df on the server); 64 usage error
+(password flag, URI password, invalid percent-encoding, unsupported URI scheme,
+or unexpected argument).
 """
 
+import errno
 import ipaddress
+import os
 import re
 import socket
 import subprocess
@@ -22,6 +24,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 TIMEOUT_SECONDS = 10
 EXIT_OK = 0
+EXIT_STDOUT = 1
 EXIT_RELATIVE = 2
 EXIT_AUTH = 3
 EXIT_CONFIG = 4
@@ -394,6 +397,24 @@ def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
     return _decode_cli_reply(stdout, proc.stderr, proc.returncode, for_df)
 
 
+def _report_stdout_failure(error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write persistence directory: %s\n" % error)
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return EXIT_STDOUT
+
+
 def main(argv: Sequence[str]) -> int:
     for_df = bool(argv) and argv[0] == "--for-df"
     args, error = _validate_args(argv[1:] if for_df else argv)
@@ -406,7 +427,13 @@ def main(argv: Sequence[str]) -> int:
         return code
 
     # PYTHONIOENCODING may silently drop or replace valid filesystem bytes.
-    sys.stdout.buffer.write(out + b"\n")
+    try:
+        if sys.stdout is None:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        sys.stdout.buffer.write(out + b"\n")
+        sys.stdout.buffer.flush()
+    except OSError as error:
+        return _report_stdout_failure(error)
     local, host = _connection_target(args)
     if not local:
         sys.stderr.write(
