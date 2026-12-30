@@ -946,7 +946,7 @@ def _mcporter_tool(arguments: list[str]) -> tuple[str, int] | None:
 
 
 def _parse_mcporter_call(
-    command: str, schemas: dict[str, Any]
+    command: str, schemas: dict[str, Any], *, start_only: bool = False
 ) -> tuple[str, dict[str, Any], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
@@ -962,7 +962,10 @@ def _parse_mcporter_call(
 
     separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
     command_boundaries = {";", "&&", "||", "|", "&", "("}
-    for index, token in enumerate(tokens[:-1]):
+    # Once simple commands are split, a remaining ";" token may be a
+    # literal argument. Only the first word can name the executable.
+    candidates = tokens[:1] if start_only else tokens[:-1]
+    for index, token in enumerate(candidates):
         if token.rsplit("/", 1)[-1] != "mcporter":
             continue
         if index and tokens[index - 1] not in command_boundaries:
@@ -1078,6 +1081,47 @@ def _native_dispatch(
     return tool, args
 
 
+def _branch_commands(command: str) -> Iterator[str]:
+    """Keep simple commands separate before shlex loses unquoted newlines."""
+    if not isinstance(command, str):
+        return
+    quote = ""
+    start = pos = 0
+    while pos < len(command):
+        char = command[pos]
+        if char == "\\" and quote != "'":
+            pos += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (pos == start or command[pos - 1] in " \t"):
+            yield command[start:pos]
+            pos = command.find("\n", pos)
+            if pos < 0:
+                return
+            start = pos + 1
+        elif command.startswith("<<<", pos):
+            pos += 3
+            continue
+        elif command.startswith("<<", pos):
+            # A here-document can contain arbitrary command examples.
+            yield command[start:pos]
+            return
+        elif char in "\n;|&()":
+            if char == "&" and (
+                (pos and command[pos - 1] in "<>") or command.startswith("&>", pos)
+            ):
+                pos += 1
+                continue
+            yield command[start:pos]
+            start = pos + 1
+        pos += 1
+    yield command[start:]
+
+
 def _branch_calls(
     records: list[dict],
     active: list[dict],
@@ -1107,15 +1151,23 @@ def _branch_calls(
                 continue
             mcporter = name == "exec"
             if mcporter:
-                parsed = _parse_mcporter_call(args.get("command", ""), schemas)
-                if not parsed:
-                    continue
-                name, args, _ = parsed
+                # A single result supports only one virtual dispatch, but
+                # any command in that exec could have produced a write.
+                requests = []
+                for part in _branch_commands(args.get("command", "")):
+                    if not part.strip():
+                        continue
+                    parsed = _parse_mcporter_call(part, schemas, start_only=True)
+                    if parsed:
+                        requests.append((parsed[0], parsed[1]))
             else:
-                name, args = _native_dispatch(name, args, task_id, schemas)
-            if name in tools and isinstance(urls.get(name), str):
-                path = urlsplit(urls[name])[:3]
-                calls[path].append((event.get("id") in active_ids, args, mcporter))
+                requests = [_native_dispatch(name, args, task_id, schemas)]
+            for tool, params in requests:
+                if tool in tools and isinstance(urls.get(tool), str):
+                    path = urlsplit(urls[tool])[:3]
+                    calls[path].append(
+                        (event.get("id") in active_ids, params, mcporter)
+                    )
     return calls
 
 

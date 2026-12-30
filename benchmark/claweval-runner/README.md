@@ -817,6 +817,12 @@ an active write. If a discarded branch used the write endpoint, the
 request must match the active branch alone. Missing or ambiguous evidence
 stops conversion and preserves the previous trace. Retry with fresh services.
 
+For a shell script such as `set -e` followed by an MCPorter call on a new
+line, the audit check considers each simple command, including writes after
+a read joined by `&&`. This does not create extra successful tool results.
+The check does not expand shell variables. It stops at the first
+here-document redirect to avoid treating input data as commands.
+
 For T041zh and T042, a saved draft can earn partial credit for a notification.
 For T031zh and T032, the judge also sees optional sends. The converter checks
 both Gmail lists for discarded writes before grading these tasks. A draft on
