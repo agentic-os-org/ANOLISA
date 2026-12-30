@@ -738,11 +738,16 @@ from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
 
 When Headroom falls back to SQLite for session evidence, it counts only
 rows with the exact text session ID. Generated agent, instance and timestamp
-columns participate in the same checks as ordinary columns. Non-UTF-8 `TEXT`
-cells do not abort the query: unreadable `event_json` rows mark the SQLite
-observation `partial` while valid rows are still counted, and non-UTF-8
-identity or timestamp cells are excluded or ignored per row without wiping
-the session.
+columns participate in the same checks as ordinary columns. SQLite fallback
+prefers non-NULL `event_json` and decodes packed `event_zstd` rows (bounded
+to 4 MiB compressed and uncompressed, verified against `event_utf8_bytes`)
+on Python 3.14+ with `compression.zstd`, applying the same session/identity
+and run-window timestamp filters to unpacked rows. Non-UTF-8 `TEXT` cells do
+not abort the query: unreadable `event_json` rows and malformed, oversized,
+or undecodable packed rows (including when `compression.zstd` is unavailable
+on Python <3.14) mark the SQLite observation `partial` while valid rows are
+still counted, and non-UTF-8 identity or timestamp cells are excluded or
+ignored per row without wiping the session.
 
 Base OpenClaw config resolution order:
 
