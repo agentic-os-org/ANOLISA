@@ -98,6 +98,19 @@ class TestScanTaskIndex:
         assert run_task_compare.find_task_dir("T001_bad") is None
         assert run_task_compare.find_task_dir("t002_OK") == root / "T002_ok"
 
+    def test_non_prefix_manifest_directory_does_not_shift_native_range(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import run_task_compare
+
+        root = tmp_path / "tasks"
+        (root / "C001_bad" / "task.yaml").mkdir(parents=True)
+        _make_tasks(root, ["C002_ok", "T001_ok", "T002_ok"])
+        monkeypatch.setattr(run_task_compare, "TASKS_DIR", root)
+
+        assert run_task_compare._native_prefix_range("T", "1-2") == "2-3"
+        assert run_task_compare._native_prefix_range("T", "2-2") == "3-3"
+
     def test_basic_indexing(self, tmp_path):
         _make_tasks(tmp_path, ["T002_b", "T001_a", "C01_c"])
         result = scan_task_index(tmp_path)

@@ -46,6 +46,11 @@ from pathlib import Path
 
 # Repo root
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from task_paths import is_batch_task_dir  # noqa: E402
+
 CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
 TASKS_DIR = CLAW_EVAL_DIR / "tasks"
 
@@ -255,7 +260,7 @@ def find_task_dir(task_id: str) -> Path | None:
     _validate_task_id(task_id, label="task")
     # Try exact match
     task_dir = TASKS_DIR / task_id
-    if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
+    if is_batch_task_dir(task_dir):
         return task_dir
 
     # Only use a case-insensitive fallback when it identifies one task.
@@ -263,11 +268,7 @@ def find_task_dir(task_id: str) -> Path | None:
         return None
     match = None
     for d in TASKS_DIR.iterdir():
-        if (
-            d.is_dir()
-            and d.name.lower() == task_id.lower()
-            and (d / "task.yaml").is_file()
-        ):
+        if d.name.lower() == task_id.lower() and is_batch_task_dir(d):
             if match is not None:
                 raise ValueError(f"ambiguous task {task_id!r}: use the exact directory name")
             match = d
@@ -425,7 +426,7 @@ def _native_prefix_range(prefix: str, range_str: str | None) -> str:
     # All matching names form a contiguous block in native discovery order.
     names = sorted(
         d.name for d in TASKS_DIR.iterdir()
-        if d.is_dir() and (d / "task.yaml").exists()
+        if is_batch_task_dir(d)
     )
     positions = [i for i, name in enumerate(names, 1) if name.startswith(prefix)]
     if range_str:
@@ -689,7 +690,7 @@ Batch mode:
             print("\nAvailable tasks (first 20):")
             shown = 0
             for d in sorted(TASKS_DIR.iterdir()):
-                if d.is_dir() and (d / "task.yaml").is_file():
+                if is_batch_task_dir(d):
                     if shown >= 20:
                         print("  ...")
                         break
