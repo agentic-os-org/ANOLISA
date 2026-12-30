@@ -334,8 +334,34 @@ def _default_working_dir():
     return os.path.realpath(os.path.expanduser("~/.qwenpaw"))
 
 
+def _silence_stdout():
+    """Point stdout at devnull so the shutdown flush cannot raise again."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _write_report(lines):
+    """Write the report, turning a closed stdout into a reported failure."""
+    try:
+        print("\n".join(lines), flush=True)
+    except OSError as exc:
+        sys.stderr.write("error: cannot write heartbeat report: %s\n" % exc)
+        _silence_stdout()
+        return False
+    return True
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Check whether a QwenPaw heartbeat configuration will run.")
+    parser = argparse.ArgumentParser(
+        description="Check whether a QwenPaw heartbeat configuration will run.",
+        allow_abbrev=False,
+    )
     parser.add_argument(
         "--working-dir",
         help="Override QWENPAW_WORKING_DIR, an existing ~/.copaw, or the default ~/.qwenpaw.",
@@ -344,17 +370,26 @@ def main(argv=None):
     args = parser.parse_args(argv)
     working_dir = args.working_dir if args.working_dir is not None else _default_working_dir()
     problems, info = check_heartbeat(working_dir, args.agent_id)
-    print("Agent: %s\nWorkspace: %s\nHEARTBEAT.md: %s" % (args.agent_id, info["workspace"], info["heartbeat_file"]))
+    lines = [
+        "Agent: %s" % args.agent_id,
+        "Workspace: %s" % info["workspace"],
+        "HEARTBEAT.md: %s" % info["heartbeat_file"],
+    ]
     if info.get("legacy_heartbeat"):
-        print("Note: config.json agents.defaults.heartbeat is legacy; configure agent.json directly.")
+        lines.append(
+            "Note: config.json agents.defaults.heartbeat is legacy; configure agent.json directly."
+        )
     if problems:
-        print("Heartbeat will NOT run:")
-        print("\n".join("- %s" % p for p in problems))
+        lines.append("Heartbeat will NOT run:")
+        lines.extend("- %s" % problem for problem in problems)
+        _write_report(lines)
         return 1
     if info["warnings"]:
-        print("Warnings:")
-        print("\n".join("- %s" % w for w in info["warnings"]))
-    print("Heartbeat is enabled and the configuration is valid.")
+        lines.append("Warnings:")
+        lines.extend("- %s" % warning for warning in info["warnings"])
+    lines.append("Heartbeat is enabled and the configuration is valid.")
+    if not _write_report(lines):
+        return 1
     return 0
 
 
