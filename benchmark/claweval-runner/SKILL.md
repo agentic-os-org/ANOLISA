@@ -65,5 +65,13 @@ New and resumed batches write `task_name` and `difficulty` as strings in
 become `""`. The `analyze.py` summaries (`report.json`, `summary.txt`,
 `summary.csv`) pass through the values already stored in that file.
 
+When cleanup stops a sandbox container, `runner.stop_container()` returns
+`False` if Docker fails to stop it. `scripts/prompt_task.py`, sandbox teardown,
+and `ToolInjector.cleanup_parallel()` treat an explicit `False` as a failed
+stop: `prompt_task.py` logs `[warn] stop_container: failed to stop container`
+instead of `Container: stopped`, and the teardown and parallel cleanup paths
+log warnings and continue the remaining cleanup steps. `True` and `None` keep
+their existing behavior. See `references/container-cleanup-stop-result.md`.
+
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
