@@ -116,6 +116,18 @@ class CheckEnvMissingHintTests(unittest.TestCase):
         )
         self.assertIn("the build directory", output)
 
+    def test_invalid_kernel_build_dir_skips_package_install_hint(self):
+        env = dict(os.environ)
+        env["RPM_MISSING"] = ""
+        env["PATH"] = str(self.stubs)
+        env["KERNEL_BUILD_DIR"] = "/tmp/bad\rdir"
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("contains control characters", output)
+        self.assertNotIn("To install missing packages", output)
+        self.assertEqual(self.install_lines(output), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
