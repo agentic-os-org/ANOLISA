@@ -651,7 +651,9 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 if step_fn is None:
                     continue
                 try:
-                    step_fn()
+                    outcome = step_fn()
+                    if step_name == "stop_container" and outcome is False:
+                        log("  [sandbox] WARN: stop_container failed during teardown")
                 except Exception as cleanup_exc:
                     log(f"  [sandbox] WARN: {step_name} failed during teardown: {cleanup_exc}")
                 except BaseException as interrupt_exc:

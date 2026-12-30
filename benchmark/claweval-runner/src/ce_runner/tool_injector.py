@@ -880,7 +880,8 @@ class ToolInjector:
             runner = slot.get("sandbox_runner")
             if handle and runner:
                 try:
-                    runner.stop_container(handle)
+                    if runner.stop_container(handle) is False:
+                        log(f"[cleanup] stop_container failed for {slot.get('task_id')}")
                 except Exception as exc:
                     log(f"[cleanup] stop_container failed for {slot.get('task_id')}: {exc}")
 

@@ -395,8 +395,11 @@ def main():
         # Phase 7: Cleanup — guaranteed regardless of exception / sys.exit
         if runner is not None and handle is not None:
             try:
-                runner.stop_container(handle)
-                log("  Container: stopped")
+                stopped = runner.stop_container(handle)
+                if stopped is False:
+                    log("  [warn] stop_container: failed to stop container")
+                else:
+                    log("  Container: stopped")
             except Exception as e:
                 log(f"  [warn] stop_container: {e}")
         if ctx is not None:
