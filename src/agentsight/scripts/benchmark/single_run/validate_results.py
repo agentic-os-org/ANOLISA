@@ -25,6 +25,19 @@ CAPACITY_REJECTED_PATTERN = re.compile(
 )
 
 
+def _decode_json(text: Any) -> Any:
+    """Decode one JSON document, treating unreadable text as absent metadata.
+
+    Capture evidence embeds arbitrary event payloads. Syntax errors, a non-text
+    value, and documents nested past the decoder's recursion limit all mean the
+    same thing here: the record carries no usable metadata.
+    """
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
 def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], ...], int] | None:
     """Parse capacity rejection counters keyed by their full label set."""
     if path is None or not path.is_file():
@@ -155,11 +168,7 @@ def capture_status(status: str, event_json: str | None) -> str:
     """Tag explicit abandonment without changing ordinary statuses."""
     if not event_json:
         return capture_status_from_event(status, None)
-    try:
-        event = json.loads(event_json)
-    except (json.JSONDecodeError, TypeError):
-        return capture_status_from_event(status, None)
-    return capture_status_from_event(status, event)
+    return capture_status_from_event(status, _decode_json(event_json))
 
 
 def load_ffi_captured(
@@ -183,21 +192,33 @@ def load_ffi_captured(
                 complete = 200 <= int(status) < 400
                 receipt_status = "complete" if complete else "error"
             elif kind == "J":
-                call = json.loads(payload)
+                call = _decode_json(payload)
+                # A receipt whose JSON cannot be decoded still carries its
+                # request marker in the raw text. Record it as unproven
+                # evidence for that request instead of aborting the poll.
+                decoded_call = call if isinstance(call, dict) else {}
                 identifiers = set(re.findall(r"\[agentsight-benchmark:([A-Za-z0-9_-]+)\]", payload))
-                usage = call.get("token_usage") or {}
+                usage = decoded_call.get("token_usage")
+                if not isinstance(usage, dict):
+                    usage = {}
                 tokens = usage.get("total_tokens")
                 if type(tokens) is not int or tokens < 0:
                     tokens = None
-                metadata = call.get("metadata")
+                metadata = decoded_call.get("metadata")
                 if not isinstance(metadata, dict):
                     metadata = {}
                 request_id = metadata.get("request_id")
                 if isinstance(request_id, str) and request_id:
                     identifiers.add(request_id)
-                status = int(metadata.get("status_code", 0))
+                raw_status = metadata.get("status_code", 0)
+                status = 0
+                if not isinstance(raw_status, bool):
+                    try:
+                        status = int(raw_status)
+                    except (TypeError, ValueError, OverflowError):
+                        status = 0
                 complete = (
-                    not call.get("error")
+                    not decoded_call.get("error")
                     and metadata.get("incomplete") not in (True, "true")
                     and 200 <= status < 400
                 )
@@ -206,7 +227,7 @@ def load_ffi_captured(
                 # attributed to a request immediately. A bare incomplete flag
                 # may still be superseded by a later complete receipt.
                 if metadata.get("abandon_reason"):
-                    receipt_status = capture_status_from_event(receipt_status, call)
+                    receipt_status = capture_status_from_event(receipt_status, decoded_call)
             else:
                 raise ValueError(f"unknown FFI callback receipt type: {kind}")
             for request_id in identifiers:
@@ -363,11 +384,9 @@ def load_captured(
                     }
                     event: Any = None
                     if record.get("event_json"):
-                        try:
-                            event = json.loads(record["event_json"])
+                        event = _decode_json(record["event_json"])
+                        if event is not None:
                             identifiers.update(find_request_ids(event))
-                        except (json.JSONDecodeError, TypeError):
-                            pass
                     status = capture_status_from_event(
                         str(record.get("status") or "complete"), event
                     )
@@ -490,11 +509,9 @@ def load_captured_incremental(
                     }
                     event: Any = None
                     if record.get("event_json"):
-                        try:
-                            event = json.loads(record["event_json"])
+                        event = _decode_json(record["event_json"])
+                        if event is not None:
                             identifiers.update(find_request_ids(event))
-                        except (json.JSONDecodeError, TypeError):
-                            pass
                     db_status = str(record.get("status") or "complete")
                     status = capture_status_from_event(db_status, event)
                     total = record.get("total_tokens")
@@ -545,28 +562,30 @@ def merge_captured(target: Captured, source: Captured) -> None:
 
 
 def find_request_ids(value: Any) -> set[str]:
-    """Recursively extract request_id values from serialized semantic events."""
-    if isinstance(value, dict):
-        found = {str(value["request_id"])} if value.get("request_id") else set()
-        for child in value.values():
-            found.update(find_request_ids(child))
-        return found
-    if isinstance(value, list):
-        found: set[str] = set()
-        for child in value:
-            found.update(find_request_ids(child))
-        return found
-    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
-        # AgentSight preserves the original HTTP request as a JSON-encoded
-        # string in ``request.raw_body``. Decode one nested JSON layer so the
-        # benchmark can correlate records even when the response parser did
-        # not copy the request_id into the semantic event metadata.
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return set()
-        return find_request_ids(decoded)
-    return set()
+    """Extract request_id values from serialized semantic events.
+
+    Event payloads are attacker-shaped data: walking them with an explicit
+    stack keeps deeply nested documents from exhausting the interpreter stack.
+    """
+    found: set[str] = set()
+    pending: list[Any] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            if current.get("request_id"):
+                found.add(str(current["request_id"]))
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, str) and current.lstrip().startswith(("{", "[")):
+            # AgentSight preserves the original HTTP request as a JSON-encoded
+            # string in ``request.raw_body``. Decode one nested JSON layer so
+            # the benchmark can correlate records even when the response parser
+            # did not copy the request_id into the semantic event metadata.
+            decoded = _decode_json(current)
+            if decoded is not None:
+                pending.append(decoded)
+    return found
 
 
 def make_report(
