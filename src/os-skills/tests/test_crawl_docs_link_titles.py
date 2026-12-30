@@ -29,6 +29,42 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
         self.assertIsInstance(data["content"], str)
         return data["content"]
 
+    def test_named_icon_can_be_the_only_link_in_the_article(self) -> None:
+        content = self._markdown(
+            '<a href="/package" aria-label=" Download package "><svg></svg></a>'
+        )
+        self.assertEqual(content, "[Download package](https://help.aliyun.com/package)")
+
+    def test_icon_names_are_literal_and_do_not_replace_visible_content(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires beautifulsoup4 and markdown-it-py")
+
+        content = self._markdown(
+            '<p><a href="get" aria-label="Get ] &amp; &lt;file&gt;"><span></span></a> '
+            '<a href="/text" aria-label="Other">Manual</a> '
+            '<a href="/image" aria-label="Logo"><img src="/logo.png"></a> '
+            '<a href="/blank" aria-label="  "></a></p>'
+        )
+        view = BeautifulSoup(MarkdownIt().render(content), "html.parser")
+        links = view.find_all("a")
+        self.assertEqual(len(links), 3)
+        self.assertEqual(links[0].get_text(), "Get ] & <file>")
+        self.assertEqual(links[0]["href"], "https://help.aliyun.com/get")
+        self.assertEqual(links[1].get_text(), "Manual")
+        self.assertEqual(links[2].img["src"], "https://help.aliyun.com/logo.png")
+        self.assertEqual(links[2].get_text(), "")
+
+    def test_hidden_and_linkless_icons_do_not_gain_text(self) -> None:
+        content = self._markdown(
+            '<p>Manual <a aria-label="No destination"><i></i></a>'
+            '<a href="/x" aria-label="Hidden" aria-hidden="true"></a>'
+            '<span aria-hidden="true"><a href="/y" aria-label="Hidden"></a></span></p>'
+        )
+        self.assertEqual(content, "Manual")
+
     def test_exclamation_before_link_does_not_make_an_image(self) -> None:
         try:
             from markdown_it import MarkdownIt

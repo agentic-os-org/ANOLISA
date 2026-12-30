@@ -766,6 +766,22 @@ def extract_markdown(html, url, final_url=None):
     for tag in markdown_body.find_all(['script', 'style', 'nav', 'footer', 'header']):
         tag.decompose()
 
+    # Icon-only anchors otherwise lose both their name and destination.
+    # Insert plain text before the empty-page check and normal label escaping.
+    for anchor in markdown_body.find_all("a"):
+        label = (anchor.get("aria-label") or "").strip()
+        if (
+            label
+            and (anchor.get("href") or "").strip()
+            and not anchor.get_text(strip=True)
+            and anchor.find(["img", "video"]) is None
+            and not any(
+                (node.get("aria-hidden") or "").strip().lower() == "true"
+                for node in (anchor, *anchor.parents)
+            )
+        ):
+            anchor.string = " ".join(label.split())
+
     # Separators and breaks can produce nonempty Markdown even when the
     # response contains no instructions. Keep an existing cache in that case.
     if not markdown_body.get_text(strip=True) and not any(
