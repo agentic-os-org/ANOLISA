@@ -38,6 +38,17 @@ DISCOVER_ROOT="${SKILLFS_DISCOVER_ROOT:-}"
 EXTRA_ARGS="${SKILLFS_EXTRA_ARGS:-}"
 export RUST_LOG="${RUST_LOG:-info}"
 
+# Normalize whitespace because read stops at the first newline.
+read -r -a extra <<<"${EXTRA_ARGS//[[:space:]]/ }"
+for arg in "${extra[@]}"; do
+	case "${arg%%=*}" in
+		--foreground|--allow-other|--managed|--config|--skill-discover-root)
+			log "FAIL: reserved SkillFS option in SKILLFS_EXTRA_ARGS: $arg"
+			exit 2
+			;;
+	esac
+done
+
 if [[ ! -x "$SKILLFS_BIN" ]]; then
 	log "FAIL: SkillFS binary '$SKILLFS_BIN' is missing or not executable"
 	exit 127
@@ -45,9 +56,6 @@ fi
 
 log "skillfs version: $("$SKILLFS_BIN" --version 2>&1 | head -1)"
 log "uid=$(id -u) gid=$(id -g) source=${SOURCE_DIR:-<unset>} mountpoint=${MOUNTPOINT:-<unset>}"
-
-# Normalize whitespace because read stops at the first newline.
-read -r -a extra <<<"${EXTRA_ARGS//[[:space:]]/ }"
 
 # `--foreground` keeps SkillFS as a direct child that this container's PID 1
 # supervisor can stop, reap, and restart. The detached `--managed` mode and its
