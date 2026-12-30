@@ -1009,6 +1009,13 @@ If the runner cannot decode a saved `report.json` or finds duplicate fields,
 it cannot verify the verdict. Use a fresh `--run-id` to regrade the patches
 and keep the original run directory for inspection.
 
+For a saved `resolved: true` verdict, any recorded patch flags must show
+that the patch existed and applied. Each `FAIL_TO_PASS` or `PASS_TO_PASS`
+group present in `tests_status` must have an empty `failure` list. If a
+check fails, `evaluate` stops before replacing the latest predictions.
+Use a fresh `--run-id` to regrade. Older reports containing only `resolved`
+still work.
+
 Only one `evaluate` process can use a given run ID in the same output
 directory at a time. A competing evaluation stops before reading saved
 verdicts or publishing predictions. Wait for the first command to finish

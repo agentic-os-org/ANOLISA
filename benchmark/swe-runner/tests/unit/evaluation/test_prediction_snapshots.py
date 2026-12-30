@@ -211,15 +211,34 @@ def test_retry_preserves_another_runs_completed_patch(tmp_path: Path, name: str,
     assert not (output / "prediction-inputs").exists()
 
 
-@pytest.mark.parametrize("resolved", [True, False])
-def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, resolved: bool) -> None:
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        {"resolved": True},
+        {"resolved": False},
+        {"resolved": False, "patch_successfully_applied": False},
+        {"resolved": False, "tests_status": {"FAIL_TO_PASS": {"failure": ["test_bug"]}}},
+        {
+            "resolved": True,
+            "patch_is_None": False,
+            "patch_exists": True,
+            "patch_successfully_applied": True,
+            "tests_status": {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+                "PASS_TO_PASS": {"success": [], "failure": []},
+                "FAIL_TO_FAIL": {"success": [], "failure": ["test_known"]},
+            },
+        },
+    ],
+)
+def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, verdict: dict[str, object]) -> None:
     output = tmp_path / "out/evaluate"
     model = output / "logs/run_evaluation/manual/model"
     for name in ("example-1", "pending", "unrequested"):
         directory = model / name
         directory.mkdir(parents=True)
         if name != "pending":
-            (directory / "report.json").write_text(json.dumps({name: {"resolved": resolved}}), encoding="utf-8")
+            (directory / "report.json").write_text(json.dumps({name: verdict}), encoding="utf-8")
         label = "same" if name == "example-1" else "old"
         (directory / "patch.diff").write_bytes(prediction(label)["model_patch"].encode())
 
@@ -244,6 +263,15 @@ def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, r
         b'{"example-1":',
         b'\xef\xbb\xbf{"example-1":{"resolved":true}}',
         b'{"example-1":{"resolved":1}}',
+        b'{"example-1":{"resolved":true,"patch_is_None":true}}',
+        b'{"example-1":{"resolved":true,"patch_exists":false}}',
+        b'{"example-1":{"resolved":true,"patch_successfully_applied":false}}',
+        b'{"example-1":{"resolved":true,"patch_successfully_applied":1}}',
+        b'{"example-1":{"resolved":true,"tests_status":null}}',
+        b'{"example-1":{"resolved":true,"tests_status":{"FAIL_TO_PASS":[]}}}',
+        b'{"example-1":{"resolved":true,"tests_status":{"FAIL_TO_PASS":{"failure":["test_bug"]}}}}',
+        b'{"example-1":{"resolved":true,"tests_status":{"PASS_TO_PASS":{"failure":["test_regression"]}}}}',
+        b'{"example-1":{"resolved":true,"tests_status":{"PASS_TO_PASS":{"failure":false}}}}',
         b'{"example-1":{"resolved":false,"resolved":true}}',
         b'{"example-1":{"resolved":true},"example-1":{"resolved":false}}',
         b'{"other":{"resolved":true}}',
