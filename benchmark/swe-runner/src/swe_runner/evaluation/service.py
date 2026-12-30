@@ -615,6 +615,9 @@ def _save_normalized_predictions(output_dir: Path, payload: bytes) -> Path:
 # ---------------------------------------------------------------------------
 
 
+_MISSING_ATTR: object = object()
+
+
 def _normalize_tar_owner(tar_info: tarfile.TarInfo) -> tarfile.TarInfo:
     tar_info.uid = 0
     tar_info.gid = 0
@@ -623,30 +626,152 @@ def _normalize_tar_owner(tar_info: tarfile.TarInfo) -> tarfile.TarInfo:
     return tar_info
 
 
-def _copy_to_container_normalized_owner(container: Any, src: Path, dst: Path | PurePosixPath) -> None:
+def _normalize_container_destination(dst: os.PathLike[str] | str) -> PurePosixPath:
+    """Validate and normalize an absolute POSIX destination path inside a container."""
+    raw = os.fspath(dst)
+    if not isinstance(raw, str):
+        raise ValueError("Destination path must be a string path")
+    if has_control_chars(raw):
+        raise ValueError(f"Destination path must not contain control characters: {raw!r}")
+    if not raw.strip():
+        raise ValueError(f"Destination path must not be empty: {raw!r}")
+    if not raw.startswith("/"):
+        raise ValueError(f"Destination path must be an absolute POSIX path: {raw!r}")
+
+    raw_segments = raw.split("/")
+    if any(segment in {".", ".."} for segment in raw_segments):
+        raise ValueError(f"Destination path must not contain '.' or '..' components: {raw!r}")
+
+    segments = [segment for segment in raw_segments if segment]
+    if not segments:
+        raise ValueError(f"Destination path must not be the root directory: {raw!r}")
+    if raw.endswith("/"):
+        raise ValueError(f"Destination path must name a file or directory, not end with '/': {raw!r}")
+
+    target = PurePosixPath("/", *segments)
+    if not target.name or target == PurePosixPath("/"):
+        raise ValueError(f"Destination path must not be the root directory: {raw!r}")
+    return target
+
+
+def _resolve_container_source(src: os.PathLike[str] | str) -> Path:
+    """Validate a local source path before archiving it for container copy."""
+    raw = os.fspath(src)
+    if not isinstance(raw, str):
+        raise ValueError("Source path must be a string path")
+    if has_control_chars(raw):
+        raise ValueError(f"Source path must not contain control characters: {raw!r}")
+    if not raw.strip():
+        raise ValueError(f"Source path must not be empty: {raw!r}")
+    source = Path(raw)
+    if not source.exists():
+        raise FileNotFoundError(f"Source path does not exist: {source}")
+    return source
+
+
+def _extract_exec_result(result: Any) -> tuple[int | None, Any]:
+    """Extract a concrete integer exit code and output from docker-py exec_run results."""
+    if hasattr(result, "exit_code"):
+        exit_code = result.exit_code
+        output = getattr(result, "output", None)
+    elif isinstance(result, tuple) and len(result) == 2:
+        exit_code, output = result
+    else:
+        return None, None
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return None, None
+    return exit_code, output
+
+
+def _format_exec_output(output: Any) -> str:
+    """Decode docker-py exec_run output without failing on invalid UTF-8 or mocks."""
+    if output is None:
+        return ""
+    if isinstance(output, (bytes, bytearray, memoryview)):
+        return bytes(output).decode("utf-8", errors="replace").strip()
+    if isinstance(output, str):
+        return output.strip()
+    if isinstance(output, tuple):
+        parts = [_format_exec_output(item) for item in output]
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
+def _copy_to_container_normalized_owner(
+    container: Any,
+    src: os.PathLike[str] | str,
+    dst: os.PathLike[str] | str,
+) -> None:
     """Copy files into Docker without preserving host UID/GID.
 
     Rootless Docker can only chown files to mapped IDs. The SWE-bench harness
     archives patches with the host user's UID/GID, which fails on rootless
     daemons when those IDs are not mapped inside the container.
     """
-    if os.path.dirname(str(dst)) == "":
-        raise ValueError(f"Destination path parent directory cannot be empty!, dst: {dst}")
+    target = _normalize_container_destination(dst)
+    source = _resolve_container_source(src)
+    parent = str(target.parent)
 
     with BytesIO() as archive:
         with tarfile.open(fileobj=archive, mode="w") as tar:
-            tar.add(src, arcname=dst.name, filter=_normalize_tar_owner)
+            tar.add(source, arcname=target.name, filter=_normalize_tar_owner)
+        archive_bytes = archive.getvalue()
 
-        container.exec_run(f"mkdir -p {dst.parent}")
-        container.put_archive(os.path.dirname(str(dst)), archive.getvalue())
+    exec_result = container.exec_run(["mkdir", "-p", "--", parent])
+    exit_code, exec_output = _extract_exec_result(exec_result)
+    if exit_code is not None and exit_code != 0:
+        detail = _format_exec_output(exec_output)
+        message = f"Failed to create container directory {parent!r} (exit code {exit_code})"
+        if detail:
+            message = f"{message}: {detail}"
+        raise RuntimeError(message)
+
+    put_result = container.put_archive(parent, archive_bytes)
+    if put_result is False:
+        raise RuntimeError(f"Failed to copy {source} to container path {str(target)!r}")
 
 
-def _install_swebench_rootless_copy_patch() -> None:
+class _SwebenchCopyPatchRestore:
+    """Restore handle for ``_install_swebench_rootless_copy_patch``."""
+
+    def __init__(self, saved: list[tuple[Any, str, Any]]) -> None:
+        self._saved = saved
+
+    def restore(self) -> None:
+        for module, attr, original in reversed(self._saved):
+            if original is _MISSING_ATTR:
+                if hasattr(module, attr):
+                    delattr(module, attr)
+            else:
+                setattr(module, attr, original)
+
+
+def _install_swebench_rootless_copy_patch() -> _SwebenchCopyPatchRestore:
     import swebench.harness.docker_utils as docker_utils
     import swebench.harness.run_evaluation as run_evaluation_module
 
-    docker_utils.copy_to_container = _copy_to_container_normalized_owner
-    run_evaluation_module.copy_to_container = _copy_to_container_normalized_owner
+    targets: tuple[Any, ...] = (docker_utils, run_evaluation_module)
+    saved: list[tuple[Any, str, Any]] = []
+    try:
+        for module in targets:
+            original = getattr(module, "copy_to_container", _MISSING_ATTR)
+            module.copy_to_container = _copy_to_container_normalized_owner
+            saved.append((module, "copy_to_container", original))
+    except BaseException:
+        _SwebenchCopyPatchRestore(saved).restore()
+        raise
+    return _SwebenchCopyPatchRestore(saved)
+
+
+@contextmanager
+def _patched_swebench_rootless_copy() -> Iterator[None]:
+    """Temporarily patch SWE-bench's container copy helper and restore on exit."""
+    restore_handle = _install_swebench_rootless_copy_patch()
+    try:
+        yield
+    finally:
+        if isinstance(restore_handle, _SwebenchCopyPatchRestore):
+            restore_handle.restore()
 
 
 def _rootless_context_selected(docker_config: Path | str | None) -> bool:
@@ -915,12 +1040,13 @@ def _run_evaluation(
 
         from swebench import run_evaluation as swebench_run_evaluation
 
-        _install_swebench_rootless_copy_patch()
-
-        normalized_path = _save_normalized_predictions(output_dir, payload)
-        del payload
-        logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
-        _dispatch_evaluation(swebench_run_evaluation, config, output_dir, dataset_name, instance_ids, normalized_path)
+        with _patched_swebench_rootless_copy():
+            normalized_path = _save_normalized_predictions(output_dir, payload)
+            del payload
+            logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
+            _dispatch_evaluation(
+                swebench_run_evaluation, config, output_dir, dataset_name, instance_ids, normalized_path
+            )
 
 
 class EvaluationError(RuntimeError):
