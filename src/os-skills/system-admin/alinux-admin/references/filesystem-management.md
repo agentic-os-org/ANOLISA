@@ -230,6 +230,8 @@ sudo mount /dev/md0 /mnt/raid
 
 **保存 RAID 配置 (Alinux4/RHEL):**
 
+如果 `--config` 后直接跟着 `--dry-run`、`--help`、`-h` 或 `--config`，脚本会提示缺少路径并以状态码 2 退出，不扫描阵列、写入配置或重建 initramfs。文件名与选项相同时，请显式指定路径，例如用 `--config ./--dry-run` 指定名为 `--dry-run` 的文件。要预览操作，请单独传入 `--dry-run`。
+
 `--config` 和 `MDADM_CONFIG_FILE` 指定的是配置文件路径。若该路径指向目录，或需要备份时 `<配置文件路径>.bak` 指向目录，脚本会报错并停止，不改写配置，也不重建 initramfs。首次创建配置或扫描结果不变时无需备份。
 
 ```bash

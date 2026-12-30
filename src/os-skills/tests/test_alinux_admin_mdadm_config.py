@@ -604,6 +604,32 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
             self.assertEqual(dracut_calls, [])
             self.assertEqual(sudo_calls, [])
 
+    def test_config_does_not_consume_an_option_as_a_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for option in ("--dry-run", "--help", "-h", "--config"):
+                with self.subTest(option=option):
+                    proc, mdadm, dracut, sudo = run_mdadm_config(
+                        root, self.bash, "--config", option, uid=1000
+                    )
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.stderr, "Missing config path\n")
+                    self.assertEqual(proc.stdout, "")
+                    self.assertEqual((mdadm, dracut, sudo), ([], [], []))
+                    self.assertFalse((root / option).exists())
+
+    def test_explicit_path_can_name_an_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc, mdadm, dracut, sudo = run_mdadm_config(
+                root, self.bash, "--config", "./--dry-run"
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("ARRAY /dev/md0", (root / "--dry-run").read_text())
+            self.assertEqual(mdadm, ["--detail --scan"])
+            self.assertEqual(dracut, ["-f"])
+            self.assertEqual(sudo, [])
+
     def test_environment_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
