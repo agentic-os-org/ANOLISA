@@ -150,6 +150,8 @@ if command -v gcc &>/dev/null; then
     fi
 else
     GCC_ERROR="gcc not found"
+fi
+if [ -n "$GCC_ERROR" ]; then
     echo -e "  ${RED}✗${NC} $GCC_ERROR"
 fi
 echo ""

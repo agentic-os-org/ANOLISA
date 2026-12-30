@@ -128,6 +128,37 @@ class CheckEnvMissingHintTests(unittest.TestCase):
         self.assertNotIn("To install missing packages", output)
         self.assertEqual(self.install_lines(output), [])
 
+    def write_gcc_stub(self, body):
+        path = self.stubs / "gcc"
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    @staticmethod
+    def compiler_section(output):
+        return output.split("Compiler Information:", 1)[1].split("  Summary", 1)[0]
+
+    def test_old_gcc_prints_failure_under_compiler_information(self):
+        self.write_gcc_stub(
+            "#!/bin/sh\n"
+            "echo 'gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0'\n"
+        )
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn("✗", section)
+        self.assertIn(
+            "GCC >= 10.0 required: gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0",
+            section,
+        )
+
+    def test_failed_gcc_probe_prints_failure_under_compiler_information(self):
+        self.write_gcc_stub("#!/bin/sh\nexit 1\n")
+        result, output = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        section = self.compiler_section(output)
+        self.assertIn("✗", section)
+        self.assertIn("gcc --version failed", section)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
