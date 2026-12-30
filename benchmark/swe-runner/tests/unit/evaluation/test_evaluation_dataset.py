@@ -112,6 +112,29 @@ def test_reject_incompatible_run_before_reusing_identical_patch(tmp_path: Path, 
     assert not (output / "prediction-inputs").exists()
 
 
+def test_retry_does_not_rewrite_shared_run_metadata(tmp_path: Path) -> None:
+    source = _predictions(tmp_path)
+    output = tmp_path / "evaluate"
+    run = output / "logs/run_evaluation/retry"
+    run.mkdir(parents=True)
+    saved = tmp_path / "original.json"
+    record = f'{{"dataset": {_LITE}, "split": "test"}}'.encode()
+    saved.write_bytes(record)
+    try:
+        (run / "run.json").hardlink_to(saved)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, ["evaluate", "-p", str(source), "-o", str(tmp_path), "--run-id", "retry"])
+
+    assert result.exit_code == 1, result.output
+    assert "run.json" in result.output and "--run-id" in result.output
+    backend.assert_not_called()
+    assert saved.read_bytes() == record
+    assert not (output / "prediction-inputs").exists()
+
+
 @pytest.mark.parametrize("record", [b"{", b"\xff", b'{"dataset": "other/tasks", "split": "test"}'])
 def test_protect_run_metadata_even_without_overlapping_reports(tmp_path: Path, record: bytes) -> None:
     source = _predictions(tmp_path)

@@ -59,6 +59,8 @@ def test_overlapping_evaluations_in_one_process_fail_before_relative_inputs(
     fake_constants = types.ModuleType("swebench.harness.constants")
     fake_constants.RUN_EVALUATION_LOG_DIR = "logs/run_evaluation"
     fake_constants.LOG_REPORT = "report.json"
+    fake_constants.LOG_INSTANCE = "run_instance.log"
+    fake_constants.LOG_TEST_OUTPUT = "test_output.txt"
     fake_harness.constants = fake_constants
     fake_swebench.harness = fake_harness
     monkeypatch.setitem(sys.modules, "swebench", fake_swebench)

@@ -1001,7 +1001,12 @@ SWE-bench skips instances with a saved `report.json`. Before publishing new
 predictions, the runner compares each such instance's `patch.diff` with the
 requested patch byte for byte. If the file differs or cannot be verified,
 use a new `--run-id` to grade the patch without overwriting the old run.
-Instances without a report can still run.
+Instances without a report can still run. SWE-bench writes their
+`patch.diff`, instance log, `eval.sh` and test output in place. A retry
+requires independent regular files for those existing outputs and for
+`run.json`. If you copied a run using hard links, use a fresh run ID or
+make independent copies before retrying. A completed instance with a
+matching patch can still reuse its saved verdict.
 
 Default evaluation:
 

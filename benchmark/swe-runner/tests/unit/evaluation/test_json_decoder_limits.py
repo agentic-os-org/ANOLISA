@@ -25,7 +25,10 @@ class JsonDecoderLimitTests(unittest.TestCase):
         modules = {
             "swebench": SimpleNamespace(run_evaluation=self.backend),
             "swebench.harness.constants": SimpleNamespace(
-                RUN_EVALUATION_LOG_DIR=Path("logs/run_evaluation"), LOG_REPORT="report.json"
+                RUN_EVALUATION_LOG_DIR=Path("logs/run_evaluation"),
+                LOG_REPORT="report.json",
+                LOG_INSTANCE="run_instance.log",
+                LOG_TEST_OUTPUT="test_output.txt",
             ),
         }
         self.enterContext(patch.dict(sys.modules, modules))

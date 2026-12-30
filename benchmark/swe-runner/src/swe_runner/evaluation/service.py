@@ -314,7 +314,8 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         return
     except OSError as exc:
         raise PredictionInputError(error) from exc
-    if not stat.S_ISREG(info.st_mode):
+    # SWE-bench rewrites run.json in place, even on a matching resume.
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise PredictionInputError(error)
     saved = _read_saved_json(path, error, harness_input=True)
     if not isinstance(saved, dict):
@@ -489,6 +490,26 @@ def _unique_evaluation_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _verify_retry_outputs(directory: Path) -> None:
+    """Do not write through a link to another evaluation's saved evidence."""
+    from swebench.harness.constants import LOG_INSTANCE, LOG_TEST_OUTPUT
+
+    # The harness opens these files in place. A hard-linked copy with
+    # report.json removed can otherwise change the patch behind a pass.
+    for name in ("patch.diff", LOG_INSTANCE, "eval.sh", LOG_TEST_OUTPUT):
+        path = directory / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PredictionInputError(f"Cannot check {path}. Use a fresh --run-id.") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PredictionInputError(
+                f"Retry needs a separate regular file for {name} in {directory.name}. Use a fresh --run-id."
+            )
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict[str, Any]]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -506,7 +527,8 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
             report_path = directory / LOG_REPORT
             report_info = report_path.lstat()
         except FileNotFoundError:
-            continue  # An interrupted instance may have a patch but no result yet.
+            _verify_retry_outputs(directory)
+            continue
         except OSError as exc:
             raise PredictionInputError(message) from exc
 
