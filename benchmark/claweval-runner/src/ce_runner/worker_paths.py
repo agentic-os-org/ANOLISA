@@ -18,7 +18,7 @@ import os
 import stat
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 def has_control_chars(text: str) -> bool:
@@ -35,6 +35,16 @@ def _raw_str(value: object, *, label: str) -> str:
     return os.fsdecode(os.fspath(value))
 
 
+def _valid_home(value: str) -> bool:
+    if not value.strip() or has_control_chars(value):
+        return False
+    path = PureWindowsPath(value) if os.name == "nt" else PurePosixPath(value)
+    # PureWindowsPath.is_absolute() accepts a UNC prefix without a server or share.
+    if path.drive.startswith("\\\\") and (not path.root or "" in path.drive[2:].split("\\")):
+        return False
+    return path.is_absolute()
+
+
 def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by *raw* is usable."""
     seps = _seps()
@@ -46,20 +56,23 @@ def has_available_home(raw: str = "~") -> bool:
             pw_dir = pwd.getpwnam(raw[1:].split("/", 1)[0]).pw_dir
         except (ImportError, KeyError, AttributeError):
             return False
-        return bool(pw_dir.strip()) and not has_control_chars(pw_dir)
+        return _valid_home(pw_dir)
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
             val = os.environ[key]
-            if not val.strip() or has_control_chars(val):
-                return False
-            if key == "HOMEPATH" and has_control_chars(os.environ.get("HOMEDRIVE", "")):
+            if key == "HOMEPATH":
+                drive = os.environ.get("HOMEDRIVE", "")
+                if has_control_chars(drive):
+                    return False
+                val = os.path.join(drive, val)
+            if not _valid_home(val):
                 return False
             break
     try:
         home_str = str(Path.home())
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and not has_control_chars(home_str)
+    return _valid_home(home_str)
 
 
 def expand_worker_path(value: object, *, label: str) -> Path:
