@@ -9,6 +9,10 @@ Tokenless 的所有重要变更都会记录在此文件中。
 
 ## [未发布]
 
+### 修复
+
+- L4 solve-rate 分析把 selection、metadata、predictions 和评估报告中不可读、嵌套过深或整数超长的 JSON 文档按无效 JSON 处理：在 stderr 告警并回退或跳过（保留清晰的 `invalid predictions document` 诊断），不再以异常堆栈崩溃（[#18626](https://github.com/agentic-os-org/ANOLISA/pull/18626)）。
+
 ## [0.9.12] - 2026-12-28
 
 ### 修复

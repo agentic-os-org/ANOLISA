@@ -56,8 +56,22 @@ def selected_tasks(run_dir):
         os.path.join(run_dir, "run_metadata.json"),
     ):
         if os.path.isfile(path):
-            with open(path, encoding="utf-8") as selection_file:
-                evidence = json.load(selection_file)
+            try:
+                with open(path, encoding="utf-8") as selection_file:
+                    evidence = json.load(selection_file)
+            except (OSError, ValueError, RecursionError) as error:
+                print(
+                    f"Warning: skipping unreadable selection document {path}: "
+                    f"{type(error).__name__}: {error}",
+                    file=sys.stderr,
+                )
+                continue
+            if not isinstance(evidence, dict):
+                print(
+                    f"Warning: skipping non-object selection document: {path}",
+                    file=sys.stderr,
+                )
+                continue
             if finished is None:
                 # The sweep's selection describes its current attempt. Only fall
                 # back to the runner's end time in a metadata-only collection.
@@ -83,7 +97,12 @@ def submitted_task_ids(run_dir):
     try:
         with open(preds_path, encoding="utf-8") as predictions:
             preds = json.load(predictions)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError) as error:
+        print(
+            f"Warning: skipping unreadable predictions document {preds_path}: "
+            f"{type(error).__name__}: {error}",
+            file=sys.stderr,
+        )
         return None
     if isinstance(preds, dict):
         ids = set()
@@ -105,6 +124,10 @@ def submitted_task_ids(run_dir):
             and isinstance(item.get("instance_id"), str)
             and item["instance_id"]
         }
+    print(
+        f"Warning: skipping predictions document with unsupported shape: {preds_path}",
+        file=sys.stderr,
+    )
     return None
 
 
@@ -142,11 +165,11 @@ def unscored_cells(evals, runs, seen_runs):
         preds_path = os.path.join(run_dir, "preds.json")
         submitted = 0
         if os.path.isfile(preds_path):
-            with open(preds_path, encoding="utf-8") as predictions:
-                try:
+            try:
+                with open(preds_path, encoding="utf-8") as predictions:
                     preds = json.load(predictions)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    raise SystemExit(f"invalid predictions document: {preds_path}") from None
+            except (OSError, ValueError, RecursionError):
+                raise SystemExit(f"invalid predictions document: {preds_path}") from None
             if not isinstance(preds, (dict, list)):
                 raise SystemExit(f"invalid predictions document: {preds_path}")
             submitted = len(preds)
@@ -240,8 +263,20 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if os.path.basename(host_dir) == "eval":
             host_dir = os.path.dirname(host_dir)
         try:
-            doc = json.load(open(path))
-        except (OSError, json.JSONDecodeError):
+            with open(path, encoding="utf-8") as report:
+                doc = json.load(report)
+        except (OSError, ValueError, RecursionError) as error:
+            print(
+                f"Warning: skipping unreadable evaluation report {path}: "
+                f"{type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(doc, dict):
+            print(
+                f"Warning: skipping non-object evaluation report: {path}",
+                file=sys.stderr,
+            )
             continue
         selected, _ = selected_tasks(run_dir)
         if selected is None and not allow_legacy:
