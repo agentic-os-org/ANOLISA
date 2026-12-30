@@ -429,12 +429,22 @@ Running `REPLICAOF` changes topology.
 
 **Sentinel - observation only**:
 
+Run these read-only checks in the `redis-admin` skill directory with Bash,
+Python 3 and redis-cli 7.x. Use the supplied Sentinel port if it differs
+from 26379. Set `master` to the monitored name for the last two commands.
+
 ```bash
-# Sentinel runs on 26379 (or user-provided); SENTINEL masters is read-only
-redis-cli -p 26379 --raw SENTINEL masters | head -40
-redis-cli -p 26379 --raw SENTINEL replicas <master-name> | head -40
-redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name <master-name>
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL masters) && python3 scripts/redis_sentinel.py <<<"$reply"
+reply=$(redis-cli -p 26379 -2 -e --json SENTINEL replicas "$master") && python3 scripts/redis_sentinel.py <<<"$reply"
+redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name "$master"
 ```
+
+One instance can fill 40 raw lines. The helper reads the entire RESP2
+JSON reply and shows up to 20 complete summaries. It puts instances with
+`s_down`, `o_down`, `disconnected`, `master_down`, `failover_in_progress`
+or a replica link error first. Check `flagged` and `omitted` against the
+total. If any rows were omitted, report partial coverage. If either step
+fails, report the diagnostic and leave the topology unknown.
 
 Never run `SENTINEL FAILOVER`, `SENTINEL RESET`, `SENTINEL REMOVE`,
 `SENTINEL MONITOR`, or `SENTINEL SET` - failover and monitor changes

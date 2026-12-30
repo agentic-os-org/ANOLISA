@@ -3,10 +3,9 @@
 Read-only commands, ordered global → object → detail. Safe on a
 production instance as written, with two caveats: `--bigkeys` /
 `--memkeys` traverse the whole keyspace (see Memory and keyspace), and
-`MEMORY USAGE ... SAMPLES 0` is exact but O(N) on the event loop. All
-invocations use `redis-cli --raw <command>` (bound with `head`/`grep`
-where output can be large); never open an interactive shell and never
-run `MONITOR`.
+`MEMORY USAGE ... SAMPLES 0` is exact but O(N) on the event loop. Use raw
+output for simple replies and JSON for the Sentinel lists below. Bound
+large output and never open an interactive shell or run `MONITOR`.
 
 ## Server identity and state
 
@@ -76,9 +75,13 @@ run `MONITOR`.
 |---------|---------|
 | `redis-cli --raw INFO replication` | Role, connected replicas with offset/lag (on primary) or master link status (on replica) |
 | `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago\|master_link_down_since_seconds\|master_sync_in_progress'` | Replica link and sync state. When down, use a nonnegative `master_link_down_since_seconds` for duration. Last I/O can stay at `-1`. |
-| `redis-cli -p 26379 --raw SENTINEL masters \| head -40` | Sentinel's view of monitored masters (observation only) |
-| `redis-cli -p 26379 --raw SENTINEL replicas <name> \| head -40` | Sentinel's view of replicas under a master |
-| `redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name <name>` | Current promoted master address per Sentinel |
+| `reply=$(redis-cli -p 26379 -2 -e --json SENTINEL masters) && python3 scripts/redis_sentinel.py <<<"$reply"` | Up to 20 monitored masters, flagged rows first |
+| `reply=$(redis-cli -p 26379 -2 -e --json SENTINEL replicas "$master") && python3 scripts/redis_sentinel.py <<<"$reply"` | Up to 20 replicas of the selected master, flagged rows first |
+| `redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name "$master"` | Current promoted master address per Sentinel |
+
+Run the [Sentinel checks](../SKILL.md#replication-health-read-only) from
+the `redis-admin` directory in Bash with Python 3 and redis-cli 7.x. Set
+`master` to the monitored name. Report any omitted rows or command failure.
 
 ## Config and ACL awareness (report, do not change)
 
