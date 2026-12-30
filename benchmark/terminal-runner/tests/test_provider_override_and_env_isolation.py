@@ -432,3 +432,38 @@ print('{{"meta":{{"aborted":true}}}}')
     assert calls == [expected, expected]
     assert os.environ["OPENCLAW_HOME"] == str(tmp_path / "host-home")
     assert os.environ["OPENCLAW_CONFIG"] == str(tmp_path / "host-legacy.json")
+
+
+@pytest.mark.parametrize("override_url", [False, True])
+@pytest.mark.parametrize("host_key", ["", "fixture"])
+def test_new_model_inherits_provider_api(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    override_url: bool, host_key: str,
+) -> None:
+    monkeypatch.delenv("CUSTOM_BASE_URL", raising=False)
+    provider = {
+        "api": "anthropic-messages",
+        "baseUrl": "https://host.invalid",
+        "apiKey": host_key,
+        "models": [{"id": "existing", "api": "openai-responses"}],
+    }
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    original = _write_json(host, {"models": {"providers": {"custom": provider}}})
+    cache = Path("agents/main/agent/models.json")
+    _write_json(host.parent / cache, {"providers": {}})
+    env = {"CUSTOM_API_KEY": "trial"}
+    if override_url:
+        env["CUSTOM_BASE_URL"] = "https://trial.invalid"
+    agent = runner.OpenClawExternalAgent(model_name="custom/new", extra_env=env)
+    agent._profile_name = "protocol"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stop"))
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    trial = Path(result["openclaw_profile_dir"])
+    config = json.loads((trial / "openclaw.json").read_text(encoding="utf-8"))
+    synced = json.loads((trial / cache).read_text(encoding="utf-8"))
+    actual = config["models"]["providers"]["custom"]
+    assert actual["models"] == [
+        *provider["models"], {"id": "new", "name": "new", "api": "anthropic-messages"}
+    ]
+    assert synced["providers"]["custom"] == actual
+    assert host.read_text(encoding="utf-8") == original
