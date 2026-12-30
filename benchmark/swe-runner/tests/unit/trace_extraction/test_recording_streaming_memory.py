@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from swe_runner.trace_extraction.helpers import ExtractionError
+from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
 from swe_runner.trace_extraction.recording import OpenClawJsonlTraceRecorder
 
 
@@ -54,16 +55,30 @@ def _write_session(
     return path
 
 
+def test_summary_callers_keep_prompt_and_usage(tmp_path: Path) -> None:
+    prompt = "Issue ID: owner__repo-1\nKeep this context"
+    _write_session(tmp_path, "profile", "session", prompt=prompt)
+
+    (summary,) = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=10**20, summary_only=True)
+
+    assert summary["initial_user_message"] == prompt
+    assert summary["total_input_tokens"] == 11
+    assert "steps" not in summary
+
+
 @pytest.mark.parametrize("bound", [False, True])
-def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path, bound: bool) -> None:
+@pytest.mark.parametrize("payload", ["reply", "prompt"])
+def test_recorder_does_not_retain_all_session_payloads(tmp_path: Path, bound: bool, payload: str) -> None:
     profiles = tmp_path / "profiles"
+    size = 128 * 1024
+    suffix = "\n" + "x" * size if payload == "prompt" else ""
     for index in range(80):
         _write_session(
             profiles,
             f"profile-{index:03d}",
             f"s{index:03d}",
-            prompt=f"Issue ID: owner__repo-{index:03d}",
-            payload_chars=128 * 1024,
+            prompt=f"Issue ID: owner__repo-{index:03d}{suffix}",
+            payload_chars=size if payload == "reply" else 0,
         )
     recorder = OpenClawJsonlTraceRecorder(profiles_root=profiles)
     trace_root = tmp_path / "traces"
@@ -82,10 +97,15 @@ def test_recorder_does_not_retain_all_reconstructed_steps(tmp_path: Path, bound:
         tracemalloc.stop()
 
     assert len(recorded) == 80
-    # Retaining all 80 reconstructed step payloads costs well over 10 MiB; a
-    # lightweight preflight plus one live trace should stay near one session.
+    # Retaining 80 prompts or replies would cost at least 10 MiB.
     assert peak < 8 * 1024 * 1024
     assert len(list(trace_root.rglob("trace*.json"))) == 80
+    for path in recorded:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        session = data["session_id"]
+        issue = f"owner__repo-{session[1:]}"
+        assert data["issue_id"] == (bindings[session] if bindings else issue)
+        assert data["initial_user_message"] == f"Issue ID: {issue}{suffix}"
 
 
 def test_bad_later_transcript_leaves_no_new_numbered_traces(tmp_path: Path) -> None:

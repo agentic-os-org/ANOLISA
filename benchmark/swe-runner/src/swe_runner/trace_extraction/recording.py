@@ -148,7 +148,7 @@ class OpenClawJsonlTraceRecorder:
             end_ns=end_ns,
             instance_ids=instance_ids,
             session_ids=session_ids,
-            summary_only=True,
+            _recording_refs=True,
         )
         # Check the whole selection before publishing even the first numbered
         # trace. A copied transcript can have its own inode and the same ID.
