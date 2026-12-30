@@ -216,6 +216,7 @@ harbor run \
 如果用双波浪线划掉完成标记（`~~TASK_COMPLETE~~`），试验会继续。
 后续未划掉的 `TASK_COMPLETE` 仍可结束试验。
 
+Agent 用下划线强调否定值时，试验也会继续，例如 `TASK_COMPLETE: _false_` 和 `TASK_COMPLETE: __no__`。
 状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
 在 JSON 中，即使 `{"TASK_COMPLETE": false}` 的冒号前后有空行，试验也会继续。
 零值后跟英文句号时，试验也会继续，例如 `TASK_COMPLETE: 0. Still testing.`。
