@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A resumed batch must not merge scores from different judges or agent models."""
+"""A resumed batch must preserve the model and sandbox behind each grade."""
 
 import hashlib
 import json
@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from ce_runner import batch_runner, pipeline, run_task, sandbox
+from ce_runner import batch_runner, pipeline, run_task, sandbox, sandbox_helpers
 from tests.test_batch_resume import _make_batch_args, _make_task_dir, _patch_batch_env
 
 Batch = tuple[Path, Path, list, list, dict, Callable[..., None]]
@@ -80,6 +80,7 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
         simulator: str = "",
         trials: int = 1,
         agent_model: str = "agent",
+        image: str | None = None,
     ) -> None:
         args = _make_batch_args(
             tasks,
@@ -87,6 +88,7 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
             resume_from=str(traces) if resume else None,
             retry_failed=retry,
         )
+        args.sandbox_image = image
         batch_runner.run_batch(
             args,
             get_judge_config=lambda _: {
@@ -464,6 +466,88 @@ def test_invalid_saved_model_id_preserves_the_checkpoint(
     assert error.value.code == 1
     assert not gateway and not work
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_retained_grade_requires_the_original_image(
+    batch: Batch, retry: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, traces, work, gateway, scores, run = batch
+    scores["T001", 2] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-b", image="team/worker:v1", trials=2)
+    before = {f: f.read_bytes() for f in traces.glob("*.json")}
+    work.clear()
+    gateway.clear()
+    scores.clear()
+
+    # Judge B failed trial 1. That grade survives even with --retry-failed.
+    with pytest.raises(SystemExit) as error:
+        run("judge-b", trials=2, resume=True, retry=retry)
+    assert error.value.code == 1
+    assert "Sandbox image mismatch for T001 trial 1" in capsys.readouterr().out
+    assert not gateway and not work
+    assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
+
+    run("judge-b", image="team/worker:v1", trials=2, resume=True, retry=True)
+    assert work == [("T001", 2)]
+
+
+def test_worker_image_must_match_the_batch(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, traces, work, _, _, run = batch
+    setup = batch_runner.setup_parallel_workers
+
+    def changed_slot(*args: Any, **kwargs: Any) -> dict:
+        result = setup(*args, **kwargs)
+        for slot in result["task_slots"].values():
+            slot["sandbox_image"] = "team/worker:wrong"
+        return result
+
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", changed_slot)
+    run("judge-a", image="team/worker:v1")
+    checkpoint = json.loads((traces / "batch_checkpoint.json").read_bytes())
+    (row,) = checkpoint["entries"]
+    assert "Worker sandbox image differs" in row["trial"]["error"]
+    assert not work and "sandbox_image" not in row
+
+
+def test_retry_only_errors_can_switch_to_the_default_image(batch: Batch) -> None:
+    _, traces, work, _, scores, run = batch
+    scores["T001", 1] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a", image="team/worker:v1")
+    path = traces / "batch_checkpoint.json"
+    assert "sandbox_image" not in json.loads(path.read_bytes())["entries"][0]
+    scores.clear()
+    run("judge-a", resume=True, retry=True)
+    default = sandbox_helpers.DEFAULT_SANDBOX_IMAGE
+    assert json.loads(path.read_bytes())["entries"][0]["sandbox_image"] == default
+    run("judge-a", image=default, resume=True)
+    assert work == [("T001", 1), ("T001", 1)]
+
+
+@pytest.mark.parametrize("results_only", [False, True])
+def test_legacy_image_stays_unknown_after_retry(
+    batch: Batch, results_only: bool
+) -> None:
+    _, traces, _, _, scores, run = batch
+    scores["T001", 2] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a", trials=2)
+    path = traces / "batch_checkpoint.json"
+    if results_only:
+        path.unlink()
+    else:
+        saved = json.loads(path.read_bytes())
+        for row in saved["entries"]:
+            row.pop("sandbox_image", None)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+    scores.clear()
+    run("judge-a", image="team/worker:v2", trials=2, resume=True, retry=True)
+    first, second = json.loads(path.read_bytes())["entries"]
+    assert "sandbox_image" not in first
+    assert second["sandbox_image"] == "team/worker:v2"
+    with pytest.raises(SystemExit):
+        run("judge-a", trials=2, resume=True)
 
 
 def test_queued_grade_keeps_the_selected_digest(

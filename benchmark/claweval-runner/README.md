@@ -729,6 +729,13 @@ You can switch simulators when only ordinary tasks or execution errors remain.
 Check older results manually before resuming. Grades without a recorded
 simulator stay unidentified after a retry, even alongside new grades.
 
+Keep the same `--sandbox-image` reference when reusing a grade, even a failing
+one. Omitting the flag selects `claw-eval-agent:latest`. To change images,
+start a new batch unless only execution errors remain. Each new grade records
+its image in the checkpoint. Verify older grades manually if the reference is
+missing. A retry leaves it unknown. The runner cannot detect a rebuilt image
+under the same tag.
+
 If the checkpoint contains `completed_runs`, it must match the number of
 entries before retry filtering or deduplication. On a mismatch, restore
 the original checkpoint before resuming to avoid repeating completed work.
