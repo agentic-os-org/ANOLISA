@@ -507,6 +507,10 @@ Run `python -m pytest src/tokenless/benchmark/l4-end-to-end/tests -q` from the
 repository root. The checks use synthetic run trees and stub build/evaluation
 commands; they do not connect to a host, invoke Docker or call a model.
 
+If a retry fails before logging its arm marker, the clean pool excludes that
+arm even when a previous attempt left a complete report on disk. A partial
+retry preserves the verdicts of arms it did not rerun.
+
 An arm-level token-report refusal excludes the whole cell from the clean pool;
 a current report naming aggregate mismatches excludes only those instances.
 Arm totals, paired ratios and repeat comparisons exclude an instance if its
