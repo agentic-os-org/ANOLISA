@@ -1169,6 +1169,19 @@ and report an error so grading can be retried. Existing permissions and symlink
 targets are preserved. This provides atomic visibility on local filesystems;
 it does not guarantee power-loss durability or coordinate concurrent graders.
 
+Runtime OpenClaw config writes (`ce_runner._common.atomic_write_config`)
+serialize and UTF-8 encode the full payload upfront (rejecting non-finite
+numbers, excessive nesting, and lone UTF-8 surrogates before creating
+directories or temp files), commit the primary file first via atomic
+replacement, and only then refresh `.last-good` and `.bak` at `0o600` so a
+failed primary replacement leaves existing backups intact. Batch log mirroring
+(`attach_log_file`, `detach_log_file`, and `log`) synchronizes sink reads,
+writes, rotations, and closes under `_log_lock`, rejects blank,
+control-character, directory, symlink, and non-regular targets, and closes
+opened handles if writing the open or close banner fails. `init_config_defaults`
+likewise requires a finite positive non-boolean `timeout` within
+`MAX_ENV_TIMEOUT_S` before invoking `scripts/configure_openclaw.py`.
+
 ### Compare recorded batches
 
 ```bash
