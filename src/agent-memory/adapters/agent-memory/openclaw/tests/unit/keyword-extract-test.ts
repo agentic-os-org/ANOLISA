@@ -232,6 +232,25 @@ describe("extractCjkTrigrams", () => {
       ["\u8BB0\u5FC6\u5E93", "\u6570\u636E\u5E93"],
     );
   });
+
+  it("splits Katakana runs at the middle dot and double hyphen", () => {
+    assert.deepEqual(extractCjkTrigrams("カタカナ・テスト"), ["カタカ", "タカナ", "テスト"]);
+    assert.deepEqual(extractCjkTrigrams("田中・佐藤"), []);
+    assert.deepEqual(extractCjkTrigrams("田中゠佐藤"), []);
+  });
+
+  it("keeps the prolonged sound mark inside Katakana runs", () => {
+    assert.deepEqual(extractCjkTrigrams("コーヒー・セット"), ["コーヒ", "ーヒー", "セット"]);
+    assert.deepEqual(extractCjkTrigrams("サーバー゠メモリー"), ["サーバ", "ーバー", "メモリ", "モリー"]);
+  });
+
+  it("does not bridge Katakana punctuation in mixed runs", () => {
+    assert.deepEqual(
+      extractCjkTrigrams("カタカナ・テスト゠サーバー"),
+      ["カタカ", "タカナ", "テスト", "サーバ", "ーバー"],
+    );
+    assert.deepEqual(extractCjkTrigrams("漢字・カタカナ"), ["カタカ", "タカナ"]);
+  });
 });
 
 describe("buildRecallQueries", () => {
@@ -380,6 +399,14 @@ describe("buildRecallQueries", () => {
       q.split(" ").every((t) => t.length >= 3),
     );
     assert.ok(trigramCandidate, "should have trigram candidate with all tokens >= 3 chars");
+  });
+
+  it("builds Katakana recall queries without punctuation-bearing trigrams", () => {
+    assert.deepEqual(
+      buildRecallQueries("カタカナ・テスト"),
+      ["カタカ タカナ テスト", "カタカナ・テスト"],
+    );
+    assert.deepEqual(buildRecallQueries("田中・佐藤"), ["田中・佐藤"]);
   });
 
   it("builds a trigram candidate containing a supplementary Han name", () => {

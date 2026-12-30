@@ -145,6 +145,26 @@ export function extractKeywords(text: string): string {
 }
 
 /**
+ * Code point ranges that participate in CJK recall runs. The Katakana
+ * range excludes U+30A0 (double hyphen) and U+30FB (middle dot), which
+ * are punctuation, while keeping U+30FC (prolonged sound mark) inside
+ * runs.
+ */
+const CJK_RUN_RANGES = [
+  "\\u4e00-\\u9fff",
+  "\\u3400-\\u4dbf",
+  "\\u3040-\\u309f",
+  "\\u30a1-\\u30fa",
+  "\\u30fc-\\u30ff",
+  "\\uf900-\\ufaff",
+  "\\u{20000}-\\u{2ee5f}",
+  "\\u{2f800}-\\u{2fa1f}",
+  "\\u{30000}-\\u{323af}",
+];
+
+const CJK_RUN_PATTERN = new RegExp(`[${CJK_RUN_RANGES.join("")}]+`, "gu");
+
+/**
  * Extract CJK trigram segments from text for query candidates.
  *
  * CJK text lacks word boundaries (spaces), so a long CJK sentence
@@ -160,8 +180,7 @@ export function extractKeywords(text: string): string {
  * space-separated query candidates.
  */
 export function extractCjkTrigrams(text: string): string[] {
-  // Match consecutive CJK code points without bridging punctuation or other scripts.
-  const runs = text.match(/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a0-\u30ff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{2f800}-\u{2fa1f}\u{30000}-\u{323af}]+/gu) ?? [];
+  const runs = text.match(CJK_RUN_PATTERN) ?? [];
 
   const trigrams: string[] = [];
   const seen = new Set<string>();
