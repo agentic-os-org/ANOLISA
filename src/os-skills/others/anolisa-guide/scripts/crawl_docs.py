@@ -852,6 +852,20 @@ def extract_markdown(html, url, final_url=None):
 
     _normalize_inline_code(markdown_body)
 
+    # Join bare text such as <span>~</span>~~ before escaping list markers.
+    # Stop at real formatting, links, code and nested blocks.
+    for item in markdown_body.find_all("li"):
+        if not re.search(r"[~=#>+-]|[0-9][.)]", item.get_text()):
+            continue
+        pending = list(item.children)
+        while pending:
+            child = pending.pop()
+            if type(child).__name__ in _INVISIBLE_MARKUP_NODES:
+                child.extract()
+            elif getattr(child, "name", None) in _TRANSPARENT_INLINE_TAGS:
+                pending.extend(child.children)
+                child.unwrap()
+
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
@@ -1048,6 +1062,10 @@ def _convert_guide(html: str) -> str:
             ):
                 parent_tags = parent_tags | {"pre"}
             text = super().process_text(el, parent_tags)
+            # Protect bare list prose before markdownify adds nested list
+            # bullets, rules and code fences.
+            if parent_tags and el.parent.name == "li":
+                text = self._escape_block_markers(text, parent_tags)
             if not has_link_punctuation or not text.endswith("!"):
                 return text
             if parent_tags and ("_noformat" in parent_tags or "a" in parent_tags):
@@ -1066,6 +1084,10 @@ def _convert_guide(html: str) -> str:
 
         def convert_p(self, el: Any, text: str, parent_tags: Any) -> str:
             paragraph = super().convert_p(el, text, parent_tags)
+            return self._escape_block_markers(paragraph, parent_tags)
+
+        @staticmethod
+        def _escape_block_markers(paragraph: str, parent_tags: Any) -> str:
             if "_inline" in parent_tags:
                 return paragraph
             # Escape paragraph text before real block markers are added.

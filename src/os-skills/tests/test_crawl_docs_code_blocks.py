@@ -183,6 +183,59 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         self.assertEqual(len(view.find_all("hr")), 1)
         self.assertEqual(view.pre.code.get_text(), "~~~sh\n---\n")
 
+    def test_literal_list_item_markers_keep_their_text_and_link(self) -> None:
+        try:
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+            for package in ("markdownify", "requests"):
+                importlib.import_module(package)
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        markdown = MarkdownIt("commonmark")
+        for tag in ("ul", "ol"):
+            for marker in ("~~~sh", "---", "-- -", "===", "1. Step", "# Note"):
+                with self.subTest(tag=tag, marker=marker):
+                    html = (
+                        f'<div class="markdown-body"><{tag}><li>{marker}</li>'
+                        f"<li>Enter<br><span>{marker[0]}</span>{marker[1:]}<br>"
+                        f'<a href="/next">Next</a></li></{tag}></div>'
+                    )
+                    content = crawler.extract_markdown(html, "/guide")["content"]
+                    view = BeautifulSoup(markdown.render(content), "html.parser")
+                    self.assertEqual(
+                        [item.get_text() for item in view.find_all("li")],
+                        [marker, f"Enter\n{marker}\nNext"],
+                    )
+                    self.assertEqual(view.li.parent.name, tag)
+                    self.assertIsNotNone(view.select_one("li > a"))
+                    self.assertEqual(view.a["href"], crawler.BASE_URL + "/next")
+
+        with self.subTest(case="real blocks"):
+            html = (
+                '<div class="markdown-body"><ul><li>~~~<ul><li>Child</li></ul>'
+                '<hr><pre><code>~~~sh\n---\n</code></pre></li></ul></div>'
+            )
+            content = crawler.extract_markdown(html, "/guide")["content"]
+            view = BeautifulSoup(markdown.render(content), "html.parser")
+            self.assertIsNotNone(view.select_one("li > ul > li"))
+            self.assertEqual(view.li.p.get_text(), "~~~")
+            self.assertEqual(view.li.ul.li.get_text(), "Child")
+            self.assertIsNotNone(view.li.hr)
+            self.assertEqual(view.li.pre.code.get_text(), "~~~sh\n---\n")
+
+        with self.subTest(case="nested wrappers"):
+            html = (
+                '<div class="markdown-body"><ul><li>Use <span>---</span> here'
+                '<br><span><mark>~</mark>~<!-- gap -->~sh<br>Next</span>'
+                '</li></ul></div>'
+            )
+            content = crawler.extract_markdown(html, "/guide")["content"]
+            self.assertIn("Use --- here", content)
+            view = BeautifulSoup(markdown.render(content), "html.parser")
+            self.assertEqual(view.li.get_text(), "Use --- here\n~~~sh\nNext")
+
     def test_fenced_shell_and_json_brackets_and_spacing_stay_intact(self) -> None:
         doc = (
             "## **示例**\n\n"
