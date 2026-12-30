@@ -1822,14 +1822,19 @@ class OpenClawExternalAgent(BaseAgent):
         minimum = size(marker) + char_room
         budget = max(minimum, ceiling - size(prefix + suffix))
         template = "Command: {}\nExit code: {}\nOutput:\n{}\nErrors:\n{}"
-        # argv cannot carry NUL. Keep record boundaries visible in the prompt
-        # and budget their encoded size without changing the saved streams.
+
+        def display(stream: str) -> str:
+            # argv needs UTF-8 without NUL. Budget the displayed escapes
+            # while keeping the original output in execution history.
+            text = stream.replace("\x00", "␀")
+            return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
         rows = [
             (
                 r["command"],
                 r["returncode"],
-                r["stdout"].replace("\x00", "␀"),
-                r["stderr"].replace("\x00", "␀"),
+                display(r["stdout"]),
+                display(r["stderr"]),
             )
             for r in results
         ]
