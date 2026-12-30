@@ -101,8 +101,17 @@ class BackupRestoreLvmSnapshotTests(unittest.TestCase):
             result, lines = self._run_script(tmpdir, SUDO="sudo")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             backup_dir = Path(tmpdir) / "backups"
-            self.assertIn(f"sudo mkdir -p {backup_dir}", lines)
+            self.assertIn(f"sudo mkdir -p -- {backup_dir}", lines)
             self.assertTrue(backup_dir.is_dir())
+
+    def test_backup_directory_can_start_with_a_dash(self) -> None:
+        for backup_dir in ("-backups", "--help", "--"):
+            with self.subTest(backup_dir=backup_dir), tempfile.TemporaryDirectory() as tmpdir:
+                result, _ = self._run_script(tmpdir, BACKUP_DIR=backup_dir)
+                archive = f"{backup_dir}/system_snap_20261226_120000.tar.gz"
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"{archive}\n")
+                self.assertTrue((Path(tmpdir) / archive).is_file())
 
     def test_ext4_snapshot_uses_plain_read_only_mount(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
