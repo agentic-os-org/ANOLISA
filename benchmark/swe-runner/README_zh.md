@@ -1252,6 +1252,17 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 相同或仅大小写不同，也保持不同路径；payload 仍保留精确 ID。应使用记录的
 `input_manifest_path` / `manifest_path` 定位文件。新写入采用此规则，旧记录路径仍有效，
 不会自动删除既有目录。
+
+manifest 脱敏与记录模块（`swe_runner.run.io.manifest_records`）会同时脱敏扩展凭据键
+（`jwt`/`jwts`、`session_key`、`master_key`、`app_key`、`consumer_key`、`tls_key`、
+`ssl_key`、`hmac_key`、`aws_access_key_id`、`secret_access_key`）、URL 内嵌凭据
+（`scheme://user:pass@host` 脱敏为 `scheme://<redacted>@host`）、字符串中的敏感
+`KEY=VALUE` 项以及 HTTP `Bearer`/`Basic` 鉴权头，同时保留 `max_tokens`、`auth_mode`
+与不含凭据的 URL 等安全配置。文件哈希与 JSON 脱敏读取均通过 `O_NOFOLLOW | O_NONBLOCK`
+打开普通文件并校验已打开 FD 的 `(st_dev, st_ino)`，对脱敏 JSON 输入施加 16 MiB 体积上限
+（超限或校验失败时记录 `INPUT_MANIFEST_JSON_REDACTION_FAILED` 并返回 `None`），在规范
+JSON 序列化中禁止非有限浮点数，确定性处理孤立 UTF-8 代理项，按规范 POSIX 相对路径排序目录树，
+并跳过符号链接与 Windows NTFS 目录联接（junction）。
 | `run/openclaw-profiles/` | OpenClaw local 每实例 profile 和 session 产物 |
 | `run/openclaw-errors/*.log` | OpenClaw 轮次失败或本地进程非零退出时的 stdout/stderr，以及 watchdog 超时的诊断日志（含已捕获的部分输出）；文件名冲突或超长时追加受限 SHA-256 后缀（精确路径见 `run/results/*.json` 中的 `openclaw_error_log`） |
 | `run/openclaw-tokenless-evidence/*.json` | `--tokenless` 运行的配置和运行期证据摘要，包含 watchdog 超时时从部分输出提取的 hook 标记（防冲突命名，精确路径见 `metadata.openclaw_tokenless_evidence_path`） |
