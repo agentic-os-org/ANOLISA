@@ -713,6 +713,20 @@ Headroom `proxyUrl` 校验同样会拒绝悬空符号链接、目录语法文件
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。
 
+在 sandbox 配置校验阶段，`openclaw sandbox explain --json` 会剥离可选 UTF-8
+BOM 并忽略前置或尾随的非 JSON 日志行（例如 `--tokenless` 启用详细标记时输出的
+`[tokenless]` 注册日志），同时拒绝空输出、格式错误、非对象或多对象输出，以及显式
+禁用的 `sandbox.mode`（`off`、`none`、`false`）或非 `docker` 的 `sandbox.backend`。
+`sandbox recreate` 与 `sandbox explain` 的子进程超时及系统执行错误都会包装为包含
+有界部分输出的结构化 `RuntimeError`，且 `recreate` 失败时仍会清理残留 Docker 容器。
+`OpenClawSandboxManager.configure()` 还会原地去重 `agents.list` 中重复的
+`agent_id` 条目，前置拒绝 POSIX 下含冒号 `:` 的 `testbed_dir`（保留 Windows 盘符
+冒号）以及已存在的非目录 `workspace_root`，复制注入 `tokenless` 二进制时清除
+setuid/setgid/sticky 位并归一化为至少 `0o755`，在复用工作区切换至非
+`--tokenless` 对照组时不跟随符号链接地清理残留 `.runner/tokenless` 产物，并在
+`plugins.load.paths` 隔离检查中支持插件入口文件、直接 `openclaw.plugin.json` 路径
+及 JSON5 清单。
+
 ## `swe-runner evaluate`
 
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中

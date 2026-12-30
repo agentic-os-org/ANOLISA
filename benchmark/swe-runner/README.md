@@ -825,6 +825,23 @@ spaces are preserved.
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
 
+During sandbox setup, `openclaw sandbox explain --json` strips an optional UTF-8
+BOM and ignores leading or trailing non-JSON log lines (such as `[tokenless]`
+verbose registration output) while rejecting empty, malformed, non-object, or
+multi-object stdout as well as explicit disabled `sandbox.mode` (`off`, `none`,
+`false`) or non-`docker` `sandbox.backend` values. Subprocess timeouts and OS
+execution errors from `sandbox recreate` and `sandbox explain` surface as
+structured `RuntimeError` diagnostics with bounded partial output, and
+`recreate` still reaps stale Docker containers on failure.
+`OpenClawSandboxManager.configure()` also deduplicates matching `agents.list`
+entries in place, rejects POSIX `testbed_dir` paths containing `:` (preserving
+Windows drive colons) and existing non-directory `workspace_root` targets up
+front, strips setuid/setgid/sticky bits and normalizes injected `tokenless`
+binaries to at least `0o755`, safely removes stale `.runner/tokenless`
+artifacts without following symlinks when configuring non-`--tokenless` arms on
+a reused workspace, and resolves `plugins.load.paths` entry files, direct
+`openclaw.plugin.json` paths, and JSON5 manifests for arm isolation.
+
 ## `swe-runner evaluate`
 
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`

@@ -39,7 +39,12 @@ from swe_runner.agents.openclaw.config import (
 )
 from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.dataset_registry import expand_home_path
-from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
+from swe_runner.common.path_validation import (
+    has_control_chars,
+    is_link_or_junction,
+    resolve_directory_path,
+    resolve_file_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +60,7 @@ _TOKENLESS_RUNTIME_BIN_DIR = f"{_RUNNER_SUPPORT_DIR}/tokenless/bin"
 _TOKENLESS_BINARY_NAMES = ("tokenless",)
 _TOKENLESS_PLUGIN_ID = "tokenless"
 _HEADROOM_PLUGIN_ID = "headroom"
+_PLUGIN_MANIFEST_NAME = "openclaw.plugin.json"
 # OpenClaw allows one plugin at a time in this slot.
 _CONTEXT_ENGINE_SLOT = "contextEngine"
 _DEFAULT_PATH_SUFFIX = f"{_TESTBED_ENV_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -167,6 +173,28 @@ def _safe_access_exec(path: Path) -> bool:
         return False
 
 
+def _safe_is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _safe_file_size(path: Path) -> int | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def _normalized_binary_mode(source_mode: int | None) -> int:
+    """Strip setuid/setgid/sticky bits and guarantee container-executable 0o755."""
+    if source_mode is None:
+        return 0o755
+    return (stat.S_IMODE(source_mode) & 0o777) | 0o755
+
+
 def _safe_resolve(path: Path) -> Path | None:
     try:
         return path.resolve(strict=False)
@@ -213,15 +241,19 @@ def _copy_binary_atomically(source: Path, target: Path) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
+        source_stat: os.stat_result | None = None
         with source.open("rb") as src_handle, os.fdopen(fd, "wb") as dst_handle:
+            with contextlib.suppress(OSError):
+                source_stat = os.fstat(src_handle.fileno())
             shutil.copyfileobj(src_handle, dst_handle)
             dst_handle.flush()
             os.fsync(dst_handle.fileno())
-        try:
-            shutil.copystat(source, tmp_path)
-        except OSError:
-            if os.name != "nt":
-                os.chmod(tmp_path, 0o755)
+        if source_stat is not None:
+            with contextlib.suppress(OSError):
+                os.utime(tmp_path, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+        if os.name != "nt":
+            normalized_mode = _normalized_binary_mode(source_stat.st_mode if source_stat is not None else None)
+            os.chmod(tmp_path, normalized_mode)
         tmp_path.replace(target)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -376,17 +408,86 @@ def _expose_plugin_extension(profile_dir: Path, plugin_id: str, cli_flag: str) -
 
 
 def _tokenless_binary_record(binary_name: str, source: Path, target: Path) -> dict[str, object]:
+    copied_size = _safe_file_size(target)
     return {
         "name": binary_name,
         "source": str(source),
         "source_exists": _safe_is_file(source),
-        "source_is_symlink": source.is_symlink(),
+        "source_is_symlink": _safe_is_symlink(source),
         "source_realpath": str(_safe_resolve(source) or source),
         "copied": str(target),
-        "copied_exists": _safe_is_file(target),
-        "copied_is_symlink": target.is_symlink(),
-        "copied_size": target.stat().st_size if _safe_is_file(target) else None,
+        "copied_exists": copied_size is not None,
+        "copied_is_symlink": _safe_is_symlink(target),
+        "copied_size": copied_size,
     }
+
+
+def _make_tree_owner_writable(root: Path) -> None:
+    """Grant owner rwx on real directories inside *root* without following symlinks."""
+    if os.name == "nt":
+        return
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        if (st.st_mode & 0o700) != 0o700:
+            with contextlib.suppress(OSError):
+                os.chmod(current, (st.st_mode & 0o777) | 0o700)
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+
+
+def _remove_stale_tokenless_artifacts(workspace: Path) -> None:
+    """Remove stale ``.runner/tokenless`` artifacts safely without following symlinks."""
+    runner_dir = workspace / ".runner"
+    try:
+        runner_st = os.lstat(runner_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"Failed to inspect OpenClaw runner directory {runner_dir}: {exc}") from exc
+
+    if stat.S_ISLNK(runner_st.st_mode) or is_link_or_junction(runner_dir):
+        logger.warning("OPENCLAW_STALE_TOKENLESS_SKIPPED_SYMLINK path=%s", runner_dir)
+        return
+    if not stat.S_ISDIR(runner_st.st_mode):
+        return
+
+    tokenless_root = runner_dir / _TOKENLESS_PLUGIN_ID
+    try:
+        st = os.lstat(tokenless_root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"Failed to inspect stale OpenClaw tokenless path {tokenless_root}: {exc}") from exc
+
+    try:
+        if stat.S_ISLNK(st.st_mode):
+            tokenless_root.unlink(missing_ok=True)
+        elif is_link_or_junction(tokenless_root):
+            tokenless_root.rmdir()
+        elif not stat.S_ISDIR(st.st_mode):
+            tokenless_root.unlink(missing_ok=True)
+        else:
+            try:
+                shutil.rmtree(tokenless_root)
+            except PermissionError:
+                _make_tree_owner_writable(tokenless_root)
+                shutil.rmtree(tokenless_root)
+    except OSError as exc:
+        raise RuntimeError(f"Failed to remove stale OpenClaw tokenless artifacts at {tokenless_root}: {exc}") from exc
+
+    logger.info("OPENCLAW_STALE_TOKENLESS_REMOVED path=%s", tokenless_root)
 
 
 def _inject_tokenless_binaries(workspace: Path) -> None:
@@ -477,21 +578,54 @@ def _request_verbose_markers(entry: dict[str, object]) -> None:
     plugin_config["verbose"] = True
 
 
+def _read_plugin_manifest_id(manifest: Path) -> str | None:
+    """Return the plugin ``id`` from a JSON or JSON5 ``openclaw.plugin.json`` manifest."""
+    if not _safe_is_file(manifest):
+        return None
+    try:
+        raw_text = manifest.read_text(encoding="utf-8-sig")
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            import json5
+
+            data = json5.loads(raw_text)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        return None
+    if isinstance(data, dict):
+        plugin_id = data.get("id")
+        if isinstance(plugin_id, str) and plugin_id.strip():
+            return plugin_id.strip()
+    return None
+
+
+def _manifest_for_load_path(path: Path) -> Path:
+    if _safe_is_dir(path):
+        return path / _PLUGIN_MANIFEST_NAME
+    if path.name == _PLUGIN_MANIFEST_NAME:
+        return path
+    return path.parent / _PLUGIN_MANIFEST_NAME
+
+
 def _load_path_plugin_id(raw: str) -> str:
-    """Recognize a direct plugin path or a checkout with a different directory name."""
+    """Recognize a direct plugin path, entry file, manifest path, or aliased checkout."""
     path = Path(raw)
     if path.name in (_TOKENLESS_PLUGIN_ID, _HEADROOM_PLUGIN_ID):
         return path.name
     # Preserve unrelated paths even if their manifests are unreadable.
     with contextlib.suppress(OSError, ValueError, RuntimeError):
         path = expand_home_path(raw)
-        if not _safe_is_dir(path):
-            return path.stem
-        manifest = path / "openclaw.plugin.json"
-        if _safe_is_file(manifest):
-            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
-            if isinstance(data, dict) and isinstance(plugin_id := data.get("id"), str):
-                return plugin_id
+        is_dir = _safe_is_dir(path)
+        manifest_id = _read_plugin_manifest_id(_manifest_for_load_path(path))
+        if manifest_id is not None:
+            return manifest_id
+        if not is_dir and _safe_is_symlink(path):
+            resolved = _safe_resolve(path)
+            if resolved is not None and resolved != path:
+                resolved_id = _read_plugin_manifest_id(_manifest_for_load_path(resolved))
+                if resolved_id is not None:
+                    return resolved_id
+        return path.name if is_dir else path.stem
     return path.name
 
 
@@ -585,11 +719,31 @@ def _validate_image_name(image_name: object) -> None:
         raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {image_name!r}")
 
 
+def _has_unsafe_docker_bind_colon(path: Path) -> bool:
+    """Return True when *path* contains a colon that would corrupt a Docker bind spec."""
+    raw = str(path)
+    if os.name == "nt":
+        normalized = raw[4:] if raw.startswith("\\\\?\\") else raw
+        remainder = (
+            normalized[2:]
+            if len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+            else normalized
+        )
+        return ":" in remainder
+    return ":" in raw
+
+
 def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> tuple[Path, Path]:
     _validate_agent_id(spec.agent_id)
     _validate_image_name(spec.image_name)
     workspace_root = resolve_directory_path(spec.workspace_root, label="workspace_root")
+    if os.path.lexists(workspace_root) and not _safe_is_dir(workspace_root):
+        raise RuntimeError(f"OpenClaw workspace_root exists and is not a directory: {workspace_root}")
     testbed_dir = resolve_directory_path(spec.testbed_dir, label="testbed_dir")
+    if _has_unsafe_docker_bind_colon(testbed_dir):
+        raise RuntimeError(
+            f"Invalid OpenClaw sandbox testbed_dir: Docker bind source must not contain ':': {testbed_dir}"
+        )
     if not _safe_is_dir(testbed_dir):
         raise RuntimeError(f"OpenClaw testbed bind source does not exist: {testbed_dir}")
     return workspace_root, testbed_dir
@@ -637,6 +791,7 @@ def validate_staged_openclaw_profile(
 _SANDBOX_DOCKER_TIMEOUT_SECONDS = 30
 _SANDBOX_RECREATE_TIMEOUT_SECONDS = 120
 _SANDBOX_EXPLAIN_TIMEOUT_SECONDS = 60
+_MAX_SANDBOX_PARTIAL_OUTPUT_CHARS = 4096
 
 
 def _format_sandbox_command_error(subcommand: str, agent_id: str, result: CommandResult) -> str:
@@ -644,6 +799,155 @@ def _format_sandbox_command_error(subcommand: str, agent_id: str, result: Comman
     detail = result.stderr.strip() or result.stdout.strip()
     prefix = f"OpenClaw sandbox {subcommand} failed for {agent_id} (exit code {result.returncode})"
     return f"{prefix}: {detail}" if detail else prefix
+
+
+def _decode_partial_stream(stream: object) -> str:
+    if isinstance(stream, (bytes, bytearray)):
+        return bytes(stream).decode("utf-8", errors="replace").strip()
+    if isinstance(stream, str):
+        return stream.strip()
+    return ""
+
+
+def _truncate_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return f"... [truncated {omitted} chars] {text[-limit:]}"
+
+
+def _format_sandbox_timeout_error(
+    subcommand: str,
+    agent_id: str,
+    default_timeout: int | float,
+    exc: subprocess.TimeoutExpired,
+) -> str:
+    """Build a structured timeout diagnostic with bounded decoded partial output."""
+    raw_timeout = exc.timeout
+    if (
+        isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and math.isfinite(raw_timeout)
+        and raw_timeout > 0
+    ):
+        timeout_value: int | float = (
+            int(raw_timeout) if isinstance(raw_timeout, float) and raw_timeout.is_integer() else raw_timeout
+        )
+    else:
+        timeout_value = default_timeout
+
+    stderr_text = _decode_partial_stream(exc.stderr)
+    stdout_text = _decode_partial_stream(exc.stdout)
+    parts: list[str] = []
+    if stderr_text and stdout_text:
+        per_stream_limit = _MAX_SANDBOX_PARTIAL_OUTPUT_CHARS // 2
+        parts.append(f"stderr={_truncate_tail(stderr_text, per_stream_limit)}")
+        parts.append(f"stdout={_truncate_tail(stdout_text, per_stream_limit)}")
+    elif stderr_text:
+        parts.append(f"stderr={_truncate_tail(stderr_text, _MAX_SANDBOX_PARTIAL_OUTPUT_CHARS)}")
+    elif stdout_text:
+        parts.append(f"stdout={_truncate_tail(stdout_text, _MAX_SANDBOX_PARTIAL_OUTPUT_CHARS)}")
+
+    prefix = f"OpenClaw sandbox {subcommand} timed out for {agent_id} after {timeout_value}s"
+    if not parts:
+        return prefix
+    return f"{prefix}: {'; '.join(parts)}"
+
+
+def _format_sandbox_os_error(subcommand: str, agent_id: str, cli_path: str, exc: OSError) -> str:
+    """Build a structured diagnostic when executing the OpenClaw CLI raises OSError."""
+    return f"OpenClaw sandbox {subcommand} failed to execute '{cli_path}' for {agent_id}: {exc}"
+
+
+def _extract_sandbox_explain_json(stdout: str, *, agent_id: str) -> dict[str, object]:
+    """Extract a single JSON object from ``openclaw sandbox explain --json`` stdout.
+
+    Strips an optional UTF-8 BOM and ignores leading/trailing non-JSON log lines
+    (such as ``[tokenless] OpenClaw plugin registered`` printed when verbose
+    plugin markers are enabled), while rejecting empty, malformed, non-object,
+    or ambiguous multi-object payloads.
+    """
+    text = stdout.removeprefix("\ufeff")
+    stripped = text.strip()
+    if not stripped:
+        raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
+
+    try:
+        direct = json.loads(stripped)
+    except RecursionError as exc:
+        raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}") from exc
+    except json.JSONDecodeError:
+        pass
+    except ValueError as exc:
+        raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}") from exc
+    else:
+        if isinstance(direct, dict):
+            return direct
+        raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
+
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, object]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        newline_idx = text.find("\n", pos)
+        line_end = length if newline_idx == -1 else newline_idx
+        line = text[pos:line_end]
+        lstrip_len = len(line) - len(line.lstrip("\ufeff \t"))
+        brace_idx = pos + lstrip_len
+        if brace_idx < line_end and text[brace_idx] == "{":
+            try:
+                parsed, end = decoder.raw_decode(text, brace_idx)
+            except RecursionError as exc:
+                raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}") from exc
+            except json.JSONDecodeError:
+                pos = line_end + 1
+                continue
+            except ValueError as exc:
+                raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}") from exc
+
+            next_nl = text.find("\n", end)
+            tail_end = length if next_nl == -1 else next_nl
+            if text[end:tail_end].strip(" \t\r"):
+                raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
+            if isinstance(parsed, dict):
+                objects.append(parsed)
+                if len(objects) > 1:
+                    raise RuntimeError(
+                        f"OpenClaw sandbox explain returned invalid JSON for {agent_id}: "
+                        "multiple JSON objects in stdout"
+                    )
+            pos = tail_end + 1
+            continue
+        pos = line_end + 1
+
+    if len(objects) != 1:
+        raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {agent_id}")
+    return objects[0]
+
+
+def _validate_explained_sandbox_config(sandbox: object, *, agent_id: str) -> None:
+    """Reject explicit disabled sandbox.mode or non-docker sandbox.backend when present."""
+    if not isinstance(sandbox, dict):
+        return
+    if "mode" in sandbox:
+        mode = sandbox["mode"]
+        if (
+            mode is False
+            or mode is None
+            or (isinstance(mode, str) and mode.strip().lower() in ("off", "none", ""))
+            or (not isinstance(mode, str) and mode is not True)
+        ):
+            raise RuntimeError(
+                f"OpenClaw sandbox explain reported disabled or invalid sandbox.mode for {agent_id}: {mode!r}"
+            )
+    if "backend" in sandbox:
+        backend = sandbox["backend"]
+        if not isinstance(backend, str) or backend != "docker":
+            raise RuntimeError(
+                f"OpenClaw sandbox explain reported unsupported sandbox.backend "
+                f"for {agent_id}: {backend!r} (expected 'docker')"
+            )
 
 
 class OpenClawSandboxManager:
@@ -704,15 +1008,23 @@ class OpenClawSandboxManager:
         if self._tokenless:
             _expose_plugin_extension(self._config_path.parent, _TOKENLESS_PLUGIN_ID, "--tokenless")
             _inject_tokenless_binaries(workspace_root)
+        else:
+            _remove_stale_tokenless_artifacts(workspace_root)
         if self._headroom:
             # Headroom is a host-side context engine; unlike tokenless it needs no
             # in-sandbox binaries, so linking the extension is the whole injection.
             _expose_plugin_extension(self._config_path.parent, _HEADROOM_PLUGIN_ID, "--headroom")
 
-        agent_entry = next(
-            (item for item in agent_list if isinstance(item, dict) and item.get("id") == resolved_spec.agent_id),
-            None,
-        )
+        agent_entry: dict[str, object] | None = None
+        deduped_entries: list[object] = []
+        for item in agent_list:
+            if isinstance(item, dict) and item.get("id") == resolved_spec.agent_id:
+                if agent_entry is None:
+                    agent_entry = item
+                    deduped_entries.append(item)
+                continue
+            deduped_entries.append(item)
+        agent_list[:] = deduped_entries
         if agent_entry is None:
             agent_entry = {"id": resolved_spec.agent_id, "name": resolved_spec.agent_id}
             agent_list.append(agent_entry)
@@ -738,6 +1050,13 @@ class OpenClawSandboxManager:
                 env=build_openclaw_profile_env(config_path=self._config_path),
                 timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                _format_sandbox_timeout_error("recreate", agent_id, _SANDBOX_RECREATE_TIMEOUT_SECONDS, exc)
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(_format_sandbox_os_error("recreate", agent_id, self._cli_path, exc)) from exc
+        else:
             if result.returncode != 0:
                 raise RuntimeError(_format_sandbox_command_error("recreate", agent_id, result))
         finally:
@@ -853,22 +1172,24 @@ class OpenClawSandboxManager:
         _write_json_atomic(self._config_path, config, preserve_mode=True, default_mode=0o600)
 
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
-        result = run_command(
-            [self._cli_path, "--profile", self._profile, "sandbox", "explain", "--agent", spec.agent_id, "--json"],
-            env=build_openclaw_profile_env(config_path=self._config_path),
-            timeout=_SANDBOX_EXPLAIN_TIMEOUT_SECONDS,
-        )
+        try:
+            result = run_command(
+                [self._cli_path, "--profile", self._profile, "sandbox", "explain", "--agent", spec.agent_id, "--json"],
+                env=build_openclaw_profile_env(config_path=self._config_path),
+                timeout=_SANDBOX_EXPLAIN_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                _format_sandbox_timeout_error("explain", spec.agent_id, _SANDBOX_EXPLAIN_TIMEOUT_SECONDS, exc)
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(_format_sandbox_os_error("explain", spec.agent_id, self._cli_path, exc)) from exc
         if result.returncode != 0:
             raise RuntimeError(_format_sandbox_command_error("explain", spec.agent_id, result))
-        try:
-            data = json.loads(result.stdout)
-        except (json.JSONDecodeError, RecursionError) as exc:
-            raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {spec.agent_id}") from exc
-        # 合法 JSON 但非对象（CLI 出错/警告路径的合理输出）同样走既有错误路径
-        if not isinstance(data, dict):
-            raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {spec.agent_id}")
 
+        data = _extract_sandbox_explain_json(result.stdout, agent_id=spec.agent_id)
         sandbox = data.get("sandbox")
+        _validate_explained_sandbox_config(sandbox, agent_id=spec.agent_id)
         workspace_root = sandbox.get("workspaceRoot") if isinstance(sandbox, dict) else None
         expected_workspace = resolve_directory_path(spec.workspace_root, label="workspace_root")
         expected_str = str(expected_workspace)
