@@ -32,42 +32,25 @@ is_ipv4() {
 }
 
 default_gateway() {
-    local gateway rc
-    # Drain the route dump so an early awk exit cannot give ip a SIGPIPE.
-    # Bash may clear errexit inside command substitutions.
-    gateway="$(ip route show default | awk '
-        !found && /^default via / { print $3; found=1 }
-        !found && /^default nhid [0-9]+ via / { print $5; found=1 }
+    local candidates gateway rc
+    # Drain one route dump before choosing a gateway. A second lookup could
+    # see different routes, and partial output from a failed ip is unusable.
+    candidates="$(ip route show default | awk '
+        /^default via / { print $3 }
+        /^default nhid [0-9]+ via / { print $5 }
     ')" || {
         rc=$?
         printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
         return "$rc"
     }
-    if [ -n "$gateway" ] && ! is_ipv4 "$gateway"; then
-        local candidates candidate
-        # Rescan the same route forms as the first pass so a later nexthop
-        # route can still supply the IPv4 gateway.
-        candidates="$(ip route show default | awk '
-            /^default via / { print $3 }
-            /^default nhid [0-9]+ via / { print $5 }
-        ')" || {
-            rc=$?
-            printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
-            return "$rc"
-        }
-        gateway=""
-        while IFS= read -r candidate; do
-            if is_ipv4 "$candidate"; then
-                gateway="$candidate"
-                break
-            fi
-        done <<< "$candidates"
-    fi
-    if [ -z "$gateway" ] || ! is_ipv4 "$gateway"; then
-        echo "Error: no IPv4 default gateway found" >&2
-        return 1
-    fi
-    printf '%s\n' "$gateway"
+    while IFS= read -r gateway; do
+        if is_ipv4 "$gateway"; then
+            printf '%s\n' "$gateway"
+            return 0
+        fi
+    done <<< "$candidates"
+    echo "Error: no IPv4 default gateway found" >&2
+    return 1
 }
 
 ping_gateway() {
