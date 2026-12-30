@@ -78,3 +78,110 @@ def test_home_expansion_relative_tilde_spaces_and_symlink_escape(
     for targets in ([skills_dir, skills_dir / pr.SKILL_NAME, outside], [skills_dir, tmp_path / "out", outside]):
         with patch.object(Path, "resolve", side_effect=targets), pytest.raises(ValueError, match="escapes"):
             pr.load_optional_builtin_skill_text(skills_dir=skills_dir)
+
+
+@pytest.fixture
+def guidance_case() -> SWEInstance:
+    return SWEInstance(
+        instance_id="project__repo-42",
+        repo="project/repo",
+        version="1.0",
+        base_commit="abc123",
+        problem_statement="Keep the original task.",
+        patch="",
+        test_patch="",
+    )
+
+
+def test_cosh_escapes_nul_in_guidance_section(tmp_path: Path, guidance_case: SWEInstance) -> None:
+    prompt_file = tmp_path / guidance_case.instance_id
+    for data, expected in (
+        (b"before\x00after", "before\\x00after"),
+        (b"\x00tail", "\\x00tail"),
+        (b"head\x00", "head\\x00"),
+        (b"\xef\xbb\xbf\x00\n", "\\x00"),
+    ):
+        prompt_file.write_bytes(data)
+        actual = build_prompt(
+            guidance_case,
+            Path("/testbed"),
+            "swe-container",
+            use_per_case_prompt=True,
+            prompts_dir=tmp_path,
+        )
+        assert f"<custom_instructions>\n\n{expected}\n\n</custom_instructions>" in actual, data
+        assert "\x00" not in actual
+        assert prompt_file.read_bytes() == data
+
+
+def test_cosh_skill_guidance_requires_readable_skill(tmp_path: Path, guidance_case: SWEInstance) -> None:
+    skill = tmp_path / pr.SKILL_NAME / "SKILL.md"
+    skill.parent.mkdir()
+    for data, expected in (
+        (b"Review\x00tests", True),
+        (b"\xef\xbb\xbfReview tests", True),
+        (b"Review tests\x00", True),
+        (b"Review \xff tests", False),
+    ):
+        skill.write_bytes(data)
+        prompt = build_prompt(
+            guidance_case,
+            Path("/testbed"),
+            "swe-container",
+            use_skill=True,
+            skills_dir=tmp_path,
+        )
+        assert (f"Use the `{pr.SKILL_NAME}` skill" in prompt) is expected
+        assert guidance_case.problem_statement in prompt
+
+
+def test_prompt_diagnostic_distinguishes_empty_and_unusable_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger=pr.__name__)
+    for data, event in (
+        (b"\xef\xbb\xbf \n", "CUSTOM_PROMPT_EMPTY"),
+        (b"\xff", "CUSTOM_PROMPT_LOAD_FAILED"),
+    ):
+        caplog.clear()
+        (tmp_path / "case").write_bytes(data)
+        assert pr.load_custom_prompt("case", prompts_dir=tmp_path) is None
+        assert len(caplog.messages) == 1
+        assert caplog.messages[0].startswith(f"{event} instance=case ")
+        assert "private fragment" not in caplog.text
+    caplog.clear()
+    (tmp_path / "case").write_bytes(b"private fragment\x00")
+    assert pr.load_custom_prompt("case", prompts_dir=tmp_path) == "private fragment\x00"
+    assert caplog.messages[0].startswith("CUSTOM_PROMPT_LOADED instance=case ")
+    assert "private fragment" not in caplog.text
+
+
+def test_skill_diagnostic_identifies_the_file_without_quoting_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    skill = tmp_path / pr.SKILL_NAME / "SKILL.md"
+    skill.parent.mkdir()
+    for data in (b"private fragment\xff", b"\xffprivate fragment"):
+        caplog.clear()
+        skill.write_bytes(data)
+        assert pr.load_optional_builtin_skill_text(skills_dir=tmp_path) is None
+        assert len(caplog.messages) == 1
+        assert f"BUILTIN_SKILL_UNAVAILABLE file={skill}" in caplog.text
+        assert "private fragment" not in caplog.text
+    caplog.clear()
+    skill.write_bytes(b"private fragment\x00")
+    assert pr.load_optional_builtin_skill_text(skills_dir=tmp_path) == "private fragment\x00"
+    assert caplog.messages == []
+
+
+def test_path_validation_defers_content_checks_until_load(tmp_path: Path) -> None:
+    prompt = tmp_path / "case"
+    skill = tmp_path / pr.SKILL_NAME / "SKILL.md"
+    skill.parent.mkdir()
+    for resource in (prompt, skill):
+        resource.write_bytes(b"bad\xfftext")
+    with patch.object(Path, "read_text", side_effect=AssertionError("unexpected read")):
+        pr.validate_prompt_resources("case", use_per_case_prompt=True, prompts_dir=tmp_path)
+        pr.validate_prompt_resources("case", use_skill=True, skills_dir=tmp_path)
+    assert pr.load_custom_prompt("case", prompts_dir=tmp_path) is None
+    assert not pr.builtin_skill_available(skills_dir=tmp_path)
