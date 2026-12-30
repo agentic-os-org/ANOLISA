@@ -126,6 +126,21 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("Keep `foo` `bar` separate.", saved)
         self.assertIn("firstsecond", saved)
 
+    def test_invisible_editor_spans_keep_keys_and_command_boundaries(self) -> None:
+        saved = self._saved(
+            "<p>Press <kbd>Ctrl</kbd><span></span><kbd>V</kbd>.</p>"
+            "<p><kbd>Alt</kbd><span><!-- keys --><kbd>Shift</kbd><kbd>P</kbd></span></p>"
+            "<p>Run <code>sys</code><span><wbr><span><code>tem</code></span></span>"
+            "<span><!-- break --></span><code>ctl</code>.</p>"
+            "<p><code>one</code><span> </span><code>two</code></p>"
+            "<p><code>left</code><span> or </span><code>right</code></p>"
+        )
+        self.assertIn("Press `Ctrl` `V`.", saved)
+        self.assertIn("`Alt` `Shift` `P`", saved)
+        self.assertIn("Run `systemctl`.", saved)
+        self.assertIn("`one` `two`", saved)
+        self.assertIn("`left` or `right`", saved)
+
     def test_comments_do_not_insert_backticks_in_cached_commands(self) -> None:
         saved = self._saved(
             "<p>Run <code>python -m pip --</code><!-- --><code>version</code>.</p>"
