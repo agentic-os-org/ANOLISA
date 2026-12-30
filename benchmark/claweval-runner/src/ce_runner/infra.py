@@ -361,6 +361,43 @@ _NODE_VALUE_FLAGS = frozenset({
 _OPENCLAW_VALUE_FLAGS = frozenset({
     "-c", "--config", "--profile", "--log-level", "--cwd", "--state-dir",
 })
+_ASGI_WSGI_RUNNERS = frozenset({"uvicorn", "gunicorn"})
+_SERVICE_EXEC_MODULES = frozenset({"ce_runner._service_exec"})
+_UVICORN_VALUE_FLAGS = frozenset({
+    "--app-dir", "--backlog", "--env-file", "--fd", "--forwarded-allow-ips",
+    "--h11-max-incomplete-event-size", "--header", "--host", "--http",
+    "--interface", "--lifespan", "--limit-concurrency", "--limit-max-requests",
+    "--limit-max-requests-jitter", "--log-config", "--log-level", "--loop",
+    "--port", "--reload-delay", "--reload-dir", "--reload-exclude",
+    "--reload-include", "--root-path", "--ssl-ca-certs", "--ssl-cert-reqs",
+    "--ssl-certfile", "--ssl-ciphers", "--ssl-keyfile",
+    "--ssl-keyfile-password", "--ssl-version", "--timeout-graceful-shutdown",
+    "--timeout-keep-alive", "--timeout-worker-healthcheck", "--uds",
+    "--workers", "--ws", "--ws-max-queue", "--ws-max-size",
+    "--ws-per-message-deflate", "--ws-ping-interval", "--ws-ping-timeout",
+})
+_GUNICORN_VALUE_FLAGS = frozenset({
+    "--access-logfile", "--access-logformat", "--backlog", "--bind",
+    "--ca-certs", "--cert-reqs", "--certfile", "--chdir", "--ciphers",
+    "--config", "--control-socket", "--control-socket-mode",
+    "--dogstatsd-tags", "--env", "--error-logfile", "--forwarded-allow-ips",
+    "--graceful-timeout", "--group", "--header-map", "--http-parser",
+    "--keep-alive", "--keyfile", "--limit-request-field_size",
+    "--limit-request-fields", "--limit-request-line", "--log-config",
+    "--log-config-json", "--log-file", "--log-level", "--log-syslog-facility",
+    "--log-syslog-prefix", "--log-syslog-to", "--logger-class",
+    "--max-requests", "--max-requests-jitter", "--name", "--paste",
+    "--paste-global", "--pid", "--proxy-allow-from", "--pythonpath",
+    "--raw-env", "--reload-engine", "--reload-extra-file", "--ssl-version",
+    "--statsd-host", "--statsd-prefix", "--threads", "--timeout",
+    "--tmp-upload-dir", "--umask", "--user", "--worker-class",
+    "--worker-connections", "--worker-tmp-dir", "--workers",
+})
+_GUNICORN_SHORT_VALUE_FLAGS = frozenset({
+    "b", "c", "e", "g", "k", "m", "n", "p", "t", "u", "w",
+})
+_SHELL_LONG_VALUE_FLAGS = frozenset({"--rcfile", "--init-file"})
+_SHELL_SHORT_VALUE_FLAGS = frozenset({"o", "O"})
 
 
 @dataclass(frozen=True)
@@ -564,6 +601,64 @@ def _is_mock_target(token: str) -> bool:
     return "mock_services" in [p for p in last_part.replace(":", ".").split(".") if p]
 
 
+def _extract_asgi_wsgi_target(exe: str, args: list[str]) -> str | None:
+    """Return the first positional ASGI/WSGI app target for uvicorn/gunicorn."""
+    runner = exe.lower()
+    value_flags = _UVICORN_VALUE_FLAGS if runner == "uvicorn" else _GUNICORN_VALUE_FLAGS
+    short_value_flags = _GUNICORN_SHORT_VALUE_FLAGS if runner == "gunicorn" else frozenset()
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok.startswith("--"):
+            if "=" in tok or tok not in value_flags:
+                idx += 1
+            else:
+                idx += 2
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            takes_separate_value = False
+            for pos, ch in enumerate(tok[1:], start=1):
+                if ch in short_value_flags:
+                    takes_separate_value = pos == len(tok) - 1
+                    break
+            idx += 2 if takes_separate_value else 1
+            continue
+        return tok
+    return args[idx] if idx < len(args) else None
+
+
+def _extract_shell_script(args: list[str]) -> str | None:
+    """Return the script target for POSIX shell invocations, or None for -c/-s."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"--", "-"}:
+            idx += 1
+            break
+        if tok.startswith("--"):
+            if "=" in tok or tok not in _SHELL_LONG_VALUE_FLAGS:
+                idx += 1
+            else:
+                idx += 2
+            continue
+        if tok[:1] in {"-", "+"} and len(tok) > 1:
+            is_minus = tok[0] == "-"
+            takes_separate_value = False
+            for pos, ch in enumerate(tok[1:], start=1):
+                if is_minus and ch in {"c", "s"}:
+                    return None
+                if ch in _SHELL_SHORT_VALUE_FLAGS:
+                    takes_separate_value = pos == len(tok) - 1
+                    break
+            idx += 2 if takes_separate_value else 1
+            continue
+        return tok
+    return args[idx] if idx < len(args) else None
+
+
 def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
     """Return True when *tokens* execute an HTTP mock service as the invocation target."""
     unwrapped = _unwrap_env_tokens(tokens)
@@ -576,12 +671,8 @@ def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
     if exe in _NON_MOCK_SERVICE_EXECUTABLES:
         return False
     if exe in {"sh", "bash", "dash", "zsh", "ksh"}:
-        if "-c" in unwrapped[1:]:
-            return False
-        idx = 1
-        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
-            idx += 1
-        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+        script = _extract_shell_script(unwrapped[1:])
+        return script is not None and _is_mock_target(script)
     if exe.startswith(("python", "pypy")):
         idx = 1
         while idx < len(unwrapped):
@@ -589,22 +680,51 @@ def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
             if tok == "--":
                 idx += 1
                 break
-            if tok == "-c":
-                return False
-            if tok == "-m":
-                if idx + 1 >= len(unwrapped):
-                    return False
-                module = unwrapped[idx + 1]
-                if module.split(".")[0].lower() in _NON_MOCK_SERVICE_PY_MODULES:
-                    return False
-                return _is_mock_target(module)
-            if tok in {"-W", "-X"}:
+            if tok == "--check-hash-based-pycs":
                 idx += 2
                 continue
-            if tok.startswith("-") and tok != "-":
-                if not tok.startswith("--") and "c" in tok[1:]:
-                    return False
+            if tok.startswith("--"):
                 idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                module: str | None = None
+                mod_args_idx = idx + 1
+                takes_separate_value = False
+                for pos, ch in enumerate(tok[1:], start=1):
+                    if ch == "c":
+                        return False
+                    if ch == "m":
+                        if pos < len(tok) - 1:
+                            module = tok[pos + 1:]
+                            mod_args_idx = idx + 1
+                        elif idx + 1 < len(unwrapped):
+                            module = unwrapped[idx + 1]
+                            mod_args_idx = idx + 2
+                        else:
+                            return False
+                        break
+                    if ch in {"W", "X"}:
+                        takes_separate_value = pos == len(tok) - 1
+                        break
+                if module is not None:
+                    mod_root = module.split(".")[0].lower()
+                    if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
+                        return False
+                    if module.lower() in _SERVICE_EXEC_MODULES:
+                        if depth >= 3:
+                            return False
+                        return _is_mock_service_tokens(
+                            unwrapped[mod_args_idx:], depth + 1
+                        )
+                    if mod_root in _ASGI_WSGI_RUNNERS:
+                        if depth >= 3:
+                            return False
+                        target = _extract_asgi_wsgi_target(
+                            mod_root, unwrapped[mod_args_idx:]
+                        )
+                        return target is not None and _is_mock_target(target)
+                    return _is_mock_target(module)
+                idx += 2 if takes_separate_value else 1
                 continue
             break
         if idx >= len(unwrapped):
@@ -615,11 +735,9 @@ def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
                 return False
             return _is_mock_service_tokens(unwrapped[idx + 1:], depth + 1)
         return _is_mock_target(script)
-    if exe in {"uvicorn", "gunicorn"}:
-        idx = 1
-        while idx < len(unwrapped) and unwrapped[idx].startswith("-"):
-            idx += 1
-        return idx < len(unwrapped) and _is_mock_target(unwrapped[idx])
+    if exe in _ASGI_WSGI_RUNNERS:
+        target = _extract_asgi_wsgi_target(exe, unwrapped[1:])
+        return target is not None and _is_mock_target(target)
     return _is_mock_target(exe_token)
 
 

@@ -150,7 +150,13 @@ path), and both `ce-runner run` (including multimodal gateway requests) and
 orphan-agent reaping matches parsed `openclaw agent`
 invocations (including `env` and `node` / `--eval ... --` launchers) carrying a
 non-blank marker as well as MCP bridge processes, while sparing `openclaw
-gateway` and unrelated host tools, editors, or test runners; gateway stop
+gateway` and unrelated host tools, editors, or test runners; mock-service
+cleanup (`cleanup_mock_services()`) similarly parses `uvicorn`, `gunicorn`,
+`python -m uvicorn`/`gunicorn`, POSIX shell (`-o`/`+o`), and Python
+(`--check-hash-based-pycs` and clustered `-W`/`-X`/`-m`) options, unwrapping
+`env`, `_service_exec.py`, and `-m ce_runner._service_exec`, so option-bearing
+mock workers are reaped while unrelated processes whose option values or inline
+`-c` shell scripts mention `mock_services` are spared; gateway stop
 timeouts or command errors log a warning so chunk teardown still completes, and
 gateway restart timeouts or subprocess/OS errors log an `[ERROR]` and return
 `False` without polling `/health` so chunk startup diagnostics run and
