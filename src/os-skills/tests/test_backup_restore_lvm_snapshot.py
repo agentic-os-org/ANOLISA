@@ -174,17 +174,32 @@ class BackupRestoreLvmSnapshotTests(unittest.TestCase):
             self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
             self.assertEqual([line.split()[0] for line in lines], ["lvcreate"])
 
-    def test_help_and_invalid_arguments_do_not_touch_lvm(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result, lines = self._run_script(tmpdir, ("--help",))
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Usage:", result.stdout)
-            self.assertEqual(lines, [])
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result, lines = self._run_script(tmpdir, ("unexpected",))
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("Error: unexpected argument", result.stderr)
-            self.assertEqual(lines, [])
+    def test_help_does_not_touch_lvm(self) -> None:
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines = self._run_script(tmpdir, (flag,))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Usage:", result.stdout)
+                self.assertEqual(lines, [])
+
+    def test_invalid_arguments_do_not_start_a_backup(self) -> None:
+        for args in (
+            ("unexpected",),
+            ("",),
+            ("", "--help"),
+            ("", "--dry-run"),
+            ("--help", "extra"),
+            ("-h", ""),
+        ):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines = self._run_script(tmpdir, args, SUDO="sudo")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Error: unexpected argument", result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(lines, [])
+                self.assertFalse((Path(tmpdir) / "backups").exists())
+                self.assertFalse((Path(tmpdir) / "snap").exists())
 
 
 if __name__ == "__main__":
