@@ -74,6 +74,7 @@ from report_formatting import (
     pass_estimate_bounds,
     unique_batch_fields,
     validate_batch_average,
+    validate_batch_wall_time,
     validate_pass_flags,
     validate_pass_rate,
     validate_sum_markers,
@@ -486,6 +487,15 @@ def _check_batch_artifacts(
             )
             keys.append("mean_pass_at_1")
         marked = not native and validate_sum_markers(data)
+        if ok and not native and (marked or "mean_pass_at_1" in data):
+            # Unlike the batch score, elapsed time includes failed attempts.
+            # Keep file order even when the CLI requests tasks in another order.
+            times = [row["trials"] for row in by_id.values()]
+            verified_time = validate_batch_wall_time(
+                data, times, complete=task_count == len(by_id)
+            )
+            if verified_time is not None:
+                keys.append("total_wall_time_s")
         # Never infer the batch score from just the requested subset.
         if ok and marked and task_count == len(by_id) and "avg_score" in data:
             # A task error means every attempt errored, even if the

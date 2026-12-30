@@ -41,7 +41,6 @@ Usage:
 import argparse
 import hashlib
 import json
-import math
 import os
 import shutil
 import stat
@@ -73,6 +72,7 @@ from report_formatting import (
     trial_totals as _trial_totals,
     unique_batch_fields,
     validate_batch_average,
+    validate_batch_wall_time,
     validate_pass_flags,
     validate_pass_rate,
     validate_sum_markers,
@@ -428,39 +428,6 @@ def _check_runner_means(
         validate_batch_average(summary, groups, attempts)
 
 
-def _check_runner_wall_time(summary: dict, groups: list, *, complete: bool) -> float | None:
-    """Return the verified runner total when all trial times are available."""
-    if "total_wall_time_s" not in summary:
-        return None
-    # Match batch_runner's addition order, including failed trials. Using
-    # sum() can change the last digit after rounding to two decimal places.
-    total = 0.0
-    for group in groups:
-        for trial in group:
-            seconds = trial.get("wall_time_s")
-            if seconds is None:
-                complete = False
-                continue
-            if (
-                type(seconds) not in (int, float)
-                or not 0 <= seconds <= sys.float_info.max
-            ):
-                raise ValueError("invalid wall_time_s in batch_results.json")
-            total += seconds
-    expected = round(total, 2)
-    recorded = summary["total_wall_time_s"]
-    if not complete and recorded is None:
-        return None
-    if (
-        type(recorded) not in (int, float)
-        or not math.isfinite(total)
-        or not expected <= recorded <= sys.float_info.max
-        or (complete and recorded != expected)
-    ):
-        raise ValueError("total_wall_time_s disagrees with batch_results.json")
-    return expected if complete else None
-
-
 def _task_pass_bounds(task: dict, n: int, *, check_estimates: bool) -> tuple[int, int]:
     """Count the passes compatible with this task's verdicts and estimates."""
     trials = task.get("trials") or []
@@ -613,7 +580,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                 validate_batch_average(summary, groups, 0)
         # Unmarked native archives without a pass rate can store unrounded totals.
         if marked or (data and "mean_pass_at_1" in summary):
-            verified_time = _check_runner_wall_time(summary, groups, complete=not missing)
+            verified_time = validate_batch_wall_time(summary, groups, complete=not missing)
     else:
         check("errored", errors, errors + missing)
     return payload, verified_time

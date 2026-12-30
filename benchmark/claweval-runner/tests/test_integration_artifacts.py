@@ -455,6 +455,67 @@ def test_integration_checks_single_attempt_rate(
 
 
 @pytest.mark.parametrize(
+    ("mode", "marker", "seconds", "total", "problem"),
+    [
+        ("ce-runner", "trial_score_sum", 1, 1, "total_wall_time_s"),
+        ("ce-runner", "trial_score_sum", 1, 3.5, None),
+        ("ce-runner", "task_mean_sum", 1, 4, "total_wall_time_s"),
+        ("ce-runner", "task_mean_sum", None, 1, "total_wall_time_s"),
+        ("ce-runner", "task_mean_sum", None, 4, None),
+        ("ce-runner", "trial_score_sum", True, 3.5, "invalid wall_time_s"),
+        ("ce-runner", "trial_score_sum", 1, None, "total_wall_time_s"),
+        ("ce-runner", "mean_pass_at_1", 1, 1, "total_wall_time_s"),
+        ("ce-runner", None, 1, 1, None),
+        ("native", "trial_score_sum", 1, 1, None),
+    ],
+)
+def test_integration_checks_batch_wall_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    marker: str | None,
+    seconds: float | None,
+    total: float | None,
+    problem: str | None,
+) -> None:
+    def produce(command: str) -> None:
+        entries = [
+            {"error": "timeout", "wall_time_s": 2.5},
+            {"passed": True, "wall_time_s": seconds},
+        ]
+        rows = [{"task_id": "T001", "trials": entries}]
+        summary = {"trials_per_task": 2, "pass_hat_2": 0, "total_wall_time_s": total}
+        if marker:
+            summary[marker] = 0.5 if marker == "mean_pass_at_1" else "fsum"
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    status = _run_cli(tmp_path, monkeypatch, mode, produce, trials=2)
+    assert status == int(problem is not None)
+    if problem:
+        assert problem in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("total", "expected"), [(2, 1), (5, 0)])
+def test_integration_bounds_wall_time_with_extra_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int, expected: int
+) -> None:
+    def produce(command: str) -> None:
+        rows = [
+            {"task_id": "extra", "trials": [{"wall_time_s": 2}]},
+            {"task_id": "T001", "error": "timeout", "trials": [{"wall_time_s": 3}]},
+        ]
+        summary = {
+            "pass_hat_1": 0,
+            "trial_score_sum": "fsum",
+            "total_wall_time_s": total,
+        }
+        _write_batch(tmp_path / "traces" / command, rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == expected
+
+
+@pytest.mark.parametrize(
     ("mode", "fields", "problem"),
     [
         (
