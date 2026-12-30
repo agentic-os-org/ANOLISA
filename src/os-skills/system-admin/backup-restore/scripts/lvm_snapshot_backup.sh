@@ -21,6 +21,7 @@ usage() {
     printf '%s\n' \
         'Usage: ./lvm_snapshot_backup.sh [-h|--help]' \
         '' \
+        'Run without arguments to back up. Use -h or --help alone to show this help.' \
         'Create a read-only LVM snapshot, archive it with tar, and always clean up' \
         'the mount and snapshot on exit or HUP/INT/TERM. Failure and signal statuses are preserved.'
 }
@@ -232,19 +233,19 @@ run_backup() {
 }
 
 main() {
-    case "${1:-}" in
-        -h|--help)
+    if [[ ${1-} == -h || ${1-} == --help ]]; then
+        shift
+        if (( $# == 0 )); then
             usage
             return 0
-            ;;
-        "")
-            ;;
-        *)
-            echo "Error: unexpected argument: $1" >&2
-            usage >&2
-            return 2
-            ;;
-    esac
+        fi
+    fi
+    # An explicit empty argument must not start a backup.
+    if (( $# > 0 )); then
+        printf 'Error: unexpected argument: %q\n' "$1" >&2
+        usage >&2
+        return 2
+    fi
     trap cleanup_snapshot EXIT
     trap 'handle_signal 129' HUP
     trap 'handle_signal 130' INT
