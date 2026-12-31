@@ -2099,6 +2099,11 @@ classification error. The trial keeps its grade. The disputed category
 stays out of the failure distribution, and the next analysis retries
 classification for that trial.
 
+Both commands also reject replies marked `length` or `content_filter`,
+even when the text parses as valid JSON. The grade stays intact and
+the next analysis retries the classification. Existing reports do not
+record the finish reason. Use a fresh output directory to recheck them.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
