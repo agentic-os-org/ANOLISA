@@ -325,7 +325,7 @@ pub(super) fn is_table_separator_row(line: &str) -> bool {
         return false;
     }
 
-    split_table_cells(line.trim().trim_matches('|'))
+    split_table_cells(table_row_body(line))
         .into_iter()
         .all(|cell| is_table_separator_cell(cell.trim()))
 }
@@ -351,8 +351,17 @@ fn is_table_separator_cell(cell: &str) -> bool {
     cell.len() >= 3 && cell.chars().all(|ch| ch == '-')
 }
 
+/// The row without its outer pipes. Only one pipe comes off each end, so an
+/// empty first or last cell written without spaces (||beta|, |alpha||)
+/// survives as a cell instead of shifting the row's columns.
+fn table_row_body(line: &str) -> &str {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    line.strip_suffix('|').unwrap_or(line)
+}
+
 fn table_cells(line: &str) -> Vec<String> {
-    split_table_cells(line.trim().trim_matches('|'))
+    split_table_cells(table_row_body(line))
         .into_iter()
         .map(|cell| clean_inline_markdown(&unescape_punctuation(cell.trim())))
         .collect()

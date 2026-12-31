@@ -265,6 +265,29 @@ fn markdown_table_keeps_literal_backslashes_in_cells() {
 }
 
 #[test]
+fn markdown_table_keeps_empty_edge_cells() {
+    // An empty first or last cell written without spaces (||beta|,
+    // |alpha||) is still a cell; only the outer pipes are delimiters.
+    let markdown = "| Name | Note |\n| --- | --- |\n|alpha||\n||beta|";
+    let lines = RatatuiInlineRenderer::plain_with_width(40).markdown_text_lines(markdown);
+    let text = lines.join("\n");
+
+    assert!(text.contains("| alpha"), "{text}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("| ") && line.contains("beta")),
+        "{text}"
+    );
+    // Both data rows keep two cells, so beta stays in the second column:
+    // its line starts with an empty first cell.
+    let beta = lines.iter().find(|line| line.contains("beta")).unwrap();
+    assert_eq!(
+        beta.split('|').nth(1).map(str::trim),
+        Some(""),
+        "{beta}"
+    );
+}
+
+#[test]
 fn plain_markdown_text_keeps_ascii_table_fallback() {
     let markdown = "| 命令 | 说明 |\n\
         | --- | --- |\n\
