@@ -47,6 +47,7 @@ def _run_report(
     tmp_path: Path,
     passed: bool,
     answer: str | Exception | None,
+    finish_reason: str | None = None,
 ) -> dict[str, Any]:
     traces = tmp_path / "traces"
     traces.mkdir(exist_ok=True)
@@ -72,9 +73,10 @@ def _run_report(
         assert not passed, "passing trials must not request a failure classification"
         if isinstance(answer, Exception):
             raise answer
-        return types.SimpleNamespace(
-            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=answer))]
-        )
+        choice = types.SimpleNamespace(message=types.SimpleNamespace(content=answer))
+        if finish_reason is not None:
+            choice.finish_reason = finish_reason
+        return types.SimpleNamespace(choices=[choice])
 
     client = types.SimpleNamespace(
         chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
@@ -401,7 +403,23 @@ def test_analysis_retries_incomplete_classification(tmp_path, monkeypatch, inval
     assert saved["failure_classification"] == valid
 
 
-def test_analysis_retries_ambiguous_judge_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["length", "content_filter", "stop"])
+def test_report_checks_completion_before_accepting_json(reports, monkeypatch, tmp_path, capsys, reason):
+    answer = '{"category":"tool_error","key_reason_zh":"timeout"}'
+    report = _run_report(reports, monkeypatch, tmp_path, False, answer, reason)
+    assert report["status"] == "fail" and report["task_score"] == 0
+    classification = report["failure_classification"]
+    output = capsys.readouterr().out
+    if reason == "stop":
+        assert classification == json.loads(answer)
+        assert "LLM classification: 1 ok, 0 errors" in output
+    else:
+        assert classification["key_reason_zh"].startswith("LLM error:")
+        assert "LLM classification: 0 ok, 1 errors" in output
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
+def test_analysis_retries_ambiguous_judge_reply(tmp_path, monkeypatch, reason):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
     import analyze
 
@@ -410,14 +428,17 @@ def test_analysis_retries_ambiguous_judge_reply(tmp_path, monkeypatch):
     (tmp_path / name).write_text(json.dumps(grade), encoding="utf-8")
     out = tmp_path / "reports"
     data = [{"task_id": "T001", "trials": [{"trace": name, "passed": False, "task_score": 0.2}]}]
+    duplicate = '{"category":"tool_loop","category":"tool_error","key_reason_zh":"reason"}'
+    valid = '{"category":"tool_error","key_reason_zh":"reason"}'
     replies = [
-        '{"category":"tool_loop","category":"tool_error","key_reason_zh":"reason"}',
-        '{"category":"other","key_reason_zh":"valid"}',
+        (reason, duplicate if reason == "stop" else valid),
+        ("stop", '{"category":"other","key_reason_zh":"valid"}'),
     ]
 
     def create(**kwargs):
-        message = types.SimpleNamespace(content=replies.pop(0))
-        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+        finish, text = replies.pop(0)
+        choice = types.SimpleNamespace(finish_reason=finish, message=types.SimpleNamespace(content=text))
+        return types.SimpleNamespace(choices=[choice])
 
     chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
     monkeypatch.setattr(analyze, "OpenAI", lambda **kw: types.SimpleNamespace(chat=chat))

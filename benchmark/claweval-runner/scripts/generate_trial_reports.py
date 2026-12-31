@@ -294,7 +294,10 @@ def build_failure_prompt(task_info: dict, grading: dict, trace_end: dict) -> str
 Do NOT include any other text or explanation. Only output the JSON."""
 
 
-def parse_classification(text: str) -> dict:
+def parse_classification(text: str, *, finish_reason: str | None = None) -> dict:
+    # A valid JSON object can arrive before the provider stops generation.
+    if finish_reason in ("length", "content_filter"):
+        raise ValueError(f"incomplete classification ({finish_reason})")
     if not text:
         raise ValueError("empty classification")
     fence = re.fullmatch(r"```(?:[ \t]*[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
@@ -317,7 +320,8 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             max_tokens=256,
         )
         text = _text(resp.choices[0].message.content).strip() if resp.choices else ""
-        return parse_classification(text)
+        finish = getattr(resp.choices[0], "finish_reason", None) if resp.choices else None
+        return parse_classification(text, finish_reason=finish)
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 

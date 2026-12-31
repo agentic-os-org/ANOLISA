@@ -204,7 +204,9 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             temperature=0,
             max_tokens=256,
         )
-        return parse_classification(_completion_text(resp))
+        text = _completion_text(resp)
+        finish = getattr(resp.choices[0], "finish_reason", None)
+        return parse_classification(text, finish_reason=finish)
     except Exception as e:
         return {
             "category": "other",
