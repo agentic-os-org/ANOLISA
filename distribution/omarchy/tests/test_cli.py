@@ -27,6 +27,30 @@ def test_help_without_configuration(
     assert "anolisa-omarchy help" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("action,tool", [("security", "agent-sec-cli"), ("tokens", "tokenless")])
+@pytest.mark.parametrize("code,interactive", [(0, False), (7, False), (7, True)])
+def test_report_exit_status(
+    paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    tool: str,
+    code: int,
+    interactive: bool,
+) -> None:
+    runtime = load("runtime")
+    executable = paths["prefix"] / "bin" / tool
+    executable.parent.mkdir(parents=True)
+    executable.write_text(f"#!/bin/sh\nexit {code}\n")
+    executable.chmod(0o755)
+    prompts = []
+    monkeypatch.setattr(runtime, "locations", lambda: paths)
+    monkeypatch.setattr(sys, "argv", ["anolisa-omarchy", action])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
+    monkeypatch.setattr("builtins.input", prompts.append)
+    assert runtime.main() == code
+    assert len(prompts) == int(interactive)
+
+
 def test_missing_native_settings_preserves_file_error(
     paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,

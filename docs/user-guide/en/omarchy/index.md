@@ -66,6 +66,8 @@ anolisa-omarchy qoder-install --channel latest
 
 Open **Help** in the panel footer for these commands and short component descriptions.
 `status --json` and `doctor --json` are optional machine-readable reports.
+The `tokens` and `security` commands return the reporting tool's exit
+status, so scripts can detect a failed report.
 
 ## Local views and limits
 
