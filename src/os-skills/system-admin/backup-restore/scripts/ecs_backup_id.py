@@ -46,11 +46,14 @@ def emit(value: str) -> None:
         # Python flushes sys.stdout at shutdown; point it at devnull so a
         # closed pipe cannot raise again and change the exit status.
         try:
+            target = sys.stdout.fileno()
             devnull = os.open(os.devnull, os.O_WRONLY)
-            try:
-                os.dup2(devnull, sys.stdout.fileno())
-            finally:
-                os.close(devnull)
+            # If fd 1 was already closed, devnull reuses it; keep it open.
+            if devnull != target:
+                try:
+                    os.dup2(devnull, target)
+                finally:
+                    os.close(devnull)
         except (AttributeError, OSError, ValueError):
             pass
         sys.exit("Cannot write the ID to stdout")
