@@ -1160,6 +1160,45 @@ def test_empty_placeholder_does_not_detach_a_negative_status(runner: Any) -> Non
     assert len(calls) == 3
 
 
+@pytest.mark.parametrize(
+    "initial", [None, {}, {"sessionId": "  "}, {"sessionId": "bad\x00id"}]
+)
+@pytest.mark.parametrize("previous", [False, True])
+def test_retry_prefers_a_usable_session_over_incomplete_metadata(
+    runner: Any, initial: dict[str, str] | None, previous: bool
+) -> None:
+    log = json.dumps({"level": "debug", "meta": {"agentMeta": initial}})
+    report = json.dumps({"meta": {"agentMeta": {"sessionId": "next"}}})
+    timeout = (-9, "", f"{log}\n{report}\nno stdout for 1s (likely API hang)")
+    done = (0, '{"payloads":[{"text":"TASK_COMPLETE"}]}', "")
+    command = "```bash\nprintf ok\n```"
+    turns = [_reply(command)] if previous else []
+    turns.extend(
+        [timeout, (0, json.dumps({"payloads": [{"text": command}]}), ""), done]
+    )
+
+    result, calls = _run_loop(
+        runner, turns, session_files={"next.jsonl": 7, "fixture-session.jsonl": 91}
+    )
+
+    assert result["returncode"] == 0
+    assert result["session_tokens"]["total_tokens"] == 7
+    for call in calls[-2:]:
+        assert call[call.index("--session-id") + 1] == "next"
+
+
+def test_session_metadata_does_not_enable_retry_after_a_diagnostic(runner: Any) -> None:
+    report = '{"meta":{"agentMeta":{"sessionId":"next"}}}'
+    error = '{"payloads":[{"text":"try later","isError":true}]}'
+    timeout = (-9, "", f"{report}\n{error}\nno stdout for 1s (likely API hang)")
+
+    result, calls = _run_loop(runner, [timeout])
+
+    assert len(calls) == 1
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == json.loads(error)
+
+
 @pytest.mark.parametrize("previous", [False, True])
 @pytest.mark.parametrize("retry_id", [None, "fixture-session"])
 def test_retry_resumes_session_reported_before_timeout(

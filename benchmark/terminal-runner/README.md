@@ -277,6 +277,9 @@ The runner skips a whole log object or array when it has a trailing comma
 or exceeds the JSON decoder's integer or nesting limit, even across lines.
 An earlier reply inside that record cannot finish the current turn.
 The no-output timeout permits one retry when neither stream contains an agent reply.
+If several metadata records arrive before the timeout, the retry uses the first
+usable `meta.agentMeta.sessionId`. A startup log with an empty ID cannot
+hide a later session ID.
 If the guard fires after a reply arrives on stderr, the trial fails and retains
 the reply for diagnosis. The runner neither resubmits that turn nor runs its commands.
 A valid reply with no command on a normal exit can still prompt another turn.
