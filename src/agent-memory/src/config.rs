@@ -252,6 +252,12 @@ pub struct MountConfig {
 pub struct IndexConfig {
     /// Enable the BM25 index worker. Disable on `expert` profile or when
     /// you don't want the .anolisa/index/ subdirectory.
+    ///
+    /// Note: files written while indexing is disabled carry no `agent_id`
+    /// attribution. If indexing is later enabled, the startup scan indexes
+    /// those pre-existing files as unscoped (`agent_id IS NULL`), so they
+    /// remain hidden under `agent_scope = "isolated"` and visible under
+    /// `"filter"` / `"shared"`.
     #[serde(default = "default_index_enabled")]
     pub enabled: bool,
     /// Time decay lambda for search ranking. `exp(-lambda * age_days)`.

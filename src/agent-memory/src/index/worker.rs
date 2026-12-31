@@ -29,6 +29,11 @@ struct PendingEvents {
     // Consecutive failed scans; reset only after successful recovery.
     rescan_attempts: u32,
     incomplete: Arc<AtomicBool>,
+    // Startup scan (and any retries until it first succeeds) walks pre-existing
+    // on-disk files whose author cannot be inferred, so it must pass `None`.
+    // Subsequent overflow/recovery scans run while this process owns the
+    // watcher, so newly seen files can be attributed to `MCP_CLIENT_NAME`.
+    startup_scan_completed: bool,
 }
 
 impl PendingEvents {
@@ -276,7 +281,31 @@ fn recover(
     rt_handle: Option<&tokio::runtime::Handle>,
     pending: &mut PendingEvents,
 ) {
-    match full_scan(mount, store, embedding, rt_handle) {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    recover_with_client(
+        mount,
+        store,
+        embedding,
+        rt_handle,
+        pending,
+        client_name.as_deref(),
+    );
+}
+
+fn recover_with_client(
+    mount: &MountPointLite,
+    store: &Arc<Mutex<BM25Store>>,
+    embedding: Option<&dyn EmbeddingProvider>,
+    rt_handle: Option<&tokio::runtime::Handle>,
+    pending: &mut PendingEvents,
+    client_name: Option<&str>,
+) {
+    let scan_agent_id = if pending.startup_scan_completed {
+        client_name
+    } else {
+        None
+    };
+    match full_scan_with_agent(mount, store, embedding, rt_handle, scan_agent_id) {
         Ok(()) => {
             tracing::info!(
                 root = %mount.root.display(),
@@ -288,6 +317,7 @@ fn recover(
             pending.remove.clear();
             pending.rescan_retry = None;
             pending.rescan_attempts = 0;
+            pending.startup_scan_completed = true;
             pending.incomplete.store(false, Ordering::Release);
         }
         Err(e) => {
@@ -638,11 +668,24 @@ fn is_under_walked(walked_dirs: &HashSet<String>, known: &str) -> bool {
         .any(|parent| parent.to_str().is_some_and(|dir| walked_dirs.contains(dir)))
 }
 
+/// Test helper modeling the initial startup scan (`agent_id = None`);
+/// production chooses startup vs. post-startup recovery attribution in `recover()`.
+#[cfg(test)]
 fn full_scan(
     mount: &MountPointLite,
     store: &Arc<Mutex<BM25Store>>,
     embedding: Option<&dyn EmbeddingProvider>,
     rt_handle: Option<&tokio::runtime::Handle>,
+) -> Result<()> {
+    full_scan_with_agent(mount, store, embedding, rt_handle, None)
+}
+
+fn full_scan_with_agent(
+    mount: &MountPointLite,
+    store: &Arc<Mutex<BM25Store>>,
+    embedding: Option<&dyn EmbeddingProvider>,
+    rt_handle: Option<&tokio::runtime::Handle>,
+    agent_id: Option<&str>,
 ) -> Result<()> {
     use walkdir::WalkDir;
 
@@ -652,7 +695,6 @@ fn full_scan(
         let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen: HashSet<String> = HashSet::new();
         let mut traversal_complete = true;
-        let agent_id = std::env::var("MCP_CLIENT_NAME").ok();
 
         for entry in WalkDir::new(&mount.root)
             .follow_links(false)
@@ -719,7 +761,12 @@ fn full_scan(
                     "index full-scan lookup failed for {rel}, retrying with upsert: {e}"
                 ),
             }
-            if let Err(e) = store.upsert(&rel, mtime, meta.len(), &body, agent_id.as_deref()) {
+            // Startup scans pass `None` so pre-existing untagged files stay
+            // unscoped (`agent_id IS NULL`); post-startup overflow/recovery
+            // scans pass the running process's `MCP_CLIENT_NAME` for newly
+            // discovered files, while `COALESCE(agent_id, ?4)` preserves
+            // existing attribution on already-tagged rows.
+            if let Err(e) = store.upsert(&rel, mtime, meta.len(), &body, agent_id) {
                 tracing::warn!("index full-scan upsert failed for {rel}: {e}");
                 failed_text.insert(rel.clone());
                 first_error.get_or_insert(e);
@@ -2221,6 +2268,159 @@ mod tests {
         };
         let lite = mount.clone_lite();
         assert_eq!(lite.root_fd.as_raw_fd(), mount.root_fd.as_raw_fd());
+    }
+
+    #[test]
+    fn full_scan_distinguishes_startup_from_recovery_attribution() {
+        let (_tmp, mount, store) = setup();
+        let notes = mount.root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+
+        // Pre-existing untagged file + pre-existing file already attributed to probebeta.
+        std::fs::write(notes.join("preexisting.md"), "preexisting untagged quasar").unwrap();
+        std::fs::write(notes.join("tagged.md"), "beta original content v1").unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert(
+                "notes/tagged.md",
+                1,
+                24,
+                "beta original content v1",
+                Some("probebeta"),
+            )
+            .unwrap();
+
+        // 1. Startup scan (`agent_id = None`): preexisting.md stays unscoped;
+        //    tagged.md keeps probebeta even after its content changes.
+        std::fs::write(notes.join("tagged.md"), "beta updated content v2").unwrap();
+        full_scan_with_agent(&mount, &store, None, None, None).unwrap();
+
+        {
+            let s = store.lock().unwrap();
+            assert!(
+                s.search_scoped("quasar", 5, false, Some("isolated:probealpha"), None)
+                    .unwrap()
+                    .is_empty(),
+                "startup scan must leave preexisting untagged file unscoped"
+            );
+            assert_eq!(
+                s.search_scoped("quasar", 5, false, Some("filter:probegamma"), None)
+                    .unwrap()
+                    .iter()
+                    .map(|h| h.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["notes/preexisting.md"]
+            );
+            assert_eq!(
+                s.search_scoped("updated", 5, false, Some("isolated:probebeta"), None)
+                    .unwrap()
+                    .iter()
+                    .map(|h| h.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["notes/tagged.md"]
+            );
+            assert!(
+                s.search_scoped("updated", 5, false, Some("filter:probegamma"), None)
+                    .unwrap()
+                    .is_empty(),
+                "startup scan must not strip existing agent_id tag"
+            );
+        }
+
+        // 2. Post-startup recovery scan (`agent_id = Some("probealpha")`):
+        //    newly created file during watcher overflow is attributed to
+        //    probealpha, while already-indexed preexisting.md stays unscoped
+        //    and tagged.md keeps probebeta.
+        std::fs::write(notes.join("lost.md"), "alpha overflow note zephyr").unwrap();
+        full_scan_with_agent(&mount, &store, None, None, Some("probealpha")).unwrap();
+
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.search_scoped("zephyr", 5, false, Some("isolated:probealpha"), None)
+                .unwrap()
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notes/lost.md"],
+            "recovery scan should attribute newly discovered file to the running agent"
+        );
+        assert!(
+            s.search_scoped("zephyr", 5, false, Some("filter:probebeta"), None)
+                .unwrap()
+                .is_empty(),
+            "recovery-attributed file must not leak to another agent's filter scope"
+        );
+        assert!(
+            s.search_scoped("quasar", 5, false, Some("isolated:probealpha"), None)
+                .unwrap()
+                .is_empty(),
+            "recovery scan must not retroactively claim unchanged preexisting untagged files"
+        );
+    }
+
+    #[test]
+    fn recover_leaves_startup_files_unscoped_then_attributes_overflow_recovery() {
+        let (_tmp, mount, store) = setup();
+        let notes = mount.root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("preexisting.md"), "preexisting startup quasar").unwrap();
+
+        let mut pending = PendingEvents::default();
+        assert!(!pending.startup_scan_completed);
+
+        // 1. Initial startup recovery: even with a running client name,
+        //    pre-existing untagged files stay unscoped and the startup flag flips.
+        recover_with_client(&mount, &store, None, None, &mut pending, Some("probealpha"));
+        assert!(
+            pending.startup_scan_completed,
+            "successful startup recovery must mark startup_scan_completed"
+        );
+        {
+            let s = store.lock().unwrap();
+            assert!(
+                s.search_scoped("quasar", 5, false, Some("isolated:probealpha"), None)
+                    .unwrap()
+                    .is_empty(),
+                "startup recover() must leave preexisting untagged file unscoped"
+            );
+            assert_eq!(
+                s.search_scoped("quasar", 5, false, Some("filter:probebeta"), None)
+                    .unwrap()
+                    .iter()
+                    .map(|h| h.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["notes/preexisting.md"]
+            );
+        }
+
+        // 2. Subsequent watcher-overflow recovery: newly discovered files are
+        //    attributed to the running client while preexisting.md stays unscoped.
+        std::fs::write(notes.join("overflow.md"), "alpha overflow note zephyr").unwrap();
+        recover_with_client(&mount, &store, None, None, &mut pending, Some("probealpha"));
+
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.search_scoped("zephyr", 5, false, Some("isolated:probealpha"), None)
+                .unwrap()
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notes/overflow.md"],
+            "post-startup recover() must attribute newly discovered files to the running client"
+        );
+        assert!(
+            s.search_scoped("zephyr", 5, false, Some("filter:probebeta"), None)
+                .unwrap()
+                .is_empty(),
+            "post-startup recover() file must not leak to another agent's filter scope"
+        );
+        assert!(
+            s.search_scoped("quasar", 5, false, Some("isolated:probealpha"), None)
+                .unwrap()
+                .is_empty(),
+            "post-startup recover() must not retroactively claim preexisting untagged files"
+        );
     }
 }
 
