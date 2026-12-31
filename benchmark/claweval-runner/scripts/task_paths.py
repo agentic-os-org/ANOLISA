@@ -26,6 +26,25 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+
+
+def _unsafe_windows_name(name: str) -> bool:
+    """Reject a final component Windows would retarget or rewrite."""
+    if not name or name in (".", ".."):
+        return False
+    return name.endswith(".") or name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+
+
 def has_control_chars(value: str) -> bool:
     """Return True if *value* contains any Unicode Cc control character."""
     return any(unicodedata.category(ch) == "Cc" for ch in value)
@@ -88,6 +107,8 @@ def expand_script_path(path: str | os.PathLike[str], *, label: str, anchor_relat
         raise ValueError(f"{label} must not contain control characters")
     if not raw.strip():
         raise ValueError(f"{label} must not be empty")
+    if _unsafe_windows_name(Path(raw).name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw}")
     if raw.startswith("~"):
         seps = _platform_separators()
         is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
@@ -104,10 +125,13 @@ def expand_script_path(path: str | os.PathLike[str], *, label: str, anchor_relat
                 home_env = os.environ.get("HOME", "")
                 if os.name == "nt" and _valid_home(home_env) and is_current:
                     suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-                    return Path(home_env) / suffix if suffix else Path(home_env)
-                raise _home_error(label, raw)
+                    expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
+                else:
+                    raise _home_error(label, raw)
             if not _valid_home(expanded):
                 raise _home_error(label, raw)
+            if _unsafe_windows_name(Path(expanded).name):
+                raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw}")
             return Path(expanded)
     resolved = Path(raw)
     if anchor_relative_tilde and not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
@@ -139,6 +163,8 @@ def validate_file_target(
     """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
     seps = _platform_separators()
     raw_text = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
+    if _unsafe_windows_name(Path(raw_text).name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {raw_text}")
     bare_home = raw_text == "~" or (
         os.name != "nt" and raw_text.startswith("~") and not raw_text.startswith("~\\") and "/" not in raw_text
     )
@@ -187,6 +213,8 @@ def is_batch_task_dir(directory: Path) -> bool:
 
 def validate_dir_target(path: Path, *, label: str, must_exist: bool = False) -> Path:
     """Reject non-directory targets, broken symlinks, missing required dirs, and bad ancestors."""
+    if _unsafe_windows_name(path.name):
+        raise ValueError(f"{label} must not name a Windows device or end with a dot: {path}")
     try:
         st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError) as exc:
