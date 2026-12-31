@@ -49,6 +49,8 @@ def test_export_keeps_linked_report_intact(tmp_path: Path, folder: str) -> None:
     with pytest.raises(ExtractionError, match=folder):
         write_trace_analysis_csvs(new, second)
     assert _files(first) == original
+    if folder == "trace_details":
+        assert not (second / "trace_metrics").exists()
     assert not (second / "trace_summary.csv").exists()
 
     # A link to the entire report shares the same publication lock.

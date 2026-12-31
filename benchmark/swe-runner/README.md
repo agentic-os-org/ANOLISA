@@ -1294,6 +1294,12 @@ the exporter tries to restore the previous CSVs. If a file cannot be restored,
 look in `.trace-csv-backup-*` under the analysis output directory. Do not run
 concurrent exports into the same directory.
 
+When collecting sessions, the command reserves the report directory and
+checks existing report paths before opening the log or recording traces.
+If another writer holds the lock or a report path is blocked, resolve the
+conflict and retry. An I/O failure later in the export can still leave
+numbered traces. Check the trace directory before collecting again.
+
 The collector reads `exec` arguments as an object or a string containing
 one JSON object. It uses `command` first and falls back to `cmd` for a
 missing, blank or non-string command. If the string is malformed or has

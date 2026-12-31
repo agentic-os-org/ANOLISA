@@ -199,12 +199,12 @@ def test_analyze_traces_cli_expands_home_paths_in_dry_run_and_collect(private_ho
     )
     assert preview["collection_plan"]["profiles_root"] == str(private_home / "profiles")
 
-    fake_plan = SimpleNamespace(collect=lambda trace_root: [trace_root / "case-1/trace1.json"])
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [trace_root / "case-1/trace1.json"])
     with (
         patch("swe_runner.cli_commands.setup_logging") as logging,
         patch("swe_runner.cli_commands.TraceCollectionPlan.resolve", return_value=fake_plan) as resolve_plan,
         patch(
-            "swe_runner.cli_commands.write_trace_analysis_csvs",
+            "swe_runner.cli_commands._write_trace_analysis_csvs",
             return_value=(
                 private_home / "analysis-out/analyze-traces/trace_details",
                 private_home / "analysis-out/analyze-traces/trace_summary.csv",
