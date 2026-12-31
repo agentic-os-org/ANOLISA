@@ -2435,6 +2435,10 @@ that use the same recorded trace path (`trace` or `trace_file`), even when
 their trial numbers differ. Restore the original rows before exporting.
 The check works offline. Distinct directories may contain identically
 named traces, and older trials can still omit the path.
+If a saved report's filename and task ID match multiple trials, both
+summaries keep the grades but omit that diagnosis from the rows and
+failure counts. Without a task ID, the filename must be unique across
+tasks. Export the runs separately to recover their individual diagnoses.
 
 To validate a batch and discard the rendered summary, pass the exact platform
 null device name to `--output` (`/dev/null` on POSIX, `nul` on Windows).

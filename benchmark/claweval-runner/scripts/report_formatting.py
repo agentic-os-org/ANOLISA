@@ -23,6 +23,7 @@ import os
 import posixpath
 import sys
 import unicodedata
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
@@ -71,6 +72,26 @@ def _scores_disagree(current: object, saved: object) -> bool:
         and type(saved) in (int, float)
         and current != saved
     )
+
+
+def unambiguous_reports(data: list, reports: dict | None) -> dict:
+    """A saved filename cannot distinguish runs in different directories."""
+    if not reports:
+        return {}
+    owners: Counter[str] = Counter()
+    for task in data:
+        for trial in task.get("trials", []):
+            if trial.get("error"):
+                continue
+            path = trial.get("trace") or trial.get("trace_file")
+            if not isinstance(path, str) or not path:
+                continue
+            name = trace_filename(path)
+            report = reports.get(name)
+            # Legacy reports without a task ID need a unique name across tasks.
+            if report and report.get("task_id", task["task_id"]) == task["task_id"]:
+                owners[name] += 1
+    return {name: reports[name] for name, count in owners.items() if count == 1}
 
 
 def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | None:
@@ -650,6 +671,8 @@ def build_table(
         task.get("error") or any(trial.get("error") for trial in task.get("trials", []))
         for task in data
     )
+
+    reports = unambiguous_reports(data, reports)
 
     # Column headers
     trial_cols = [
