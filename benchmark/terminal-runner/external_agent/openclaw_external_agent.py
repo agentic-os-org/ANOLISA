@@ -147,6 +147,13 @@ _FALSE_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+# Keep the visible label of an inline link. A destination can contain a
+# parenthesized filename or be enclosed in angle brackets when it has spaces.
+_INLINE_LINK_RE = re.compile(
+    r"(?<!\\)\[(?P<label>(?:\\.|[^\[\]\\\n])*)\]\([ \t]*"
+    r"(?:<[^<>\n]*>|(?:\\.|[^\s()<>\\]|\([^\s()]*\))+)"
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)"""
+)
 _STRIKETHROUGH_RE = re.compile(
     # Inline-code blanking can introduce whitespace just inside the markers;
     # accept it so a withdrawn marker remains recognized as strikethrough.
@@ -482,6 +489,7 @@ def _has_affirmative_task_complete(text: str) -> bool:
         for paragraph in _PARAGRAPH_BREAK_RE.split(content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
+            prose = _INLINE_LINK_RE.sub(r" \g<label> ", prose)
             prose = _STRIKETHROUGH_RE.sub(" ", prose)
             prose = _FALSE_TASK_COMPLETE_RE.sub(" ", prose)
             # Rejoin wrapped phrases like "cannot\nreport\nTASK_COMPLETE".

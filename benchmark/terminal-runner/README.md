@@ -252,6 +252,10 @@ For both shell fences and `exec` calls, the runner checks for a blank
 command without trimming the command sent to Harbor. An escaped space
 at the end of a file name remains part of the last shell argument.
 
+For an inline Markdown link, the runner checks the visible label for
+completion. A link such as `[report](logs/TASK_COMPLETE.md)` leaves the trial
+open. A `TASK_COMPLETE` in the destination or link title is only a reference.
+
 A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
 A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 
