@@ -199,7 +199,15 @@ def _parse_raw_text_expression(expr: str) -> str | None:
         if expr[i] != "+":
             return None
         i += 1
-    return "".join(pieces)
+    text = "".join(pieces)
+    if not re.search(r"[\ud800-\udfff]", text):
+        return text
+    # JavaScript concatenates UTF-16 code units. A pair can cross a
+    # literal boundary, so combine it only after joining all fragments.
+    try:
+        return text.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
 
 
 def _raw_result(payload: str) -> tuple[str, int] | None:

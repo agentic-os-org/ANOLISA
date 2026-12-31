@@ -46,6 +46,18 @@ def test_surrogate_pair_is_preserved_through_raw_payload() -> None:
         assert len(code) == 1
 
 
+def test_raw_payload_requires_complete_unicode_after_joining() -> None:
+    for expr in ("'bad\ud800'", r"'\u{D800}'", r"'\uDC00'", r"'a' + '\uD800' + 'b'"):
+        assert _parse_raw_text_expression(expr) is None
+        assert unwrap_raw_mcporter(_raw_payload(expr)) is None
+
+
+def test_surrogate_pair_can_span_raw_fragments() -> None:
+    expr = r"'图\uD83D' + `\uDE00`"
+    assert unwrap_raw_mcporter(_raw_payload(expr)) == "图😀"
+
+
+
 def test_lone_surrogate_escape_remains_a_single_code_unit() -> None:
     decoded = _decode_js_string("\\uD800")
     assert decoded == "\ud800"
