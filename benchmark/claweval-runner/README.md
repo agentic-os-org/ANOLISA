@@ -171,11 +171,16 @@ reads the config and accepts such a file. Its mock-service process check reads
 untruncated `ps -ww -eo pid,ppid,args` command lines, parses `uvicorn`,
 `gunicorn`, `python -m uvicorn`/`gunicorn`, POSIX shell (`-o`/`+o`), and Python
 (`--check-hash-based-pycs`) options to match only the actual `mock_services`
-invocation target (including `_service_exec.py` and `env` wrappers), and spares
+invocation target (including `_service_exec.py`, `python -m
+ce_runner._service_exec`, and `env` wrappers), and spares
 unrelated servers whose option values (such as `--log-config`, `--chdir`,
 `--access-logfile`, or `--env-file`) mention `mock_services`, as well as PID 1,
 the script's own ancestor chain, `mcp_mock_services` bridges, and non-target
 host tools (such as `grep`, `rg`, editors, `git`, and `pytest`/`unittest`).
+When fixing, it signals each matched worker together with its descendants and
+uses an isolated process group only when every member is a target; groups shared
+with an unrelated process or ancestor are signaled per PID instead. See the
+[process cleanup contract](references/openclaw-process-cleanup-contract.md).
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
 or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters

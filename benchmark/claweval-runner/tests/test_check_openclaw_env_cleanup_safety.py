@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -56,3 +59,69 @@ def test_parse_ps_entries_keeps_unicode_line_separator_in_command() -> None:
     stdout = "  PID PPID CMD\n 700 1 python -c 'x\u2028 456 1 python mock_services/e'\n 800 1 python mock_services/r\n"
     entries = CHECK_ENV._parse_ps_entries(stdout)
     assert [pid for pid, _, _ in entries] == [700, 800] and entries[0][2].endswith("mock_services/e'")
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "killpg"), reason="POSIX process groups only")
+def test_fix_processes_signals_owned_group_once_and_spares_shared_groups() -> None:
+    rows = [
+        "    1     0 /sbin/init",
+        " 2201     1 uvicorn other_app:app",
+        " 2101     1 python mock_services/gmail/server.py --port 9101",
+        " 2102  2101 python -c 'import time; time.sleep(120)'",
+    ]
+
+    def ps(rows: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout="\n".join(["  PID  PPID ARGS", *rows]) + "\n", stderr="")
+
+    def run(pgids: dict[int, int]):
+        kill_calls: list[tuple[int, int]] = []
+        killpg_calls: list[tuple[int, int]] = []
+        with (
+            patch.object(CHECK_ENV.subprocess, "run", side_effect=[ps(rows), ps(rows[:2])]),
+            patch.object(CHECK_ENV.os, "getpid", return_value=600),
+            patch.object(CHECK_ENV.os, "getpgrp", return_value=9999),
+            patch.object(CHECK_ENV.os, "getpgid", side_effect=lambda pid: pgids[pid]),
+            patch.object(CHECK_ENV.os, "killpg", side_effect=lambda g, s: killpg_calls.append((g, s))),
+            patch.object(CHECK_ENV.os, "kill", side_effect=lambda p, s: kill_calls.append((p, s))),
+            patch.object(CHECK_ENV.time, "sleep"),
+        ):
+            actions = CHECK_ENV._fix_processes()
+        return actions, kill_calls, killpg_calls
+
+    actions, kill_calls, killpg_calls = run({2101: 2101, 2102: 2101, 2201: 2201})
+    assert killpg_calls == [(2101, signal.SIGTERM)] and kill_calls == []
+    assert any("terminated pid=2102:" in a for a in actions)
+    _, kill_calls, killpg_calls = run({2101: 2101, 2102: 2101, 2201: 2101})
+    assert killpg_calls == []
+    assert kill_calls == [(2101, signal.SIGTERM), (2102, signal.SIGTERM)]
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "killpg"), reason="POSIX process groups only")
+def test_fix_processes_falls_back_to_per_pid_when_non_target_pgid_is_unknown() -> None:
+    rows = ["    1     0 /sbin/init", " 2201     1 uvicorn other_app:app",
+            " 2101     1 python mock_services/gmail/server.py --port 9101"]
+
+    def ps(rs: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout="\n".join(["  PID  PPID ARGS", *rs]) + "\n", stderr="")
+
+    def getpgid(pid: int) -> int:
+        if pid == 2201:
+            raise PermissionError("denied")
+        return 2101
+
+    kill_calls: list[tuple[int, int]] = []
+    killpg_calls: list[tuple[int, int]] = []
+    with (
+        patch.object(CHECK_ENV.subprocess, "run", side_effect=[ps(rows), ps(rows[:2])]),
+        patch.object(CHECK_ENV.os, "getpid", return_value=600),
+        patch.object(CHECK_ENV.os, "getpgrp", return_value=9999),
+        patch.object(CHECK_ENV.os, "getpgid", side_effect=getpgid),
+        patch.object(CHECK_ENV.os, "killpg", side_effect=lambda g, s: killpg_calls.append((g, s))),
+        patch.object(CHECK_ENV.os, "kill", side_effect=lambda p, s: kill_calls.append((p, s))),
+        patch.object(CHECK_ENV.time, "sleep"),
+    ):
+        actions = CHECK_ENV._fix_processes()
+
+    assert killpg_calls == []
+    assert kill_calls == [(2101, signal.SIGTERM)]
+    assert any("terminated pid=2101:" in a for a in actions)

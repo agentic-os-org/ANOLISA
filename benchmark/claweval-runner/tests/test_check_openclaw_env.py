@@ -153,6 +153,26 @@ def test_fix_env_succeeds_when_config_absent(script_mod, tmp_path, capsys):
     assert "issue(s) remain" not in out
 
 
+def test_fix_env_reports_process_tree_actions_and_clears_issue(
+    script_mod, tmp_path, capsys
+):
+    actions = [
+        "terminated pid=2101: python mock_services/gmail/server.py --port 9101",
+        "terminated pid=2102: python -c 'import time; time.sleep(120)'",
+    ]
+    with patch.object(script_mod, "OPENCLAW_CONFIG", tmp_path / "openclaw.json"), \
+         patch.object(script_mod, "_fix_filesystem", return_value=[]), \
+         patch.object(script_mod, "_fix_processes", return_value=actions), \
+         patch.object(script_mod, "_fix_docker_containers", return_value=[]), \
+         patch.object(script_mod, "check_filesystem", return_value=[]), \
+         patch.object(script_mod, "check_processes", return_value=[]), \
+         patch.object(script_mod, "check_docker_containers", return_value=[]):
+        assert script_mod.fix_env() is True
+    out = capsys.readouterr().out
+    assert "Cleanup actions (2):" in out
+    assert "✓ terminated pid=2101:" in out and "✓ terminated pid=2102:" in out
+
+
 @pytest.mark.parametrize(
     ("remaining_issues", "exit_code", "message"),
     [

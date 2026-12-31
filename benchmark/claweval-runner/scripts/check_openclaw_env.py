@@ -244,6 +244,7 @@ _ENV_VALUE_FLAGS = frozenset({
     "-u", "--unset", "-C", "--chdir", "-S", "--split-string",
 })
 _ASGI_WSGI_RUNNERS = frozenset({"uvicorn", "gunicorn"})
+_SERVICE_EXEC_MODULES = frozenset({"ce_runner._service_exec"})
 _UVICORN_VALUE_FLAGS = frozenset({
     "--app-dir", "--backlog", "--env-file", "--fd", "--forwarded-allow-ips",
     "--h11-max-incomplete-event-size", "--header", "--host", "--http",
@@ -598,6 +599,12 @@ def _is_mock_service_tokens(tokens: list[str], depth: int = 0) -> bool:
                     mod_root = module.split(".")[0].lower()
                     if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
                         return False
+                    if module.lower() in _SERVICE_EXEC_MODULES:
+                        if depth >= 3:
+                            return False
+                        return _is_mock_service_tokens(
+                            unwrapped[mod_args_idx:], depth + 1
+                        )
                     if mod_root in _ASGI_WSGI_RUNNERS:
                         if depth >= 3:
                             return False
@@ -660,12 +667,8 @@ def _protected_pids(entries: list[tuple[int, int | None, str]], my_pid: int) -> 
     return protected
 
 
-def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
-    """Return ``([(pid, cmdline)], error)`` for leftover mock_services workers.
-
-    Uses wide ``ps -ww`` output and excludes PID 1, the current process and its
-    ancestor chain, ``mcp_mock_services`` bridges, and non-target host tools.
-    """
+def _read_ps_entries() -> tuple[list[tuple[int, int | None, str]], str | None]:
+    """Return ``(entries, error)`` from one wide ``ps -ww`` snapshot."""
     try:
         result = subprocess.run(
             ["ps", "-ww", "-eo", "pid,ppid,args"],
@@ -686,15 +689,111 @@ def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
         detail = (result.stderr or "").strip()
         suffix = f": {detail}" if detail else ""
         return [], f"ps exited with status {result.returncode}{suffix}"
+    return _parse_ps_entries(result.stdout or ""), None
 
-    entries = _parse_ps_entries(result.stdout or "")
-    protected = _protected_pids(entries, os.getpid())
-    found = [
+
+def _match_mock_processes(
+    entries: list[tuple[int, int | None, str]], protected: set[int]
+) -> list[tuple[int, str]]:
+    """Return ``[(pid, cmdline)]`` for matching mock_services workers."""
+    return [
         (pid, cmd)
         for pid, _, cmd in entries
         if pid not in protected and _is_mock_service_args(cmd)
     ]
-    return found, None
+
+
+def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
+    """Return ``([(pid, cmdline)], error)`` for leftover mock_services workers."""
+    entries, error = _read_ps_entries()
+    if error is not None:
+        return [], error
+    return _match_mock_processes(entries, _protected_pids(entries, os.getpid())), None
+
+
+def _expand_target_tree(
+    entries: list[tuple[int, int | None, str]],
+    roots: list[int],
+    protected: set[int],
+) -> list[int]:
+    """Expand matched roots to their non-protected descendants."""
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _ in entries:
+        if ppid is not None and pid != ppid:
+            children.setdefault(ppid, []).append(pid)
+    ordered: list[int] = []
+    seen: set[int] = set()
+    queue = [pid for pid in roots if pid not in protected]
+    while queue:
+        pid = queue.pop(0)
+        if pid in protected or pid in seen:
+            continue
+        seen.add(pid)
+        ordered.append(pid)
+        queue.extend(children.get(pid, ()))
+    return ordered
+
+
+def _target_group_map(
+    entries: list[tuple[int, int | None, str]],
+    targets: list[int],
+    protected: set[int],
+) -> dict[int, int]:
+    """Map target PIDs to an owned process group when every member is targeted."""
+    if os.name != "posix":
+        return {}
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    getpgrp = getattr(os, "getpgrp", None)
+    if not (callable(killpg) and callable(getpgid) and callable(getpgrp)):
+        return {}
+    try:
+        caller = getpgrp()
+    except OSError:
+        return {}
+    if type(caller) is not int or caller <= 0:
+        return {}
+    target_set = set(targets)
+    pgids: dict[int, int] = {}
+    unknown_non_target_pgid = False
+    for pid, _, _ in entries:
+        try:
+            pgid = getpgid(pid) if pid > 1 else None
+        except ProcessLookupError:
+            continue
+        except OSError:
+            if pid not in target_set:
+                unknown_non_target_pgid = True
+            continue
+        if type(pgid) is int and pgid > 1:
+            pgids[pid] = pgid
+    if unknown_non_target_pgid:
+        return {}
+    members: dict[int, set[int]] = {}
+    for pid, pgid in pgids.items():
+        members.setdefault(pgid, set()).add(pid)
+    groups: dict[int, int] = {}
+    for pid in targets:
+        pgid = pgids.get(pid)
+        if pgid is None or pgid == caller or pgid in protected:
+            continue
+        group = members[pgid]
+        if group <= target_set and group.isdisjoint(protected):
+            groups[pid] = pgid
+    return groups
+
+
+def _signal_target(pid: int, pgid: int | None, sig: int, killpg: object) -> None:
+    """Signal the owned process group when available, otherwise just *pid*."""
+    if pgid is not None and callable(killpg):
+        try:
+            killpg(pgid, sig)
+            return
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    os.kill(pid, sig)
 
 
 def _find_mock_processes() -> list[tuple[int, str]]:
@@ -890,50 +989,68 @@ def _fix_tools(config: dict) -> list[str]:
 
 
 def _fix_processes() -> list[str]:
-    """Kill leftover mock_services worker processes (SIGTERM, then SIGKILL)."""
+    """Kill leftover mock_services workers and their descendants (SIGTERM, then SIGKILL)."""
     killed: list[str] = []
-    procs = _find_mock_processes()
+    entries, error = _read_ps_entries()
+    if error is not None:
+        print(f"  ⚠️  {error}")
+        return killed
+    protected = _protected_pids(entries, os.getpid())
+    procs = _match_mock_processes(entries, protected)
     if not procs:
         return killed
 
-    target_pids = {pid for pid, _ in procs}
+    cmd_by_pid = {pid: cmd for pid, _, cmd in entries}
+    targets = _expand_target_tree(entries, [pid for pid, _ in procs], protected)
     recorded_pids: set[int] = set()
+    killpg = getattr(os, "killpg", None) if os.name == "posix" else None
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
 
-    # First pass: graceful SIGTERM
-    for pid, cmd in procs:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            killed.append(f"already exited pid={pid}")
-            recorded_pids.add(pid)
-        except Exception as e:
-            print(f"  ⚠️  Failed to SIGTERM {pid}: {e}")
+    def record_kill(pid: int) -> None:
+        killed.append(f"killed pid={pid}: {cmd_by_pid.get(pid, '')[:60]}")
+        recorded_pids.add(pid)
 
-    # Give them a moment to exit
+    def signal_targets(pid_list: list[int], sig: int, verb: str, group_map: dict[int, int]) -> None:
+        signaled_groups: set[int] = set()
+        for pid in pid_list:
+            pgid = group_map.get(pid)
+            if pgid is not None and pgid in signaled_groups:
+                if sig == sigkill:
+                    record_kill(pid)
+                continue
+            try:
+                _signal_target(pid, pgid, sig, killpg)
+            except ProcessLookupError:
+                killed.append(f"already exited pid={pid}")
+                recorded_pids.add(pid)
+            except Exception as e:
+                print(f"  ⚠️  Failed to {verb} {pid}: {e}")
+            else:
+                if pgid is not None:
+                    signaled_groups.add(pgid)
+                if sig == sigkill:
+                    record_kill(pid)
+
+    signal_targets(targets, signal.SIGTERM, "SIGTERM", _target_group_map(entries, targets, protected))
     time.sleep(0.5)
 
-    # Second pass: SIGKILL only originally targeted processes still alive
-    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-    for pid, cmd in _find_mock_processes():
-        if pid not in target_pids:
-            continue
-        try:
-            os.kill(pid, sigkill)
-            killed.append(f"killed pid={pid}: {cmd[:60]}")
-            recorded_pids.add(pid)
-        except ProcessLookupError:
-            killed.append(f"already exited pid={pid}")
-            recorded_pids.add(pid)
-        except Exception as e:
-            print(f"  ⚠️  Failed to SIGKILL {pid}: {e}")
-
-    # Record gracefully-terminated ones too (exact PID tracking, not substring match)
-    surviving_pids = {p for p, _ in _find_mock_processes()}
-    for pid, cmd in procs:
+    entries2, error2 = _read_ps_entries()
+    surviving_pids: set[int] = set()
+    if error2 is None:
+        protected2 = _protected_pids(entries2, os.getpid())
+        current = {pid for pid, _, _ in entries2}
+        matched2 = _match_mock_processes(entries2, protected2)
+        survivors = _expand_target_tree(entries2, [pid for pid, _ in matched2], protected2)
+        survivors.extend(pid for pid in targets if pid in current and pid not in survivors)
+        survivors = [pid for pid in survivors if pid not in recorded_pids]
+        signal_targets(survivors, sigkill, "SIGKILL", _target_group_map(entries2, survivors, protected2))
+        surviving_pids = {pid for pid in current if pid not in recorded_pids}
+    else:
+        print(f"  ⚠️  {error2}")
+    for pid in targets:
         if pid not in surviving_pids and pid not in recorded_pids:
-            killed.append(f"terminated pid={pid}: {cmd[:60]}")
+            killed.append(f"terminated pid={pid}: {cmd_by_pid.get(pid, '')[:60]}")
             recorded_pids.add(pid)
-
     return killed
 
 
