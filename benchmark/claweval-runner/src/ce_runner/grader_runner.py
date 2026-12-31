@@ -1332,7 +1332,9 @@ def _peer_grader_root(root: Path, *, attested: bool) -> Iterator[None]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run claw-eval grader on a trace")
+    parser = argparse.ArgumentParser(
+        description="Run claw-eval grader on a trace", allow_abbrev=False
+    )
     parser.add_argument(
         "--allow-missing-trace-end",
         action="store_true",

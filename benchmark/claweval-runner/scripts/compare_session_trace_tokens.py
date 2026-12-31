@@ -556,7 +556,7 @@ def _csv_output(
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
     ap.add_argument("--run", help="only one run dir name; default: scan all")
     ap.add_argument("--detail", action="store_true", help="print per-trial rows even when matched")

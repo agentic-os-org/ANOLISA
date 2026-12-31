@@ -275,6 +275,7 @@ def main(argv: list[str] | None = None):
     _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Check whether a judge model supports multimodal (vision) input",
+        allow_abbrev=False,
     )
     parser.add_argument("--config", help="Path to claw-eval config YAML")
     parser.add_argument("--model", help="Judge model ID")

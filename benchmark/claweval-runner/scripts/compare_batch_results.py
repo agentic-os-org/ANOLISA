@@ -365,7 +365,7 @@ def _file_path(value: str) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--baseline", type=_file_path, required=True, help="Baseline batch_results.json"
     )

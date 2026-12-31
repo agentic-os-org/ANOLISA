@@ -1980,7 +1980,9 @@ def convert_session_to_trace(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert openclaw session to claw-eval trace")
+    parser = argparse.ArgumentParser(
+        description="Convert openclaw session to claw-eval trace", allow_abbrev=False
+    )
     parser.add_argument("--session", required=True, help="Path to openclaw session JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--output", required=True, help="Output trace JSONL path")

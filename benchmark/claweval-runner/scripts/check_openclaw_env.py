@@ -1203,6 +1203,7 @@ def main(argv: list[str] | None = None):
 
     parser = argparse.ArgumentParser(
         description="Check (and optionally fix) openclaw environment for ce-runner artifacts",
+        allow_abbrev=False,
     )
     parser.add_argument("--fix", action="store_true",
                         help="Perform cleanup of ce-runner artifacts")

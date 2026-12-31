@@ -669,6 +669,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Configure model settings for claw-eval",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
         epilog="""
 Examples:
   # Interactive (static defaults, prompts for all values)

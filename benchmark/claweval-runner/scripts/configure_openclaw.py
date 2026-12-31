@@ -228,6 +228,7 @@ def write_config_atomically(config: dict, config_path: Path | str) -> None:
 def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Configure openclaw settings for claw-eval + ce-runner",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--config",
