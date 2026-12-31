@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 import pytest
@@ -191,3 +192,14 @@ def test_worker_paths_keep_posix_backslash_filenames(tmp_path: Path) -> None:
     for good in ("notes\\CON.log", "C:\\work\\nul.json"):
         assert worker_paths.validate_file_path(good, label="file", must_exist=False) == Path(good)
         assert worker_paths.validate_dir_path(good, label="dir", must_exist=False) == Path(good)
+
+
+def test_direct_script_entrypoint_keeps_path_helpers_importable() -> None:
+    script = Path(__file__).resolve().parent.parent / "src" / "ce_runner" / "session_trace_converter.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
