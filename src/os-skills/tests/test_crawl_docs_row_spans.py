@@ -118,8 +118,60 @@ class CrawlDocsRowSpanTests(unittest.TestCase):
         )
         self.assertEqual(
             _rows(content),
-            [["Name", "Value"], ["all", "1"], ["all", "2"], ["all", "bad", "3"], ["last", "4"]],
+            [["Name", "Value", ""], ["all", "1"], ["all", "2"], ["all", "bad", "3"], ["last", "4"]],
         )
+        self.assertEqual(content.splitlines()[1], "| --- | --- | --- |")
+
+    def test_header_covers_commands_in_wider_rows(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        content = self.convert(
+            "<table><tr><td>Platform</td></tr>"
+            '<tr><td colspan="2">Linux</td><td><code>./run</code></td></tr></table>'
+        )
+        html = MarkdownIt("commonmark").enable("table").render(content)
+        table = self.crawler.BeautifulSoup(html, "html.parser")
+        self.assertEqual(
+            [[cell.get_text() for cell in row.find_all(["th", "td"])] for row in table.find_all("tr")],
+            [["Platform", "", ""], ["Linux", "", "./run"]],
+        )
+
+    def test_table_metadata_does_not_hide_header(self) -> None:
+        for metadata in ("<caption>Setup</caption>", "<colgroup><col><col></colgroup>"):
+            with self.subTest(metadata=metadata):
+                content = self.convert(
+                    f"<table>{metadata}<tr><th>OS</th><th>Command</th></tr>"
+                    "<tr><td>Linux</td><td>run</td></tr></table>"
+                )
+                self.assertEqual(
+                    content.splitlines()[-3:],
+                    ["| OS | Command |", "| --- | --- |", "| Linux | run |"],
+                )
+                if "caption" in metadata:
+                    self.assertTrue(content.startswith("Setup\n\n"))
+
+    def test_header_separator_is_emitted_once_across_groups(self) -> None:
+        for group in ("thead", "tbody"):
+            with self.subTest(group=group):
+                content = self.convert(
+                    f"<table><{group}><tr><th>OS</th><th>Command</th></tr></{group}>"
+                    "<tbody><tr><th>Linux</th><td>run</td></tr></tbody>"
+                    "<tbody><tr><th>macOS</th><td>start</td></tr></tbody>"
+                    '<tfoot><tr><td colspan="2">Done</td></tr></tfoot></table>'
+                )
+                self.assertEqual(
+                    content.splitlines(),
+                    [
+                        "| OS | Command |",
+                        "| --- | --- |",
+                        "| Linux | run |",
+                        "| macOS | start |",
+                        "| Done | |",
+                    ],
+                )
 
     def test_nested_table_spans_are_expanded_once(self) -> None:
         markup = (
