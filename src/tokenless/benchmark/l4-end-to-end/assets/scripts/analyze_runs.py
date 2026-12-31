@@ -485,8 +485,8 @@ def proxy(runs, hosts_map):
     return out
 
 
-def _is_strong_activation(path):
-    """Return True only when *path* is a UTF-8 JSON object with ``strong: true``.
+def _is_strong_activation(path: str) -> tuple[bool, bool]:
+    """Return ``(is_strong, is_unreadable)`` for the evidence file at *path*.
 
     Matches ``check_instance_evidence`` in ``remote_run.sh``: non-boolean truthy
     values (such as ``"false"`` or ``1``), non-object JSON roots, invalid UTF-8,
@@ -496,7 +496,8 @@ def _is_strong_activation(path):
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
+        # Limit recovery to I/O and decoding failures, including deep JSON.
         return False, True
     if not isinstance(doc, dict):
         return False, True
@@ -512,14 +513,18 @@ def tokenless_activation(runs, hosts_map):
         )
         strong = 0
         unreadable = 0
-        for path in files:
+        examples = []
+        for path in sorted(files):
             is_strong, is_unreadable = _is_strong_activation(path)
             strong += is_strong
             unreadable += is_unreadable
+            if is_unreadable and len(examples) < 5:
+                examples.append(os.path.basename(path))
         if unreadable:
             sys.stderr.write(
                 f"[analyze_runs] note: host={host} has {unreadable} unreadable or "
-                f"non-object tokenless evidence file(s); counting as weak\n"
+                f"non-object tokenless evidence file(s); counting as weak. "
+                f"examples: {json.dumps(examples)}\n"
             )
         out[host] = {
             "instances": len(files),

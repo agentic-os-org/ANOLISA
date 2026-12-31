@@ -3084,4 +3084,14 @@ def test_tokenless_activation_requires_boolean_true_and_tolerates_corrupt_eviden
 
     result = analysis.tokenless_activation(str(tmp_path), {"host1": "host1"})
     assert result["host1"] == {"instances": len(object_records) + 7, "strong": 1}
-    assert "7 unreadable or non-object" in capsys.readouterr().err
+    note = capsys.readouterr().err
+    assert "7 unreadable or non-object" in note
+    assert len(note.splitlines()) == 1
+    assert "examples: " in note
+    assert json.loads(note.split("examples: ", 1)[1]) == [
+        "10_list_root.json",
+        "11_bool_root.json",
+        "12_truncated.json",
+        "13_empty.json",
+        "14_bad_utf8.json",
+    ]

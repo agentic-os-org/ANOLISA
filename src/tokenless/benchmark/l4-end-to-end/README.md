@@ -296,15 +296,18 @@ rewrites about one in five, and the plugin rewrites them as soon as it is given
 an id; the host evidently supplies none on this path. `tokenless_retrieve` does
 not reach the agent's tool list either. Arm B therefore measures PostTool
 compression of tool results alone, which on SWE-bench Lite's short shell outputs
-mostly ends in `no_savings` or a pass-through. In `tokenless_activation_by_host`,
-each evidence file counts toward `instances`, and only the JSON boolean `true` in
-the `strong` field counts toward `strong` (unreadable, malformed, or non-object
-evidence files count toward `instances` as weak, matching `check_instance_evidence`).
-A strong record proves the hooks ran, not that the model saw anything different,
-so the report counts changed tool results separately. A release that does supply
-the id adds a requirement: rewritten commands name the host's tokenless executable
-and data directory by absolute path, and both must be mounted into the sandbox
-before such a command can run there.
+mostly ends in `no_savings` or a pass-through.
+
+In `tokenless_activation_by_host`, each evidence file counts toward `instances`.
+Only the JSON boolean `true` in the `strong` field counts toward `strong`.
+Unreadable, malformed and non-object files count as weak, matching
+`check_instance_evidence`. The analyzer lists up to five such filenames per
+host on stderr. A strong record proves the hooks ran. The model may still see
+the same input, so the report counts changed tool results separately.
+
+When a release supplies the id, rewritten commands name the host's tokenless
+executable and data directory by absolute path. Both must be mounted into the
+sandbox before such a command can run there.
 
 **Memory is on by default, and it is the one trap that corrupts everything
 downstream.** `plugins.slots.memory` defaults to `memory-core`, and OpenClaw
