@@ -1285,6 +1285,10 @@ to zero if none is usable. An explicit zero still takes precedence.
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
+Session totals include assistant tool calls even if the provider omits
+usage for that message. Only measured turns produce steps, so a session
+can have more calls than the sum across its steps. A session without
+any measured turn still produces no trace.
 If a user message has blank content, the reader checks other fields
 on that message before moving to the next turn. For example, when
 `message.content` contains only spaces, an `Issue ID` in `message.text`
