@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from itertools import product
 import json
 import sys
 import tempfile
@@ -15,7 +16,7 @@ PACKAGING_DIR = Path(__file__).resolve().parents[1] / "packaging"
 if str(PACKAGING_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGING_DIR))
 
-import cosh_manifests
+import cosh_manifests  # noqa: E402
 
 
 def _make_tree(root: Path, root_manifest: str, cat_manifest: str = '{"skills": []}\n') -> Path:
@@ -32,6 +33,47 @@ def _make_tree(root: Path, root_manifest: str, cat_manifest: str = '{"skills": [
 
 
 class CoshManifestNumericMetadataTests(unittest.TestCase):
+    def test_sync_preserves_line_endings_on_replacement_and_insertion(self) -> None:
+        for newline, existing in product((b"\n", b"\r\n", b"\r"), (False, True)):
+            with self.subTest(newline=newline, existing=existing), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp)
+                path = _make_tree(src, "{}")
+                prefix = b'{\n  "metadata": {"ratio": 1e400}'
+                suffix = b"\n}\n"
+                old = b',\n  "skills": []' if existing else b""
+                new = b',\n  "skills": [\n    "devops/released"\n  ]'
+                path.write_bytes((prefix + old + suffix).replace(b"\n", newline))
+
+                cosh_manifests.sync_manifests(src, write=True)
+                expected = (prefix + new + suffix).replace(b"\n", newline)
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(
+                    cosh_manifests.sync_manifests(src, write=False), []
+                )
+
+    def test_sync_copies_numbers_outside_runtime_conversion_limits(self) -> None:
+        for number in ("1e99999999999999999999", "9" * 5000):
+            with self.subTest(length=len(number)), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp)
+                prefix = '{"ratio": ' + number + ', "skills": '
+                path = _make_tree(src, prefix + "[]}")
+                self.assertIn(path, cosh_manifests.sync_manifests(src, write=False))
+                cosh_manifests.sync_manifests(src, write=True)
+                self.assertTrue(path.read_bytes().startswith(prefix.encode("utf-8")))
+                self.assertEqual(cosh_manifests.sync_manifests(src, write=False), [])
+
+    def test_numeric_skill_name_requires_a_json_string(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            _make_tree(src, '{"skills":["devops/42"]}', '{"skills":[42]}')
+            (src / "devops/released").rename(src / "devops/42")
+            (src / "packaging/released-skills.txt").write_text(
+                "devops/42\n", encoding="utf-8"
+            )
+            category = src / "devops/cosh-extension.json"
+            self.assertEqual(cosh_manifests.sync_manifests(src, write=True), [category])
+            self.assertEqual(json.loads(category.read_bytes())["skills"], ["42"])
+
     def test_preserves_precise_decimals_and_extreme_exponents_byte_for_byte(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp)

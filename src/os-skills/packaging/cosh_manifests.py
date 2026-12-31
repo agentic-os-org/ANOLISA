@@ -2,13 +2,19 @@
 """Update or verify the checked-in COSH Skill lists against the release catalog."""
 
 import argparse
-from decimal import Decimal
 import json
+import re
 from json.decoder import WHITESPACE
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from release_catalog import read_catalog
+
+
+class _Number(NamedTuple):
+    """Keep the JSON spelling without converting a number or equating it to a string."""
+
+    spelling: str
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -17,7 +23,8 @@ def _reject_json_constant(token: str) -> Any:
 
 def _make_strict_decoder() -> json.JSONDecoder:
     return json.JSONDecoder(
-        parse_float=Decimal,
+        parse_float=_Number,
+        parse_int=_Number,
         parse_constant=_reject_json_constant,
     )
 
@@ -34,17 +41,14 @@ def _parse_manifest_object(text: str, path: Path) -> Dict[str, Any]:
 
 
 def _line_indent(text: str, offset: int) -> str:
-    line_start = text.rfind("\n", 0, offset) + 1
+    line_start = max(text.rfind("\n", 0, offset), text.rfind("\r", 0, offset)) + 1
     prefix = text[line_start:offset]
     return prefix if prefix.strip() == "" else ""
 
 
-def _format_skills_value(skills: List[str], indent: str) -> str:
+def _format_skills_value(skills: List[str], indent: str, newline: str) -> str:
     rendered = json.dumps(skills, ensure_ascii=False, indent=2)
-    if not indent or "\n" not in rendered:
-        return rendered
-    lines = rendered.splitlines()
-    return "\n".join([lines[0], *(indent + line for line in lines[1:])])
+    return rendered.replace("\n", newline + indent)
 
 
 def _locate_top_level_skills(
@@ -94,27 +98,24 @@ def _replace_skills_preserving_metadata(
 ) -> str:
     """Replace or insert only the top-level ``skills`` value in *text*."""
     skills_span, close_brace, last_value_end = _locate_top_level_skills(text, path)
+    line_break = re.search(r"\r\n?|\n", text)
+    newline = line_break.group() if line_break else "\n"
     if skills_span is not None:
         val_start, val_end, key_indent = skills_span
-        formatted = _format_skills_value(skills, key_indent)
+        formatted = _format_skills_value(skills, key_indent, newline)
         updated = text[:val_start] + formatted + text[val_end:]
     elif last_value_end is None:
-        formatted = _format_skills_value(skills, "  ")
-        trailing = "\n" if text.endswith("\n") else ""
-        updated = (
-            text[:close_brace]
-            + f'\n  "skills": {formatted}\n'
-            + text[close_brace:]
-        )
-        if trailing and not updated.endswith("\n"):
-            updated += trailing
+        formatted = _format_skills_value(skills, "  ", newline)
+        prefix = text[:close_brace]
+        if not prefix.endswith(("\r", "\n")):
+            prefix += newline
+        updated = prefix + f'  "skills": {formatted}{newline}' + text[close_brace:]
     else:
-        entry_indent = "  " if "\n" in text[:close_brace] else ""
-        formatted = _format_skills_value(skills, entry_indent)
-        if "\n" in text[:close_brace]:
-            insertion = f',\n{entry_indent}"skills": {formatted}'
-        else:
-            insertion = f', "skills": {formatted}'
+        multiline = line_break is not None and line_break.start() < close_brace
+        entry_indent = "  " if multiline else ""
+        formatted = _format_skills_value(skills, entry_indent, newline)
+        separator = newline + entry_indent if multiline else " "
+        insertion = f',{separator}"skills": {formatted}'
         updated = text[:last_value_end] + insertion + text[last_value_end:]
 
     reparsed = _parse_manifest_object(updated, path)
@@ -139,7 +140,7 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     changed = []
     for directory, skills in expected.items():
         path = source / directory / "cosh-extension.json"
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_bytes().decode("utf-8")
         manifest = _parse_manifest_object(raw_text, path)
         if manifest.get("skills") != skills:
             changed.append(path)
@@ -147,7 +148,7 @@ def sync_manifests(source: Path, *, write: bool) -> List[Path]:
                 updated_text = _replace_skills_preserving_metadata(
                     raw_text, skills, manifest, path
                 )
-                path.write_text(updated_text, encoding="utf-8")
+                path.write_bytes(updated_text.encode("utf-8"))
     return changed
 
 
