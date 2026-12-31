@@ -1448,12 +1448,14 @@ def convert_session_to_trace(
 
     tool_schemas = {
         name: tool.get("input_schema")
-        for tool in task.get("tools", [])
-        if isinstance(name := tool.get("name"), str)
+        for tool in task.get("tools") or []
+        if isinstance(tool, dict) and isinstance(name := tool.get("name"), str)
     }
     task_tools = set(tool_schemas)
     endpoint_urls = {}
-    for endpoint in task.get("tool_endpoints", []):
+    for endpoint in task.get("tool_endpoints") or []:
+        if not isinstance(endpoint, dict):
+            continue
         url = endpoint.get("url", "")
         if isinstance(url, str):
             url = _shift_url(url, mock_port_offset)
