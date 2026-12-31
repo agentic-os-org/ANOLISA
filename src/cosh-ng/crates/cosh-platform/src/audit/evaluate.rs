@@ -85,8 +85,32 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
                 .as_ref()
                 .is_none_or(|vm| str_match_path_aware(vm, v))
     };
+    let matches_token = |token: &str| matches_pair(token, "");
 
-    if action.args.iter().any(|(k, v)| matches_pair(k, v)) {
+    let matches_attached = |token: &str| {
+        let mut current = token;
+        for _ in 0..4 {
+            let Some((_, val)) = split_attached_option(current) else {
+                break;
+            };
+            if matches_token(val) {
+                return true;
+            }
+            current = val;
+        }
+        false
+    };
+
+    if action.args.iter().any(|(k, v)| {
+        // Match the literal `(key, value)` entry, then inspect any path-like
+        // value or attached option value as a standalone token. Shell
+        // tokenizers keep `--file=/etc/shadow` and `-f/etc/shadow` as one
+        // token, so without these candidates sensitive-path `arg` rules never
+        // see the path and attach-value spellings bypass the guard.
+        matches_pair(k, v)
+            || (!v.is_empty() && (matches_token(v) || matches_attached(v)))
+            || matches_attached(k)
+    }) {
         return true;
     }
 
@@ -100,7 +124,28 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
         && action
             .target
             .as_deref()
-            .is_some_and(|target| matches_pair(target, ""))
+            .is_some_and(|target| matches_token(target) || matches_attached(target))
+}
+
+/// Split an option token that carries its value without whitespace, e.g.
+/// `--file=/etc/shadow` or `-f/etc/shadow`, into `(option, value)`.
+fn split_attached_option(token: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = token.strip_prefix("--") {
+        let eq = rest.find('=')?;
+        let split = 2 + eq;
+        if split + 1 >= token.len() {
+            return None;
+        }
+        return Some((&token[..split], &token[split + 1..]));
+    }
+    if token.starts_with('-')
+        && !token.starts_with("--")
+        && token.len() > 2
+        && token.is_char_boundary(2)
+    {
+        return Some((&token[..2], &token[2..]));
+    }
+    None
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -1437,6 +1482,75 @@ mod tests {
                 d.matched_rule
             );
             assert_eq!(d.matched_rule.as_deref(), Some(expected_rule));
+        }
+    }
+
+    #[test]
+    fn attached_option_values_cannot_bypass_sensitive_path_rules() {
+        let balanced = builtin::balanced();
+        let strict = builtin::strict();
+        for cmd in [
+            "grep --file=/etc/shadow term",
+            "grep -f/etc/shadow term",
+            "cat --file=/etc/./passwd",
+        ] {
+            let action = parse_action_string(cmd).expect("test input must parse");
+            let d_bal = evaluate(&action, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "{cmd}: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(
+                d_bal.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{cmd}"
+            );
+            let d_strict = evaluate(&action, &strict);
+            assert_eq!(d_strict.outcome, Outcome::Deny, "{cmd}");
+            assert_eq!(
+                d_strict.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{cmd}"
+            );
+        }
+
+        for (operation, args, expected) in [
+            (
+                "grep",
+                vec![("--file=/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("--file", "/etc/shadow")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("--arg-key=--file=/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+        ] {
+            let action = structured_shell_action(operation, None, &args);
+            let d_bal = evaluate(&action, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "structured {args:?}: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(d_bal.matched_rule.as_deref(), Some(expected), "{args:?}");
+            let d_strict = evaluate(&action, &strict);
+            assert_eq!(d_strict.outcome, Outcome::Deny, "{args:?}");
+            assert_eq!(
+                d_strict.matched_rule.as_deref(),
+                Some("shell-sensitive-system-files"),
+                "{args:?}"
+            );
         }
     }
 

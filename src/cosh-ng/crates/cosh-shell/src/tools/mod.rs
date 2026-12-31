@@ -80,11 +80,52 @@ fn lexically_normalize(path: &str) -> String {
 /// normalization would drop (for example `.ssh/..`) while still catching
 /// non-canonical spellings such as `//etc/shadow`.
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
-    let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
+    let trimmed = token.trim_matches(|ch| ch == '"' || ch == '\'');
+    if is_sensitive_spelling(trimmed) {
+        return true;
+    }
+    // A token such as `--file=/etc/shadow` or `-f/etc/shadow` carries its
+    // path as an attached option value. Check each peeled value segment so
+    // the sensitive-target guard sees the same path as a separately-spaced
+    // argument does.
+    let mut current = trimmed;
+    for _ in 0..4 {
+        let Some((_, value)) = split_attached_option(current) else {
+            break;
+        };
+        let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+        if is_sensitive_spelling(value) {
+            return true;
+        }
+        current = value;
+    }
+    false
+}
+
+fn is_sensitive_spelling(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     let normalized = lexically_normalize(&lower);
     matches_sensitive_spelling(&lower)
         || (normalized != lower && matches_sensitive_spelling(&normalized))
+}
+
+fn split_attached_option(token: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = token.strip_prefix("--") {
+        let eq = rest.find('=')?;
+        let split = 2 + eq;
+        if split + 1 >= token.len() {
+            return None;
+        }
+        return Some((&token[..split], &token[split + 1..]));
+    }
+    if token.starts_with('-')
+        && !token.starts_with("--")
+        && token.len() > 2
+        && token.is_char_boundary(2)
+    {
+        return Some((&token[..2], &token[2..]));
+    }
+    None
 }
 
 /// `/proc/<pid>/...` entries exposing a process's environment, command line,
