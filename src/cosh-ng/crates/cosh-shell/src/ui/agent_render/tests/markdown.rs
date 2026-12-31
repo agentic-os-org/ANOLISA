@@ -1333,6 +1333,49 @@ fn markdown_stream_flushes_blank_line_after_completed_fence_in_single_delta() {
 }
 
 #[test]
+fn markdown_stream_keeps_nested_list_indentation() {
+    let cases = [
+        (
+            "1. Check disk\n    - run df\n    - run du\n2. Clean up\n- top\n  - child\n",
+            vec![
+                "1. Check disk",
+                "    ◦ run df",
+                "    ◦ run du",
+                "2. Clean up",
+                "• top",
+                "  ◦ child",
+            ],
+        ),
+        (
+            "1. Check disk\n\n    - run df\n\n2. Clean up\n",
+            vec!["1. Check disk", "    ◦ run df", "2. Clean up"],
+        ),
+    ];
+    for (markdown, expected) in cases {
+        let mut renderer = RatatuiInlineRenderer::with_width(60);
+        let mut rows = renderer.markdown_text_lines(markdown);
+        rows.retain(|row| !row.is_empty());
+        assert_eq!(rows, expected);
+
+        renderer.styled = true;
+        let mut stream = renderer.stream_markdown_agent();
+        let mut output = Vec::new();
+        for line in markdown.split_inclusive('\n') {
+            stream.write_delta(&mut output, line).unwrap();
+        }
+        stream.finish(&mut output, None).unwrap();
+        let text = strip_ansi_escape(&String::from_utf8(output).unwrap());
+        let rows = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("│ ")?.strip_suffix('│'))
+            .map(str::trim_end)
+            .filter(|row| !row.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
 fn markdown_closes_code_fence_indented_inside_a_list_item() {
     let cases = [
         ("four spaces", "1. a\n\n    ```sh\n    ls\n    ```\n\n2. b", 1),
