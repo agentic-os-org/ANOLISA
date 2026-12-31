@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::path::Path;
 
@@ -5,7 +6,7 @@ use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::Result;
-use crate::index::extractor::is_indexable;
+use crate::index::extractor::{MAX_INDEXABLE_BYTES, is_indexable};
 use crate::ns::paths::relative_to_mount;
 use crate::safe_fs;
 use crate::service::MemoryService;
@@ -71,9 +72,22 @@ pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<Stri
         if bytes_used >= max_bytes {
             break;
         }
-        let body = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&rel)) {
-            Ok(b) => b,
-            Err(_) => continue,
+        // Share the indexable file size bound with `memory_search` so both
+        // surfaces judge the same body, even if a file grows after the
+        // initial metadata check.
+        let mut body_bytes = Vec::new();
+        let Ok(file) = safe_fs::open_read(svc.mount.root_fd.as_fd(), Path::new(&rel)) else {
+            continue;
+        };
+        if file
+            .take(MAX_INDEXABLE_BYTES)
+            .read_to_end(&mut body_bytes)
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(body) = String::from_utf8(body_bytes) else {
+            continue;
         };
         let preview = take_chars(&body, PER_FILE_PREVIEW_BYTES);
         let suspicious = crate::safety::looks_like_prompt_injection(&body);

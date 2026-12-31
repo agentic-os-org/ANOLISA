@@ -13,20 +13,27 @@ const TOOL: &str = "memory_search";
 ///
 /// Index search paths intentionally leave `suspicious` unset so detection is
 /// not repeated for every candidate row before `top_k` truncation. The tool
-/// boundary applies it only to returned hits and bounds each read by the
-/// configured `max_read_bytes`, matching `mem_read`/`mem_diff`.
+/// boundary applies it only to returned hits and reads up to the indexable
+/// file size limit, so every indexed body is inspected in full. This keeps
+/// the annotation independent of `max_read_bytes` and consistent with
+/// `memory_get_context`; truncating at `max_read_bytes` could miss payloads
+/// sitting past the first MiB of an otherwise indexable file.
 fn annotate_suspicious_from_disk(svc: &MemoryService, hits: &mut [SearchHit]) {
-    let cap = svc.config.memory.max_read_bytes;
+    let cap = crate::index::extractor::MAX_INDEXABLE_BYTES;
     for hit in hits {
         if hit.suspicious {
             continue;
         }
         let Ok(file) = crate::safe_fs::open_read(svc.mount.root_fd.as_fd(), Path::new(&hit.path))
         else {
+            // Fail open: `suspicious` is advisory and must not hide the hit,
+            // but make an unreadable indexed row observable.
+            tracing::warn!(path = %hit.path, "memory_search could not open hit for suspicious annotation");
             continue;
         };
         let mut body = Vec::new();
-        if file.take(cap).read_to_end(&mut body).is_err() {
+        if let Err(error) = file.take(cap).read_to_end(&mut body) {
+            tracing::warn!(path = %hit.path, %error, "memory_search could not read hit for suspicious annotation");
             continue;
         }
         let text = String::from_utf8_lossy(&body);
