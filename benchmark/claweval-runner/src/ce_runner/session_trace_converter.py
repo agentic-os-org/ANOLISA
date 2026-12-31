@@ -665,14 +665,20 @@ def _link_process_polls(
 
 
 def _prepare_shell_command(command: str) -> str:
-    """Join continued lines and strip redirection descriptors before shlex."""
-    if "\\\n" not in command and ">" not in command and "<" not in command:
+    """Handle continuations, comments and redirection descriptors before shlex."""
+    if "\\\n" not in command and ">" not in command and "<" not in command and "#" not in command:
         return command
     quote = ""
     word_start = 0
     parts = []
     chars = iter(command)
     for char in chars:
+        # shlex treats a hash inside a word as a comment too. Only skip
+        # unquoted comments at word boundaries, retaining the line break.
+        if char == "#" and not quote and len(parts) == word_start:
+            if "\n" not in chars:
+                break
+            char = "\n"
         if char == "\\" and quote != "'":
             # Consume pairs together so an escaped backslash cannot join
             # commands and an escaped quote cannot change the quoting mode.

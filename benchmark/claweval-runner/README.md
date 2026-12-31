@@ -1576,6 +1576,12 @@ counts as a failed lookup even when the final poll has no new output.
 Split or mixed output keeps the final display. A complete FastAPI
 validation error still reports 422. The original polls are unchanged.
 
+When converting an exec, the runner ignores shell comments that start
+with an unquoted `#` at a word boundary. In `echo ready # example; mcporter call lookup`,
+only the exec is recorded. Quoted, escaped and embedded hashes such as
+`query:issue#42` remain part of the argument. Reconvert saved sessions
+before regrading if a comment changed the recorded call.
+
 A single MCPorter call can follow blank lines, shell comments or separate
 `set -e` and `set -u` lines, including `set -eu`. Conversion keeps the tool
 request and associates its exit status or terminal poll with the call.
