@@ -167,6 +167,10 @@ on `<PROVIDER>_API_KEY` in the trial environment without synthesizing a
 `baseUrl`-less entry. When host `models.json` is copied into the trial profile,
 overridden providers are synced from the trial `openclaw.json` entry or evicted
 if absent so stale cached credentials or endpoints cannot override the trial.
+When a trial supplies `<PROVIDER>_BASE_URL` and/or `<PROVIDER>_API_KEY`, a host
+provider-level `api` protocol is retained on the trial provider (and its synced
+`models.json` entry) even when the selected model already exists without its
+own `api` field.
 
 The external agent uses the latest nonblank `meta.agentMeta.sessionId`
 returned by OpenClaw for the next `--session-id` and for per-round usage.

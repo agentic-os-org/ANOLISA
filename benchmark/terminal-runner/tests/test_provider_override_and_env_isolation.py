@@ -467,3 +467,51 @@ def test_new_model_inherits_provider_api(
     ]
     assert synced["providers"]["custom"] == actual
     assert host.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("host_key", [None, ""], ids=["missing-key", "empty-key"])
+def test_existing_model_retains_provider_api_when_trial_overrides_credentials(
+    runner: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_key: str | None,
+) -> None:
+    monkeypatch.delenv("CUSTOM_BASE_URL", raising=False)
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+    provider: dict[str, Any] = {
+        "api": "anthropic-messages",
+        "baseUrl": "https://host.invalid",
+        "headers": {"X-Host-Only": "fixture"},
+        "models": [{"id": "trial", "name": "Trial", "maxTokens": 4096}],
+    }
+    if host_key is not None:
+        provider["apiKey"] = host_key
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    original = _write_json(host, {"models": {"providers": {"custom": provider}}})
+    cache = Path("agents/main/agent/models.json")
+    _write_json(host.parent / cache, {"providers": {}})
+
+    agent = runner.OpenClawExternalAgent(
+        model_name="custom/trial",
+        extra_env={
+            "CUSTOM_BASE_URL": "https://trial.invalid",
+            "CUSTOM_API_KEY": "fixture",
+        },
+    )
+    agent._profile_name = "existing-model-protocol"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stop"))
+
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    trial = Path(result["openclaw_profile_dir"])
+    config = json.loads((trial / "openclaw.json").read_text(encoding="utf-8"))
+    synced = json.loads((trial / cache).read_text(encoding="utf-8"))
+
+    expected = {
+        "api": "anthropic-messages",
+        "baseUrl": "https://trial.invalid",
+        "apiKey": "fixture",
+        "models": [{"id": "trial", "name": "Trial", "maxTokens": 4096}],
+    }
+    assert config["models"]["providers"]["custom"] == expected
+    assert synced["providers"]["custom"] == expected
+    assert host.read_text(encoding="utf-8") == original
