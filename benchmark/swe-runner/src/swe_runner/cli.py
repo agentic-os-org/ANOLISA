@@ -195,6 +195,25 @@ def run(
         raise typer.Exit(code=1)
 
 
+@app.command("sample-cases")
+def sample_cases(
+    count: int = typer.Option(..., "--count", min=1, help="Total number of cases to select"),
+    output: str = typer.Option(..., "--output", "-o", help="New UTF-8 file for run --instances-file"),
+    subset: str = typer.Option("lite", "--subset", "-s", help="Dataset subset or custom path"),
+    split: str = typer.Option("test", "--split", help="Dataset split"),
+    seed: int = typer.Option(0, "--seed", help="Seed for repository and case order"),
+) -> None:
+    """Sample SWE cases across repositories without launching an agent."""
+    from swe_runner.common.models import DatasetConfig
+    from swe_runner.run.sampling import sample_cases as write_sample
+
+    try:
+        write_sample(DatasetConfig(subset=subset, split=split), count, seed, output)
+    except (KeyError, OSError, ValueError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
+        raise typer.Exit(code=1) from None
+
+
 @app.command()
 def evaluate(
     predictions: str = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),

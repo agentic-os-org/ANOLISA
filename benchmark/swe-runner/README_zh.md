@@ -122,10 +122,31 @@ swe-runner analyze-traces \
 
 ```text
 swe-runner
+├── sample-cases    跨仓库抽取少量用例
 ├── run             运行实例并生成 patch
 ├── evaluate        调用 SWE-bench 官方 evaluator
 └── analyze-traces  补录 trace 并导出 CSV
 ```
+
+## `swe-runner sample-cases`
+
+在用例预算有限时，可先生成一份尽量覆盖多个仓库的清单，再交给 agent 执行。
+两条命令应使用同一版本的数据集和同一划分。
+
+```bash
+swe-runner sample-cases --subset lite --split test --count 6 --seed 42 --output smoke.txt
+swe-runner run --agent cosh --subset lite --split test --instances-file smoke.txt
+```
+
+每轮从仍有剩余用例的仓库各取一条，达到 `--count` 后停止。种子（默认 `0`）
+决定仓库和用例的顺序。种子和划分内容相同时，重新排列数据行不会改变清单，
+增加数量会在原清单末尾追加用例。分组使用 `repo` 字段的原值。
+这种抽样优先覆盖不同项目，样本通过率未必能代表完整划分。
+
+该命令读取数据划分，无需启动 agent。数量必须是正整数，且不能超过用例总数。
+仓库名不能为空，实例 ID 必须唯一且能通过 `--instances-file` 原样读回。
+请在已有目录中指定一个新文件。UTF-8 清单按抽样顺序排列，
+`run` 仍按数据集顺序选取其中的实例。
 
 ## `swe-runner run`
 
