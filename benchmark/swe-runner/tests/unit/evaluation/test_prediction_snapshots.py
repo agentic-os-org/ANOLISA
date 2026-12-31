@@ -24,6 +24,7 @@ from swebench.harness.utils import get_predictions_from_file
 from typer.testing import CliRunner
 
 from swe_runner.cli import app
+from swe_runner.evaluation.service import _saved_resolution_from_tests_status
 
 
 def prediction(label: str) -> dict[str, str]:
@@ -234,6 +235,134 @@ def test_resume_allows_matching_completion_and_unfinished_work(tmp_path: Path, r
     assert result.exit_code == 0, result.exception
     assert backend.call_args.kwargs["instance_ids"] == ["example-1", "pending"]
     assert backend.call_args.kwargs["run_id"] == "manual"
+
+
+def test_saved_resolution_helper_matches_swebench_full_rule() -> None:
+    failing_regression = {
+        "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+        "PASS_TO_PASS": {"success": [], "failure": ["test_regression"]},
+    }
+    assert _saved_resolution_from_tests_status(failing_regression) is False
+    assert _saved_resolution_from_tests_status(
+        {
+            "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+            "PASS_TO_PASS": {"success": ["test_regression"], "failure": []},
+        }
+    ) is True
+    assert _saved_resolution_from_tests_status(
+        {
+            "FAIL_TO_PASS": {"success": [], "failure": []},
+            "PASS_TO_PASS": {"success": [], "failure": []},
+        }
+    ) is True
+    assert _saved_resolution_from_tests_status({"FAIL_TO_PASS": {"success": []}}) is None
+    assert _saved_resolution_from_tests_status("not-a-dict") is None
+
+
+@pytest.mark.parametrize(
+    ("tests_status", "resolved", "accepted"),
+    [
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+                "PASS_TO_PASS": {"success": [], "failure": ["test_regression"]},
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+                "PASS_TO_PASS": {"success": [], "failure": ["test_regression"]},
+            },
+            False,
+            True,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+                "PASS_TO_PASS": {"success": ["test_regression"], "failure": []},
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": []},
+                "PASS_TO_PASS": {"success": ["test_regression"], "failure": []},
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": ["test_other"]},
+                "PASS_TO_PASS": {"success": ["test_regression"], "failure": []},
+            },
+            False,
+            True,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": ["test_bug"], "failure": ["test_other"]},
+                "PASS_TO_PASS": {"success": ["test_regression"], "failure": []},
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "FAIL_TO_PASS": {"success": [], "failure": []},
+                "PASS_TO_PASS": {"success": [], "failure": []},
+            },
+            True,
+            True,
+        ),
+        ("not-a-dict", True, False),
+        ({"FAIL_TO_PASS": {"success": ["test_bug"]}}, True, False),
+        (
+            {
+                "FAIL_TO_PASS": {"success": [1], "failure": []},
+                "PASS_TO_PASS": {"success": [], "failure": []},
+            },
+            True,
+            False,
+        ),
+    ],
+)
+def test_resume_requires_saved_resolution_to_match_tests_status(
+    tmp_path: Path, tests_status: object, resolved: bool, accepted: bool
+) -> None:
+    output = tmp_path / "out/evaluate"
+    directory = output / "logs/run_evaluation/manual/model/example-1"
+    directory.mkdir(parents=True)
+    row = prediction("same")
+    report = directory / "report.json"
+    report.write_text(
+        json.dumps({"example-1": {"resolved": resolved, "tests_status": tests_status}}),
+        encoding="utf-8",
+    )
+    (directory / "patch.diff").write_text(row["model_patch"], encoding="utf-8", newline="")
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"{}")
+    source = tmp_path / "preds.json"
+    source.write_text(json.dumps([row]), encoding="utf-8")
+
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(
+            app, ["evaluate", "-p", str(source), "-o", str(output.parent), "--run-id", "manual"]
+        )
+
+    if accepted:
+        assert result.exit_code == 0, result.exception
+        assert backend.called
+    else:
+        assert result.exit_code == 1, result.output
+        assert "example-1" in result.output and "--run-id" in result.output
+        assert "report.json" in result.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"{}"
+        assert not (output / "prediction-inputs").exists()
 
 
 @pytest.mark.parametrize(
