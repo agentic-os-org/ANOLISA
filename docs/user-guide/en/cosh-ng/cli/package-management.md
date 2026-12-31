@@ -65,6 +65,9 @@ still return `ok: true` and an empty list with exit code `0`.
 
 Zypper status `106` reports skipped repository metadata. The installed-package
 query still uses local `@System` data, so its list is returned successfully,
-including when that list is empty.
+including when that list is empty. `pkg search` and `pkg install` treat the two
+codes the same way: a search without a match returns an empty list, and with a
+skipped repository both return the result from the remaining repositories.
+An install that finds no package still returns `PkgNotFound`.
 
 Common failures are `PkgNotFound`, `PkgBackendError`, `UnsupportedDistro`, and `PermissionDenied`. Use `error.hint` in the response for the suggested next step. See [Supported platforms](../supported-distros.md) for routing details and [Output format](../output-format.md) for the response envelope.

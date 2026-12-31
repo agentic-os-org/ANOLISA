@@ -77,7 +77,7 @@ pub fn pkg_install(
 
     let output = run_command(&mut pkg_command(cmd, &args, dry_run), PKG_TIMEOUT, "pkg")?;
 
-    if output.status.success() {
+    if output.status.success() || is_zypper_exit(mgr, &output, &[106]) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         // apt/dnf return exit 0 even when package is already installed
         let already = is_already_installed(&stdout);
@@ -165,7 +165,7 @@ pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshE
     let output = run_command(Command::new(cmd).args(&args), PKG_TIMEOUT, "pkg")?;
     check_search_status(
         cmd,
-        output.status.success(),
+        output.status.success() || is_zypper_exit(mgr, &output, &[104, 106]),
         output.status.code(),
         &output.stderr,
     )?;
@@ -297,10 +297,8 @@ pub fn pkg_list(distro: &Distro) -> Result<PkgListResult, CoshError> {
 
     let output = run_command(Command::new(cmd).args(&args), PKG_TIMEOUT, "pkg")?;
 
-    // Zypper search completes with 104 (no match) or 106 (repositories skipped).
     // Installed packages still come from the local @System repository.
-    let completed_search =
-        mgr == PkgManager::Zypper && matches!(output.status.code(), Some(104 | 106));
+    let completed_search = is_zypper_exit(mgr, &output, &[104, 106]);
     if !output.status.success() && !completed_search {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let mut message = format!(
@@ -558,6 +556,16 @@ fn is_pkg_not_found(stderr: &str, stdout: &str, mgr: PkgManager) -> bool {
     }
 }
 
+/// Detect zypper completing with one of its informational exit codes: 104 when
+/// nothing matched, 106 when it skipped a repository that failed to refresh.
+fn is_zypper_exit(mgr: PkgManager, output: &Output, codes: &[i32]) -> bool {
+    mgr == PkgManager::Zypper
+        && output
+            .status
+            .code()
+            .is_some_and(|code| codes.contains(&code))
+}
+
 /// Detect whether install output indicates the package was already installed.
 fn is_already_installed(stdout: &str) -> bool {
     stdout.contains("is already the newest")
@@ -647,9 +655,11 @@ fn build_apt_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     }
 }
 
+// `-y` also in a dry run: zypper still asks for confirmation there and exits 4
+// when stdin has no answer. `--dry-run` keeps the system unchanged.
 fn build_zypper_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["install", "--dry-run", "--", package]
+        vec!["install", "--dry-run", "-y", "--", package]
     } else {
         vec!["install", "-y", "--", package]
     }
@@ -679,7 +689,7 @@ fn build_apt_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
 
 fn build_zypper_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["remove", "--dry-run", "--", package]
+        vec!["remove", "--dry-run", "-y", "--", package]
     } else {
         vec!["remove", "-y", "--", package]
     }
@@ -1465,7 +1475,7 @@ printf '%s\\n' \
     #[test]
     fn test_build_zypper_install_args_dry_run() {
         let args = build_zypper_install_args("nginx", true);
-        assert_eq!(args, vec!["install", "--dry-run", "--", "nginx"]);
+        assert_eq!(args, vec!["install", "--dry-run", "-y", "--", "nginx"]);
     }
 
     #[test]
@@ -1522,6 +1532,12 @@ printf '%s\\n' \
     fn test_build_zypper_remove_args() {
         let args = build_zypper_remove_args("nginx", false);
         assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
+    }
+
+    #[test]
+    fn test_build_zypper_remove_args_dry_run() {
+        let args = build_zypper_remove_args("nginx", true);
+        assert_eq!(args, vec!["remove", "--dry-run", "-y", "--", "nginx"]);
     }
 
     #[test]
