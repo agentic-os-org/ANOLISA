@@ -332,12 +332,17 @@ def parse_args(argv):
 def _report_stdout_failure(error):
     """Report a failed stdout write and keep shutdown from raising again."""
     sys.stderr.write("error: cannot write prune plan: %s\n" % error)
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status. When fd 1 is already
+    # closed, os.open() returns fd 1 itself, so keep it open as devnull.
     try:
+        target = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
     except (AttributeError, OSError, ValueError):
         pass
     return 1
@@ -347,7 +352,7 @@ def _run_cli(argv=None):
     """Run main() and report closed or failed stdout writes with status 1."""
     try:
         code = main(argv)
-    except BrokenPipeError as exc:
+    except OSError as exc:
         return _report_stdout_failure(exc)
     except SystemExit as exc:
         if exc.code not in (None, 0):
