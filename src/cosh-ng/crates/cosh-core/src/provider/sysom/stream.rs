@@ -280,6 +280,14 @@ fn parse_sysom_sse_events(
             );
             return Ok(vec![GenerateEvent::ProviderFailure(failure)]);
         }
+        if !has_data && event_type.is_empty() && is_unframed_error_json(block) {
+            state.message_ended = true;
+            state.stream_ended = true;
+            return Ok(vec![GenerateEvent::Error(format!(
+                "SysOM stream failed: {}",
+                failure_summary(block)
+            ))]);
+        }
         return Ok(Vec::new());
     }
 
@@ -559,6 +567,7 @@ const FORWARDABLE_ERROR_CODES: &[&str] = &[
     "QuotaExhausted",
     "RequestTimeout",
     "ServiceUnavailable",
+    "Sysom.Arrearage",
     "Throttling",
     "Throttling.Api",
     "Throttling.User",
@@ -570,13 +579,8 @@ const FORWARDABLE_ERROR_CODES: &[&str] = &[
     "server_error",
 ];
 
-/// Match a failure payload's error code against [`FORWARDABLE_ERROR_CODES`].
-///
-/// Returns the matched `&'static str`, never the payload's own bytes, so an
-/// unknown or crafted code cannot reach the caller even in part.
-fn forwardable_error_code(data: &str) -> Option<&'static str> {
-    let value: Value = serde_json::from_str(data).ok()?;
-    let candidate = ["code", "Code", "error_code", "errorCode"]
+fn error_code_field(value: &Value) -> Option<&str> {
+    ["code", "Code", "error_code", "errorCode"]
         .iter()
         .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
         .or_else(|| {
@@ -584,7 +588,32 @@ fn forwardable_error_code(data: &str) -> Option<&'static str> {
                 .get("error")
                 .and_then(|error| error.get("code"))
                 .and_then(|v| v.as_str())
-        })?;
+        })
+}
+
+/// Match bare JSON gateway error objects returned with HTTP 200 and no SSE
+/// framing (e.g. `{"code":"Sysom.Arrearage",...}`), while ignoring SSE
+/// comments, keep-alives, and completion-shaped payloads containing `choices`.
+fn is_unframed_error_json(block: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(block) else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("choices") {
+        return false;
+    }
+    error_code_field(&value).is_some_and(|code| !code.trim().is_empty())
+}
+
+/// Match a failure payload's error code against [`FORWARDABLE_ERROR_CODES`].
+///
+/// Returns the matched `&'static str`, never the payload's own bytes, so an
+/// unknown or crafted code cannot reach the caller even in part.
+fn forwardable_error_code(data: &str) -> Option<&'static str> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    let candidate = error_code_field(&value)?;
     FORWARDABLE_ERROR_CODES
         .iter()
         .find(|known| known.eq_ignore_ascii_case(candidate))
