@@ -532,6 +532,31 @@ def _verify_saved_resolution(verdict: dict[str, Any], error: str) -> None:
             raise PredictionInputError(f"{error} A resolved instance requires an empty {group} failure list.")
 
 
+def _case_insensitive_logs(output: Path, run_id: str, model: str) -> bool:
+    """Probe the nearest existing log parent without creating a run or model."""
+    from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
+
+    directory = output / RUN_EVALUATION_LOG_DIR / run_id / model.replace("/", "__")
+    try:
+        while directory != output:
+            try:
+                directory.stat()
+            except FileNotFoundError:
+                directory = directory.parent
+            else:
+                break
+        if not directory.resolve().is_relative_to(output):
+            raise PredictionInputError("Cannot check instance names outside the evaluation output.")
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".swe-case-") as probe:
+            name = Path(probe.name)
+            try:
+                return name.samefile(name.with_name(name.name.upper()))
+            except FileNotFoundError:
+                return False
+    except OSError as exc:
+        raise PredictionInputError(f"Cannot check case sensitivity of SWE-bench logs: {exc}") from exc
+
+
 def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict[str, Any]]) -> None:
     """Verify both the verdict and the patch before SWE-bench skips an instance."""
     from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
@@ -1005,17 +1030,19 @@ def _run_evaluation(
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
     _verify_grading_inputs(predictions)
     instance_ids = list(predictions)
-    if config.workers > 1:
-        # SWE-bench reuses sweb.eval.<lowercase ID>.<run ID> across
-        # workers and removes any previous container with that name.
-        owners: dict[str, str] = {}
-        for instance_id in instance_ids:
-            owner = owners.setdefault(instance_id.lower(), instance_id)
-            if owner != instance_id:
-                raise PredictionInputError(
-                    f"Instances {owner!r} and {instance_id!r} share a SWE-bench container name. "
-                    "Use --workers 1 or evaluate them with separate run IDs."
-                )
+    # Even serial workers reuse a report if the log volume folds case.
+    owners: dict[str, str] = {}
+    case_pair = None
+    for instance_id in instance_ids:
+        owner = owners.setdefault(instance_id.lower(), instance_id)
+        if owner != instance_id:
+            case_pair = (owner, instance_id)
+            break
+    if case_pair and config.workers > 1:
+        raise PredictionInputError(
+            f"Instances {case_pair[0]!r} and {case_pair[1]!r} share a SWE-bench container name. "
+            "Use --workers 1 on a case-sensitive volume or evaluate them with separate run IDs."
+        )
 
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
@@ -1052,6 +1079,11 @@ def _run_evaluation(
     # SWE-bench checks for completed reports again during dispatch. Hold the
     # run through its final report so those checks see the patch we verified.
     with _reserve_evaluation(output_dir, run_id):
+        if case_pair and _case_insensitive_logs(output_dir, run_id, model):
+            raise PredictionInputError(
+                f"Instances {case_pair[0]!r} and {case_pair[1]!r} share a SWE-bench report.json on this "
+                "filesystem. Evaluate them with separate run IDs or use a case-sensitive volume."
+            )
         _verify_run_dataset(output_dir, run_id, dataset_name, split)
         _verify_completed_patches(output_dir, run_id, predictions)
         # Encode before binding the run to a dataset. Only the bytes are needed
