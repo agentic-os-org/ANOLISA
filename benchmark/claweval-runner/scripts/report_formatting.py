@@ -255,13 +255,22 @@ def _batch_result_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_batch_results(
-    stream: TextIO, *, parse_constant: Callable[[str], Any] | None = None
+    stream: TextIO,
+    *,
+    parse_constant: Callable[[str], Any] | None = None,
+    reject_overflow: bool = False,
 ) -> Any:
-    """Read a batch with the caller's policy for nonstandard JSON constants."""
+    """Keep exact token counts and let integration reject overflow even in unused fields."""
+    def parse_number(literal: str) -> _BatchFloat:
+        value = _BatchFloat(literal)
+        if reject_overflow and not math.isfinite(value):
+            raise ValueError("non-finite number in batch artifact")
+        return value
+
     return json.load(
         stream,
         object_pairs_hook=_batch_result_fields,
-        parse_float=_BatchFloat,
+        parse_float=parse_number,
         parse_constant=parse_constant,
     )
 
