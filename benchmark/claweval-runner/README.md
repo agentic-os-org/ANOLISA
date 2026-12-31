@@ -1749,6 +1749,9 @@ The task counts once toward `errored` even if all trials omit `error`.
 Phase 2 rejects a task error if any trial records `null` or an empty
 string for `error`. It also rejects a null or empty task error when
 all trials report errors. An omitted field alone leaves the error unknown.
+For batches marked with `"trial_score_sum": "fsum"`, Phase 2 also rejects a
+task error if a trial reports `passed: true` and omits `error`. An explicit
+trial error still overrides a stale pass on that attempt.
 
 If the summary includes `mean_pass_at_1`, Phase 2 checks that a whole
 number of passing trials can produce that rate. In a single task with

@@ -70,6 +70,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_SCRIPT_DIR))
 
 from report_formatting import (
+    count_passed_trials,
     pass_count_bounds,
     pass_estimate_bounds,
     unique_batch_fields,
@@ -440,6 +441,10 @@ def _check_batch_artifacts(
                         if not entry.get("error"):
                             confirmed += entry.get("passed") is True
                             possible += entry.get("passed") is not False
+                elif check_estimates and count_passed_trials(row["trials"]):
+                    # Match analyze.py: a task error cannot fill in a missing
+                    # trial error if that would erase a reported pass.
+                    raise ValueError(f"{row['task_id']}: task error disagrees with trials")
                 if check_estimates:
                     confirmed, possible = pass_estimate_bounds(row, trials, confirmed, possible)
                 pass_ranges.append((confirmed, possible))
