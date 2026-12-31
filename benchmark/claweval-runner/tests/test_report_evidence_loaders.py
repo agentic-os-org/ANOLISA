@@ -922,6 +922,35 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
     assert info["judge_rubric"] == ""
 
 
+@pytest.fixture
+def report_trial(reporter, tmp_path, monkeypatch):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+
+    def report(*events: dict) -> dict:
+        trace.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        original = trace.read_bytes()
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            result = reporter.process_one_trace(str(trace), settings)[1]
+        else:
+            reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+            result = json.loads((reports / "calendar_ab12.json").read_bytes())
+        assert trace.read_bytes() == original
+        return result
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("Invalid trials must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    return report
+
+
 @pytest.mark.parametrize("passed", [True, False])
 @pytest.mark.parametrize(
     ("prefix", "reason"),
@@ -943,42 +972,18 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
     ],
 )
 def test_invalid_trial_overrides_archived_grade(
-    reporter: ModuleType,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    report_trial,
     passed: bool,
     prefix: list[dict],
     reason: str,
 ) -> None:
-    traces = tmp_path / "traces"
-    traces.mkdir()
-    reports = tmp_path / "reports"
-    trace = traces / "calendar_ab12.jsonl"
+    report = report_trial
     grade = {
         "type": "grading_result", "passed": passed, "task_score": 0.9 if passed else 0.2,
         "scores": {"completion": 0.7}, "failure_modes": ["incomplete_answer"],
     }
     end = {"type": "trace_end", "failure_modes": []}
 
-    def report(*events: dict) -> dict:
-        trace.write_text("".join(json.dumps(event) + "\n" for event in events))
-        original = trace.read_bytes()
-        if hasattr(reporter, "process_one_trace"):
-            settings = {
-                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
-                "judge_base_url": "", "judge_model_id": "fixture",
-            }
-            result = reporter.process_one_trace(str(trace), settings)[1]
-        else:
-            reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
-            result = json.loads((reports / "calendar_ab12.json").read_text())
-        assert trace.read_bytes() == original
-        return result
-
-    def unexpected_call(*args: object) -> None:
-        pytest.fail("Invalid trials must not reach the classifier")
-
-    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
     if passed:
         assert report(end, grade)["status"] == "succ"
         # The final end and grade still match the cached report.
@@ -991,3 +996,20 @@ def test_invalid_trial_overrides_archived_grade(
     assert "private detail" not in json.dumps(result)
     if passed:
         assert report(end, grade)["task_score"] == 0.9
+
+
+@pytest.mark.parametrize("kind", ["message", "tool_dispatch", "audit_snapshot", "media_load", "compact"])
+def test_grade_must_cover_latest_execution(report_trial, kind):
+    report = report_trial
+    grade = {"type": "grading_result", "passed": True, "task_score": 0.95, "scores": {}}
+    assert report(grade, {"type": "note"})["status"] == "succ"
+    event = {"type": kind, "message": {"role": "user", "content": "private follow-up"}}
+    end = {"type": "trace_end"}
+    for result in (report(grade, event), report(grade, event, end)):
+        assert result["status"] == "error"
+        assert result["task_score"] == 0
+        assert "after grading_result" in result["failure_reason"][0]["message"]
+        assert "private follow-up" not in json.dumps(result)
+    assert report(dict(grade, passed=False), event)["status"] == "error"
+    fresh = report(grade, event, end, dict(grade, task_score=0.6))
+    assert fresh["status"] == "succ" and fresh["task_score"] == 0.6

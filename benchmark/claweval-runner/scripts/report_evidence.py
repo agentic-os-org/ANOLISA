@@ -227,6 +227,7 @@ def load_grading_result(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Read the last grade and trace end from a single trial."""
     grading = None
+    uncovered = None
     trace_end = None
     missing = object()
     trace_id = missing
@@ -269,8 +270,13 @@ def load_grading_result(
                 evidence_seen = True
             if trace_end is not None and kind in EXECUTION_EVENTS:
                 raise InvalidTrialEvidence(f"{kind} after trace_end at line {number}")
+            # Legacy traces can continue without a trace_end. Only another
+            # grade can cover the additional execution, not a later summary.
             if kind == "grading_result":
                 grading = event
+                uncovered = None
+            elif grading is not None and kind in EXECUTION_EVENTS and uncovered is None:
+                uncovered = f"{kind} after grading_result at line {number}"
             if kind == "trace_end":
                 # Native runs write trace_end even when the loop raises.
                 # Older archives can still contain a grade for that attempt.
@@ -279,6 +285,8 @@ def load_grading_result(
                         f"trace_end.failure_modes records an execution failure at line {number}"
                     )
                 trace_end = event
+    if uncovered is not None:
+        raise InvalidTrialEvidence(uncovered)
     return grading, trace_end
 
 

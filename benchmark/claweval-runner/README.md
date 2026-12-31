@@ -1958,6 +1958,11 @@ A trial can receive another grade after `trace_end`. If execution continues
 after that marker, both commands report an error instead of reusing the
 grade. Check the event order against the original archive before retrying.
 
+In older traces without an end marker, a message, tool dispatch, audit
+snapshot, media load or compaction after the last grade makes that grade
+stale. Both reports mark the trial as an error even if a summary follows.
+Finish the trial and grade it again before regenerating the reports.
+
 When present, `trace_start.task_id` must match the task ID in the filename.
 For example, `calendar_week_ab12.jsonl` expects `calendar_week`. A mismatch
 marks that trial as an error before either script reuses a score or requests
