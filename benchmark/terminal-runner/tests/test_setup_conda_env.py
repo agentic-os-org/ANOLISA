@@ -81,5 +81,29 @@ class SetupCondaEnvDetectionTests(unittest.TestCase):
         self.assertEqual(log, "", f"must not call conda create on list failure: {log!r}")
 
 
+
+    def test_numeric_env_names_compare_as_strings(self) -> None:
+        listing = (
+            "# conda environments:\n"
+            "1  /opt/conda/envs/1\n"
+            "3.1  /opt/conda/envs/3.1\n"
+        )
+        for requested, expect_create in (
+            ("01", True),
+            ("3.10", True),
+            ("1.0", True),
+            ("00", True),
+            ("1", False),
+            ("3.1", False),
+        ):
+            with self.subTest(requested=requested):
+                result, log = self._run_block(requested, listing)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if expect_create:
+                    self.assertIn(f"create -y -n {requested} python=3.12", log)
+                else:
+                    self.assertEqual(log, "", f"must reuse exact numeric env, got: {log!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
