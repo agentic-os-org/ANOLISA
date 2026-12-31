@@ -73,7 +73,6 @@ L4_CAPTURE_TOOL_RESULTS=${L4_CAPTURE_TOOL_RESULTS:-1}
 CAPTURE_FLAGS=()
 [ "$L4_CAPTURE_TOOL_RESULTS" = "1" ] && CAPTURE_FLAGS=(--log-messages)
 SWEEP=$W/out/repeat-$L4_REPEAT
-SUMMARY=$SWEEP/sweep-summary.txt
 
 # The workspace's private environment (see remote_setup.sh ISOLATION and
 # l4_env.sh): openclaw's config and profile symlinks, tokenless' stats and stash,
@@ -102,7 +101,15 @@ export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 # the arm aborts -- which the dry run surfaces before any tokens are spent.
 BINCACHE_ROOT=$W/headroom-bincache
 
-mkdir -p "$LOG" "$SWEEP"
+# 预检也会重写模型时间戳并清理代理日志和缓存，不能复用正式实验的目录。
+if [ "${L4_DRY_RUN:-0}" = 1 ]; then
+    SWEEP=$(mktemp -d "$W/dry-run.XXXXXXXX") || exit 1
+    LOG=$SWEEP/logs
+    BINCACHE_ROOT=$SWEEP/headroom-bincache
+    echo "[sweep] dry-run diagnostics: $SWEEP"
+fi
+SUMMARY=$SWEEP/sweep-summary.txt
+mkdir -p "$LOG" "$SWEEP" || exit 1
 
 die() { echo "[sweep] FATAL: $*" >&2; exit 1; }
 note() { echo "[sweep] $*" | tee -a "$SUMMARY"; }

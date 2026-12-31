@@ -98,6 +98,12 @@ L4_ARMS=a,b,c L4_COST_CAP=300 bash "$SCRIPTS/run_pilot.sh"
 L4_EVAL_REPEATS=1 L4_EVAL_ARMS="a b c" bash "$SCRIPTS/evaluate_all.sh"
 ```
 
+Each dry run prints its own diagnostics directory under
+`$L4_REMOTE_WORK/dry-run.XXXXXXXX`. Check that directory for the summary,
+model timestamps, proxy logs and activation cache, including on failure.
+Repeating the check leaves the billed sweep's files in place. Remove old
+diagnostics when you no longer need them.
+
 Keep the pilot terminal connected, or launch the pilot itself with `setsid nohup`
 and retain its PID for cancellation. TERM/INT and normal exit reap the detached
 sweep process group; exit 2 means unreliable metering and exit 3 means the cap

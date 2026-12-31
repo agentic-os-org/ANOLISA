@@ -3111,3 +3111,68 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+@pytest.mark.parametrize("arm", ["a", "c"])
+def test_dry_run_preserves_collected_evidence(tmp_path: Path, arm: str) -> None:
+    work = tmp_path / "host1"
+    work.mkdir()
+    (work / "anolisa").symlink_to(TOKENLESS.parents[1], target_is_directory=True)
+    (work / "l4_instances.txt").write_text("case\n")
+    (work / "prompts").mkdir()
+    (work / "prompts/case").write_text("prompt")
+    cfg = json.loads((SCRIPTS.parent / "configs/arm-a-baseline.json").read_bytes())
+    alias = cfg["agents"]["defaults"]["model"]["primary"].split("/", 1)[-1]
+    response = json.dumps({"data": [{"id": alias, "created": 1}]})
+    for name, body in {
+        "home/.local/bin/curl": f"case $* in *127.0.0.1*) exit 1;; esac\ncat >/dev/null\necho '{response}'",
+        "venv-headroom/bin/headroom": "exit 1",
+        "venv-swe/bin/swe-runner": 'touch "$HOME/runner-called"; exit 1',
+    }.items():
+        binary = work / name
+        binary.parent.mkdir(parents=True)
+        binary.write_text(f"#!/bin/sh\n{body}\n")
+        binary.chmod(0o755)
+
+    original = {
+        "out/repeat-1/sweep-summary.txt": (
+            "[sweep] sweep repeat=1 arms=a instances=1\n"
+            "[sweep] all arms produced evidence-backed results\n"
+        ),
+        "out/repeat-1/model-created.before.json": "original timestamp",
+        "logs/proxy_c.repeat1.requests.jsonl": "original request",
+        "logs/proxy_c.repeat1.log": "original log",
+        "headroom-bincache/repeat1-arm-c/proof": "original activation",
+    }
+    for name, text in original.items():
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "remote_run.sh")],
+        env={
+            "PATH": os.environ["PATH"],
+            "L4_REMOTE_WORK": str(work),
+            "L4_DRY_RUN": "1",
+            "L4_ARMS": arm,
+            "DASHSCOPE_API_KEY": "fixture",
+            "L4_PROXY_LAUNCH_TRIES": "1",
+            "L4_PROXY_READY_SECS": "1",
+        },
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    if arm == "a":
+        assert result.returncode == 0, result.stderr
+        assert "dry-run complete" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "proxy for arm c never became ready" in result.stdout
+    assert not (work / "home/runner-called").exists()
+    for name, text in original.items():
+        assert (work / name).read_text() == text
+    assert not (work / "out/repeat-1" / f"arm-{arm}").exists()
+    assert not (work / "eval").exists()
+    diagnostics, = work.glob("dry-run.*")
+    assert str(diagnostics) in result.stdout
+    assert "DRY RUN" in (diagnostics / "sweep-summary.txt").read_text()
