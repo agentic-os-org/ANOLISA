@@ -307,7 +307,8 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 单实例结果文件必须严格落在 `<output>/run/results/` 目录内。写入结果或更新
 `run/preds.json` 之前，runner 会以 `ValueError` 校验 `instance_id`——拒绝空白、
 首尾含空格、Unicode 控制字符、反斜杠、绝对路径或 Windows 盘符路径、空或纯空白
-斜杠路径段、`.` / `..` 越界段、以点结尾的路径段以及 Windows 保留设备名，并拒绝 `results/`、嵌套父目录或目标 JSON
+斜杠路径段、`.` / `..` 越界段、以点或空格结尾的路径段以及 Windows 保留设备名
+（包括 `CON .txt` 这类 Windows 仍会解析为设备的写法），并拒绝 `results/`、嵌套父目录或目标 JSON
 文件上的符号链接与目录联接。标准 SWE-bench ID（如 `django__django-11099`、
 `foo.bar-1_2`）以及相对斜杠命名空间 ID（如 `team/project/case-1`）继续受支持；
 续跑扫描嵌套目录时，也会忽略保存的 `instance_id` 无法精确对应到该相对路径的文件。
@@ -614,8 +615,12 @@ OpenClaw profile、session 和 sandbox agent。
 只有原始实例 ID 完全匹配时，`--redo` 才会替换原有 profile。
 可在 `run_metadata.json` 的 `openclaw_profile_dirs` 中查看实际路径。
 适配器在拉取 Docker 镜像或准备工作区前会校验 `instance_id`，无效时抛出 `ValueError`：
-拒绝首尾含空白字符的未裁剪 ID，要求至少含一个字母或数字，且不能含控制字符或以正斜杠、
-反斜杠分隔的独立 `.` 或 `..` 路径段。`org/repo__1` 和 `.v1-test` 等 ID 仍然有效。
+拒绝首尾含空白字符的未裁剪 ID，要求至少含一个字母或数字，且不能含控制字符、Windows
+保留设备名（包括 `CON .txt` 这类扩展名前带空格的写法）或以正斜杠、反斜杠分隔的独立
+`.` 或 `..` 路径段；以空格结尾的路径段也会被拒绝。`org/repo__1` 和 `.v1-test` 等 ID
+仍然有效，以点结尾的 ID 仍通过防冲突的 profile 分配继续可用。OpenClaw 产物路径辅助
+函数不会为 Windows 设备名、以点结尾的路径段或 Unicode `Cc` 控制字符（含 C1 字符）
+返回路径。
 
 `OpenClawAdapter` 在初始化时也会校验 `cli_path`，无效时直接抛出 `ValueError`：
 拒绝空白值、控制字符（含 Unicode `Cc`）、单独的 `~`、带末尾分隔符或 `.`/`..` 的目录路径，
@@ -893,7 +898,7 @@ swe-runner evaluate \
 `evaluate` 也会在创建评估日志和预测快照之前校验参数：`--workers`（`>= 1`）、
 `--timeout`（`> 0`）、`--cache-level`（`none`/`base`/`env`/`instance`）、
 非空 `--subset`/`--split`、单层路径形式的 `--run-id`（不含路径分隔符、
-`..`、末尾的点、Windows 保留设备名或首尾空白），以及 `--namespace`（`none` 表示本地构建，或包含可选
+`..`、末尾的点或空格、含 `CON .txt` 写法的 Windows 保留设备名或首尾空白），以及 `--namespace`（`none` 表示本地构建，或包含可选
 registry `host[:port]` 与全小写 repository 路径段的合法 Docker 镜像命名空间）。
 
 评测时，命名空间中取值为 1 到 65535 的十进制端口会保留原写法，包括前导零

@@ -430,7 +430,7 @@ class EvaluationConfig(BaseModel):
         if invalid or candidate is None or candidate.is_absolute() or candidate.name != value or len(candidate.parts) != 1:
             raise ValueError(
                 "must be a single path component without separators, surrounding whitespace, "
-                "trailing dots, or Windows-reserved names"
+                "trailing dots or spaces, or Windows-reserved names"
             )
         return value
 

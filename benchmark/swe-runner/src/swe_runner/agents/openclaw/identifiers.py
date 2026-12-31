@@ -20,6 +20,8 @@ import hashlib
 import re
 import uuid
 
+from swe_runner.common.path_validation import is_windows_reserved_name
+
 _MAX_SESSION_COMPONENT_BYTES = 200
 _MAX_AGENT_ID_LENGTH = 63
 _AGENT_ID_DIGEST_LENGTH = 8
@@ -50,6 +52,10 @@ def safe_session_component(value: str) -> str:
     safe = "".join(chars).strip("-._")
     if not safe:
         return "instance"
+    if is_windows_reserved_name(safe):
+        # Prefixing keeps the stem before any extension away from device names.
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+        safe = f"{digest}-{safe}"
     return _bounded_session_component(safe, value)
 
 

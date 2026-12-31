@@ -339,7 +339,8 @@ writing a result or mutating `run/preds.json`, the runner validates
 `instance_id` with `ValueError`—rejecting blank or untrimmed values, Unicode
 control characters, backslashes, absolute or Windows drive-qualified paths,
 empty or whitespace-only slash segments, `.` or `..` traversal segments,
-segments ending with a dot, and Windows-reserved device names—and
+segments ending with a dot or space, and Windows-reserved device names
+(including forms such as `CON .txt` that Windows still resolves to a device)—and
 refuses symlinks or junctions at `results/`, nested parent directories, or the
 target JSON file. Standard SWE-bench IDs (for example `django__django-11099` or
 `foo.bar-1_2`) and relative slash-namespaced IDs (for example
@@ -696,8 +697,12 @@ ownership already occupies the path. Only an exact instance ID match allows
 in `run_metadata.json`. Before pulling Docker images or setting up workspaces,
 the adapter validates each `instance_id` with `ValueError`: it rejects untrimmed
 IDs (leading or trailing whitespace), requires at least one letter or digit, and
-rejects control characters and standalone `.` or `..` segments separated by
-either slash or backslash. IDs such as `org/repo__1` and `.v1-test` remain valid.
+rejects control characters, Windows-reserved device names (including trailing
+spaces before an extension, such as `CON .txt`), and standalone `.` or `..`
+segments separated by either slash or backslash. IDs such as `org/repo__1` and
+`.v1-test` remain valid, and trailing-dot IDs continue to allocate collision-safe
+profiles. OpenClaw artifact helpers return no path for Windows device names,
+trailing-dot segments, or Unicode `Cc` controls (including C1 characters).
 
 `OpenClawAdapter` also validates `cli_path` on initialization with `ValueError`,
 rejecting blank values, control characters (including Unicode `Cc`), bare `~`,
@@ -1067,7 +1072,8 @@ Evaluation rejects overflow before replacing the normalized predictions.
 `evaluate` also validates `--workers` (`>= 1`), `--timeout` (`> 0`),
 `--cache-level` (`none`, `base`, `env`, `instance`), non-empty `--subset` and
 `--split`, single-component `--run-id` values (no path separators, `..`,
-trailing dots, Windows-reserved device names, or surrounding whitespace), and `--namespace` (`none` for local builds, or a
+trailing dots or spaces, Windows-reserved device names including `CON .txt`
+forms, or surrounding whitespace), and `--namespace` (`none` for local builds, or a
 valid Docker image namespace with an optional registry `host[:port]` and
 lowercase repository path segments) before creating evaluation logs or
 prediction snapshots.
