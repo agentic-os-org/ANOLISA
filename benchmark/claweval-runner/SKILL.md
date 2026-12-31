@@ -86,3 +86,13 @@ before it can send a request to the default endpoint.
 
 See the [credential validation contract](references/credential-validation-contract.md)
 for blank values, diagnostics and recovery steps.
+
+# ClawEval batch score and wall-time validation
+
+Resumed `task_score` values and aggregated valid-trial scores must be finite
+numbers between 0 and 1; single-trial dimension scores use the same range.
+Resume stops before pending work on an out-of-range recorded score, and batch
+aggregation rejects an out-of-range fresh score before publishing reports.
+Retained wall-time totals and final summary totals must stay finite: an
+overflowing retained total stops resume, and summary publication rejects a
+non-finite total instead of writing `Infinity`.

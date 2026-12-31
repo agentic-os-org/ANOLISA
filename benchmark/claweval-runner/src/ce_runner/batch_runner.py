@@ -438,6 +438,7 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
     fields = ["wall_time_s"]
     if trials == 1:
         fields.extend(("completion", "robustness", "communication", "safety"))
+    wall_time_total = 0.0
     for entry in entries:
         trial = entry["trial"]
         source = f"task {entry['task_id']!r}, trial {trial['trial']}"
@@ -459,6 +460,12 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
                 valid = False
             if not valid or (key == "wall_time_s" and value < 0):
                 raise ValueError(f"{source}: invalid {key}")
+            if key == "wall_time_s":
+                wall_time_total += value
+            elif not 0 <= value <= 1:
+                raise ValueError(f"{source}: invalid {key}")
+    if not math.isfinite(wall_time_total):
+        raise ValueError("retained wall_time_s total overflow")
 
 
 def run_batch(
@@ -1531,6 +1538,9 @@ def _finish_batch(
             tasks_with_pass += 1
         if score.passes == len(attempts):
             n_pass_hat_1 += 1
+
+    if not math.isfinite(total_wall_time):
+        raise ValueError("total wall_time_s overflow")
 
     # Graders can finish in any order. Sum unrounded means before rounding once.
     avg_score_final = math.fsum(task_means) / len(task_means) if task_means else 0.0

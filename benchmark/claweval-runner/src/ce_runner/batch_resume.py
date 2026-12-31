@@ -287,6 +287,16 @@ def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
     )
 
 
+def _is_unit_score(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and 0 <= value <= 1
+    except OverflowError:
+        # An integer beyond float range is not a usable score.
+        return False
+
+
 def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: str) -> None:
     """Reject a recorded trial whose outcome fields carry the wrong type.
 
@@ -294,6 +304,8 @@ def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: s
     as the string ``"false"`` slipped through as a truthy value and was counted
     as a pass, inflating pass@k on resume; a ``null`` ``task_score`` instead
     broke average-score aggregation only after other tasks had already run.
+    Scores outside the grader's 0..1 range could publish impossible averages
+    or overflow aggregation, so validate the range before selecting retries.
     Validate the error marker here too, before its truth value determines
     which trials are retried.
     """
@@ -312,17 +324,10 @@ def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: s
             )
     if "task_score" in trial:
         score = trial["task_score"]
-        valid = not isinstance(score, bool) and isinstance(score, (int, float))
-        if valid:
-            try:
-                valid = math.isfinite(score)
-            except OverflowError:
-                # An integer beyond float range is not a usable score.
-                valid = False
-        if not valid:
+        if not _is_unit_score(score):
             raise ValueError(
-                f"{source}: expected finite numeric 'task_score' for task {task_id!r}, "
-                f"got {score!r}"
+                f"{source}: expected finite numeric 'task_score' between 0 and 1 "
+                f"for task {task_id!r}, got {score!r}"
             )
 
 
@@ -911,6 +916,13 @@ def aggregate_trials(
         trials.sort(key=lambda t: t.get("trial", 0))
         n = len(trials)
         valid = [t for t in trials if not t.get("error")]
+        for trial in valid:
+            score = trial.get("task_score", 0.0)
+            if not _is_unit_score(score):
+                raise ValueError(
+                    f"task {tid!r}, trial {trial.get('trial')}: expected finite "
+                    f"numeric 'task_score' between 0 and 1, got {score!r}"
+                )
         c = sum(1 for t in valid if t.get("passed"))
         # The batch mean uses raw scores, while the pass cutoff uses the published value.
         # Ordinary sum can put the same trials on opposite sides of a

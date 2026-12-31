@@ -56,3 +56,11 @@ Both readers therefore accept the same BOM-prefixed records.
 | Grader failed (`rc != 0`) and the trace file identity is unchanged | A leftover grade in that same file is ignored; only a rewritten file (new `st_dev`/`st_ino`) can supply a grade. |
 | Grader timed out (`subprocess.TimeoutExpired`) | Keeps `grader_<stem>.err.log` with a timeout diagnostic line; returns all-zero scores with `passed: False` and `error: grader_timeout_after_<N>s`, preserving `trace_end` token counts only when the original trace file identity is unchanged (ignoring any pre-grade `grading_result`). |
 | Trace replaced mid-grade (`st_dev`/`st_ino` changed) | The new file is read against the expected trace id and grading attempt id. |
+
+## Batch score validation
+
+`_read_grading_scores()` accepts any finite `task_score` so trace replay can
+inspect raw events. Batch resume rejects recorded `task_score` values outside
+0..1 before pending trials, and `batch_resume.aggregate_trials()` rejects valid
+trial scores outside that range before reports are published. Single-trial
+dimension scores use the same 0..1 range on resume.
