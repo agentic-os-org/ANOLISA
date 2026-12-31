@@ -133,6 +133,8 @@ sudo iptables -I INPUT -p tcp --dport 22 -j ACCEPT
 sudo iptables -I INPUT 2 -p tcp --dport 443 -j ACCEPT
 ```
 
+规则从上到下匹配，命中 `ACCEPT`、`DROP` 或 `REJECT` 后不再检查后面的规则。链中已有匹配同一流量的规则时，追加到末尾的规则不会生效，应插入到它前面。
+
 ### 删除规则
 
 ```bash
@@ -208,30 +210,32 @@ iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null ||
 
 ### 限制特定 IP
 
+本节到“限制连接数”的示例都插入到链开头，排在已有的放行规则和末尾的丢弃规则之前。插入后用 `iptables -L INPUT -n --line-numbers` 核对顺序。
+
 ```bash
 # 允许特定 IP
-iptables -A INPUT -s 192.168.1.100 -j ACCEPT
+iptables -I INPUT 1 -s 192.168.1.100 -j ACCEPT
 
 # 允许 IP 段
-iptables -A INPUT -s 192.168.1.0/24 -j ACCEPT
+iptables -I INPUT 1 -s 192.168.1.0/24 -j ACCEPT
 
-# 拒绝特定 IP
-iptables -A INPUT -s 10.0.0.100 -j DROP
+# 拒绝特定 IP，已建立的连接也会中断，不要填当前 SSH 客户端的地址
+iptables -I INPUT 1 -s 10.0.0.100 -j DROP
 ```
 
 ### 限制特定端口的源 IP
 
 ```bash
 # 仅允许内网访问 MySQL
-iptables -A INPUT -p tcp -s 192.168.1.0/24 --dport 3306 -j ACCEPT
-iptables -A INPUT -p tcp --dport 3306 -j DROP
+iptables -I INPUT 1 -p tcp -s 192.168.1.0/24 --dport 3306 -j ACCEPT
+iptables -I INPUT 2 -p tcp --dport 3306 -j DROP
 ```
 
 ### 限制连接数
 
 ```bash
-# 限制每个 IP 最多 10 个并发连接
-iptables -A INPUT -p tcp --dport 80 -m connlimit --connlimit-above 10 -j DROP
+# 限制每个 IP 最多 10 个并发连接，只拒绝超出的新连接
+iptables -I INPUT 1 -p tcp --syn --dport 80 -m connlimit --connlimit-above 10 -j DROP
 ```
 
 ---
@@ -370,9 +374,15 @@ sudo systemctl start firewalld
 
 ### 记录日志
 
+“基础服务器配置”已包含日志规则。其他情况下，日志规则要排在末尾的丢弃规则之前，否则不会记录。
+
 ```bash
-# 记录被丢弃的数据包
+# 只靠默认策略丢弃时，追加到末尾
 iptables -A INPUT -j LOG --log-prefix "iptables DROP: " --log-level 4
+
+# 末尾已有丢弃规则时，先查它的行号，再插入到该位置（以第 7 行为例）
+iptables -L INPUT -n --line-numbers
+iptables -I INPUT 7 -j LOG --log-prefix "iptables DROP: " --log-level 4
 ```
 
 查看日志：
