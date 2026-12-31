@@ -1,10 +1,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
 use serde::{Deserialize, Serialize};
 
 use super::base::SessionBase;
@@ -13,7 +16,7 @@ use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::ns::MountPoint;
 
-const SCRATCH_DIR: &str = "scratch";
+pub(super) const SCRATCH_DIR: &str = "scratch";
 const META_FILE: &str = "meta.toml";
 const LOG_FILE: &str = "log.jsonl";
 
@@ -50,6 +53,11 @@ pub struct SessionLogService {
     base: SessionBase,
     /// `<anchored base>/<sid>` — the path every filesystem operation uses.
     root: PathBuf,
+    /// Anchored `O_PATH | O_DIRECTORY` handle on `<base>/<sid>` so
+    /// `resolve_in_scratch` and `promote` resolve `scratch/...` through
+    /// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and refuse any
+    /// symlink replacement of `scratch` or its descendants.
+    root_dir: File,
     /// `<display base>/<sid>` — the same directory by the name an operator
     /// recognises. Reporting only.
     display_root: PathBuf,
@@ -110,7 +118,13 @@ impl SessionLogService {
         // one step where a swapped pathname would matter most, and the one
         // that can be done without touching the pathname at all.
         base.mkdir_child(sid.as_str(), 0o700)?;
-        std::fs::create_dir_all(&scratch)?;
+        let root_dir = crate::safe_fs::open_in_root(
+            base.as_fd(),
+            Path::new(sid.as_str()),
+            OFlag::O_PATH | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )?;
+        crate::safe_fs::create_dir_all_safe(root_dir.as_fd(), Path::new(SCRATCH_DIR))?;
         // Enforce 0700 on session root so only the owner can read
         // meta.toml (owner_user_id, agent_id, mount_ns) and log.jsonl
         // (per-tool-call path/bytes/errors). ULID session ids provide
@@ -172,6 +186,7 @@ impl SessionLogService {
             sid,
             base,
             root,
+            root_dir,
             display_root,
             scratch,
             log_path,
@@ -214,6 +229,11 @@ impl SessionLogService {
 
     pub fn scratch_root(&self) -> &Path {
         &self.scratch
+    }
+
+    /// Anchored directory descriptor for `<base>/<sid>`.
+    pub(crate) fn root_fd(&self) -> BorrowedFd<'_> {
+        self.root_dir.as_fd()
     }
 
     pub fn log_path(&self) -> &Path {
@@ -317,19 +337,28 @@ impl SessionLogService {
         mount: &MountPoint,
         max_bytes: u64,
     ) -> Result<u64> {
-        use std::os::fd::AsFd;
-        use std::path::Path;
-
-        let src = super::paths::resolve_in_scratch(self, src_in_scratch)?;
-        if !src.exists() {
-            return Err(MemoryError::NotFound(src_in_scratch.into()));
-        }
-        if !src.is_file() {
+        let _src = super::paths::resolve_in_scratch(self, src_in_scratch)?;
+        let src_rel = Path::new(SCRATCH_DIR).join(src_in_scratch);
+        let mut src_file = crate::safe_fs::open_in_root(
+            self.root_fd(),
+            &src_rel,
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            MemoryError::NotFound(_) => MemoryError::NotFound(src_in_scratch.into()),
+            MemoryError::PathOutsideMount(_) => {
+                MemoryError::PathOutsideMount(src_in_scratch.into())
+            }
+            other => other,
+        })?;
+        let src_meta = src_file.metadata()?;
+        if !src_meta.is_file() {
             return Err(MemoryError::InvalidArgument(format!(
                 "scratch path '{src_in_scratch}' is not a file"
             )));
         }
-        let src_size = std::fs::metadata(&src)?.len();
+        let src_size = src_meta.len();
         if src_size > max_bytes {
             return Err(MemoryError::InvalidArgument(format!(
                 "scratch file '{src_in_scratch}' is {} bytes, exceeds promote limit of {} bytes",
@@ -337,16 +366,10 @@ impl SessionLogService {
             )));
         }
 
-        let dst = crate::ns::paths::resolve_for_create(mount, dst_in_store)?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Route the destination through safe_fs: openat2(O_CREAT|O_EXCL)
-        // gives us atomic "create new under sandbox" semantics, closing
-        // both the symlink-TOCTOU and the exists()-then-write race.
-        let rel = crate::ns::paths::relative_to_mount(mount, &dst);
-        let content = std::fs::read(&src)?;
+        let mut content = Vec::new();
+        (&mut src_file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut content)?;
         // Defense-in-depth: re-check size after read. The file may have grown
         // between the metadata check and this read (TOCTOU window).
         if content.len() as u64 > max_bytes {
@@ -356,6 +379,19 @@ impl SessionLogService {
                 max_bytes
             )));
         }
+
+        let dst = crate::ns::paths::resolve_for_create(mount, dst_in_store)?;
+        let rel = crate::ns::paths::relative_to_mount(mount, &dst);
+        if let Some(parent) = Path::new(&rel)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            crate::safe_fs::create_dir_all_safe(mount.root_fd.as_fd(), parent)?;
+        }
+
+        // Route the destination through safe_fs: openat2(O_CREAT|O_EXCL)
+        // gives us atomic "create new under sandbox" semantics, closing
+        // both the symlink-TOCTOU and the exists()-then-write race.
         let bytes =
             crate::safe_fs::write_create_new(mount.root_fd.as_fd(), Path::new(&rel), &content)?;
         Ok(bytes)
@@ -366,6 +402,7 @@ impl SessionLogService {
         match action {
             EndAction::Keep => Ok(()),
             EndAction::Discard => {
+                drop(self.root_dir);
                 if self.root.exists() {
                     std::fs::remove_dir_all(&self.root)?;
                 }
