@@ -25,9 +25,40 @@ _WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
 )
 
 
+_WINDOWS_INVALID_CHARS = frozenset('<>"|?*')
+
+
 def _final_component(raw: str) -> str:
     path = PureWindowsPath(raw) if os.name == "nt" else PurePosixPath(raw)
     return path.name
+
+
+def _has_drive_prefix(component: str) -> bool:
+    if len(component) < 2:
+        return False
+    if not component[0].isalpha():
+        return False
+    return component[1] == ":"
+
+
+def _windows_reserved_stem(component: str) -> str:
+    candidate = component
+    if _has_drive_prefix(candidate):
+        candidate = candidate[2:]
+    if ":" in candidate:
+        candidate = candidate.split(":", 1)[0]
+    if "." in candidate:
+        candidate = candidate.split(".", 1)[0]
+    return candidate.rstrip(" .")
+
+
+def _has_forbidden_windows_chars(component: str) -> bool:
+    for character in component:
+        if ord(character) < 0x20 or ord(character) == 0x7F:
+            return True
+        if character in _WINDOWS_INVALID_CHARS:
+            return True
+    return False
 
 
 def _invalid_windows_component(raw: str) -> bool:
@@ -36,7 +67,11 @@ def _invalid_windows_component(raw: str) -> bool:
         return False
     if component.endswith("."):
         return True
-    return component.split(".", 1)[0].upper() in _WINDOWS_RESERVED_DEVICE_NAMES
+    if _has_forbidden_windows_chars(component):
+        return True
+    if ":" in component and not _has_drive_prefix(component):
+        return True
+    return _windows_reserved_stem(component).upper() in _WINDOWS_RESERVED_DEVICE_NAMES
 
 
 def validate_windows_path_component(raw: str, *, label: str) -> None:
