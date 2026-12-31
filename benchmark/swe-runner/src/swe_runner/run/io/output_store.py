@@ -25,6 +25,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -100,13 +101,22 @@ def _read_predictions(source: TextIO) -> Any:
             duplicates = True
         return fields
 
-    nonfinite = False
+    nonfinite = lossy = False
 
     def checked_number(raw: str) -> float:
-        nonlocal nonfinite
+        nonlocal nonfinite, lossy
         number = float(raw)
         if not math.isfinite(number):
             nonfinite = True
+        else:
+            # Compare the decimal value json.dump would emit. Decimal(number)
+            # would reject ordinary round trips such as 0.1.
+            try:
+                if Decimal(raw) != Decimal(repr(number)):
+                    lossy = True
+            except InvalidOperation:
+                # Exponents outside Decimal's range can still decode to float zero.
+                lossy = True
         return number
 
     decoder = json.JSONDecoder(
@@ -129,9 +139,9 @@ def _read_predictions(source: TextIO) -> Any:
                 return ""
 
     def decode() -> tuple[Any, int]:
-        nonlocal nonfinite
-        # An overflowing mantissa may still acquire an exponent on the next read.
-        nonfinite = False
+        nonlocal nonfinite, lossy
+        # A partial mantissa may still acquire an exponent on the next read.
+        nonfinite = lossy = False
         try:
             return decoder.raw_decode(buffer, pos)
         except json.JSONDecodeError:
@@ -167,6 +177,11 @@ def _read_predictions(source: TextIO) -> Any:
         if nonfinite:
             raise RunResumeError(
                 f"{_PREDICTIONS_FILE} contains a non-finite number. Restore it or use a new --output directory."
+            )
+        if lossy:
+            raise RunResumeError(
+                f"{_PREDICTIONS_FILE} would lose numeric precision on update. "
+                "Check saved decimal values or use a new --output directory."
             )
         return item
 

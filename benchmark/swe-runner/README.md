@@ -600,6 +600,11 @@ limits, the runner preserves the file and stops. Check the indicated file
 or select a new output directory before retrying. This also applies to
 non-finite values, including numbers such as `1e400` that overflow on read.
 Otherwise appending a prediction could turn the file into invalid JSON.
+The same guard protects saved decimal values that would change on rewrite.
+For example, appending a case would silently turn `1e-400` into zero and
+`9007199254740993.0` into `9007199254740992.0` in an older case's metadata.
+Ordinary decimals such as `0.1` and equivalent forms such as `1.2300`
+remain valid. Keep exact identifiers as strings or JSON integers.
 
 By default, resume skips instances with readable results. Each new result
 stores the dataset row hash (`row_sha256`) alongside the outcome. An

@@ -38,6 +38,35 @@ def test_nonfinite_prediction_preserves_history(tmp_path: Path, number: str) -> 
     assert store.predictions_path.read_bytes() == original
 
 
+@pytest.mark.parametrize("number", ["9007199254740993.0", "0.10000000000000001", "-1e-400", "1e-99999999999999999999"])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_lossy_prediction_update_preserves_history(tmp_path: Path, number: str, as_list: bool) -> None:
+    store = RunOutputStore(tmp_path)
+    prior = '{"instance_id":"old","model_patch":"p","metrics":[' + number + ']}'
+    other = '{"instance_id":"other","model_patch":"q"}'
+    payload = f'[{prior},{other}]' if as_list else f'{{"old":{prior},"other":{other}}}'
+    original = payload.encode()
+    store.predictions_path.write_bytes(original)
+    new = Prediction(instance_id="new", model_name_or_path="test", model_patch="patch")
+
+    with pytest.raises(RunResumeError, match="preds.json.*precision"):
+        store.check_resume("test")
+    with pytest.raises(RunResumeError, match="preds.json.*precision"):
+        store.write_prediction(new)
+    with pytest.raises(RunResumeError, match="preds.json.*precision"):
+        store._remove_prediction("other")
+    assert store.predictions_path.read_bytes() == original
+
+
+def test_prediction_update_allows_round_trip_decimals(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_bytes(b'{"old":{"metrics":[0.1,1.2300,15e-2,9007199254740993]}}')
+    store.write_prediction(Prediction(instance_id="new", model_name_or_path="test", model_patch="patch"))
+    saved = json.loads(store.predictions_path.read_bytes())
+    assert saved["old"]["metrics"] == [0.1, 1.23, 0.15, 9007199254740993]
+    assert "new" in saved
+
+
 def test_prediction_exponent_can_follow_a_chunk_boundary(tmp_path: Path) -> None:
     store = RunOutputStore(tmp_path)
     # The mantissa alone overflows, but the exponent in the next read makes it finite.
