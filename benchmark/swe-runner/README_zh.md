@@ -124,7 +124,8 @@ swe-runner analyze-traces \
 swe-runner
 ├── run             运行实例并生成 patch
 ├── evaluate        调用 SWE-bench 官方 evaluator
-└── analyze-traces  补录 trace 并导出 CSV
+├── analyze-traces  补录 trace 并导出 CSV
+└── matched-usage   按共同用例比较模型用量
 ```
 
 ## `swe-runner run`
@@ -950,6 +951,33 @@ swe-runner evaluate --namespace none
 | `--cache-level` | `env` | Docker 缓存级别：`none` / `base` / `env` / `instance` |
 | `--namespace` | `swebench` | 合法 Docker 镜像命名空间（可选 registry `host[:port]` 与全小写 repository 路径段）；`none` 表示本地构建 |
 | `--verbose, -v` | `false` | 写入 DEBUG 级别日志 |
+
+## `swe-runner matched-usage`
+
+估算每个任务执行一次的平均用量时，可以在同一个轨迹目录中选择两个或更多模型。
+命令读取 `<用例>/trace*.json`，向标准输出写入 JSON，保留原始轨迹与现有 CSV。
+
+```bash
+swe-runner matched-usage --trace-root ./traces --model A --model B
+```
+
+按 `trace_model_summary.csv` 中显示的完整模型名选择，组合名称也需完整填写。
+名称须非空且互不重复。找不到指定模型或没有共同用例时，命令向标准错误输出原因，退出码为 1。
+
+命令先对每个模型在同一用例上的多次执行求平均，再让各共同用例等权参与平均。
+例如 A 在小用例上每次用 110 个 token，在大用例上每次用 1,100 个，
+即使小用例跑了 9 次，等权均值仍为 605。若 B 在这两个用例上分别用 100 和 1,000 个，
+其均值为 550。现有 CSV 仍按执行次数统计。
+
+- `coverage` 给出各模型在匹配前的用例数和执行次数。
+- `common_cases` 给出所有所选模型都覆盖的用例数。
+- `metrics` 包含 `input_tokens`、`output_tokens`、`total_tokens` 和 `steps`。
+  各指标分别列出参与统计的用例数 `cases` 和各模型的均值 `means`。
+  仅在最后舍入，结果为保留两位小数的字符串。没有符合条件的用例时，均值为 `null`。
+
+同一用例中，每个所选模型都要有该指标的有效样本，这个用例才会计入该项统计。
+总 token 数要求输入和输出来自同一次执行。计数规则沿用 `analyze-traces`，
+缺失或空白的计数按零处理。评估补丁是否通过仍需查看判分结果。
 
 ## `swe-runner analyze-traces`
 

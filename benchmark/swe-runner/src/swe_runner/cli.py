@@ -38,6 +38,7 @@ from swe_runner.evaluation import EvaluationError, PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
 from swe_runner.run.io.output_store import ResultScanError, RunResumeError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
+from swe_runner.trace_extraction.matched_usage import matched_usage
 
 app = typer.Typer(
     name="swe-runner",
@@ -234,6 +235,20 @@ def evaluate(
     except (CommandUsageError, EvaluationError, PredictionInputError, ValueError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
+
+
+@app.command("matched-usage")
+def report_matched_usage(
+    trace_root: str = typer.Option(..., "--trace-root", help="Directory containing recorded case traces."),
+    model: list[str] = typer.Option(..., "--model", help="Exact model label. Repeat for each model to compare."),
+) -> None:
+    """Print mean tokens and steps per shared case as JSON."""
+    try:
+        report = matched_usage(trace_root, model)
+    except (ExtractionError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
 
 
 @app.command("analyze-traces")

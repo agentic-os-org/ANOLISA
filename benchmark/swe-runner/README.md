@@ -128,7 +128,8 @@ swe-runner analyze-traces \
 swe-runner
 ├── run             Run instances and generate patches
 ├── evaluate        Run the official SWE-bench evaluator
-└── analyze-traces  Collect traces and export CSV reports
+├── analyze-traces  Collect traces and export CSV reports
+└── matched-usage   Compare model usage on shared cases
 ```
 
 ## `swe-runner run`
@@ -1144,6 +1145,39 @@ swe-runner evaluate --namespace none
 | `--cache-level` | `env` | Docker cache level: `none`, `base`, `env`, `instance` |
 | `--namespace` | `swebench` | Valid Docker image namespace (optional registry `host[:port]` and lowercase repository path segments); `none` builds locally |
 | `--verbose, -v` | `false` | Write DEBUG logs |
+
+## `swe-runner matched-usage`
+
+To estimate usage for one attempt per task, compare two or more model labels
+in one recorded trace directory. This command reads `<case>/trace*.json` and
+prints JSON to stdout. It leaves the traces and CSV reports untouched.
+
+```bash
+swe-runner matched-usage --trace-root ./traces --model A --model B
+```
+
+Use the exact labels from `trace_model_summary.csv`, including any combined
+model names. Select distinct, nonblank labels. A missing model or an empty
+case intersection produces an error on stderr and exit code 1.
+
+The command first averages attempts for each model on each case. It then
+averages those results across shared cases, giving each case equal weight.
+For example, if A spends 110 tokens on a small case and 1,100 on a large one,
+its mean is 605 even if it repeats the small case nine times. B spending
+100 and 1,000 on those cases averages 550. The existing CSV still weights
+each execution equally.
+
+- `coverage` counts cases and executions for each selected model before matching.
+- `common_cases` counts case IDs present for every selected model.
+- `metrics` reports `input_tokens`, `output_tokens`, `total_tokens` and `steps`.
+  Each metric has its own `cases` count and per-model `means`, rounded once
+  to two decimal places as strings. If no cases qualify, the means are `null`.
+
+A case qualifies for a metric only if all selected models have a valid
+sample for that metric. Totals require input and output from the same
+attempt. The trace reader uses the same counting rules as `analyze-traces`,
+including zero for missing or blank counts. Usage alone tells you nothing
+about whether a patch passed evaluation.
 
 ## `swe-runner analyze-traces`
 
