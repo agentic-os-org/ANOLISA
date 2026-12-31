@@ -99,7 +99,9 @@ impl IndexHandle {
 
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.search(query, top_k, self.exclude_cold)
+        let mut hits = store.search(query, top_k, self.exclude_cold)?;
+        retain_non_reserved_hits(&mut hits);
+        Ok(hits)
     }
 
     /// Search with agent scope filter and optional fact-category filter.
@@ -114,13 +116,18 @@ impl IndexHandle {
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.search_scoped(query, top_k, self.exclude_cold, agent_scope, category)
+        let mut hits =
+            store.search_scoped(query, top_k, self.exclude_cold, agent_scope, category)?;
+        retain_non_reserved_hits(&mut hits);
+        Ok(hits)
     }
 
     /// Deep search: include cold files too.
     pub fn search_deep(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.search(query, top_k, false)
+        let mut hits = store.search(query, top_k, false)?;
+        retain_non_reserved_hits(&mut hits);
+        Ok(hits)
     }
 
     /// Rank vector matches with the configured cold-file policy.
@@ -130,7 +137,7 @@ impl IndexHandle {
     pub fn search_vec(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let raw = store.search_vec(query_vec, top_k)?;
-        Ok(raw
+        let mut hits: Vec<SearchHit> = raw
             .into_iter()
             .map(|(path, score)| SearchHit {
                 path,
@@ -138,7 +145,9 @@ impl IndexHandle {
                 score,
                 suspicious: false,
             })
-            .collect())
+            .collect();
+        retain_non_reserved_hits(&mut hits);
+        Ok(hits)
     }
 
     pub fn search_hybrid(
@@ -148,7 +157,9 @@ impl IndexHandle {
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.search_hybrid(query, query_vec, top_k)
+        let mut hits = store.search_hybrid(query, query_vec, top_k)?;
+        retain_non_reserved_hits(&mut hits);
+        Ok(hits)
     }
 
     /// Synchronously upsert a single file into the BM25 index. Used by
@@ -177,6 +188,9 @@ impl IndexHandle {
         size: u64,
         agent_id: Option<&str>,
     ) -> Result<()> {
+        if crate::ns::paths::is_reserved_relative_path(std::path::Path::new(rel_path)) {
+            return Err(MemoryError::TargetIsReserved(rel_path.to_string()));
+        }
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.upsert(rel_path, mtime_ms, size, body, agent_id)
     }
@@ -238,4 +252,10 @@ impl Drop for IndexHandle {
             w.shutdown_blocking();
         }
     }
+}
+
+fn retain_non_reserved_hits(hits: &mut Vec<SearchHit>) {
+    hits.retain(|hit| {
+        !crate::ns::paths::is_reserved_relative_path(std::path::Path::new(&hit.path))
+    });
 }

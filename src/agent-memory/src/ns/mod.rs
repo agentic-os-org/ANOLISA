@@ -69,7 +69,7 @@ pub struct MountPoint {
     pub root_fd: Arc<OwnedFd>,
 }
 
-/// Path segments that tools may never write/read/edit as the first component.
+/// Path segment names that tools may never read, write, or edit at any depth.
 /// `.anolisa` is the OS-managed meta directory. Any `.git*` prefix is
 /// version-control infrastructure — `.gitignore`, `.gitattributes`,
 /// `.gitmodules` etc. A model that overwrites `.gitattributes` can break
@@ -78,7 +78,7 @@ pub struct MountPoint {
 /// audit logs, snapshots, and the FTS DB.
 pub(crate) const RESERVED_FIRST_SEGMENTS: &[&str] = &[".anolisa", ".git", ".gitignore"];
 
-/// Returns true when `seg` is a reserved first path segment. Matches the
+/// Returns true when `seg` is a reserved path segment name. Matches the
 /// explicit list plus any `.git*` prefix that is version-control infrastructure.
 /// `.github` and similar non-VCS `.git*` names are NOT blocked — they are
 /// user content, not git internals.

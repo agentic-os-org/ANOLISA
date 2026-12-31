@@ -154,8 +154,10 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
         .into_iter()
         .filter_entry(|e| {
             // Prune excluded subtrees before descent so their I/O failures
-            // cannot prevent exporting the requested memories.
+            // cannot prevent exporting the requested memories. Reserved
+            // metadata (.anolisa and any .git* segment) is never exportable.
             !e.path().starts_with(&meta_dir)
+                && !crate::ns::paths::is_reserved_mount_path(&svc.mount, e.path())
                 && (filter.include_tasks || !e.path().starts_with(&tasks_dir))
         })
     {

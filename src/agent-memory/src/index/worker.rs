@@ -845,7 +845,8 @@ fn is_under_meta(mount: &MountPointLite, path: &Path) -> bool {
     // Canonicalize before comparing so .anolisa/ events don't leak into
     // the index just because of a path-form mismatch.
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canon.starts_with(&mount.meta_dir) || crate::safe_fs::is_under_git(&canon, &mount.root)
+    canon.starts_with(&mount.meta_dir)
+        || crate::safe_fs::is_reserved_memory_path(&canon, &mount.root)
 }
 
 fn relative(mount: &MountPointLite, path: &Path) -> Option<String> {

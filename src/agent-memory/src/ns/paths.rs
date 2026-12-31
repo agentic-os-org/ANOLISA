@@ -8,7 +8,7 @@ use crate::error::{MemoryError, Result};
 /// Rules (defense-in-depth):
 /// 1. The raw path MUST be relative.
 /// 2. No `.` / `..` components are allowed; no null bytes.
-/// 3. The first segment must NOT be a reserved name (.anolisa or any .git* prefix).
+/// 3. No segment may be a reserved name (.anolisa or any .git* prefix).
 /// 4. The resolved path must lie under `mount.root`.
 /// 5. We do NOT canonicalize unconditionally (the path may not exist yet on
 ///    write). Symlink escape is prevented at IO-time by canonicalizing
@@ -22,7 +22,6 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
         return Err(MemoryError::PathOutsideMount(raw.into()));
     }
 
-    let mut first = true;
     for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
@@ -30,10 +29,9 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
                     MemoryError::InvalidArgument(format!("non-utf8 path segment in '{raw}'"))
                 })?;
                 validate_segment(s)?;
-                if first && is_reserved_first_segment(s) {
+                if is_reserved_first_segment(s) {
                     return Err(MemoryError::TargetIsReserved(raw.into()));
                 }
-                first = false;
             }
             Component::CurDir => {
                 return Err(MemoryError::InvalidArgument(format!(
@@ -85,17 +83,25 @@ pub fn relative_to_mount(mount: &MountPoint, target: &Path) -> String {
         .unwrap_or_else(|_| target.to_string_lossy().into_owned())
 }
 
-/// Returns true when `target` is, or lies inside, a reserved top-level segment
-/// under `mount.root` (`.anolisa`, `.git`, `.gitignore`, `.gitattributes`,
+/// Returns true when any component of a mount-relative path is a reserved
+/// segment name (`.anolisa`, `.git`, `.gitignore`, `.gitattributes`, etc.).
+/// `.github` and ordinary user content return false, matching [`resolve_path`].
+pub(crate) fn is_reserved_relative_path(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(segment) => segment.to_str().is_some_and(is_reserved_first_segment),
+        _ => false,
+    })
+}
+
+/// Returns true when `target` is, or lies inside, a reserved segment at any
+/// depth under `mount.root` (`.anolisa`, `.git`, `.gitignore`, `.gitattributes`,
 /// etc.). `.github` and ordinary user content return false, matching
 /// [`resolve_path`].
 pub(crate) fn is_reserved_mount_path(mount: &MountPoint, target: &Path) -> bool {
     target
         .strip_prefix(&mount.root)
         .ok()
-        .and_then(|rel| rel.components().next())
-        .and_then(|c| c.as_os_str().to_str())
-        .is_some_and(is_reserved_first_segment)
+        .is_some_and(is_reserved_relative_path)
 }
 
 #[cfg(test)]
@@ -170,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn is_reserved_mount_path_matches_reserved_roots_only() {
+    fn is_reserved_mount_path_matches_reserved_segments_at_any_depth() {
         let (_t, mp) = setup();
         assert!(!is_reserved_mount_path(&mp, &mp.root));
         assert!(is_reserved_mount_path(&mp, &mp.root.join(".anolisa")));
@@ -187,6 +193,42 @@ mod tests {
             &mp.root.join(".github/ci.yml")
         ));
         assert!(!is_reserved_mount_path(&mp, &mp.root.join("notes/a.md")));
+        assert!(is_reserved_mount_path(
+            &mp,
+            &mp.root.join("notes/.gitignore")
+        ));
+        assert!(is_reserved_mount_path(
+            &mp,
+            &mp.root.join("notes/.git/config")
+        ));
+        assert!(is_reserved_mount_path(
+            &mp,
+            &mp.root.join("notes/.gitattributes.md")
+        ));
+        assert!(!is_reserved_mount_path(
+            &mp,
+            &mp.root.join("notes/.github/ci.yml")
+        ));
+    }
+
+    #[test]
+    fn rejects_nested_reserved_segments() {
+        let (_t, mp) = setup();
+        for path in [
+            "notes/.gitignore",
+            "notes/.git/config",
+            "notes/.gitattributes.md",
+            "notes/deep/.gitmodules",
+        ] {
+            assert!(
+                matches!(
+                    resolve_path(&mp, path),
+                    Err(MemoryError::TargetIsReserved(_))
+                ),
+                "expected reserved rejection for {path}"
+            );
+        }
+        assert!(resolve_path(&mp, "notes/.github/ci.yml").is_ok());
     }
 
     #[test]

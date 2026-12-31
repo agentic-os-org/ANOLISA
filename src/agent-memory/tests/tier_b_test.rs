@@ -16,6 +16,9 @@ use agent_memory::embedding::{Embedding, EmbeddingProvider};
 use agent_memory::error::MemoryError;
 use agent_memory::index::IndexHandle;
 use agent_memory::service::MemoryService;
+use agent_memory::tools::memory_export::{ExportFilter, memory_export};
+use agent_memory::tools::memory_index::refresh_index;
+use agent_memory::tools::{GrepOptions, ListOptions};
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
     let tmp = tempdir().unwrap();
@@ -1172,4 +1175,133 @@ async fn directory_attrib_event_keeps_vectors_when_embed_fails() {
         hits.iter().any(|h| h.path == "notes/deep/a.md"),
         "directory attribute event dropped the subtree's vectors: {hits:?}"
     );
+}
+
+#[test]
+fn reserved_git_paths_are_rejected_and_excluded_from_memory_views() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().join("data");
+    let sessions = tmp.path().join("sessions");
+
+    let build_config = |index_enabled: bool| {
+        let mut cfg = AppConfig::default();
+        cfg.global.user_id = "tester".into();
+        cfg.memory.paths.base_dir = base.to_string_lossy().into_owned();
+        cfg.memory.session.base_dir = sessions.to_string_lossy().into_owned();
+        cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+        cfg.memory.index.enabled = index_enabled;
+        cfg.memory.git.enabled = false;
+        cfg
+    };
+
+    // Seed the store while indexing is disabled so the next service startup
+    // performs a full scan over pre-existing reserved files.
+    let svc = MemoryService::new(build_config(false)).unwrap();
+    let root = svc.mount.root.clone();
+    svc.write("notes/visible.md", "visible memory marker", false)
+        .unwrap();
+
+    // Nested reserved paths must be rejected by the write path, not just
+    // top-level ones.
+    for path in [
+        "notes/.gitignore",
+        "notes/.git/config",
+        "notes/.gitattributes.md",
+        "notes/deep/.gitmodules",
+    ] {
+        let err = svc.write(path, "blocked", false).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::TargetIsReserved(_)),
+            "{path} should be reserved, got {err:?}"
+        );
+    }
+
+    // Simulate pre-existing reserved files at the root and at depth.
+    for (path, content) in [
+        ("notes/.gitignore", "GITIGNORE_SECRET_TOKEN nested ignore"),
+        (".git/secret.md", "GITIGNORE_SECRET_TOKEN root git secret"),
+        (".gitignore.md", "GITIGNORE_SECRET_TOKEN root ignore file"),
+        (".gitattributes", "GITIGNORE_SECRET_TOKEN root attributes"),
+        (
+            "notes/.git/config",
+            "GITIGNORE_SECRET_TOKEN nested git config",
+        ),
+        (
+            "notes/.git/hidden.md",
+            "GITIGNORE_SECRET_TOKEN nested hidden markdown",
+        ),
+    ] {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    }
+    drop(svc);
+
+    let svc = MemoryService::new(build_config(true)).unwrap();
+    assert!(
+        wait_for_index(&svc, 2),
+        "startup full scan did not index the visible files"
+    );
+
+    let hits = svc
+        .memory_search("GITIGNORE_SECRET_TOKEN", 10, Some("bm25"), None, None)
+        .unwrap();
+    assert!(
+        hits.is_empty(),
+        "reserved files leaked into bm25 search: {hits:?}"
+    );
+
+    refresh_index(&svc).unwrap();
+    let memory_index = svc.read("MEMORY.md").unwrap();
+    assert!(memory_index.contains("notes/visible.md"), "{memory_index}");
+    assert!(!memory_index.contains("GITIGNORE_SECRET_TOKEN"));
+    assert!(!memory_index.contains(".gitignore"), "{memory_index}");
+    assert!(!memory_index.contains(".gitattributes"), "{memory_index}");
+    assert!(!memory_index.contains(".git/"), "{memory_index}");
+
+    let context = svc.memory_get_context(100_000).unwrap();
+    assert!(context.contains("visible memory marker"), "{context}");
+    assert!(
+        !context.contains("GITIGNORE_SECRET_TOKEN"),
+        "reserved files leaked into context: {context}"
+    );
+
+    let export = memory_export(&svc, &ExportFilter::default()).unwrap();
+    assert!(
+        !export.contains("GITIGNORE_SECRET_TOKEN"),
+        "reserved files leaked into export: {export}"
+    );
+    let archive: serde_json::Value = serde_json::from_str(&export).unwrap();
+    let exported_paths: Vec<&str> = archive["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(
+        exported_paths.contains(&"notes/visible.md"),
+        "{exported_paths:?}"
+    );
+    assert!(
+        exported_paths.iter().all(|path| !path.contains(".git")),
+        "reserved path exported: {exported_paths:?}"
+    );
+
+    let listed = svc
+        .list(
+            "",
+            ListOptions {
+                recursive: true,
+                glob: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        listed.iter().all(|entry| !entry.path.contains(".git")),
+        "reserved path in list: {listed:?}"
+    );
+    let grep_hits = svc
+        .grep("GITIGNORE_SECRET_TOKEN", GrepOptions::default())
+        .unwrap();
+    assert!(grep_hits.is_empty(), "reserved path in grep: {grep_hits:?}");
 }
