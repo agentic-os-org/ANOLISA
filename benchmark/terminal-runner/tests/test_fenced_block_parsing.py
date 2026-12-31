@@ -210,6 +210,59 @@ def test_task_complete_ignores_nested_tilde_and_unclosed_fences(
 
 
 @pytest.mark.parametrize(
+    "reference",
+    [
+        "[report](https://example.org/status#TASK_COMPLETE)",
+        "[notes](../docs/TASK_COMPLETE.md)",
+        '[results](report.md "TASK_COMPLETE")',
+        "[log](results(2)/TASK_COMPLETE.txt)",
+        "[trace](<reports/TASK_COMPLETE flag.txt>)",
+    ],
+)
+def test_link_target_does_not_complete_a_trial(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "4")
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "linked-report"
+    agent._run_openclaw = AsyncMock(
+        side_effect=[
+            _reply("```bash\nprintf first\n```"),
+            _reply(f"See {reference}. Still checking."),
+            _reply("```bash\nprintf second\n```"),
+            _reply("TASK_COMPLETE"),
+        ]
+    )
+    execute = AsyncMock(return_value=types.SimpleNamespace(return_code=0))
+    result = asyncio.run(
+        agent._run_agent_loop("task", types.SimpleNamespace(exec=execute))
+    )
+    assert result["returncode"] == 0
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        "printf first",
+        "printf second",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "done"),
+    [
+        ("[TASK_COMPLETE](report.md)", True),
+        ("[log](TASK_COMPLETE.md) Done. TASK_COMPLETE", True),
+        ("[log](not-ready) TASK_COMPLETE", True),
+        ("TASK_[COMPLETE](report.md)", False),
+        ("TASK_COMPLETE: [false](details.md)", False),
+        ("[report](missing-close TASK_COMPLETE", True),
+        ("Read `[TASK_COMPLETE](details.md)`.", False),
+    ],
+)
+def test_visible_status_survives_link_parsing(
+    runner: Any, text: str, done: bool
+) -> None:
+    assert runner._has_affirmative_task_complete(text) is done
+
+
+@pytest.mark.parametrize(
     "intermediate",
     [
         "<!-- TASK_COMPLETE -->\nStill checking.",

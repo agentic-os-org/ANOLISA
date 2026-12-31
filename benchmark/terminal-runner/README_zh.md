@@ -226,6 +226,10 @@ harbor run \
 对于 shell 代码块和 `exec` 调用，运行器会跳过全空白命令，保留传给 Harbor 的命令首尾空白。
 例如，文件名末尾经过转义的空格仍属于最后一个 shell 参数。
 
+对于 Markdown 行内链接，运行器会根据可见的链接文字判断任务是否完成。
+例如，`[report](logs/TASK_COMPLETE.md)` 会让试验继续。链接目标或标题中的
+`TASK_COMPLETE` 仅作为引用。
+
 如果用双波浪线划掉完成标记（`~~TASK_COMPLETE~~`），试验会继续。
 后续未划掉的 `TASK_COMPLETE` 仍可结束试验。
 
