@@ -104,6 +104,35 @@ fn v1_scanner_and_analyze_fixtures_preserve_findings_and_coverage() {
             case["code"][0]["metadata"]["evidence"] = evidence.clone();
             case["analyze"]["scanners"][0]["findings"][0]["metadata"]["evidence"] = evidence;
         }
+        // Keep V1 evidence frozen while asserting V2 fail-closed NUL-byte handling for asset.txt.
+        if case["name"] == "file-metadata" {
+            let metadata = json!({
+                "source": "cisco-skill-scanner-static-only",
+                "analyzer": "StaticAnalyzer",
+                "severity": "medium",
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store text-like Skill files as plain UTF-8 text without NUL bytes."
+            });
+            case["static"].as_array_mut().unwrap().push(json!({
+                "rule": "file-decode-error",
+                "level": "warn",
+                "message": "File contains NUL bytes and could not be statically scanned.",
+                "metadata": metadata.clone(),
+                "file": "asset.txt"
+            }));
+            case["analyze"]["status"] = json!("error");
+            case["analyze"]["coverage_complete"] = json!(false);
+            case["analyze"]["scanners"][1]["status"] = json!("error");
+            case["analyze"]["scanners"][1]["coverage_complete"] = json!(false);
+            case["analyze"]["scanners"][1]["errors"] = json!([{
+                "code": "file-decode-error",
+                "file": "asset.txt",
+                "message": "File contains NUL bytes and could not be statically scanned.",
+                "metadata": metadata
+            }]);
+            case["exit_code"] = json!(1);
+        }
         let (_temporary, root) = skill();
         materialize(&root, &case);
         let results = ScannerRegistry::default()
