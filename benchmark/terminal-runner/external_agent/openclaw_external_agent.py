@@ -869,6 +869,7 @@ def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None
     expected = f"{session_id}.jsonl" if session_id else None
     newest: str | None = None
     newest_ns = 0
+    tied = False
     for path in sorted(glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))):
         name = os.path.basename(path)
         if expected and name != expected:
@@ -887,7 +888,11 @@ def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None
             return path
         if newest is None or info.st_mtime_ns > newest_ns:
             newest, newest_ns = path, info.st_mtime_ns
-    return newest
+            tied = False
+        elif info.st_mtime_ns == newest_ns:
+            tied = True
+    # Filename order does not identify the active session.
+    return None if tied else newest
 
 
 _DUPLICATE_FIELD = object()

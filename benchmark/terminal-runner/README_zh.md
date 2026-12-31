@@ -172,7 +172,8 @@ External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 
 `openclaw.session_id` 仍反映最后一条回复本身提供的 ID。已知会话 ID 时，
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
 如果所有轮次都未返回 ID，运行器读取本次试验配置目录中最新的会话 JSONL
-普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。如果选中的
+普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。
+如果多个会话的最新修改时间相同，运行器会省略用量。如果选中的
 会话没有可用轮次，运行器会省略用量，不会借用旧会话的统计。
 
 OpenClaw 缩短工具输出时，可能用新 ID 重新写入后续消息。对于含 `parentId`
