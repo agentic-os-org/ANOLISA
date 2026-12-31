@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -132,5 +132,40 @@ def test_padding_does_not_duplicate_a_mirrored_call(runner: Any) -> None:
 
     reply = {"meta": {"toolCalls": [tool("ls"), tool(" ls  "), tool(" \t ")]}}
     agent = runner.OpenClawExternalAgent()
-    assert agent._extract_commands(reply) == ["ls"]
+    assert agent._extract_toolcall_commands(reply) == ["ls"]
     assert agent._extract_commands_from_text("```bash\n \t \n```") == []
+
+
+def test_turn_reuses_command_parsing_for_logging(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "command-parsing"
+    decode = Mock(wraps=runner._command_from_tool_entry)
+    fences = Mock(wraps=agent._extract_commands_from_text)
+    monkeypatch.setattr(runner, "_command_from_tool_entry", decode)
+    monkeypatch.setattr(agent, "_extract_commands_from_text", fences)
+    caplog.set_level("INFO", logger=agent.logger.name)
+
+    def reply(text: str, **meta: Any) -> tuple[int, str, str]:
+        return 0, json.dumps({"meta": meta, "payloads": [{"text": text}]}), ""
+
+    example = "```bash\nprintf ignored\n```"
+    command = "```bash\nprintf second\n```"
+    tool = {"name": "exec", "arguments": json.dumps({"command": "printf first"})}
+    agent._run_openclaw = AsyncMock(
+        side_effect=[
+            reply(example, toolCalls=[tool]),
+            reply(command),
+            reply("TASK_COMPLETE"),
+        ]
+    )
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0))
+    result = asyncio.run(agent._run_agent_loop("task", SimpleNamespace(exec=execute)))
+
+    assert result["returncode"] == 0
+    assert execute.await_args_list == [call("printf first"), call("printf second")]
+    assert "[toolCall=1 bash=1]" in caplog.text
+    assert "[toolCall=0 bash=1]" in caplog.text
+    decode.assert_called_once()
+    assert fences.call_args_list == [call(example), call(command), call("TASK_COMPLETE")]
