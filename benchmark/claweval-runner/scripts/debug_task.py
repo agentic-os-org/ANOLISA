@@ -60,6 +60,7 @@ from ce_runner.infra import (check_gateway, cleanup_config,  # noqa: E402
                              start_mock_services)
 from ce_runner.run_task import _cli_path_arg, _sandbox_image_arg, get_model_config  # noqa: E402
 from ce_runner.sandbox_helpers import (resolve_sandbox_image,  # noqa: E402
+                                       sandbox_run_id,
                                        validate_sandbox_image)
 from ce_runner.worker_paths import (has_control_chars,  # noqa: E402
                                     resolve_openclaw_config_target,
@@ -338,7 +339,9 @@ def _run_debug_session(
         image = resolve_sandbox_image(sandbox_image)
         runner = SandboxRunner(SandboxConfig(image=image))
         state["runner"] = runner
-        run_id = f"debug-{task_id}-{int(time.time())}-{os.getpid()}"
+        run_id = sandbox_run_id(
+            task_id, prefix="debug-", suffix=f"-{int(time.time())}-{os.getpid()}"
+        )
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
         state["handle"] = handle

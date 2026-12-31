@@ -88,7 +88,7 @@ from .sandbox import (
     save_env_snapshot,
     trial_error_message,
 )
-from .sandbox_helpers import resolve_sandbox_image
+from .sandbox_helpers import resolve_sandbox_image, sandbox_run_id
 from .session_trace_converter import fetch_audit_data
 from .user_agent_config import (
     load_user_agent_settings,
@@ -1127,7 +1127,9 @@ def _run_batch(
                 raise ValueError(
                     "Worker sandbox image differs from the batch selection"
                 )
-            run_id = f"{task_id}-t{trial}-{int(time.time())}"
+            run_id = sandbox_run_id(
+                task_id, suffix=f"-t{trial}-{int(time.time())}"
+            )
             try:
                 handle = start_sandbox_container(
                     image=sandbox_image_slot, run_id=run_id,
