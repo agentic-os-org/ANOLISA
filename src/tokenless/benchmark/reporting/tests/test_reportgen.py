@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """任意层子集、未知字段、评分绑定与匿名输出的离线回归。"""
 
+import hashlib
 import itertools
 import json
 import subprocess
@@ -1004,7 +1005,7 @@ def score_l4_snapshot(root, resolved):
     evaluation = root / "eval/repeat-1-arm-b"
     save(evaluation / "evaluate/model.run.json", {"resolved_ids": resolved})
     (evaluation / ".eval-complete").write_text(
-        digest((arm / "run/preds.json").read_text()) + " run\n"
+        hashlib.sha256((arm / "run/preds.json").read_bytes()).hexdigest() + " run\n"
     )
 
 
@@ -1056,6 +1057,29 @@ def test_l4_utf8_signature_does_not_rebind_a_prediction_score(tmp_path):
     assert before.task["resolved"] == 1
     assert after.task["status"] == "unscored" and after.task["resolved"] is None
     assert after.input_hash == before.input_hash
+
+
+def test_l4_bom_predictions_keep_the_scored_window_after_replacement(tmp_path):
+    from reportgen import l4
+
+    root = l4_snapshot(tmp_path)
+    preds = root / "out/repeat-1/arm-b/run/preds.json"
+    plain = l4.load(root)[0]
+    preds.write_bytes(BOM_UTF8 + preds.read_bytes())
+    score_l4_snapshot(root, ["fixture"])
+    verify = l4.verified_score
+
+    def replace_after_verification(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        save(preds, {"fixture": {"model_patch": "new patch"}})
+        return result
+
+    with patch.object(l4, "verified_score", replace_after_verification):
+        during = l4.load(root)[0]
+    after = l4.load(root)[0]
+    assert during.task["resolved"] == 1
+    assert during.input_hash == plain.input_hash != after.input_hash
+    assert after.task["status"] == "unscored"
 
 
 def test_copied_l4_windows_count_usage_once_and_keep_changed_evidence(tmp_path):

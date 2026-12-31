@@ -105,6 +105,8 @@ count as repeated observations of one window, with task usage counted once.
 The `.eval-complete` marker still binds a score to the exact prediction
 bytes. Adding or removing a BOM in `preds.json` after evaluation invalidates
 that binding. Rerun evaluation on the changed file to obtain a matching score.
+The reader checks the score and identifies the window from one read of
+`preds.json`. Import the file again to see any later changes.
 Different windows remain distinct. For identical windows, validated scoring supersedes missing
 scoring in any import order. The CLI exits with status 2 if two validated
 evaluations disagree on the number of resolved tasks or on which tasks were

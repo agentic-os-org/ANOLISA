@@ -5,6 +5,7 @@
 import hashlib
 import json
 import re
+from codecs import BOM_UTF8
 from datetime import datetime
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def selected_ids(arm):
 
 def read_predictions(path):
     if not path.is_file():
-        return set(), None
+        return set(), None, None
     try:
         # .eval-complete 绑定评分器收到的原始预测文件，独立于采集窗口的去重规则。
         raw = path.read_bytes()
@@ -75,7 +76,13 @@ def read_predictions(path):
         if iid in submitted:
             raise ReportError(f"L4 predictions 任务 ID 重复或冲突: {iid}")
         submitted.add(iid)
-    return submitted, hashlib.sha256(raw).hexdigest()
+    # 评分绑定原始字节。窗口去重只忽略开头的一个 UTF-8 BOM，两者使用同一次读取。
+    score_hash = hashlib.sha256(raw).hexdigest()
+    window_hash = score_hash
+    if raw.startswith(BOM_UTF8):
+        payload = memoryview(raw)[len(BOM_UTF8) :]
+        window_hash = hashlib.sha256(payload).hexdigest()
+    return submitted, score_hash, window_hash
 
 
 def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
@@ -239,7 +246,7 @@ def load(path, input_index=1):
                 side = "baseline" if letter == "a" else "tokenless" if letter == "b" else "headroom"
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
-                submitted_ids, predictions_hash = read_predictions(preds)
+                submitted_ids, predictions_hash, window_preds_hash = read_predictions(preds)
                 resolved_ids = verified_score(
                     root, repeat, arm, selected, submitted_ids, predictions_hash
                 )
@@ -279,7 +286,9 @@ def load(path, input_index=1):
                     else f"重复目录 {repeat_index}"
                 )
                 locator = f"输入 {input_index}/运行根 {root_index}/{repeat_label}/arm-{letter} "
-                window_hash = input_window_hash(arm, locator, predictions_hash=predictions_hash)
+                window_hash = input_window_hash(
+                    arm, locator, predictions_hash=window_preds_hash
+                )
                 identity = run_id if identified else "input-window:" + window_hash
                 row = Row(
                     "l4",
