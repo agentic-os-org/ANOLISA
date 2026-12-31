@@ -74,14 +74,19 @@ def detect_codex_version(path: str) -> Optional[str]:
     # `rust-v<ver>`; either is acceptable for the human-readable label.
     # Read in 1 MiB chunks to avoid loading the entire ~276 MB binary.
     patterns = (r"codex-cli (\d+\.\d+\.\d+)", r"rust-v(\d+\.\d+\.\d+)")
+    overlap = max(map(len, patterns))
+    tail = ""
     try:
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
-                text = chunk.decode("utf-8", errors="ignore")
+                text = tail + chunk.decode("utf-8", errors="ignore")
                 for pat in patterns:
                     m = re.search(pat, text)
                     if m:
                         return m.group(1)
+                # Keep enough decoded suffix to match an ASCII marker that
+                # straddles the next read without retaining the binary.
+                tail = text[-overlap:]
     except OSError:
         return None
     return None
