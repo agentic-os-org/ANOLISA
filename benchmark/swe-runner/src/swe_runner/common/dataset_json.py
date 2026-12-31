@@ -52,9 +52,22 @@ def iter_dataset_json(source: Path, *, update: Callable[[bytes], None] | None = 
                 yield row
         else:
             # SWE-bench calls read_text().splitlines(), including Unicode separators.
+            offset = rows = 0
             for block in _checked_chunks(iter(text), update):
                 for line in block.splitlines():
-                    yield decode_input_json(line, nesting_error, dataset_fields)
+                    try:
+                        row = decode_input_json(line, nesting_error, dataset_fields)
+                    except json.JSONDecodeError as exc:
+                        _relocate(exc, offset, rows)
+                        raise
+                    rows += 1
+                    if not isinstance(row, dict):
+                        raise ValueError(f"Expected an object in {source} at row {rows}")
+                    yield row
+                    offset += len(line) + 1
+                # All splitlines() delimiters except CRLF occupy one character.
+                if block.endswith("\r\n"):
+                    offset += 1
 
 
 def _checked_chunks(blocks: Iterator[str], update: Callable[[bytes], None] | None) -> Iterator[str]:
@@ -74,6 +87,65 @@ def decode_input_json(
         raise nesting_error from exc
 
 
+def _relocate(error: json.JSONDecodeError, offset: int, lines: int, column: int = 0) -> None:
+    """Translate a fragment's decoder error to document coordinates."""
+    if error.lineno == 1:
+        error.colno += column
+    error.lineno += lines
+    error.pos += offset
+    error.args = (f"{error.msg}: line {error.lineno} column {error.colno} (char {error.pos})",)
+
+
+_NUMBER_TAILS = ("", ".", "e", "E", "e+", "e-", "E+", "E-")
+
+
+def _incomplete(error: json.JSONDecodeError) -> bool:
+    """Can appending text repair this error? Don't drain the stream on bad syntax."""
+    if error.pos == len(error.doc) or error.msg.startswith("Unterminated string"):
+        return True
+    # Only a partial literal, number or escape can fail before the end of the buffer.
+    if len(error.doc) - error.pos > len("-Infinity"):
+        return False
+    tail = error.doc[error.pos:]
+    if error.msg == "Expecting value":
+        return any(word.startswith(tail) for word in ("true", "false", "null", "NaN", "Infinity", "-Infinity"))
+    if error.msg.startswith("Invalid \\u"):
+        return re.fullmatch(r"u[0-9a-fA-F]{0,4}", tail) is not None
+    return error.msg == "Expecting ',' delimiter" and tail in _NUMBER_TAILS
+
+
+def _continuations(prefix: str, chunks: Iterator[str]) -> Iterator[str]:
+    """Batch short reads without going past a possible end of this member."""
+    if prefix[0] not in '[{"':
+        for part in chunks:
+            yield part
+            if not part.isdigit():
+                return
+        return
+
+    # Only the outer closing token ends a batch. Leave syntax validation to json.
+    depth = 0
+    quoted = escaped = False
+    part = prefix
+    while part:
+        for char in part:
+            if escaped:
+                escaped = False
+            elif char == '"':
+                quoted = not quoted
+            elif quoted:
+                escaped = char == "\\"
+            elif char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+            if not quoted and depth == 0:
+                return
+        part = next(chunks, "")
+        if part:
+            yield part
+
+
 def iter_json_entries(
     chunks: Iterator[str],
     nesting_error: ValueError,
@@ -82,9 +154,22 @@ def iter_json_entries(
     dataset: bool = False,
 ) -> Iterator[tuple[str | None, Any]]:
     """Decode one member at a time. Only prediction files may use a keyed map."""
+    chunks = (chunk for chunk in chunks if chunk)  # Only iterator exhaustion signals EOF.
     buffer = ""
     pos = 0
-    decoder = json.JSONDecoder(object_pairs_hook=fields)
+    partial_integer = False
+
+    def parse_int(digits: str) -> int:
+        nonlocal partial_integer
+        try:
+            return int(digits)
+        except ValueError:
+            # A long integer prefix can reach Python's digit limit before
+            # the fraction or exponent that makes it a float has arrived.
+            partial_integer = any(buffer.endswith(digits + tail) for tail in _NUMBER_TAILS)
+            raise
+
+    decoder = json.JSONDecoder(object_pairs_hook=fields, parse_int=parse_int)
     token = re.compile(r"[^ \t\r\n]")
 
     offset = lines = column = 0
@@ -99,11 +184,7 @@ def iter_json_entries(
 
     def syntax(message: str, index: int) -> json.JSONDecodeError:
         error = json.JSONDecodeError(message, buffer, index)
-        if error.lineno == 1:
-            error.colno += column
-        error.lineno += lines
-        error.pos += offset
-        error.args = (f"{message}: line {error.lineno} column {error.colno} (char {error.pos})",)
+        _relocate(error, offset, lines, column)
         return error
 
     def peek() -> str:
@@ -120,7 +201,7 @@ def iter_json_entries(
                 return ""
 
     def value() -> Any:
-        nonlocal buffer, pos
+        nonlocal pos, partial_integer
         if not peek():
             raise syntax("Expected a value", pos)
         while True:
@@ -129,27 +210,32 @@ def iter_json_entries(
             except RecursionError as exc:
                 raise nesting_error from exc
             except json.JSONDecodeError as exc:
-                if not grow():
+                if not _incomplete(exc) or not grow():
                     raise syntax(exc.msg, exc.pos) from exc
                 continue
-            # A number can still acquire a fraction or exponent across reads.
-            if buffer[pos] in "-0123456789" and (end == len(buffer) or buffer[end] in ".eE") and grow():
+            except ValueError:
+                if not partial_integer or not grow():
+                    raise
+                partial_integer = False
                 continue
+            # A number can still acquire a fraction or exponent across reads.
+            if buffer[end - 1].isdigit() and len(buffer) - end <= 2 and buffer[end:] in _NUMBER_TAILS:
+                if grow():
+                    continue
             pos = end
             return item
 
     def grow() -> bool:
-        # Double the available input before retrying even with short reads.
+        # Double the input between retries unless a member boundary comes first.
         nonlocal buffer, pos
         remaining = buffer[pos:]
         parts = [remaining]
         size = 0
-        while size < len(remaining):
-            chunk = next(chunks, "")
-            if not chunk:
-                break
+        for chunk in _continuations(remaining, chunks):
             parts.append(chunk)
             size += len(chunk)
+            if size >= len(remaining):
+                break
         if not size:
             return False
         advance(pos)
@@ -159,14 +245,15 @@ def iter_json_entries(
 
     opening = peek()
     if opening != "[" and (dataset or opening != "{"):
-        if dataset:
-            decode_input_json(buffer[pos:], nesting_error, fields)
-            raise ValueError("Expected a JSON array of dataset rows")
+        if dataset and not opening:
+            raise syntax("Expecting value", pos)
+        if dataset and opening == "\ufeff" and offset + pos == 0:
+            raise syntax("Unexpected UTF-8 BOM (decode using utf-8-sig)", pos)
         scalar = value()
         if peek():
             raise syntax("Extra data", pos)
-        if not scalar:
-            return
+        if dataset:
+            raise ValueError("Expected a JSON array of dataset rows")
         raise ValueError(
             "Predictions must be a JSON object keyed by instance_id or a "
             f"list of prediction records, got {type(scalar).__name__}"

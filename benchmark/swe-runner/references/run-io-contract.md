@@ -74,6 +74,16 @@ directory junction, so evidence JSON cannot be published into a linked target
 outside the output root. Regular directories continue to receive writes, and an
 existing regular evidence file is replaced atomically.
 
+## Local dataset digests
+
+For local `.json` and `.jsonl` datasets, `evaluate` hashes the exact UTF-8
+bytes yielded by the streaming reader into `local-dataset.sha256`. Empty
+chunks do not change the digest, and decoding stops at the current member
+boundary or a definite syntax error instead of reading the rest of the file.
+A failed read aborts before any digest is written. A valid dataset still
+yields every row and hashes the complete file; the original bytes and
+resume comparison are unchanged.
+
 ## Compatibility
 
 The record shape for ordinary files is unchanged. Existing consumers that read

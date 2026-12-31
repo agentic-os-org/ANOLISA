@@ -957,6 +957,9 @@ Save local JSON arrays and JSONL datasets as UTF-8 without a byte order
 mark (BOM). SWE-bench reads each JSONL line as a record. Remove blank
 lines and escape line separators inside strings (for example, `\u2028`).
 A final newline is fine.
+The streaming reader ignores empty chunks, stops at a definite syntax
+error without reading the rest of the file, reports JSONL errors with
+the original line and character, and rejects non-object rows or scalars.
 
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
