@@ -212,6 +212,8 @@ def test_mcporter_requires_a_string_list_schema(tmp_path: Path, field: str) -> N
     [
         'echo "mcporter call lookup query:invented"',
         "echo data > mcporter call lookup query:invented",
+        "echo ready # example; mcporter call lookup query:invented",
+        "echo ready;# mcporter call lookup query:invented",
         'mcporter call lookup query:"unterminated',
         "mcporter call missing query:ignored",
         "mcporter call --server other --tool lookup",
@@ -325,6 +327,41 @@ def test_lookup_after_shell_setup_keeps_its_exit_status(
     assert raw["mcporter_transport_for"] == call["tool_use_id"]
     assert call["request_body"] == {"query": "two words"}
     assert call["response_status"] == status
+
+
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [
+        ("one", "one"),
+        ("one#two", "one#two"),
+        ("'one # two'", "one # two"),
+        ('"one # two"', "one # two"),
+        (r"\#one", "#one"),
+        (r"one\ #two", "one #two"),
+        ("one\\\n#two", "one#two"),
+    ],
+)
+def test_comment_cannot_change_a_lookup(tmp_path, argument, value):
+    command = f"mcporter call lookup query:{argument} # query:other"
+    raw, call = _dispatches(tmp_path, command)
+    assert raw["request_body"] == {"command": command}
+    assert call["request_body"] == {"query": value}
+
+
+def test_comment_does_not_hide_a_failed_call(tmp_path):
+    command = "set -e\nmcporter call lookup query:x # don't use --help"
+    details = {"status": "completed", "exitCode": 1}
+    raw, call = _dispatches(tmp_path, command, details=details)
+    assert raw["mcporter_transport_for"] == call["tool_use_id"]
+    assert call["response_status"] == 500
+
+
+def test_comment_ends_at_newline_before_another_command(tmp_path):
+    command = "mcporter call lookup query:x # --help\nfalse"
+    details = {"status": "completed", "exitCode": 1}
+    _, call = _dispatches(tmp_path, command, details=details)
+    assert call["request_body"] == {"query": "x"}
+    assert call["response_status"] == 200
 
 
 def test_single_quoted_continuation_is_data(tmp_path):
