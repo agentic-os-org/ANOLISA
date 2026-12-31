@@ -48,7 +48,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from generate_trial_reports import _valid_classification, parse_classification
+from generate_trial_reports import _LLM_TIMEOUT, _valid_classification, parse_classification
 from report_formatting import (
     build_table as build_summary_table,
     classification_error,
@@ -151,14 +151,15 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
     prompt = build_failure_prompt(task_info, grading, trace_end)
     try:
-        client = OpenAI(api_key=api_key, base_url=base_url)
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=_LLM_TIMEOUT)
         resp = client.chat.completions.create(
             model=model_id,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
             max_tokens=256,
         )
-        text = resp.choices[0].message.content.strip()
+        content = resp.choices[0].message.content if resp.choices else None
+        text = content.strip() if isinstance(content, str) else ""
         return parse_classification(text)
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
