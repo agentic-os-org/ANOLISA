@@ -752,6 +752,11 @@ from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
 `plugins.deny` to prevent rediscovery. Requested plugins are removed from
 `plugins.deny` in the per-instance profile.
 
+Tokenless and Headroom check both spellings of session, agent and instance IDs
+in SQLite events, just as they do in JSONL. For example, a matching `agent_id`
+cannot override a conflicting `agentId`. Both readers skip that event and
+keep matching calls from the same store. Missing or blank IDs remain optional.
+
 When Headroom falls back to SQLite for session evidence, it counts only
 rows with the exact text session ID. Generated agent, instance and timestamp
 columns participate in the same checks as ordinary columns. SQLite fallback

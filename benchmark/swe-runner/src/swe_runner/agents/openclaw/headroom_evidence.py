@@ -45,6 +45,7 @@ from urllib.parse import quote_from_bytes
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
     dir_probe,
+    matches_session_ids,
     plugin_config_probe,
     plugin_trajectory_probe,
     read_session_jsonl,
@@ -108,12 +109,6 @@ def _decimal_to_ns(dec: Decimal, *, assume_ns: bool) -> int | None:
     if integer_digits <= 16:
         return int(dec * Decimal(1_000))
     return int(dec)
-
-
-def _first_present_id(item: dict[str, Any], primary: str, alias: str) -> object:
-    if primary in item and item[primary] is not None:
-        return item[primary]
-    return item.get(alias)
 
 
 def _parse_time_ns(value: object, *, assume_ns: bool = False) -> int | None:
@@ -304,12 +299,12 @@ def _read_sqlite_session_events(
             partial = True
             continue
 
-        ev_session = _first_present_id(item, "session_id", "sessionId")
-        if not _matches_optional_id(ev_session, session_id):
-            continue
-        ev_agent = _first_present_id(item, "agent_id", "agentId")
-        ev_instance = _first_present_id(item, "instance_id", "instanceId")
-        if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
+        if not matches_session_ids(
+            item,
+            session_id=session_id.strip(),
+            agent_id=agent_id.strip() if agent_id else None,
+            instance_id=instance_id.strip() if instance_id else None,
+        ):
             continue
 
         if has_window:
