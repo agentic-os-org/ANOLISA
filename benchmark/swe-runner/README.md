@@ -1212,6 +1212,8 @@ Reading a file with `cat .venv/bin/pytest` does not count as a test.
 For direct invocations, the counters ignore tool names in arguments.
 For example, `rg pytest tests` counts only a search, `pytest -k rg` counts
 only a test, and `git diff -- pytest` counts only a diff inspection.
+The same rules apply after recognized wrappers. In `env -u pytest /usr/bin/grep pytest README.md`,
+`pytest` names a variable and a search pattern. Only the search counts.
 A separate command after a pipe or inside `$(...)` still counts.
 
 The diff counter recognizes Git global options such as `-C`, `-c` and

@@ -1409,6 +1409,19 @@ def test_exec_argument_encoding_preserves_trace(
         ("command -V pytest && which rg && type git diff", (0, 0, 0)),
         ("command -v pytest && rg TODO", (0, 0, 1)),
         ("command -p -v pytest && type -a git diff", (0, 0, 0)),
+        ("env -S 'A=1' sh -c 'pytest' rg", (1, 0, 0)),
+        ("env -S git diff", (0, 1, 0)),
+        ("env --split-string grep README.md README.md", (0, 0, 1)),
+        ("env -u pytest /usr/bin/true", (0, 0, 0)),
+        ("env -u rg /usr/bin/git diff -- README.md", (0, 1, 0)),
+        ("env -u pytest /usr/bin/grep pytest README.md", (0, 0, 1)),
+        ("env PYTHONPATH=. .venv/bin/pytest -k rg", (1, 0, 0)),
+        ("docker exec -w '/my repo' pytest env LC_ALL=C /bin/grep pytest tests", (0, 0, 1)),
+        ("conda run -n rg git -C 'some path' diff -- pytest", (0, 1, 0)),
+        ("env -u pytest echo rg", (0, 0, 0)),
+        ("env -u pytest", (0, 0, 0)),
+        ("env -u pytest cat 'git diff' | rg TODO", (0, 0, 1)),
+        ("env FOO=1 tokenless rtk git diff", (0, 1, 0)),
         ("command pytest -q", (1, 0, 0)),
         ("command -p pytest -q", (1, 0, 0)),
         ("which pytest && pytest -q", (1, 0, 0)),
@@ -1477,9 +1490,9 @@ def test_command_lookups_are_not_tool_invocations(
     ],
 )
 def test_unwrap_shell_script_handles_wrappers_and_options(command: str, expected: str | None) -> None:
-    from swe_runner.trace_extraction.openclaw_jsonl import _unwrap_shell_script
+    from swe_runner.trace_extraction.openclaw_jsonl import _unwrap_command
 
-    assert _unwrap_shell_script(command) == expected
+    assert _unwrap_command(command)[1] == expected
 
 
 @pytest.mark.parametrize(
