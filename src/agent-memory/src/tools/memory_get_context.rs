@@ -34,13 +34,12 @@ pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<Stri
     for entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        // Skip the OS-managed meta dir (.anolisa/) and the git mirror
-        // (.git/) — neither is user memory. `.git/` was previously
-        // leaked here (only the index worker excluded it), surfacing
-        // git internals like `.git/logs/HEAD` as context. Share the
-        // predicate with the worker via safe_fs::is_under_git.
+        // Skip reserved metadata paths (.anolisa/ and any .git* segment
+        // at any depth) — none are user memory. Share the predicate with
+        // the index worker so context cannot leak what search excluded.
         .filter_entry(|e| {
-            !e.path().starts_with(&meta_dir) && !crate::safe_fs::is_under_git(e.path(), &root)
+            !e.path().starts_with(&meta_dir)
+                && !crate::safe_fs::is_reserved_memory_path(e.path(), &root)
         })
     {
         let entry = match entry {

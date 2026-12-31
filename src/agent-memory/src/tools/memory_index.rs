@@ -136,7 +136,10 @@ pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| {
+            !e.path().starts_with(&meta_dir)
+                && !crate::ns::paths::is_reserved_mount_path(&svc.mount, e.path())
+        })
     {
         let dir_entry = match dir_entry {
             Ok(e) => e,

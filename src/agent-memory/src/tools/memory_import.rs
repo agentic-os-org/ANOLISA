@@ -477,18 +477,8 @@ fn remove_all_memories(svc: &MemoryService) -> Result<usize> {
             if path.starts_with(&meta_dir) {
                 return false;
             }
-            // Check for reserved segments (.git*, etc.)
-            if let Some(first_segment) = path
-                .strip_prefix(&svc.mount.root)
-                .ok()
-                .and_then(|p| p.components().next())
-            {
-                let segment_str = first_segment.as_os_str().to_string_lossy();
-                if segment_str.starts_with(".git") {
-                    return false;
-                }
-            }
-            true
+            // Skip reserved metadata segments (.git*, .anolisa) at any depth.
+            !crate::ns::paths::is_reserved_mount_path(&svc.mount, path)
         })
     {
         let entry = match entry {

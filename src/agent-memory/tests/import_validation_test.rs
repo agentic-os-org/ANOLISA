@@ -466,3 +466,43 @@ fn overwrite_empty_archive_preserves_existing_memories() {
         );
     }
 }
+
+#[test]
+fn overwrite_import_widens_wipe_to_github_and_preserves_reserved_paths() {
+    let (_tmp, svc) = setup();
+    let root = svc.mount.root.clone();
+    for (path, content) in [
+        ("notes/keep.md", "KEEP\n"),
+        ("notes/.gitignore.md", "NESTED_IGNORE\n"),
+        ("notes/.git/hidden.md", "NESTED_GIT_HIDDEN\n"),
+        (".gitignore.md", "ROOT_IGNORE\n"),
+        (".github/guide.md", "GITHUB_GUIDE\n"),
+    ] {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    }
+
+    let json = archive(&entry("notes/new.md"));
+    let out = memory_import(&svc, &json, ImportStrategy::Overwrite, false).unwrap();
+    assert!(out.contains("1 imported"), "{out}");
+    assert!(out.contains("0 errors"), "{out}");
+
+    assert!(root.join("notes/new.md").exists());
+    assert!(!root.join("notes/keep.md").exists());
+    // `.github` is ordinary user content, so an overwrite wipe removes it.
+    assert!(!root.join(".github/guide.md").exists());
+    // Nested reserved entries are OS-managed and survive the wipe.
+    assert_eq!(
+        std::fs::read(root.join("notes/.gitignore.md")).unwrap(),
+        b"NESTED_IGNORE\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("notes/.git/hidden.md")).unwrap(),
+        b"NESTED_GIT_HIDDEN\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join(".gitignore.md")).unwrap(),
+        b"ROOT_IGNORE\n"
+    );
+}

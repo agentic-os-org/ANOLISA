@@ -90,7 +90,7 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Always hide reserved top-level segments (.anolisa, .git, .gitignore, ...)
+            // Always hide reserved path segments at any depth (.anolisa, .git, .gitignore, ...)
             !is_reserved_mount_path(&svc.mount, e.path())
         })
     {
