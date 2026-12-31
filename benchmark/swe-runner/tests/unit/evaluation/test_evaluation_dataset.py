@@ -717,6 +717,32 @@ def test_saved_split_requires_one_selected_row_across_shards(tmp_path: Path, key
         backend.assert_called_once()
 
 
+@pytest.mark.parametrize("destination", ["model.one.json", "predictions.normalized.json"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_discovered_json_source_is_separate_from_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination: str, linked: bool
+) -> None:
+    monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    source = output / destination
+    original = b'[{"instance_id":"case-1","base_commit":"original"}]'
+    source.write_bytes(original)
+    root = output
+    if linked:
+        root = tmp_path / "tasks"
+        root.mkdir()
+        (root / "rows.json").symlink_to(source)
+
+    with patch("swebench.run_evaluation") as backend:
+        with pytest.raises(PredictionInputError, match="--output"):
+            run_evaluation(_predictions(tmp_path), output, subset=str(root), split="train", run_id="one")
+        backend.assert_not_called()
+    assert source.read_bytes() == original
+    assert not (output / "prediction-inputs").exists()
+    assert not list(output.rglob("local-dataset.sha256"))
+
+
 def test_discovered_split_checks_input_before_reusing_a_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from swebench.harness.utils import load_swebench_dataset
 

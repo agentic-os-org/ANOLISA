@@ -896,6 +896,9 @@ hard links. A file with the same name elsewhere is fine.
 For a local directory, `run` and `evaluate` check the selected
 `<split>.parquet` before opening their logs. If a saved split is selected
 instead, they check its metadata and the shards listed in `state.json`.
+For automatic split discovery, both commands check the local source files
+listed by Datasets. Keep them separate from the logs, predictions and final
+report even when Datasets reads rows from an Arrow cache.
 For OpenClaw, the check covers the selected base config even when you omit
 `--base-config`. The runner uses `OPENCLAW_CONFIG_PATH` if set to a nonblank
 path. Otherwise it checks `openclaw.json` in the active state directory.
