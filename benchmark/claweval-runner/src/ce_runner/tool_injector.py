@@ -73,6 +73,7 @@ from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        validate_task_dir_name, validate_task_id)
 from .sandbox_helpers import resolve_sandbox_image
 from .skill_generator import cleanup_task_skill
+from .task_endpoints import validate_tool_endpoints
 from .worker_paths import (
     expand_worker_path,
     has_control_chars,
@@ -479,7 +480,8 @@ def _validate_sandbox_url(sandbox_url: object) -> str | None:
 def _collect_shifted_mock_ports(
     task: dict[str, Any], task_yaml: str, port_offset: int
 ) -> list[tuple[int, str]]:
-    """Validate declared mock service ports and return ``(shifted_port, name)`` pairs."""
+    """Validate task mock service ports/endpoints and return shifted ports."""
+    validate_tool_endpoints(task, source=task_yaml)
     services = task.get("services")
     if services is None:
         return []

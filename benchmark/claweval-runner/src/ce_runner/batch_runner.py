@@ -79,6 +79,7 @@ from .preflight import (
     run_preflight_checks,
 )
 from .redaction import redact_url
+from .task_endpoints import validate_tool_endpoints
 from .sandbox import (
     _atomic_write_json,
     _read_local_grader_file,
@@ -355,6 +356,7 @@ def _collect_task_inputs(
         if task_id in seen_ids:
             raise ValueError(f"Duplicate task_id {task_id!r}: {seen_ids[task_id]} and {task_yaml}")
         seen_ids[task_id] = task_yaml
+        validate_tool_endpoints(task, source=task_yaml)
         task_yamls.append(task_yaml)
         directory_map[task_yaml] = directory
         # YAML can resolve display text to dates. Keep the full task for resume.

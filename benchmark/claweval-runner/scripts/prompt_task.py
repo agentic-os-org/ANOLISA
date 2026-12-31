@@ -385,10 +385,13 @@ def main():
         sys.exit(1)
 
     try:
+        from ce_runner.task_endpoints import validate_tool_endpoints
+
         task = load_task_yaml(task_yaml)
         if not isinstance(task, dict):
             raise ValueError("task.yaml root must be a mapping")
         task_id = _validate_prompt_task_id(task.get("task_id"))
+        validate_tool_endpoints(task, source="task.yaml")
     except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
         log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
         sys.exit(1)

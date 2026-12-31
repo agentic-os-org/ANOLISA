@@ -74,10 +74,16 @@ except ImportError:
 if __package__:
     from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from .json_validation import ensure_utf8_text
-    from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from .mcp_mock_services import (
+        _LOOPBACK_HOSTS,
+        _shift_url,
+        _validate_services_list,
+        _validate_tools_list,
+    )
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .mcporter_output import bridge_error_status
     from .runtime_paths import validate_output_file_path, validate_runtime_file_path
+    from .task_endpoints import validate_tool_endpoints
     from .user_agent_config import load_user_agent_settings
     from .session_order import (
         FAILED_STOP_REASONS,
@@ -93,13 +99,19 @@ if __package__:
 else:  # Also support running session_trace_converter.py directly.
     from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from json_validation import ensure_utf8_text
-    from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from mcp_mock_services import (
+        _LOOPBACK_HOSTS,
+        _shift_url,
+        _validate_services_list,
+        _validate_tools_list,
+    )
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from mcporter_output import bridge_error_status
     from runtime_paths import (  # type: ignore[no-redef]
         validate_output_file_path,
         validate_runtime_file_path,
     )
+    from task_endpoints import validate_tool_endpoints  # type: ignore[no-redef]
     from user_agent_config import load_user_agent_settings  # type: ignore[no-redef]
     from session_order import (
         FAILED_STOP_REASONS,
@@ -384,7 +396,7 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """
     required = _required_audit_services(task)
     audit_data = {}
-    services = task.get("services") or []
+    services = _validate_services_list(task.get("services"))
 
     for svc in services:
         if not isinstance(svc, dict):
@@ -1477,20 +1489,19 @@ def convert_session_to_trace(
     body_events = []
     calls_by_message: dict[int, list[tuple[str, dict]]] = defaultdict(list)
 
+    tools = _validate_tools_list(task.get("tools"))
     tool_schemas = {
         name: tool.get("input_schema")
-        for tool in task.get("tools") or []
-        if isinstance(tool, dict) and isinstance(name := tool.get("name"), str)
+        for tool in tools
+        if isinstance(name := tool.get("name"), str)
     }
     task_tools = set(tool_schemas)
     endpoint_urls = {}
-    for endpoint in task.get("tool_endpoints") or []:
-        if not isinstance(endpoint, dict):
-            continue
+    for endpoint in validate_tool_endpoints(task):
         url = endpoint.get("url", "")
         if isinstance(url, str):
             url = _shift_url(url, mock_port_offset)
-        endpoint_urls.setdefault(endpoint.get("tool_name"), url)
+        endpoint_urls.setdefault(endpoint["tool_name"], url)
 
     branch_calls = {}
     if len(records) != len(session_events) and _required_audit_services(task):
@@ -1907,7 +1918,7 @@ def convert_session_to_trace(
     else:
         audit_data = fetch_audit_data(task, port_offset=mock_port_offset)
     service_audit_urls: dict[str, str] = {}
-    for svc in task.get("services") or []:
+    for svc in _validate_services_list(task.get("services")):
         if not isinstance(svc, dict):
             continue
         svc_name = svc.get("name")

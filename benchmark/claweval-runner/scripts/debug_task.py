@@ -247,8 +247,11 @@ def run_debug(args):
     task_yaml, task_dir = _resolve_debug_task(task_path)
 
     try:
+        from ce_runner.task_endpoints import validate_tool_endpoints
+
         task = load_task_yaml(task_yaml)
         task_id = validate_task_id(task.get("task_id"))
+        validate_tool_endpoints(task, source="task.yaml")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
         sys.exit(1)
