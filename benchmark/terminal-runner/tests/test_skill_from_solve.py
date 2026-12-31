@@ -100,6 +100,8 @@ def test_auto_skill_preserves_hash_after_non_breaking_space(tmp_path):
         ("report__daily", "custom-trial"),
         ("report__daily__Abc1234", None),
         ("report__daily__Abc1234", "Abc1234"),
+        ("report__daily__Abc1234", " Abc1234 "),
+        ("report__daily__Abc1234", "\treport__daily__Abc1234\n"),
         ("report__daily__Abc1234", "report__daily__Abc1234"),
     ],
 )
@@ -121,6 +123,7 @@ def test_setup_keeps_double_underscore_in_task_hint(
     asyncio.run(agent.setup(env))
 
     prompt = agent._build_initial_instruction("task", "cid")
+    assert env.session_id == session
     assert "daily hint" in prompt
     assert "other task" not in prompt
 

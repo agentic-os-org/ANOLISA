@@ -1103,13 +1103,14 @@ class OpenClawExternalAgent(BaseAgent):
         # A double underscore can be part of that short name. Older callers
         # put the trial name itself in environment_name.
         env_name = getattr(environment, "environment_name", "")
-        session = getattr(environment, "session_id", None)
+        raw_session = getattr(environment, "session_id", None)
+        # Use the same session spelling as Docker discovery for suffix matching.
+        session = raw_session.strip() if isinstance(raw_session, str) else ""
         if not isinstance(env_name, str):
             env_name = ""
         self._task_name = env_name
         if (
-            not isinstance(session, str)
-            or not session.strip()
+            not session
             or session == env_name
             or env_name.endswith(f"__{session}")
         ):
@@ -1119,7 +1120,7 @@ class OpenClawExternalAgent(BaseAgent):
 
         # OpenClaw requires an alphanumeric first character and at most
         # 64 characters. Keep the original session ID for Docker lookup.
-        profile = re.sub(r"[^a-zA-Z0-9_-]", "_", session) if isinstance(session, str) else ""
+        profile = re.sub(r"[^a-zA-Z0-9_-]", "_", session)
         self._profile_name = (
             profile if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)
             else f"task_{uuid.uuid4().hex[:8]}"
