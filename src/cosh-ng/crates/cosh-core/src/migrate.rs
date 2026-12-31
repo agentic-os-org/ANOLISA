@@ -215,8 +215,8 @@ fn migrate_settings(
     let content = std::fs::read_to_string(settings_path)
         .map_err(|e| format!("failed to read settings.json: {e}"))?;
 
-    let root: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("invalid JSON: {e}"))?;
+    let root: serde_json::Value = serde_json::from_str(&strip_json_comments(&content))
+        .map_err(|e| format!("invalid JSON: {e}"))?;
 
     let auth = &root["security"]["auth"];
     let model = &root["model"];
@@ -319,6 +319,43 @@ fn decrypt_credential(encrypted: &str, salt_path: &Path) -> Option<String> {
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     hex::decode(s).ok()
+}
+
+/// Remove `//` and `/* */` comments outside string literals. copilot-shell
+/// accepts them in settings.json, so a commented file is a valid source.
+fn strip_json_comments(content: &str) -> String {
+    let mut stripped = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            stripped.push(character);
+            match character {
+                '\\' => stripped.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('/', Some('/')) => while chars.next_if(|next| *next != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            _ => {
+                in_string = character == '"';
+                stripped.push(character);
+            }
+        }
+    }
+    stripped
 }
 
 fn map_approval_mode(mode: &str) -> &str {
@@ -621,6 +658,34 @@ api_key = "sk-current"
 
         let provider = config.ai.providers.get("default").unwrap();
         assert_eq!(provider.api_key.as_deref(), Some("sk-plain-key"));
+    }
+
+    #[test]
+    fn settings_with_comments_are_migrated() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{
+            // work account
+            "security": {"auth": {
+                "selectedType": "openai",
+                "apiKey": "sk-plain\"//key", /* rotated
+                monthly */
+                "baseUrl": "https://example.com/v1",
+                "openaiModel": "test-model" // default
+            }}
+        }"#,
+        )
+        .unwrap();
+
+        try_migrate_from_dir(tmp.path());
+
+        let content = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        let config: crate::config::CoreConfig = toml::from_str(&content).unwrap();
+        let provider = config.ai.providers.get("default").unwrap();
+        assert_eq!(provider.api_key.as_deref(), Some("sk-plain\"//key"));
+        assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(provider.model.as_deref(), Some("test-model"));
     }
 
     #[test]
