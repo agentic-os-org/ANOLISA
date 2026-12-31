@@ -322,6 +322,10 @@ When calling `RunOutputStore.save_instance_result` directly, use the same
 A mismatch raises `ValueError` before the store writes the prediction or the
 result used for resume. A failed attempt can still omit the prediction.
 
+During resume checks, the runner reads one prediction at a time from an ID
+map or array in `preds.json`. It validates each record and keeps only instance
+IDs and agent names for the batch. The largest record must still fit in memory.
+
 When updating the batch, the runner reads and writes the JSON incrementally.
 Memory still needs to fit the decoded predictions and the largest individual
 entry. Escaping non-ASCII patches can make the file much larger than that.

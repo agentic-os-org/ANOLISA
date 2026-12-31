@@ -90,8 +90,8 @@ def _check_agent(saved: object, requested: str, path: Path) -> None:
         )
 
 
-def _read_predictions(source: TextIO) -> Any:
-    """Keep the decoded map, buffering only a window of the escaped JSON."""
+def _read_predictions(source: TextIO, *, identities_only: bool = False) -> Any:
+    """Decode one prediction at a time, retaining full rows only for updates."""
     duplicates = False
 
     def checked_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -164,7 +164,7 @@ def _read_predictions(source: TextIO) -> Any:
                 pass  # A key, escape or nested value may span chunks.
             else:
                 # A number at the edge can still acquire a fraction or exponent.
-                if end < len(buffer) and buffer[end] in " \t\r\n:,}":
+                if end < len(buffer) and buffer[end] in " \t\r\n:,}]":
                     pos = end
                     break
             # Grow geometrically for a single large patch rather than decoding
@@ -174,6 +174,9 @@ def _read_predictions(source: TextIO) -> Any:
                 item, pos = decode()
                 break
             buffer, pos = buffer[pos:] + more, 0
+        return item
+
+    def check_numbers(nonfinite: bool, lossy: bool) -> None:
         if nonfinite:
             raise RunResumeError(
                 f"{_PREDICTIONS_FILE} contains a non-finite number. Restore it or use a new --output directory."
@@ -183,11 +186,41 @@ def _read_predictions(source: TextIO) -> Any:
                 f"{_PREDICTIONS_FILE} would lose numeric precision on update. "
                 "Check saved decimal values or use a new --output directory."
             )
-        return item
 
-    if peek() != "{":
-        result = value()
-    else:
+    def retain(row: Any) -> Any:
+        if not identities_only:
+            return row
+        if not isinstance(row, dict):
+            return None
+        # Keep a missing ID distinct from an explicitly invalid one. The
+        # latter must still fail the map key or array identity check below.
+        return {
+            key: row[key] if isinstance(row[key], str) else None
+            for key in ("instance_id", "model_name_or_path")
+            if key in row
+        }
+
+    opening = peek()
+    result: Any
+    if opening == "[":
+        pos += 1
+        result = []
+        # Arrays used to be decoded as a single value. A truncated array
+        # must still follow recovery before we report any numeric errors.
+        any_nonfinite = any_lossy = False
+        if peek() != "]":
+            while True:
+                result.append(retain(value()))
+                any_nonfinite |= nonfinite
+                any_lossy |= lossy
+                if peek() != ",":
+                    break
+                pos += 1
+        if peek() != "]":
+            raise ValueError("Expected end of predictions array")
+        pos += 1
+        check_numbers(any_nonfinite, any_lossy)
+    elif opening == "{":
         pos += 1
         result = {}
         if peek() != "}":
@@ -201,13 +234,17 @@ def _read_predictions(source: TextIO) -> Any:
                 # The outer map is streamed, outside the decoder's object hook.
                 if key in result:
                     duplicates = True
-                result[key] = value()
+                result[key] = retain(value())
+                check_numbers(nonfinite, lossy)
                 if peek() != ",":
                     break
                 pos += 1
         if peek() != "}":
             raise ValueError("Expected end of predictions object")
         pos += 1
+    else:
+        result = value()
+        check_numbers(nonfinite, lossy)
     if peek():
         raise ValueError("Trailing data after predictions")
     # Finish parsing first so truncated files still follow the recovery path.
@@ -336,11 +373,11 @@ class RunOutputStore:
             len(predictions),
         )
 
-    def _load_predictions(self) -> dict[str, Any]:
+    def _load_predictions(self, *, identities_only: bool = False) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
         try:
             with self.predictions_path.open(encoding="utf-8-sig") as source:
-                loaded = _read_predictions(source)
+                loaded = _read_predictions(source, identities_only=identities_only)
         except FileNotFoundError:
             return {}
         except RunResumeError:
@@ -462,7 +499,7 @@ class RunOutputStore:
                 _check_agent(previous, agent_name, self.run_metadata_path)
 
         # An interrupted attempt can leave a manifest or prediction without a result.
-        for prediction in self._load_predictions().values():
+        for prediction in self._load_predictions(identities_only=True).values():
             if isinstance(prediction, dict):
                 _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
         selected = {case.instance_id: case for case in candidates}
