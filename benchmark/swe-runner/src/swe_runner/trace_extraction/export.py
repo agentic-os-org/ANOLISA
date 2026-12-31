@@ -103,6 +103,17 @@ _MODEL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("平均执行步骤数", "avg_steps"),
 )
 
+_MODEL_PERCENTILE_COLUMNS = tuple(
+    (f"{label}{suffix}", f"{metric}_{key}")
+    for label, metric in (
+        ("输入Token", "input"),
+        ("输出Token", "output"),
+        ("总Token", "total"),
+        ("执行步骤", "steps"),
+    )
+    for suffix, key in (("样本数", "samples"), (" P50", "p50"), (" P95", "p95"))
+)
+
 
 def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ...]) -> dict[str, str | int]:
     return {header: row.get(key, "") for header, key in columns}
@@ -135,14 +146,16 @@ def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
     return names
 
 
-def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict[str, str | int]]:
+def _model_summary_rows(
+    per_trace_rows: list[dict[str, str | int]], *, model_percentiles: bool = False
+) -> list[dict[str, str | int]]:
     grouped: dict[str, list[dict[str, str | int]]] = {}
     for row in per_trace_rows:
         grouped.setdefault(str(row["model"]), []).append(row)
     summaries: list[dict[str, str | int]] = []
     for model, rows in sorted(grouped.items()):
         steps, inputs, outputs, totals = _usage_samples(rows)
-        summaries.append({
+        summary: dict[str, str | int] = {
             "model": model,
             "instance_count": len({row["instance_id"] for row in rows}),
             "execution_count": len(rows),
@@ -153,7 +166,16 @@ def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict
             "avg_output_tokens": _format_metric(_mean(outputs)),
             "avg_total_tokens": _format_metric(_mean(totals)),
             "avg_steps": _format_metric(_mean(steps)),
-        })
+        }
+        if model_percentiles:
+            for metric, values in (("input", inputs), ("output", outputs), ("total", totals), ("steps", steps)):
+                values.sort()
+                count = len(values)
+                summary[f"{metric}_samples"] = count
+                # Nearest rank, zero-based. Keep exact integer observations even above 2**53.
+                for p in (50, 95):
+                    summary[f"{metric}_p{p}"] = values[(p * count - 1) // 100] if count else ""
+        summaries.append(summary)
     return summaries
 
 
@@ -162,6 +184,8 @@ def write_trace_analysis_csvs(
     output_dir: str | Path,
     trim_ratio: float = 0.1,
     trace_files: Sequence[str | Path] | None = None,
+    *,
+    model_percentiles: bool = False,
 ) -> tuple[Path, Path]:
     """Write trace summary CSVs plus a separate detailed trace metrics CSV."""
     validate_trim_ratio(trim_ratio)
@@ -184,7 +208,7 @@ def write_trace_analysis_csvs(
         output_path.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:
             staged = Path(temp)
-            _write_csvs(staged, per_trace_rows, per_instance_rows)
+            _write_csvs(staged, per_trace_rows, per_instance_rows, model_percentiles=model_percentiles)
             # Keep the lock path in place so all writers open the same file.
             # Closing the descriptor releases the lock even if publication fails.
             with (output_path / ".trace-export.lock").open("a+b") as lock:
@@ -300,6 +324,8 @@ def _write_csvs(
     output_path: Path,
     per_trace_rows: list[dict[str, str | int]],
     per_instance_rows: list[dict[str, str | int]],
+    *,
+    model_percentiles: bool,
 ) -> None:
     detail_dir = output_path / "trace_details"
     detail_dir.mkdir(parents=True, exist_ok=True)
@@ -341,6 +367,8 @@ def _write_csvs(
 
 
     with open(output_path / "trace_model_summary.csv", "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=[header for header, _ in _MODEL_COLUMNS])
+        columns = _MODEL_COLUMNS + (_MODEL_PERCENTILE_COLUMNS if model_percentiles else ())
+        writer = csv.DictWriter(f, fieldnames=[header for header, _ in columns])
         writer.writeheader()
-        writer.writerows(_localized_row(row, _MODEL_COLUMNS) for row in _model_summary_rows(per_trace_rows))
+        summaries = _model_summary_rows(per_trace_rows, model_percentiles=model_percentiles)
+        writer.writerows(_localized_row(row, columns) for row in summaries)

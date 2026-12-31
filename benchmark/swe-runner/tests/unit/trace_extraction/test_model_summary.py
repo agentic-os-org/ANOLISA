@@ -254,3 +254,75 @@ def test_unreadable_steps_do_not_abort_other_models(tmp_path: Path) -> None:
     assert first["平均总Token数"] == "10.00"
     assert second["平均执行步骤数"] == "3.00"
     assert second["平均总Token数"] == "13.00"
+
+
+def test_model_percentiles_are_opt_in_and_show_tail_usage(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from swe_runner.cli import app
+
+    root = tmp_path / "traces"
+    for n in range(20):
+        _trace(root, "case", n, model="steady", total_input_tokens=15, total_output_tokens=5, total_steps=1)
+        _trace(
+            root,
+            "case",
+            n + 20,
+            model="bursty",
+            total_input_tokens=105 if n < 2 else 5,
+            total_output_tokens=5,
+            total_steps=1,
+        )
+
+    output = tmp_path / "output"
+    report = output / "analyze-traces"
+    default = _model_rows(root, report)
+    assert len(default[0]) == 10
+    assert [row["平均总Token数"] for row in default] == ["20.00", "20.00"]
+    unchanged = {p: p.read_bytes() for p in report.rglob("*.csv") if p.name != "trace_model_summary.csv"}
+
+    args = ["analyze-traces", "--trace-root", str(root), "--output", str(output), "--model-percentiles"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    with (report / "trace_model_summary.csv").open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert [list(row.items())[:10] for row in rows] == [list(row.items()) for row in default]
+    assert [(r["总Token样本数"], r["总Token P50"], r["总Token P95"]) for r in rows] == [
+        ("20", "10", "110"),
+        ("20", "20", "20"),
+    ]
+    assert all(p.read_bytes() == original for p, original in unchanged.items())
+    assert _model_rows(root, report) == default
+
+
+def test_model_percentiles_use_per_field_samples_and_paired_totals(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    large = 2**53 + 1
+    _trace(root, "a", 1, model="m", total_input_tokens=large, total_output_tokens=2, total_steps=0)
+    _trace(root, "b", 1, model="m", total_input_tokens=0, total_output_tokens=False, total_steps=7)
+    _trace(root, "b", 2, model="m", total_input_tokens=-1, total_output_tokens=6, total_steps="n/a")
+    _trace(root, "c", 1, model="other", total_input_tokens="bad", total_output_tokens=[], total_steps=-1)
+    report = tmp_path / "report"
+    export.write_trace_analysis_csvs(root, report, model_percentiles=True)
+    with (report / "trace_model_summary.csv").open(encoding="utf-8", newline="") as source:
+        row, empty = csv.DictReader(source)
+    assert row["执行次数"] == "3"
+    assert (row["输入Token样本数"], row["输入Token P50"], row["输入Token P95"]) == ("2", "0", str(large))
+    assert (row["输出Token样本数"], row["输出Token P50"], row["输出Token P95"]) == ("2", "2", "6")
+    assert row["总Token样本数"] == "1"
+    assert row["总Token P50"] == row["总Token P95"] == str(large + 2)
+    assert (row["执行步骤样本数"], row["执行步骤 P50"], row["执行步骤 P95"]) == ("2", "0", "7")
+    for field in ("输入Token", "输出Token", "总Token", "执行步骤"):
+        assert empty[f"{field}样本数"] == "0"
+        assert empty[f"{field} P50"] == empty[f"{field} P95"] == ""
+
+
+def test_model_percentiles_use_nearest_rank_before_trimming(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    for n in range(1, 21):
+        _trace(root, "case", n, model="m", total_input_tokens=n, total_output_tokens=0)
+    report = tmp_path / "report"
+    export.write_trace_analysis_csvs(root, report, trim_ratio=0.25, model_percentiles=True)
+    with (report / "trace_model_summary.csv").open(encoding="utf-8", newline="") as source:
+        (row,) = csv.DictReader(source)
+    assert (row["总Token样本数"], row["总Token P50"], row["总Token P95"]) == ("20", "10", "19")

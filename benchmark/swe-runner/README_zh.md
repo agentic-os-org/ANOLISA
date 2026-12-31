@@ -1019,6 +1019,16 @@ Token 总数，以及每次执行的平均 Token 数和步骤数。用例数显�
 平均值对每次执行赋予相同权重。使用多个模型的 session 保留在记录的模型组合组中，
 只计数一次。未记录模型的 trace 归入模型字段为空的组。
 
+要比较常见用量和高用量的执行记录，可添加 `--model-percentiles`。只有
+`trace_model_summary.csv` 增加列。每个模型按输入 Token 数、输出 Token 数、
+总 Token 数和执行步骤数分别列出样本数、P50 和 P95。各指标沿用对应均值的
+取样规则，计算前不截尾。缺失或空白的计数沿用默认值零，无效计数按字段排除。
+总 Token 数要求同一次执行的输入和输出计数均有效。
+
+将 `n` 个样本升序排列，从 1 开始计数，第 `p` 百分位取第 `ceil(p * n / 100)` 个值。
+例如，18 次执行各用 10 个 Token，另两次各用 110 个，均值为 20，P50 为 10，
+P95 为 110。没有样本时，样本数为零，两个分位数均留空。
+
 CSV 的均值和截尾均值按准确计数计算，保留两位小数。正好在两个值中间时，
 取百分位为偶数的值。例如，40 次执行共输入 107 个 token，均值显示为 `2.68`。
 
@@ -1159,6 +1169,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
+| `--model-percentiles` | `false` | 在模型汇总中追加样本数和 P50、P95。 |
 | `--trim-ratio` | `0.1` | 有限数值截尾平均比例，范围 `[0, 0.5)`（拒绝布尔值、非数值、非有限浮点数及包括超大整数在内的越界整数，统一报分析错误而非 `OverflowError`/`ValueError`）。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
 | `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录（须配合 `--start` 或 `--run-metadata`） |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
