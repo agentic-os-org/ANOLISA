@@ -747,5 +747,8 @@ fn nul_byte_incomplete_scan_downgrades_signed_manifest_to_warn() {
     assert_eq!(nul_scan["scanStatus"], "warn", "{nul_scan:?}");
 
     let activated = service.activate(&root, deadline()).unwrap();
-    assert_eq!(activated["scanStatus"], "warn", "{activated:?}");
+    assert_eq!(activated["status"], "warn", "{activated:?}");
+    assert_eq!(activated["latestStatus"], "warn", "{activated:?}");
+    assert_eq!(activated["exposureState"], "active", "{activated:?}");
+    assert_eq!(activated["policy"], "pass_warn_only", "{activated:?}");
 }
