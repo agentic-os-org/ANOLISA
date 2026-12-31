@@ -369,6 +369,10 @@ class TestPrepareWorkspaceFromImageHardening:
 
 
 class TestDockerManagerStartHardening:
+    def test_manager_rejects_internal_whitespace_in_image_name(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="whitespace"):
+            DockerManager("example.com/org/app:bad tag", work_dir=tmp_path / "workdir")
+
     def test_start_removes_stale_container_before_clearing_dirty_work_dir(self, tmp_path: Path) -> None:
         manager = _manager(tmp_path)
         (manager.work_dir / ".git").mkdir(parents=True)
