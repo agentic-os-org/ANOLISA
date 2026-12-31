@@ -324,7 +324,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 fn map_approval_mode(mode: &str) -> &str {
     match mode {
         "YOLO" | "yolo" => "trust",
-        "AUTO_EDIT" | "auto_edit" => "auto",
+        "AUTO_EDIT" | "auto_edit" | "auto-edit" => "auto",
         "PLAN" | "plan" => "recommend",
         _ => "recommend",
     }
@@ -484,6 +484,8 @@ mod tests {
         assert_eq!(map_approval_mode("YOLO"), "trust");
         assert_eq!(map_approval_mode("yolo"), "trust");
         assert_eq!(map_approval_mode("AUTO_EDIT"), "auto");
+        // The value copilot-shell itself writes to settings.json.
+        assert_eq!(map_approval_mode("auto-edit"), "auto");
         assert_eq!(map_approval_mode("PLAN"), "recommend");
         assert_eq!(map_approval_mode("unknown"), "recommend");
     }
