@@ -1482,6 +1482,10 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 也只计一次。
 如果会话头出现在消息之后或重复出现，脚本也会将该 trial 标为
 `insufficient_evidence`。CSV 仍保留当前分支的计数，供排查使用。
+会话或轨迹中未加引号的 `NaN`、`Infinity` 和 `-Infinity` 会使所在行无效，
+即使它们出现在计数以外的字段中。审计会将该 trial 标为 `insufficient_evidence`，
+并保留其他可读行的计数。如果 `session_map.json` 包含这些常量，审计不会用它
+配对工作进程副本。同名文件仍可配对，带引号的 `"NaN"` 等文本仍然有效。
 如果会话或轨迹中的 JSON 对象超出 Python 的嵌套深度或整数位数限制，
 脚本会报告文件名和行号，并将该 trial 标为 `insufficient_evidence`。
 CSV 仍保留可读记录的计数。

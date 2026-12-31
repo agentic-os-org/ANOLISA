@@ -58,6 +58,14 @@ class _DuplicateField(ValueError):
     """A JSON object contains more than one value for the same key."""
 
 
+class _InvalidConstant(ValueError):
+    """The JSON decoder encountered a non-standard numeric constant."""
+
+
+def _reject_constant(token: str) -> None:
+    raise _InvalidConstant(f"invalid JSON constant {token}")
+
+
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -79,13 +87,15 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
                 if not line.strip():
                     continue
                 try:
-                    record = json.loads(line, object_pairs_hook=_unique_fields)
+                    record = json.loads(
+                        line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+                    )
                 except _DuplicateField:
                     # Never certify a pair after silently discarding an earlier count.
                     print(f"{path}:{number}: duplicate JSON field", file=sys.stderr)
                     yield None
                     continue
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, _InvalidConstant):
                     print(f"{path}:{number}: malformed JSON record", file=sys.stderr)
                     yield None
                     continue
@@ -405,7 +415,9 @@ def _join_worker_copies(
     mapping = run_dir / "session_map.json"
     try:
         with mapping.open(encoding="utf-8-sig") as stream:
-            data = json.load(stream, object_pairs_hook=_unique_fields)
+            data = json.load(
+                stream, object_pairs_hook=_unique_fields, parse_constant=_reject_constant
+            )
     except FileNotFoundError:
         return pairs
     except (OSError, ValueError, RecursionError) as exc:
