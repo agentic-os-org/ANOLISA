@@ -342,6 +342,11 @@ fn markdown_table_at(raw_lines: &[&str], start: usize) -> Option<(Vec<Vec<String
     if !is_table_row(raw_lines.get(start)?) || !is_table_separator_row(raw_lines.get(start + 1)?) {
         return None;
     }
+    // GFM requires the header and delimiter rows to have the same number
+    // of cells; a mismatched pair is plain text, not a table.
+    if table_cells(raw_lines[start]).len() != table_cells(raw_lines[start + 1]).len() {
+        return None;
+    }
 
     let mut idx = start;
     let mut rows = Vec::new();
@@ -356,7 +361,7 @@ fn is_table_separator_cell(cell: &str) -> bool {
     let cell = cell.trim();
     let cell = cell.strip_prefix(':').unwrap_or(cell);
     let cell = cell.strip_suffix(':').unwrap_or(cell);
-    cell.len() >= 3 && cell.chars().all(|ch| ch == '-')
+    !cell.is_empty() && cell.chars().all(|ch| ch == '-')
 }
 
 /// The row without its outer pipes. Only one pipe comes off each end, so an

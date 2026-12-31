@@ -194,6 +194,33 @@ fn markdown_agent_table_keeps_nested_borders_aligned_with_cjk_and_emoji() {
 }
 
 #[test]
+fn markdown_table_accepts_short_separator_rows() {
+    // GFM requires only one hyphen per separator cell, colons optional.
+    for separator in ["| - | - |", "| -- | -- |", "| :- | -: |", "|:-:|:-:|"] {
+        let markdown = format!("| Command | Result |\n{separator}\n| git status | clean |");
+        let text = RatatuiInlineRenderer::with_width(64)
+            .markdown_text_lines(&markdown)
+            .join("\n");
+        assert!(text.contains("\u{250c} table"), "{separator}: {text}");
+        assert!(text.contains("git status"), "{separator}: {text}");
+        assert!(!text.contains(separator), "{separator}: {text}");
+    }
+}
+
+#[test]
+fn markdown_table_with_mismatched_separator_cells_stays_text() {
+    // GFM requires the header and delimiter rows to have the same number
+    // of cells, also for compact separator rows.
+    let markdown = "| Command | Result |\n| - |\n| git status | clean |";
+    let text = RatatuiInlineRenderer::with_width(64)
+        .markdown_text_lines(markdown)
+        .join("\n");
+    assert!(!text.contains("\u{250c} table"), "{text}");
+    assert!(text.contains("| - |"), "{text}");
+    assert!(text.contains("git status"), "{text}");
+}
+
+#[test]
 fn markdown_text_keeps_pipe_output_without_separator_as_text() {
     let markdown = "内存占用 Top 10 分析:\n\
         | 1 | Virtualization.VirtualMachine | ~1470 MB |\n\
