@@ -18,6 +18,8 @@ from urllib.parse import unquote
 
 LINK_START_RE = re.compile(r"\[[^\[\]]*\]\(")
 LINK_END_RE = re.compile(r'(?:\s+"[^"]*")?\)')
+ANGLE_TARGET_RE = re.compile(r"<(?:[^<>\\\r\n]|\\[^\r\n])*>")
+ESCAPE_RE = re.compile(r"\\([\\()])")
 SKIP_PREFIXES = ("http://", "https://", "mailto:", "#", "<")
 
 
@@ -62,8 +64,11 @@ def link_targets(text: str) -> Iterator[str]:
     # only for the innermost open parenthesis.
     ends: dict[int, int] = {}
     starts: list[int] = []
-    for pos, char in enumerate(text):
-        if char == "(":
+    chars = enumerate(text)
+    for pos, char in chars:
+        if char == "\\" and ESCAPE_RE.match(text, pos):
+            next(chars)  # Consume the literal parenthesis or backslash.
+        elif char == "(":
             starts.append(pos + 1)
         elif char == ")" and starts:
             ends[starts.pop()] = pos
@@ -76,7 +81,12 @@ def link_targets(text: str) -> Iterator[str]:
     pos = 0
     while match := LINK_START_RE.search(text, pos):
         pos = match.end()
-        end = ends.get(pos)
+        # Parentheses inside an angle-bracket destination are literal.
+        if text.startswith("<", pos):
+            angle = ANGLE_TARGET_RE.match(text, pos)
+            end = angle.end() if angle else None
+        else:
+            end = ends.get(pos)
         if end is not None and end > pos and (suffix := LINK_END_RE.match(text, end)):
             yield text[pos:end]
             pos = suffix.end()
@@ -90,7 +100,7 @@ def check_file(md: Path, root: Path) -> list[str]:
     for target in link_targets(text):
         if target.startswith(SKIP_PREFIXES):
             continue
-        path_part = unquote(target.split("#", 1)[0])
+        path_part = unquote(ESCAPE_RE.sub(r"\1", target.split("#", 1)[0]))
         if not path_part:
             continue
         resolved = (md.parent / path_part).resolve()

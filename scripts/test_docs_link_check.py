@@ -102,6 +102,33 @@ class DocsLinkCheckTests(unittest.TestCase):
         result = self.check_links()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_literal_parentheses_do_not_hide_following_links(self) -> None:
+        (self.root / "docs" / "source.md").write_text(
+            "([anchor](#heading\\(v2)[guide](missing.md))\n"
+            "([site](<https://example.org/a\\>b(v2>)[image](lost.svg))\n"
+            "[anchor](#heading\\\\(v2)[inside](hidden.md))[next](absent.md)\n",
+            encoding="utf-8",
+        )
+        result = self.check_links()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for target in ("missing.md", "lost.svg", "absent.md"):
+            self.assertIn(f"broken link -> {target}\n", result.stdout)
+        self.assertNotIn("hidden.md", result.stdout)
+
+    def test_escaped_parentheses_are_literal_in_paths(self) -> None:
+        docs = self.root / "docs"
+        (docs / "guide(v2.md").touch()
+        (docs / "plot)en.svg").touch()
+        (docs / "source.md").write_text(
+            '[guide](guide\\(v2.md "Guide")![image](plot\\)en.svg)\n'
+            "[missing](missing.md#heading\\(v2)\n",
+            encoding="utf-8",
+        )
+        result = self.check_links()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("broken link ->"), 1, result.stdout)
+        self.assertIn("broken link -> missing.md#heading\\(v2\n", result.stdout)
+
     def test_deleted_tracked_files_are_still_skipped(self):
         doc = self.root / "docs" / "deleted.md"
         doc.write_text("[broken](missing.md)\n", encoding="utf-8")
