@@ -29,6 +29,7 @@ const BUNDLE_FORMAT: &str = "cosh-diagnostic-bundle";
 const BUNDLE_VERSION: u32 = 1;
 const DEFAULT_SINCE_HOURS: u64 = 24;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+const TRUNCATION_LINE_LOOKBACK_BYTES: u64 = 64 * 1024;
 const MAX_FILES_PER_SOURCE: usize = 20;
 
 #[derive(Debug, Serialize)]
@@ -426,14 +427,32 @@ struct OpenedSource {
 
 #[cfg(unix)]
 fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
-    let truncated = source.metadata.len() > MAX_SOURCE_BYTES;
-    if truncated {
-        source
-            .file
-            .seek(SeekFrom::End(-(MAX_SOURCE_BYTES as i64)))?;
-    }
-    let mut bytes = Vec::with_capacity(source.metadata.len().min(MAX_SOURCE_BYTES) as usize);
-    source.file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
+    let file_len = source.metadata.len();
+    let truncated = file_len > MAX_SOURCE_BYTES;
+    let bytes = if truncated {
+        let tail_start = file_len - MAX_SOURCE_BYTES;
+        let read_start = tail_start.saturating_sub(TRUNCATION_LINE_LOOKBACK_BYTES);
+        let read_len = file_len - read_start;
+        source.file.seek(SeekFrom::Start(read_start))?;
+        let mut window = Vec::with_capacity(read_len as usize);
+        source.file.take(read_len).read_to_end(&mut window)?;
+        let cut = (tail_start - read_start) as usize;
+        // Start at the beginning of the line containing the cut so a marker
+        // whose BEGIN line straddles the truncation boundary is still visible
+        // to the redactor. If there is no newline in the lookback window
+        // before the cut, fall back to the exact tail.
+        let start = match window[..cut].iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => index + 1,
+            None if read_start == 0 => 0,
+            None => cut,
+        };
+        window.split_off(start)
+    } else {
+        source.file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        source.file.read_to_end(&mut bytes)?;
+        bytes
+    };
     let content = String::from_utf8_lossy(&bytes).into_owned();
     Ok(CollectedFile {
         path: source.name,
