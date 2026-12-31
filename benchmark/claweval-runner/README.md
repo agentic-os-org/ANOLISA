@@ -589,10 +589,13 @@ and shows the upload count. After fixing the transfer, use
 `--resume-from DIR --retry-failed` to retry failed batch trials.
 
 ClawEval rejects sandbox replies with duplicate JSON keys, non-finite
-numbers or decimals that would change value when saved. Check the
-container response before retrying. Snapshot writes reject non-finite
-numbers before replacing the JSON file. Phase 2 also checks both batch
-artifacts for non-finite numbers, including fields outside the scores.
+numbers, lone UTF-8 surrogates or decimals that would change value when saved.
+Check the container response before retrying. Snapshot writes reject non-finite
+numbers and lone UTF-8 surrogates before creating the snapshot directory or
+replacing the JSON file. Audit snapshots use the same atomic UTF-8 JSON write
+and reject unencodable text before touching the output path. Phase 2 also
+checks both batch artifacts for non-finite numbers, including fields outside
+the scores.
 
 A sandbox timeout returns `exit_code: -1` even under HTTP 200. If a command
 in `env_snapshot_commands` times out, is terminated by a signal (negative
@@ -895,8 +898,10 @@ loops, unreadable or non-mapping `--task-yaml`, unreadable or non-object
 unknown or bare POSIX `~user` paths are rejected, and `./~/...`, Windows
 `~user`, and POSIX `~\...` stay anchored to the current directory. The converter
 replaces an existing trace only
-after writing the complete JSONL file. A symlink to a separate destination keeps
-its target.
+after writing the complete JSONL file. Text that cannot be encoded as UTF-8
+(for example a lone surrogate escape) stops conversion before any temporary
+file is created and reports the trace event number. A symlink to a separate
+destination keeps its target.
 
 Use the task YAML from the same run. If a native mock or sandbox call and
 its result identify a different task's MCP server, conversion stops before
@@ -1199,8 +1204,9 @@ supply a valid score. A separate direct client call cannot clear an
 earlier incomplete verdict.
 
 Grading stages the complete UTF-8 trace beside the destination before replacing
-it. If an event contains a non-finite number (`NaN`, `Infinity` or `-Infinity`),
-grading stops and reports the event number in the proposed output (starting at 1).
+it. If an event contains a non-finite number (`NaN`, `Infinity` or `-Infinity`)
+or text that cannot be encoded as UTF-8 (a lone surrogate escape), grading stops
+and reports the event number in the proposed output (starting at 1).
 Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink
 targets are preserved. This provides atomic visibility on local filesystems;
@@ -1337,11 +1343,13 @@ query/fragment strings, or ports outside `1..65535`, and rejecting control
 characters or embedded whitespace in `task_id`), treats `localhost.` and
 `*.localhost` as proxy-bypassed loopback hosts, rounds positive `Bash` timeouts
 up to whole seconds (omitting non-positive or oversized timeouts), enforces
-strict RFC 8259 JSON payloads and a single bounded monotonic wall-clock timeout
-budget across retries, rejects all non-2xx HTTP responses (including 3xx
-redirects) with bounded non-JSON error body decoding, guards media coverage and
-`frame_count` reporting against malformed frames or numeric overflows, and
-offloads blocking container HTTP calls via `asyncio.to_thread()`.
+strict RFC 8259 JSON payloads, rejects lone UTF-8 surrogates in container
+replies before building media or text blocks, and uses a single bounded
+monotonic wall-clock timeout budget across retries. It rejects all non-2xx HTTP
+responses (including 3xx redirects) with bounded non-JSON error body decoding,
+guards media coverage and `frame_count` reporting against malformed frames or
+numeric overflows, and offloads blocking container HTTP calls via
+`asyncio.to_thread()`.
 
 `mcp_mock_services` also validates the task's `tools` before starting any mock
 service: every entry must be a mapping with a non-empty string `name`, each

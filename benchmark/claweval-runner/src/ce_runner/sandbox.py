@@ -92,13 +92,20 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _encode_json(payload: object) -> bytes:
+    """Encode *payload* as UTF-8 JSON, rejecting unencodable text upfront."""
+    try:
+        return json.dumps(
+            payload, indent=2, ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("JSON payload contains invalid UTF-8 surrogates") from None
+
+
 def _atomic_write_json(path: Path, payload: object) -> None:
     """Write *payload* as UTF-8 JSON atomically via temp file + fsync + replace."""
     _reject_unsafe_write_target(path)
-    encoded = json.dumps(
-        payload, indent=2, ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
-    _atomic_write_bytes(path, encoded)
+    _atomic_write_bytes(path, _encode_json(payload))
 
 
 def _resolve_snapshot_timeout(task_data: dict) -> float:
@@ -531,14 +538,14 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
         return ""
 
     snapshot_dir = resolved_trace.parent / f"{resolved_trace.stem}_snapshot"
+    payload = {**snapshot, "env_snapshot_id": snapshot_dir.name}
+    encoded = _encode_json(payload)
     _ensure_safe_snapshot_dir(snapshot_dir)
 
     # Save the full snapshot as JSON for grader
     snapshot_json_path = snapshot_dir / "env_snapshot.json"
     # Each attempt has its own capture directory, even for the same trial.
-    _atomic_write_json(
-        snapshot_json_path, {**snapshot, "env_snapshot_id": snapshot_dir.name}
-    )
+    _atomic_write_bytes(snapshot_json_path, encoded)
 
     # Also save binary files (screenshots, etc.) without clobbering env_snapshot.json
     # or duplicate basenames from distinct sandbox directories.

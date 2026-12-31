@@ -73,6 +73,7 @@ except ImportError:
 
 if __package__:
     from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
+    from .json_validation import ensure_utf8_text
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .mcporter_output import bridge_error_status
@@ -91,6 +92,7 @@ if __package__:
     )
 else:  # Also support running session_trace_converter.py directly.
     from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
+    from json_validation import ensure_utf8_text
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from mcporter_output import bridge_error_status
@@ -1964,6 +1966,15 @@ def convert_session_to_trace(
         "user_agent_done": bool(enabled and user_agent_done),
         "timestamp": max(tail_ts, now_iso(), key=_event_time),
     })
+
+    for index, event in enumerate(output_events, 1):
+        try:
+            ensure_utf8_text(event, label="Trace event")
+        except ValueError:
+            raise ValueError(
+                f"Cannot serialize trace event {index}: "
+                "text cannot be encoded as UTF-8"
+            ) from None
 
     # Write output atomically so a mid-write failure never truncates a prior trace
     # Only carry ordinary permission bits to the new inode.
