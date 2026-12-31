@@ -454,8 +454,7 @@ impl BM25Store {
             SELECT f.path,
                    snippet(files_fts, 1, '«', '»', '…', 16) AS snip,
                    bm25(files_fts) AS rank,
-                   f.mtime_ms,
-                   files_fts.body
+                   f.mtime_ms
             FROM files_fts
             JOIN files f ON f.rowid = files_fts.rowid
             WHERE files_fts MATCH ?1 {cold_filter} {superseded_filter} {agent_filter}
@@ -480,12 +479,11 @@ impl BM25Store {
                 // are higher-is-better, including the additive recency boost.
                 let relevance = -row.get::<_, f64>(2)?;
                 let decay = time_decay_at(row.get(3)?, self.time_decay_lambda, now_ms);
-                let body: String = row.get(4)?;
                 hits.push(SearchHit {
                     path: row.get(0)?,
                     snippet: row.get(1)?,
                     score: relevance + self.time_decay_alpha * decay,
-                    suspicious: crate::safety::looks_like_prompt_injection(&body),
+                    suspicious: false,
                 });
                 // Bound retained candidates just as in vector search.
                 if hits.len() == top_k.saturating_mul(2) {
@@ -649,7 +647,7 @@ impl BM25Store {
                 .min_by_key(|m| m.chars().count())
                 .unwrap_or("");
             let snippet = make_snippet(&body, needle, 24);
-            let suspicious = crate::safety::looks_like_prompt_injection(&body);
+            let suspicious = false;
             // Case-insensitive frequency: SQLite LIKE is ASCII
             // case-insensitive by default, so a case-sensitive `matches()`
             // would under-count (to zero) for mixed-case ASCII matches,

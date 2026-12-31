@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::path::Path;
 
@@ -8,16 +9,28 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "memory_search";
 
+/// Annotate retained hits exactly once from the current on-disk body.
+///
+/// Index search paths intentionally leave `suspicious` unset so detection is
+/// not repeated for every candidate row before `top_k` truncation. The tool
+/// boundary applies it only to returned hits and bounds each read by the
+/// configured `max_read_bytes`, matching `mem_read`/`mem_diff`.
 fn annotate_suspicious_from_disk(svc: &MemoryService, hits: &mut [SearchHit]) {
+    let cap = svc.config.memory.max_read_bytes;
     for hit in hits {
         if hit.suspicious {
             continue;
         }
-        if let Ok(body) =
-            crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&hit.path))
-        {
-            hit.suspicious = crate::safety::looks_like_prompt_injection(&body);
+        let Ok(file) = crate::safe_fs::open_read(svc.mount.root_fd.as_fd(), Path::new(&hit.path))
+        else {
+            continue;
+        };
+        let mut body = Vec::new();
+        if file.take(cap).read_to_end(&mut body).is_err() {
+            continue;
         }
+        let text = String::from_utf8_lossy(&body);
+        hit.suspicious = crate::safety::looks_like_prompt_injection(&text);
     }
 }
 
