@@ -23,7 +23,9 @@ Usage:
 """
 
 import argparse
+import errno
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path, PureWindowsPath
@@ -305,5 +307,44 @@ def main() -> None:
     print_grouped(tasks)
 
 
+def _report_stdout_failure(what: str, error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    try:
+        sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    # Python flushes stdout and stderr at shutdown; point both at devnull so
+    # a closed pipe cannot raise again and change the exit status.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            with open(os.devnull, "wb") as devnull:
+                os.dup2(devnull.fileno(), stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+    return 1
+
+
+def _run_cli() -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    pending = None
+    try:
+        main()
+    except OSError as error:
+        if error.errno == errno.EPIPE or (os.name == "nt" and error.errno == errno.EINVAL and error.filename is None):
+            return _report_stdout_failure("task listing", error)
+        raise
+    except SystemExit as error:
+        pending = error
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError) as error:
+            return _report_stdout_failure("task listing", error)
+    if pending is not None:
+        raise pending
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(_run_cli())

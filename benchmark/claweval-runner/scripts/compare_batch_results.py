@@ -17,6 +17,7 @@
 
 import argparse
 import csv
+import errno
 import json
 import math
 import os
@@ -396,10 +397,57 @@ def main(argv: list[str] | None = None) -> int:
         else:
             write_comparison(args.output, (args.baseline, args.candidate), rows)
     except (BatchComparisonError, OSError) as error:
+        if isinstance(error, BrokenPipeError) or (
+            isinstance(error, OSError)
+            and os.name == "nt"
+            and error.errno == errno.EINVAL
+            and error.filename is None
+        ):
+            raise
         print(f"Cannot compare batches: {error}", file=sys.stderr)
         return 1
     return 0
 
 
+def _report_stdout_failure(what: str, error: OSError) -> int:
+    """Report a failed stdout write and keep shutdown from raising again."""
+    try:
+        sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    # Python flushes stdout and stderr at shutdown; point both at devnull so
+    # a closed pipe cannot raise again and change the exit status.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            with open(os.devnull, "wb") as devnull:
+                os.dup2(devnull.fileno(), stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+    return 1
+
+
+def _run_cli() -> int:
+    """Run main() and report closed or failed stdout writes with status 1."""
+    code = 0
+    pending = None
+    try:
+        code = main()
+    except OSError as error:
+        if error.errno == errno.EPIPE or (os.name == "nt" and error.errno == errno.EINVAL and error.filename is None):
+            return _report_stdout_failure("batch comparison output", error)
+        raise
+    except SystemExit as error:
+        pending = error
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError) as error:
+            return _report_stdout_failure("batch comparison output", error)
+    if pending is not None:
+        raise pending
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_cli())
