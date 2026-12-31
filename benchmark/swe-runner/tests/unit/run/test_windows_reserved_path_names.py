@@ -28,17 +28,20 @@ class IsWindowsReservedNameTests(unittest.TestCase):
     def test_reports_device_names_with_or_without_extensions(self) -> None:
         from swe_runner.common.path_validation import is_windows_reserved_name
 
-        for value in ("CON", "con", "PRN", "AUX", "NUL", "nul.txt", "COM1", "com9.log", "LPT1", "lpt9.json"):
+        for value in (
+            "CON", "con", "PRN", "AUX", "NUL", "nul.txt", "COM1", "com9.log", "LPT1", "lpt9.json",
+            "CON ", "NUL .json", "COM1 .log", "LPT9 .", "aux ..txt",
+        ):
             with self.subTest(value=value):
                 self.assertTrue(is_windows_reserved_name(value))
-        for value in ("console", "COM0", "COM10", "LPT0", "case-1", "django__django-1", "a.b", "", ".hidden"):
+        for value in ("console", "COM0", "COM10", "LPT0", "case-1", "django__django-1", "a.b", "", ".hidden", "case-1 .txt"):
             with self.subTest(value=value):
                 self.assertFalse(is_windows_reserved_name(value))
 
 
 class RunIdWindowsNameTests(unittest.TestCase):
     def test_rejects_trailing_dot_and_reserved_device_names(self) -> None:
-        for run_id in ("eval.", "eval..", "CON", "nul", "com1", "LPT9.json"):
+        for run_id in ("eval.", "eval..", "CON", "nul", "com1", "LPT9.json", "CON .txt", "NUL .json", "com1 .log"):
             with self.subTest(run_id=run_id), self.assertRaisesRegex(ValidationError, "single path component"):
                 EvaluationConfig(run_id=run_id)
 
@@ -50,7 +53,10 @@ class RunIdWindowsNameTests(unittest.TestCase):
 
 class InstanceIdWindowsNameTests(unittest.TestCase):
     def test_rejects_trailing_dot_and_reserved_segments(self) -> None:
-        for instance_id in ("case-1.", "team/case-1.", "CON", "team/NUL", "nul.txt", "team/aux/case"):
+        for instance_id in (
+            "case-1.", "team/case-1.", "CON", "team/NUL", "nul.txt", "team/aux/case",
+            "team/case /x", "team/case. /x", "team/CON .txt", "team/NUL .json", "team/COM1 .log", "team/nul ",
+        ):
             with self.subTest(instance_id=instance_id), self.assertRaisesRegex(ValueError, "Invalid instance_id"):
                 validate_instance_id(instance_id)
 
@@ -58,8 +64,17 @@ class InstanceIdWindowsNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid instance_id"):
             resolve_custom_prompt_path("case-1.", "prompts")
 
+    def test_custom_prompt_path_rejects_reserved_trailing_space_id(self) -> None:
+        for instance_id in ("CON .txt", "team/case ", "case-1."):
+            with self.subTest(instance_id=instance_id), self.assertRaisesRegex(ValueError, "Invalid instance_id"):
+                resolve_custom_prompt_path(instance_id, "prompts")
+
     def test_keeps_regular_instance_ids(self) -> None:
-        for instance_id in ("django__django-1", "team/case-1", "foo.bar-1_2", "a.b"):
+        for instance_id in (
+            "django__django-1", "team/case-1", "foo.bar-1_2", "a.b",
+            "my case/foo .bar-1", "team/project/case-1",
+            "org:repo__1",
+        ):
             with self.subTest(instance_id=instance_id):
                 self.assertEqual(validate_instance_id(instance_id), instance_id)
 

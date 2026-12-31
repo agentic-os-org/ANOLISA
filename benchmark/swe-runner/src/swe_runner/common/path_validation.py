@@ -50,8 +50,13 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 
 
 def is_windows_reserved_name(value: str) -> bool:
-    """Return whether *value* names a Windows device, with or without an extension."""
-    return value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+    """Return whether *value* names a Windows device, with or without an extension.
+
+    Windows ignores trailing spaces and dots in a path component before
+    resolving device names, so ``CON .txt`` and ``NUL `` are reserved too.
+    """
+    stem = value.split(".", 1)[0].rstrip(" .")
+    return stem.upper() in _WINDOWS_RESERVED_NAMES
 
 
 def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
