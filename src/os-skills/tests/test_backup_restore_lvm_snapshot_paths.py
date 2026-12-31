@@ -120,7 +120,7 @@ class BackupRestoreLvmSnapshotPathTests(unittest.TestCase):
                 result, lines = self._run_script(root, env_overrides=overrides)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"blkid -o value -s TYPE {expected_snap}", lines)
-                self.assertIn(f"mount -o ro {expected_snap} {root / 'snap'}", lines)
+                self.assertIn(f"mount -o ro -- {expected_snap} {root / 'snap'}", lines)
                 self.assertIn(f"lvremove -f {expected_snap}", lines)
 
     def test_mount_failure_cleans_up_derived_snapshot_on_custom_vg(self) -> None:
@@ -174,6 +174,26 @@ class BackupRestoreLvmSnapshotPathTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(sourced.returncode, 0, sourced.stdout + sourced.stderr)
+
+    @unittest.skipUnless(_is_gnu_tar(), "requires GNU tar")
+    def test_dash_prefixed_mount_points_are_used_through_cleanup(self) -> None:
+        for point in ("-snap", "--help", "--"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                result, lines = self._run_script(
+                    root, stub_tar=False, env_overrides={"MOUNT_POINT": point}
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((root / point).is_dir())
+                self.assertIn(f"mount -o ro -- /dev/aliyun_vg/root_snap {point}", lines)
+                self.assertIn(f"umount -- {point}", lines)
+                self.assertEqual(lines[-1], "lvremove -f /dev/aliyun_vg/root_snap")
+                archive = root / "backups/system_snap_20261227_120000.tar.gz"
+                self.assertEqual(result.stdout, f"{archive}\n")
+                # The stub mount leaves the newly created directory empty.
+                with tarfile.open(archive, "r:gz") as package:
+                    self.assertEqual(package.getnames(), ["."])
 
     @unittest.skipUnless(_is_gnu_tar(), "requires GNU tar")
     def test_real_tar_excludes_proc_and_sys_contents_but_keeps_mount_points(self) -> None:
