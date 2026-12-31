@@ -2106,6 +2106,13 @@ targets or ancestors. `scripts/task_index_map.py` also exits with status 2
 without printing an index if `--prefix` is blank or contains Unicode `Cc`
 control characters.
 
+`scripts/list_tasks.py`, `scripts/task_index_map.py`, `scripts/compare_batch_results.py`,
+`scripts/configure_model.py`, `scripts/run_task_compare.py`, and `scripts/check_openclaw_env.py`
+report a failed stdout write (for example a closed pipe such as `| head`) as
+`error: cannot write <output>: ...` on stderr and exit 1 instead of
+`Exception ignored` / `BrokenPipeError` shutdown messages and exit status 120,
+while keeping their existing exit codes when stdout works.
+
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt

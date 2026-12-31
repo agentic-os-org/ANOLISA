@@ -1643,6 +1643,11 @@ JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tas
 若 `--prefix` 为空白或包含 Unicode `Cc` 控制字符，`scripts/task_index_map.py`
 同样以状态码 2 退出，不输出索引。
 
+`scripts/list_tasks.py`、`scripts/task_index_map.py`、`scripts/compare_batch_results.py`、
+`scripts/configure_model.py`、`scripts/run_task_compare.py` 与 `scripts/check_openclaw_env.py` 在标准输出写入失败（例如管道提前关闭，如 `| head`）时，
+向 stderr 输出 `error: cannot write <输出内容>: ...` 并以状态码 1 退出，不再在解释器退出时
+输出 `Exception ignored` / `BrokenPipeError` 并以状态码 120 退出；标准输出正常时保持原有退出码。
+
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
