@@ -199,28 +199,28 @@ PROC_FILE="/proc/${PROC_NAME}"
 
 if [ "$DEVICE_DECLARED" -eq 1 ]; then
     if [ -c "$DEVICE_FILE" ]; then
-        printf '  %b✓%b Character device found: %s\n' "$GREEN" "$NC" "$DEVICE_FILE"
+        printf '%b✓%b Character device found: %s\n' "$GREEN" "$NC" "$DEVICE_FILE"
         ls -l "$DEVICE_FILE"
     else
-        printf '  %b✗%b Expected device entry not found: %s\n' "$RED" "$NC" "$DEVICE_FILE"
+        printf '%b✗%b Expected device entry not found: %s\n' "$RED" "$NC" "$DEVICE_FILE"
         exit 1
     fi
 fi
 if [ "$PROC_DECLARED" -eq 1 ]; then
     if [ -f "$PROC_FILE" ]; then
-        printf '  %b✓%b Proc entry found: %s\n' "$GREEN" "$NC" "$PROC_FILE"
+        printf '%b✓%b Proc entry found: %s\n' "$GREEN" "$NC" "$PROC_FILE"
         ls -l "$PROC_FILE"
     else
-        printf '  %b✗%b Expected proc entry not found: %s\n' "$RED" "$NC" "$PROC_FILE"
+        printf '%b✗%b Expected proc entry not found: %s\n' "$RED" "$NC" "$PROC_FILE"
         exit 1
     fi
 fi
 if [ "$DEVICE_DECLARED" -eq 0 ] && [ "$PROC_DECLARED" -eq 0 ]; then
     if [ -c "$DEVICE_FILE" ]; then
-        printf '  %b✓%b Character device found: %s\n' "$GREEN" "$NC" "$DEVICE_FILE"
+        printf '%b✓%b Character device found: %s\n' "$GREEN" "$NC" "$DEVICE_FILE"
         ls -l "$DEVICE_FILE"
     elif [ -f "$PROC_FILE" ]; then
-        printf '  %b✓%b Proc entry found: %s\n' "$GREEN" "$NC" "$PROC_FILE"
+        printf '%b✓%b Proc entry found: %s\n' "$GREEN" "$NC" "$PROC_FILE"
         ls -l "$PROC_FILE"
     else
         echo -e "${YELLOW}ℹ${NC} No device or proc entry (this may be normal)"
