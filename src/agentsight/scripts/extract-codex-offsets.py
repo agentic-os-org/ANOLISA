@@ -117,6 +117,10 @@ def nm_symbols(binary: str) -> Dict[str, int]:
             addr_str, kind, name = parts[0], parts[1], parts[2]
             if kind not in ("T", "t", "W", "w"):
                 continue
+            # GNU nm appends ELF symbol-version metadata to dynamic symbols,
+            # for example SSL_read@@OPENSSL_3.0.0. The version is not part of
+            # the source symbol name used by the offset table.
+            name = name.split("@", 1)[0]
             try:
                 addr = int(addr_str, 16)
             except ValueError:
