@@ -385,10 +385,12 @@ sudo agentsight summary --last 1
 Malformed JSON syntax does not stop `trace` or `serve`. AgentSight logs the parse error, leaves the file
 unchanged without creating a schema backup, and uses the embedded defaults. `serve` also disables
 the optional `tokenless_api` integration. Valid non-object JSON documents (such as `[]`, `42`, or
-`"hello"`) and configurations rejected by schema validation do not modify the file or create a
-backup; `serve` exits with code `1` and prints a `Configuration error` naming the schema rejection
-without creating `.dashboard_token`. Other startup errors, including invalid `tokenless_api`
-settings, can still stop the service. Check the file and startup warnings with:
+`"hello"`) and configurations rejected by schema validation never modify the file or create a
+backup. `serve` exits with code `1` and prints a `Configuration error` naming the schema rejection
+without creating `.dashboard_token`, while `trace` (and other degraded loaders such as `dashboard`)
+logs a warning, leaves the file untouched without creating a backup, and continues with the
+embedded defaults. Other startup errors, including invalid `tokenless_api` settings, can still stop
+the service. Check the file and startup warnings with:
 
 ```bash
 python3 -m json.tool /etc/agentsight/config.json > /dev/null && echo "JSON ok"

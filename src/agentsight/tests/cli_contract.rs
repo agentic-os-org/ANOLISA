@@ -576,6 +576,85 @@ fn serve_rejects_non_object_json_config_without_rewriting_or_creating_token() {
     }
 }
 
+#[test]
+fn trace_leaves_non_object_and_invalid_legacy_config_untouched_without_backup() {
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for (label, body) in [
+        ("array", "[]"),
+        (
+            "legacy_missing_ver_bad_storage",
+            r#"{"storage": {"max_total_size_mb": 8}}"#,
+        ),
+        (
+            "legacy_v6_bad_storage",
+            r#"{"schema_version": 6, "storage": {"max_total_size_mb": 8}}"#,
+        ),
+    ] {
+        let dir = fixture_dir(&format!("trace_invalid_{label}"));
+        let config = dir.join("config.json");
+        std::fs::write(&config, body).expect("write invalid config");
+        let log_path = dir.join("trace.log");
+        let log_file = std::fs::File::create(&log_path).expect("create trace log");
+
+        let child = agentsight()
+            .env("HOME", &dir)
+            .env("RUST_LOG", "warn")
+            .args(["trace", "--no-ebpf", "--config", config.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(log_file))
+            .spawn()
+            .expect("start agentsight trace");
+        let mut child = KillOnDrop(child);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut logs;
+        while std::time::Instant::now() < deadline {
+            logs = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if logs.contains("unavailable") || logs.contains("failed schema validation") {
+                break;
+            }
+            if child.0.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        logs = std::fs::read_to_string(&log_path).unwrap_or_default();
+
+        let preserved = std::fs::read_to_string(&config).expect("read preserved config");
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bak.")
+            })
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            preserved, body,
+            "{label}: trace must not rewrite invalid config"
+        );
+        assert_eq!(backups, 0, "{label}: trace must not create backup file");
+        assert!(
+            logs.contains("unavailable") || logs.contains("failed schema validation"),
+            "{label}: expected config warning in trace logs, got: {logs}"
+        );
+    }
+}
+
 /// Insert one interruption in `dir/interruption_events.db` and return the
 /// path together with the id the store generated.
 fn interruption_fixture(dir: &std::path::Path) -> (PathBuf, String) {

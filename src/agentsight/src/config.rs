@@ -875,7 +875,7 @@ fn extract_rules(parsed: &JsonFullConfig) -> (Vec<CmdlineRule>, Vec<HttpsRule>, 
 /// boundaries take the same one-mark rule, so a marked config parses as the
 /// config it is. Only the first mark is the format's: a second one is data
 /// and still fails the parse.
-pub fn strip_leading_bom(content: &str) -> &str {
+pub(crate) fn strip_leading_bom(content: &str) -> &str {
     content.strip_prefix('\u{feff}').unwrap_or(content)
 }
 
@@ -940,7 +940,27 @@ pub fn ensure_default_agents_config(path: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Validate both the raw legacy document and the in-memory merged upgrade
+    // document against the schema before creating a backup or rewriting disk.
+    // Invalid legacy object configs (e.g. `storage.max_total_size_mb: 8`) are
+    // left untouched so callers like `trace` fall back cleanly without modifying
+    // the file or creating `.bak`.
+    let mut probe = AgentsightConfig::new();
+    if let Err(err) = probe.load_from_json(normalized) {
+        log::warn!(
+            "Config {:?} failed schema validation ({err}); leaving file untouched",
+            path
+        );
+        return Ok(());
+    }
     let merged = merge_legacy_config_value(&user)?;
+    if let Err(err) = AgentsightConfig::new().load_from_json(&merged) {
+        log::warn!(
+            "Config {:?} merged document failed schema validation ({err}); leaving file untouched",
+            path
+        );
+        return Ok(());
+    }
     upgrade_legacy_agents_config(path, &content, &merged, on_disk_version)?;
     Ok(())
 }
@@ -1009,34 +1029,6 @@ fn json_value_kind(value: &serde_json::Value) -> &'static str {
     }
 }
 
-/// Validate that an existing config file parses as a JSON object when it is
-/// syntactically valid JSON.
-///
-/// Malformed JSON syntax returns `Ok(())` so callers follow the documented
-/// degraded-mode fallback without modifying the file. Valid non-object JSON
-/// (`[]`, `["x"]`, `42`, `"hello"`, `null`, `true`) violates the configuration
-/// schema and returns a `Configuration error` explaining the rejection.
-pub fn validate_config_document_shape(path: &Path) -> anyhow::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Configuration error: failed to read {path:?}"))?;
-    let normalized = strip_leading_bom(&content);
-    let value: serde_json::Value = match serde_json::from_str(normalized) {
-        Ok(value) => value,
-        Err(_) => return Ok(()),
-    };
-    if !value.is_object() {
-        anyhow::bail!(
-            "Configuration error: {} rejected by schema (expected a JSON object, found {})",
-            path.display(),
-            json_value_kind(&value)
-        );
-    }
-    Ok(())
-}
-
 /// Single-read outcome of strict config file inspection and pre-upgrade validation.
 pub enum ValidatedConfigDocument {
     /// The config file does not exist yet and should be initialized with defaults.
@@ -1100,8 +1092,12 @@ pub fn validate_and_prepare_config_document(
     probe
         .load_from_json(&normalized)
         .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
-    let merged = merge_legacy_config_value(&user)
-        .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
+    let merged = merge_legacy_config_value(&user).map_err(|e| {
+        anyhow::anyhow!(
+            "Configuration error: failed to prepare default configuration for {:?}: {e}",
+            path
+        )
+    })?;
     AgentsightConfig::new()
         .load_from_json(&merged)
         .map_err(|e| anyhow::anyhow!("Configuration error: {:?} rejected by schema: {e}", path))?;
@@ -1110,14 +1106,6 @@ pub fn validate_and_prepare_config_document(
         on_disk_version,
         merged,
     })
-}
-
-/// Extract `schema_version` from a JSON config string.
-///
-/// Returns `None` when the field is absent or the JSON is unparseable,
-/// which covers the old 0.6-era configs that have no version field.
-pub fn extract_schema_version_str(json: &str) -> Option<u32> {
-    extract_schema_version(strip_leading_bom(json))
 }
 
 fn extract_schema_version(json: &str) -> Option<u32> {
@@ -1665,6 +1653,15 @@ impl AgentsightConfig {
     /// using the previous values when this returns an error, so a field that
     /// was parsed before the failing one must not take effect.
     pub fn load_from_json(&mut self, json: &str) -> Result<(), String> {
+        let normalized = strip_leading_bom(json);
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(normalized)
+            && !value.is_object()
+        {
+            return Err(format!(
+                "expected a JSON object, found {}",
+                json_value_kind(&value)
+            ));
+        }
         let mut next = self.clone();
         next.apply_json_fields(json)?;
         *self = next;
@@ -3418,10 +3415,44 @@ mod tests {
                 backups.is_empty(),
                 "non-object JSON {sample} must not trigger backup+overwrite"
             );
-            let err = validate_config_document_shape(&path).unwrap_err();
+            let err = validate_and_prepare_config_document(&path)
+                .err()
+                .expect("non-object JSON must fail strict validation");
             let msg = err.to_string();
             assert!(msg.contains("Configuration error"), "{sample}: {msg}");
             assert!(msg.contains("rejected by schema"), "{sample}: {msg}");
+        }
+    }
+
+    #[test]
+    fn ensure_default_agents_config_leaves_invalid_legacy_object_config_untouched() {
+        for sample in [
+            r#"{"storage": {"max_total_size_mb": 8}}"#,
+            r#"{"schema_version": 6, "storage": {"max_total_size_mb": 8}}"#,
+            r#"{"schema_version": "bad"}"#,
+        ] {
+            let dir = unique_temp_dir();
+            let path = dir.join("agentsight.json");
+            std::fs::write(&path, sample).unwrap();
+            ensure_default_agents_config(&path).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                sample,
+                "invalid legacy config {sample} must not be rewritten"
+            );
+            let backups: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("agentsight.json.bak.")
+                })
+                .collect();
+            assert!(
+                backups.is_empty(),
+                "invalid legacy config {sample} must not trigger backup+overwrite"
+            );
         }
     }
 

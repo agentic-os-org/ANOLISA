@@ -353,10 +353,11 @@ sudo agentsight summary --last 1
 
 JSON 语法错误不会阻止 `trace` 或 `serve` 运行。AgentSight 会记录解析错误，不修改原文件、不生成
 schema 备份，并使用内嵌默认配置；`serve` 同时禁用可选的 `tokenless_api` 集成。合法但非对象的
-JSON 文档（如 `[]`、`42` 或 `"hello"`）以及未通过 schema 校验的配置不会改写原文件或生成备份；
-`serve` 会以退出码 `1` 退出并在 stderr 输出包含 `Configuration error` 与 schema 拒绝原因的错误，
-不生成 `.dashboard_token`。其他启动错误（包括非法的 `tokenless_api` 设置）仍可能阻止服务启动。
-可用以下命令检查文件和启动告警：
+JSON 文档（如 `[]`、`42` 或 `"hello"`）以及未通过 schema 校验的配置，在 `trace` 与 `serve` 下都
+不会改写原文件或生成备份；其中 `serve` 会以退出码 `1` 退出并在 stderr 输出包含 `Configuration error`
+与 schema 拒绝原因的错误且不生成 `.dashboard_token`，而 `trace`（以及 `dashboard` 等宽松加载路径）
+会记录告警、保持原文件不变且不生成备份，然后以内嵌默认配置继续运行。其他启动错误（包括非法的
+`tokenless_api` 设置）仍可能阻止服务启动。可用以下命令检查文件和启动告警：
 
 ```bash
 python3 -m json.tool /etc/agentsight/config.json > /dev/null && echo "JSON ok"
