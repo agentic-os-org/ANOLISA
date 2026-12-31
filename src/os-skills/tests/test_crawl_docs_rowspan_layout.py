@@ -55,6 +55,21 @@ class CrawlDocsRowSpanLayoutTests(unittest.TestCase):
             [["A", "B", "C"], ["a", "b", "C"], ["d", "", "C"]],
         )
 
+    def test_converter_sees_one_row_group_with_a_full_width_header(self):
+        html = (
+            '<div class="markdown-body"><table><caption>Setup</caption>'
+            '<tbody><tr><th>OS</th></tr><tr><td rowspan="0">Linux</td></tr></tbody>'
+            '<tbody><tr><td colspan="2">macOS</td><td>run</td></tr></tbody>'
+            '</table></div>'
+        )
+        with mock.patch.object(self.crawl_docs, "_convert_guide", return_value="table") as convert:
+            self.crawl_docs.extract_markdown(html, "/guide")
+        table = _simple_soup(convert.call_args.args[0]).find("table")
+        rows = table.find_all("tr")
+        self.assertEqual([row.get_text() for row in rows], ["OS", "Linux", "macOSrun"])
+        self.assertEqual(len(rows[0].find_all(("th", "td"))), 3)
+        self.assertIs(rows[0].parent, rows[-1].parent)
+
     def test_empty_row_keeps_carried_cell_in_its_column(self):
         self.assertEqual(
             self.expand(

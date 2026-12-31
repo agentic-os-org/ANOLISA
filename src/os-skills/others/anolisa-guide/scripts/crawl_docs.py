@@ -469,6 +469,32 @@ def _expand_row_spans(body, soup=None):
                         del pending[start]
 
 
+def _normalize_table_headers(body: Any, soup: Any) -> None:
+    """Give each Markdown table one header spanning all visible columns."""
+    for table in body.find_all("table"):
+        groups = list(_table_row_groups(table))
+        rows = [row for group in groups for row in group]
+        if not rows:
+            continue
+
+        # GFM discards cells beyond the header width. Rowspan expansion has
+        # already normalized each colspan and placed any carried cells.
+        widths = [
+            sum(int(cell.get("colspan", 1)) for cell in _child_tags(row, ("th", "td")))
+            for row in rows
+        ]
+        _insert_gap_cells(rows[0], max(widths) - widths[0], "th", soup=soup)
+
+        # markdownify infers a header from the first element of each group.
+        # Keep metadata outside the rows and join groups only after resolving spans.
+        if len(groups) > 1 or _child_tags(table, ("caption", "colgroup")):
+            merged = soup.new_tag("tbody")
+            merged.extend(rows)
+            for section in _child_tags(table, ("thead", "tbody", "tfoot")):
+                section.decompose()
+            table.append(merged)
+
+
 def _flatten_nested_tables(body: Any, soup: Any) -> None:
     """Keep nested rows readable inside the single parent Markdown cell."""
     for table in reversed(body.find_all("table")):
@@ -871,6 +897,7 @@ def extract_markdown(html, url, final_url=None):
     _expand_row_spans(markdown_body, soup)
     _separate_cell_paragraphs(markdown_body)
     _flatten_nested_tables(markdown_body, soup)
+    _normalize_table_headers(markdown_body, soup)
     _use_newlines_in_code_blocks(markdown_body)
     _mark_task_items(markdown_body)
 
