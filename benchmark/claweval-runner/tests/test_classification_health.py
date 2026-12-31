@@ -184,7 +184,9 @@ def test_bad_optional_fields_keep_real_failure_evidence(reports, monkeypatch):
     }
     end = {"wall_time_s": float("inf")}
     monkeypatch.setattr(reports, "load_task_info", lambda *args, **kw: task)
-    monkeypatch.setattr(reports, "load_grading_result", lambda path: (grading, end))
+    monkeypatch.setattr(
+        reports, "load_grading_result", lambda path, *, for_report: (grading, end)
+    )
     prompts = []
 
     def create(**kwargs):

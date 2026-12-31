@@ -223,9 +223,13 @@ def _unique_trace_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_grading_result(
-    trace_path: str,
+    trace_path: str | Path, *, for_report: bool = False
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Read the last grade and trace end from a single trial."""
+    """Read the last grade and trace end from a single trial.
+
+    Reports allow blank separators and treat malformed JSON as a trial error.
+    Direct callers retain strict JSON decoding.
+    """
     grading = None
     trace_end = None
     missing = object()
@@ -235,8 +239,16 @@ def load_grading_result(
     task_id = resolve_task_id(Path(trace_path).name)
     with open(trace_path, encoding="utf-8-sig") as file:
         for number, line in enumerate(file, 1):
+            if for_report and not line.strip(" \t\r\n"):
+                continue
             try:
                 event = json.loads(line, object_pairs_hook=_unique_trace_fields)
+            except json.JSONDecodeError as exc:
+                if not for_report:
+                    raise
+                raise InvalidTrialEvidence(
+                    f"{trace_path}:{number}: invalid JSON: {exc.msg}"
+                ) from exc
             except DuplicateTraceField as exc:
                 raise DuplicateTraceField(f"{exc} at line {number}") from exc
             if not isinstance(event, dict):

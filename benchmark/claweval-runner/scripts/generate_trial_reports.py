@@ -307,7 +307,7 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         task_info_by_id = index_report_tasks(settings["tasks_dir"], {task_id})
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     try:
-        grading, trace_end = load_grading_result(trace_path)
+        grading, trace_end = load_grading_result(trace_path, for_report=True)
     except InvalidTrialEvidence as exc:
         grading = trace_end = None
         error = str(exc)

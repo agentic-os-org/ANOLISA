@@ -1938,6 +1938,12 @@ boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip
 classification for that trial and continue processing the remaining traces.
 
+Both report commands ignore empty lines and lines containing only JSON
+whitespace. If a nonblank line contains malformed JSON, the trial report
+identifies the trace path and line number, discards the grade, and skips
+classification. Other trials still produce reports. Restore the original
+trace or rerun the affected trial, then regenerate the reports.
+
 If a native run timed out or otherwise failed, a nonempty
 `trace_end.failure_modes` makes the trial report an error, even if the archive
 contains a passing grade. Both commands skip classification and discard the
