@@ -628,11 +628,14 @@ def _report_stdout_failure(what: str, error: OSError) -> int:
     # Python flushes sys.stdout at shutdown; point it at devnull so a closed
     # pipe cannot raise again and change the exit status.
     try:
+        target = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull, sys.stdout.fileno())
+            if devnull != target:
+                os.dup2(devnull, target)
         finally:
-            os.close(devnull)
+            if devnull != target:
+                os.close(devnull)
     except (AttributeError, OSError, ValueError):
         pass
     return 1
