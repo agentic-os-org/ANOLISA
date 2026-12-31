@@ -297,3 +297,15 @@ def test_repeated_delimiters_and_quoted_operator(tmp_path: Path) -> None:
     assert cmd in skill
     assert "\na\n" in skill and "\nb\n" in skill
     assert "2. `printf next`" in skill
+
+
+def test_quoted_heredoc_words_keep_literal_contents(tmp_path: Path) -> None:
+    for marker in ("END DATA", "C++", "end#1", "finish!"):
+        for quote in ("'", '"'):
+            token = f"{quote}{marker}{quote}"
+            skill = _skill(
+                f"cat <<{token} > input\n# literal\npayload\n{marker}\nprintf next\n",
+                tmp_path,
+            )
+            assert "Write input with heredoc:\n# literal\npayload\n" in skill
+            assert "2. `printf next`" in skill

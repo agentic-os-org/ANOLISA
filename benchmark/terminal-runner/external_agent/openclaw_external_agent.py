@@ -167,7 +167,7 @@ _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
     r"(?<!<)<<(?!<)(-?)\s*"
-    r"""(?:'([A-Za-z0-9_.:@-]+)'|"([A-Za-z0-9_.:@-]+)"|\\?([A-Za-z0-9_.:@-]+))"""
+    r"""(?:'([^'\r\n]+)'|"([^"\\\r\n]+)"|\\?([A-Za-z0-9_.:@-]+))"""
     r"(?=$|[\s;|&<>()])"
 )
 
