@@ -99,6 +99,29 @@ def test_credentials_are_deny():
     )
 
 
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "accessKeySecret",
+        "access_key_secret",
+        "ACCESS_KEY_SECRET",
+        "access-key-secret",
+    ],
+)
+def test_short_access_key_secret_detected_for_all_spellings(field_name):
+    result = _scan(f"{field_name}=short123", source="tool_output")
+
+    assert result["verdict"] == "deny"
+    assert "aliyun_access_key_secret" in _types(result)
+
+
+def test_short_generic_secret_value_stays_exempt():
+    result = _scan("password=short123", source="tool_output")
+
+    assert result["verdict"] == "pass"
+    assert result["findings"] == []
+
+
 def test_bearer_jwt_preserves_both_types():
     token = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
