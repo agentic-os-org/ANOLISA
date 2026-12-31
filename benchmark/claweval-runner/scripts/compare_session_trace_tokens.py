@@ -39,6 +39,7 @@ from comparison_paths import (  # noqa: E402
     resolve_file_path,
     validate_parent_ancestors,
 )
+from report_formatting import csv_safe_cell  # noqa: E402
 from trace_events import EXECUTION_EVENTS, TRIAL_EVIDENCE
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
@@ -824,13 +825,13 @@ def main():
                 *turn_columns,
             ])
             for run, stem, s, t, why in rows:
-                w.writerow([
+                w.writerow([csv_safe_cell(value) for value in [
                     run, stem, why,
                     *((s or {}).get(k) for k in ("assistants", "input", "output", "total", "cache_read", "cache_write")),
                     (t or {}).get("assistants"), (t or {}).get("input"), (t or {}).get("output"),
                     (t or {}).get("end_input"), (t or {}).get("end_output"), (t or {}).get("end_total"),
                     *((t or {}).get(key) for key in turn_columns),
-                ])
+                ]])
         print(f"\nCSV written: {args.csv}")
 
 

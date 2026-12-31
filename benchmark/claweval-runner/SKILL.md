@@ -63,7 +63,10 @@ slices `judge_rubric`.
 New and resumed batches write `task_name` and `difficulty` as strings in
 `batch_results.json`. Missing or non-string values, including YAML dates,
 become `""`. The `analyze.py` summaries (`report.json`, `summary.txt`,
-`summary.csv`) pass through the values already stored in that file.
+`summary.csv`) pass through the values already stored in that file. In CSV
+exports, text cells that begin with `=`, `+`, `-`, `@`, tab or carriage return
+(including after leading whitespace) get a leading apostrophe so spreadsheet
+apps do not run task or trace text as formulas; numeric cells stay numeric.
 
 When cleanup stops a sandbox container, `runner.stop_container()` returns
 `False` if Docker fails to stop it. `scripts/prompt_task.py`, sandbox teardown,

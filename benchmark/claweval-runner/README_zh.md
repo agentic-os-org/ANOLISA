@@ -971,6 +971,13 @@ python scripts/compare_batch_results.py \
 转义。不执行 agent、数据集下载或 judge 调用；对比不保证任务定义相同，也不重新
 计算已记录的评分。
 
+所有 ClawEval CSV 导出（`analyze.py` 的 `summary.csv`、`summarize_results.py`、
+`compare_batch_results.py` 以及 `compare_session_trace_tokens.py --csv`）会把
+可能被表格软件当作公式执行的文本单元格前缀一个单引号：包括以 `=`、`+`、`-`、`@`
+开头，或以制表符/回车开头（含前导空白后接上述字符）的单元格。负数分数、差值等
+纯数字单元格保持数字形式，JSON 与文本报告保留原文。详见
+`references/csv-formula-safety.md`。
+
 ## 架构:MCP 工具注入与防作弊隔离
 
 ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务专属工具。核心挑战在于确保 agent **只能**访问自己任务的工具,无法读取宿主机文件(如 `grader.py`)作弊。

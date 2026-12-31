@@ -21,6 +21,7 @@ import math
 import ntpath
 import os
 import posixpath
+import re
 import sys
 import unicodedata
 from decimal import Decimal, InvalidOperation
@@ -803,9 +804,29 @@ def render_table(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+_CSV_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
+
+
+def csv_safe_cell(value: object) -> str:
+    """Neutralize report text that spreadsheet apps would run as a formula."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return text
+    stripped = text.lstrip(" \t\r\n")
+    if not stripped:
+        return text
+    dangerous = text[0] in "\t\r" or stripped[0] in _CSV_FORMULA_PREFIXES
+    if not dangerous or _CSV_NUMBER.fullmatch(text.strip()):
+        return text
+    return "'" + text
+
+
 def render_csv(rows: list[list[str]]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([csv_safe_cell(cell) for cell in row])
     return buf.getvalue()

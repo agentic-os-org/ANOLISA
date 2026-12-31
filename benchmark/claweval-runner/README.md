@@ -1276,6 +1276,14 @@ Empty batches emit headers, and Unicode/multiline IDs retain CSV quoting. No
 agents, dataset downloads or judge calls run, and comparison does not establish
 identical task definitions or recompute recorded grading.
 
+All ClawEval CSV exports (`analyze.py` `summary.csv`, `summarize_results.py`,
+`compare_batch_results.py`, and `compare_session_trace_tokens.py --csv`)
+neutralize text cells that a spreadsheet would evaluate as a formula: cells
+starting with `=`, `+`, `-`, `@`, or a leading tab/carriage return (also after
+leading whitespace) are prefixed with an apostrophe. Plain numeric cells such
+as negative scores and deltas stay numeric, and JSON or text reports keep the
+original text. See `references/csv-formula-safety.md`.
+
 ## Architecture: MCP Tool Injection & Anti-Cheat Isolation
 
 ce-runner uses openclaw's native MCP runtime (stdio) to expose task-specific tools to the agent. The key challenge is ensuring the agent can **only** access its own task's tools and cannot read host files (e.g. `grader.py`) to cheat.
