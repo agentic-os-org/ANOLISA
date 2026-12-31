@@ -17,6 +17,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_RE = re.compile(r'^\s*(?:"version"|version)\s*[:=]\s*"([^"]+)"\s*,?\s*$', re.MULTILINE)
+SPEC_VERSION_RE = re.compile(r"^\s*Version\s*:\s*(\S+)\s*$", re.MULTILINE)
 TOML_CONTRACTS = (
     (
         "src/agent-memory/Cargo.toml",
@@ -33,6 +34,7 @@ TOML_CONTRACTS = (
     ("src/agentsight/Cargo.toml", "src/agentsight/packaging/anolisa/rpm/component.toml"),
     ("src/agentsight/Cargo.toml", "src/agentsight/packaging/anolisa/raw/component.toml"),
     ("src/agentsight/Cargo.toml", "src/agentsight/packaging/anolisa/raw/component.macos.toml"),
+    ("src/ktuner/Cargo.toml", "src/ktuner/component.toml"),
     (
         "src/agentsight/Cargo.toml",
         "distribution/anolisa/manifests/components/agentsight/component.toml",
@@ -69,6 +71,7 @@ TOML_CONTRACTS = (
 )
 VERSION_TEMPLATES = (
     ("src/agent-memory/Cargo.toml", "src/agent-memory/packaging/anolisa/rpm/component.toml.in"),
+    ("src/ktuner/Cargo.toml", "src/ktuner/ktuner.spec.in"),
     ("src/agent-memory/Cargo.toml", "src/agent-memory/packaging/anolisa/raw/component.toml.in"),
     ("src/tokenless/Cargo.toml", "src/tokenless/packaging/anolisa/component.toml.in"),
     ("src/tokenless/Cargo.toml", "src/tokenless/adapters/tokenless/manifest.json.in"),
@@ -108,10 +111,45 @@ GENERATED_CONTRACTS = (
 )
 
 
+def read_sparse_checkout_text(path: str):
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-t", "--", path],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+    if listed.returncode != 0:
+        return None
+    if not any(
+        line.startswith("S ") for line in listed.stdout.decode("utf-8", "replace").splitlines()
+    ):
+        return None
+    try:
+        shown = subprocess.run(
+            ["git", "show", f":{path}"],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+    if shown.returncode != 0:
+        return None
+    return shown.stdout.decode("utf-8")
+
+
 def read_text(path: str) -> str:
     try:
         return (ROOT / path).read_text()
     except FileNotFoundError:
+        sparse_text = read_sparse_checkout_text(path)
+        if sparse_text is not None:
+            return sparse_text
         raise ValueError(f"{path}: contract file not found in repository") from None
 
 
@@ -156,6 +194,11 @@ def check_template(errors: list[str], source: str, template: str) -> None:
         errors.append(f"{template}: expected exactly one @VERSION@ placeholder")
         return
     rendered = content.replace("@VERSION@", expected)
+    if template.endswith(".spec.in"):
+        versions = SPEC_VERSION_RE.findall(rendered)
+        if versions != [expected]:
+            errors.append(f"{template}: does not render component.version={expected}")
+        return
     match = VERSION_RE.search(rendered)
     if not match or match.group(1) != expected:
         errors.append(f"{template}: does not render component.version={expected}")
