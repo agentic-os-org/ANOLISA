@@ -170,3 +170,42 @@ def test_deep_merge_preserves_earlier_scalar_and_later_nested_values() -> None:
     for source in (first, second, third):
         if "s" in source.sections:
             assert "nested" in source.sections["s"]
+
+
+def test_merge_before_next_collector_reuses_a_nested_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = ["compiler.txt"]
+    shared = MappingProxyType({"paths": paths})
+
+    def first(_prepared: PreparedAgentRun, _metadata: object) -> CollectedInputManifest:
+        return CollectedInputManifest(files={"compiler": shared}, sections={"tools": {"first": shared, "last": 1}})
+
+    def second(_prepared: PreparedAgentRun, _metadata: object) -> CollectedInputManifest:
+        paths[:] = ["linker.txt"]
+        return CollectedInputManifest(files={"linker": shared}, sections={"tools": {"second": shared, "last": 2}})
+
+    monkeypatch.setattr(module, "iter_input_manifest_collectors", lambda: (first,))
+    monkeypatch.setattr(module, "_LEGACY_REGISTERED_COLLECTORS", [second])
+    merged = collect_input_manifest(_prepared(tmp_path), {})
+    paths.clear()
+
+    compiler = {"paths": ["compiler.txt"]}
+    linker = {"paths": ["linker.txt"]}
+    assert merged.files == {"compiler": compiler, "linker": linker}
+    assert merged.sections == {"tools": {"first": compiler, "second": linker, "last": 2}}
+
+
+def test_later_collector_cannot_hide_an_invalid_manifest_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fields = {"": "invalid"}
+
+    def first(_prepared: PreparedAgentRun, _metadata: object) -> CollectedInputManifest:
+        return CollectedInputManifest(sections=fields)
+
+    def second(_prepared: PreparedAgentRun, _metadata: object) -> CollectedInputManifest:
+        fields.clear()
+        return CollectedInputManifest()
+
+    monkeypatch.setattr(module, "iter_input_manifest_collectors", lambda: (first, second))
+    monkeypatch.setattr(module, "_LEGACY_REGISTERED_COLLECTORS", [])
+    with pytest.raises(ValueError, match="sections keys must be non-empty strings"):
+        collect_input_manifest(_prepared(tmp_path), {})
+    assert fields == {"": "invalid"}
