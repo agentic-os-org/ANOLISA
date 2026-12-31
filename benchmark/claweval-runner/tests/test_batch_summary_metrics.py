@@ -76,7 +76,7 @@ def test_runner_time_without_pass_rate(tmp_path, monkeypatch, marker, missing):
         _check(tmp_path, module, data, summary)
 
     summary["total_wall_time_s"] = 7
-    _, verified = _check(tmp_path, module, data, summary)
+    _, verified, _ = _check(tmp_path, module, data, summary)
     assert verified == (7 if missing == "none" else None)
     summary["total_wall_time_s"] = 10
     if missing == "none":
@@ -93,7 +93,7 @@ def test_empty_runner_batch_keeps_null_rate_and_partial_archives(
     marked = {"trials_per_task": 1, "trial_score_sum": "fsum"}
     _check(tmp_path, module, [], marked)
     full = dict(marked, mean_pass_at_1=None, avg_score=0, total_wall_time_s=0)
-    payload, _ = _check(tmp_path, module, [], full)
+    payload, _, _ = _check(tmp_path, module, [], full)
     assert json.loads(payload) == full
     # A legacy archive may use a numeric zero for an undefined rate.
     _check(tmp_path, module, [], {"trials_per_task": 1, "mean_pass_at_1": 0})
@@ -332,7 +332,7 @@ def test_pass_counts_cannot_restore_an_archived_task_mean(
         "mean_pass_at_1": 1.0,
         "avg_score": 0.825,
     }
-    payload, _ = _check(tmp_path, module, data, summary)
+    payload, _, _ = _check(tmp_path, module, data, summary)
     assert json.loads(payload) == summary
     with pytest.raises(ValueError, match="avg_score"):
         _check(tmp_path, module, data, dict(summary, avg_score=True))
@@ -460,7 +460,7 @@ def test_retained_task_error_excludes_a_trial_with_no_error_field(
         _check(tmp_path, module, data, dict(summary, errored=0, avg_score=0.5))
     with pytest.raises(ValueError, match="avg_score"):
         _check(tmp_path, module, data, dict(summary, avg_score=0.5))
-    payload, duration = _check(tmp_path, module, data, summary)
+    payload, duration, _ = _check(tmp_path, module, data, summary)
     assert json.loads(payload) == summary
     assert duration == 5
     assert "error" not in data[0]["trials"][0]
@@ -488,6 +488,14 @@ def test_omitted_failed_trials_stay_out_of_the_score_denominator(tmp_path, monke
         _check(tmp_path, module, data, dict(summary, avg_score=0.4))
     with pytest.raises(ValueError, match="errored"):
         _check(tmp_path, module, [{"task_id": "A", "error": None}], dict(summary, errored=1))
+
+
+def test_rounded_mean_does_not_supply_an_ambiguous_count(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 10**20, "trial_score_sum": "fsum", "mean_pass_at_1": 0.5}
+    _, _, counts = _check(tmp_path, module, [{"task_id": "A"}], summary)
+    assert counts == (0, 0)
+
 
 
 def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):

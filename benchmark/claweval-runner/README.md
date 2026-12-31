@@ -2371,8 +2371,11 @@ in the table and `99.95` in `trial_pass_rate`.
 When trial rows or their `passed` fields are missing, `scripts/analyze.py`
 can still count the task's attempts and passes in `summary.txt` and
 `report.json`. This requires `trials_per_task` and `"trial_score_sum": "fsum"`
-in the batch summary, plus a task error or estimates that determine the
-exact pass count. Otherwise it counts retained rows and explicit passes.
+in the batch summary. If the batch counters or mean determine one possible
+number of passes, the analyzer uses that total. For example, with two tasks
+and two trials each, `pass_at_2=1` and `pass_hat_2=1` mean two passes in
+four attempts. Otherwise the analyzer uses exact counts from task errors or
+estimates where possible and counts retained rows and explicit passes elsewhere.
 Individual verdicts stay unknown. `scripts/summarize_results.py` continues
 to count only retained rows and explicit passes.
 

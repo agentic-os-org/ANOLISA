@@ -1850,9 +1850,11 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 有 2,000 次通过时，表格显示 `99.95%`，`trial_pass_rate` 记为 `99.95`。
 
 试次明细或 `passed` 字段缺失时，如果批次汇总包含 `trials_per_task` 和
-`"trial_score_sum": "fsum"`，且任务错误或保留的估计值能唯一确定通过次数，
-`scripts/analyze.py` 仍会在 `summary.txt` 和 `report.json` 中统计该任务的试次和通过次数。
-否则只统计保留的试次和明确记录的通过次数。单次试验的未知判定保持不变。
+`"trial_score_sum": "fsum"`，且批次计数或平均通过率能唯一确定通过次数，
+`scripts/analyze.py` 会在 `summary.txt` 和 `report.json` 中使用整批试次的统计结果。
+例如，两个任务各试验两次，`pass_at_2=1` 和 `pass_hat_2=1` 表示四次中有两次通过。
+无法确定整批通过次数时，仍按任务错误或估计值能确定的次数统计，其余任务只计入
+保留的试次和明确记录的通过次数。单次试验的未知判定保持不变。
 `scripts/summarize_results.py` 仍只统计保留的试次和明确记录的通过次数。
 
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
