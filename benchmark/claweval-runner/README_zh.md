@@ -1457,6 +1457,9 @@ CSV 仍保留可读记录的计数。
 
 Token 对比脚本统计 `message` 事件中的助手回复，也兼容没有 `type` 字段的旧会话记录。
 如果会话头或自定义事件中带有回复副本，该副本不会增加轮数或 Token 用量。
+如果会话有效分支或已保存轨迹中的消息事件将 `message` 明确写成 null、数组或标量，
+审计会标记为 `insufficient_evidence`，同时保留可读的计数。
+消息对象内的 `content` 为 null 不影响用量统计。
 
 各轮用量相互抵消时，Token 总数仍可能一致。在 `benchmark/claweval-runner`
 目录运行 `python scripts/compare_session_trace_tokens.py --per-turn --detail`
