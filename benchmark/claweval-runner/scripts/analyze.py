@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -147,6 +148,51 @@ def load_config(config_path: str | None, cli_args: argparse.Namespace) -> dict:
 
 # ── Trial report generation ─────────────────────────────────────────────────
 
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
+_API_KEY_RE = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9._-]{4,}\b")
+
+
+def _redact_llm_error(error: object, api_key: object) -> str:
+    """Remove credentials from an LLM error before it is persisted."""
+    text = str(error)
+    if isinstance(api_key, str):
+        for secret in sorted({api_key, api_key.strip()}, key=len, reverse=True):
+            if len(secret) >= 4:
+                text = text.replace(secret, "***")
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    text = _API_KEY_RE.sub("***", text)
+    return text[:100]
+
+
+def _completion_text(resp: object) -> str:
+    """Extract plain text from a chat completion response."""
+    choices = getattr(resp, "choices", None)
+    if not choices:
+        raise ValueError("empty choices in completion response")
+    message = getattr(choices[0], "message", None)
+    if message is None:
+        raise ValueError("missing message in completion choice")
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                text = part.get("text")
+            else:
+                text = getattr(part, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
+        text = "".join(parts).strip()
+        if not text:
+            raise ValueError("empty completion content")
+        return text
+    if content is None:
+        raise ValueError("empty completion content")
+    raise ValueError("unsupported completion content type")
+
+
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
     prompt = build_failure_prompt(task_info, grading, trace_end)
@@ -158,11 +204,12 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             temperature=0,
             max_tokens=256,
         )
-        content = resp.choices[0].message.content if resp.choices else None
-        text = content.strip() if isinstance(content, str) else ""
-        return parse_classification(text)
+        return parse_classification(_completion_text(resp))
     except Exception as e:
-        return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
+        return {
+            "category": "other",
+            "key_reason_zh": f"LLM error: {_redact_llm_error(e, api_key)}",
+        }
 
 
 def _report_metadata(task: dict) -> dict:
