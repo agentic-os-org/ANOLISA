@@ -372,8 +372,6 @@ def _check_task_grades(data: list) -> None:
     """A correct batch mean can conceal grades attached to the wrong tasks."""
     for task in data:
         trials = task.get("trials") or []
-        if not trials and not task.get("error"):
-            continue
         # The summary already fixes the row count. A repeated pass can
         # still hide a missing trial when both scores are identical.
         if any("trial" in trial for trial in trials):
@@ -397,7 +395,7 @@ def _check_task_grades(data: list) -> None:
             if task["error"]:
                 conflict = any("error" in t and not t["error"] for t in trials)
             else:
-                conflict = all(t.get("error") for t in trials)
+                conflict = bool(trials) and all(t.get("error") for t in trials)
             if conflict:
                 raise ValueError(
                     f"error disagrees with trials for task {task['task_id']!r}"

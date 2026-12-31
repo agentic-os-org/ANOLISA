@@ -376,24 +376,40 @@ def pass_count_bounds(
 
 def validate_task_grade(task: dict[str, Any]) -> None:
     """Check reported grades for one task using the runner's scored attempts."""
+    task_id = task["task_id"]
     trials = [] if task.get("error") else task.get("trials", [])
     scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
-    if any(type(score) not in (int, float) for score in scores):
-        return  # Other tasks may still have complete evidence.
+    average = task.get("avg_score")
+    passed = task.get("avg_passed")
+    # aggregate_trials records zero for a task whose every attempt errored.
+    all_errored = bool(task.get("error")) or (
+        bool(trials) and all(trial.get("error") for trial in trials)
+    )
+    if not all_errored and (
+        not scores or any(type(score) not in (int, float) for score in scores)
+    ):
+        # Retained scores may be missing or incomplete, but the runner's
+        # cutoff still determines the published verdict from avg_score.
+        if average is not None and passed is not None:
+            if type(average) not in (int, float):
+                raise ValueError(f"avg_score must be a number for task {task_id!r}")
+            if passed != (average >= 0.75):
+                raise ValueError(
+                    f"avg_score and avg_passed disagree for task {task_id!r}"
+                )
+        return
     # aggregate_trials uses zero when every trial errored and otherwise
     # applies the pass threshold to the rounded mean.
     try:
         expected = round(math.fsum(scores) / len(scores), 4) if scores else 0.0
     except OverflowError as exc:
-        raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
-    average = task.get("avg_score")
+        raise ValueError(f"invalid task scores for {task_id!r}") from exc
     if average is not None and (
         type(average) not in (int, float) or average != expected
     ):
-        raise ValueError(f"avg_score disagrees with trials for task {task['task_id']!r}")
-    passed = task.get("avg_passed")
+        raise ValueError(f"avg_score disagrees with trials for task {task_id!r}")
     if passed is not None and passed != (expected >= 0.75):
-        raise ValueError(f"avg_passed disagrees with trials for task {task['task_id']!r}")
+        raise ValueError(f"avg_passed disagrees with trials for task {task_id!r}")
 
 
 def validate_batch_average(
