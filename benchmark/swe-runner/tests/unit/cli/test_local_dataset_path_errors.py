@@ -109,8 +109,44 @@ def test_run_reports_dataset_oserror_without_traceback(tmp_path: Path) -> None:
     assert "Traceback" not in result.output
 
 
+@pytest.mark.parametrize("command", ["run", "evaluate"])
+@pytest.mark.parametrize("kind", ["literal-parent", "broken-link"])
+def test_missing_subset_preserves_outputs_before_dispatch(tmp_path: Path, command: str, kind: str) -> None:
+    parent = tmp_path / "cases[1]"
+    parent.mkdir()
+    dataset = parent / "tasks.json"
+    if kind == "broken-link":
+        dataset.symlink_to(tmp_path / "missing")
+    log = tmp_path / command / f"swe-runner.{command}.log"
+    log.parent.mkdir()
+    log.write_bytes(b"previous run")
+    preds = tmp_path / "preds.json"
+    _write_preds(preds)
+    args = ["--agent", "cosh"] if command == "run" else ["--predictions", str(preds)]
+    with patch("swe_runner.cli_commands.RunSession") as session, patch("swebench.run_evaluation") as backend:
+        result = runner.invoke(app, [command, *args, "--subset", str(dataset), "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert ("broken symlink" if kind == "broken-link" else "Local dataset path not found") in result.output
+    assert log.read_bytes() == b"previous run"
+    assert not (log.parent / "predictions.normalized.json").exists()
+    session.assert_not_called()
+    backend.assert_not_called()
+
+
+def test_dangling_relative_subset_is_not_a_hub_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("tasks").symlink_to("gone")
+    with pytest.raises(ValueError, match="broken symlink"):
+        local_dataset_files("tasks", "test")
+
+
 def test_local_dataset_files_keeps_hub_ids_and_globs(tmp_path: Path) -> None:
     assert local_dataset_files("lite", "test") == []
     assert local_dataset_files("org/custom-dataset", "test") == []
     pattern = tmp_path / "cases-*.jsonl"
     assert local_dataset_files(str(pattern), "test") == [pattern.resolve()]
+    assert local_dataset_files(str(tmp_path / "set[12]" / "data.json"), "test") == [
+        tmp_path.resolve() / "set[12]" / "data.json"
+    ]
