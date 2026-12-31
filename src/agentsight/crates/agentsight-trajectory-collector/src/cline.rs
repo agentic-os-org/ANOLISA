@@ -40,8 +40,8 @@ pub(crate) fn scan_fingerprint(
     api_mtime_ns: i64,
 ) -> Result<i64> {
     let mut digest = Sha256::new();
-    // Revisit v2 rows that may have dropped retried request usage on shared indexes.
-    digest.update(b"agentsight-cline-files-v3\0");
+    // Recollect cached Cline tasks that lost the model ID during conversion.
+    digest.update(b"agentsight-cline-files-v4-model\0");
     digest.update(api_size.to_le_bytes());
     digest.update(api_mtime_ns.to_le_bytes());
     digest.update((project.len() as u64).to_le_bytes());
@@ -437,6 +437,15 @@ pub fn convert_cline_events(
         let indexed = indexed_requests.get(&response_index);
         let request = indexed.or_else(|| requests.front());
         if role == "assistant" {
+            // The API record identifies the reply even when UI retries share an index.
+            if let Some(model) = record
+                .get("modelInfo")
+                .and_then(|info| info.get("modelId"))
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                message["model"] = serde_json::Value::String(model.to_owned());
+            }
             if let Some(req) = request {
                 if req.has_usage {
                     message["usage"] = serde_json::json!({
@@ -1025,6 +1034,28 @@ mod tests {
     }
 
     #[test]
+    fn only_named_assistant_models_identify_cline_steps() {
+        let events = serde_json::json!([
+            {"role":"user","content":"plan","modelInfo":{"modelId":"ignored"}},
+            {"role":"assistant","content":"draft","modelInfo":{"modelId":"  "}},
+            {"role":"user","content":"revise"},
+            {"role":"assistant","content":"retry","modelInfo":{"modelId":42}},
+            {"role":"assistant","content":"done","modelInfo":{"modelId":"vendor/model"}},
+            {"role":"user","content":"follow up"},
+            {"role":"assistant","content":"legacy"}
+        ]);
+        let trajectory = convert_cline_events(events.as_array().unwrap(), "cline").unwrap();
+        assert_eq!(trajectory.agent.model_name.as_deref(), Some("vendor/model"));
+        assert_eq!(trajectory.steps.len(), 6);
+        for (index, step) in trajectory.steps.iter().enumerate() {
+            assert_eq!(
+                step.model_name.as_deref(),
+                (index == 3).then_some("vendor/model")
+            );
+        }
+    }
+
+    #[test]
     fn test_direct_consecutive_assistant_records_count_as_one_turn() {
         let events = vec![
             serde_json::json!({
@@ -1183,9 +1214,9 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fingerprint_v3_is_negative_and_differs_from_v2() {
+    fn test_scan_fingerprint_invalidates_pre_model_caches() {
         let dir =
-            std::env::temp_dir().join(format!("agentsight_cline_fp_v3_{}", std::process::id()));
+            std::env::temp_dir().join(format!("agentsight_cline_fp_v4_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let api_path = dir.join(API_HISTORY_FILENAME);
@@ -1209,8 +1240,10 @@ mod tests {
         };
         let v2_fp = compute_expected(b"agentsight-cline-files-v2\0");
         let v3_fp = compute_expected(b"agentsight-cline-files-v3\0");
-        assert_eq!(fp, v3_fp, "fingerprint must match v3 production formula");
-        assert_ne!(fp, v2_fp, "v3 fingerprint must invalidate cached v2 rows");
+        let v4_fp = compute_expected(b"agentsight-cline-files-v4-model\0");
+        assert_eq!(fp, v4_fp, "fingerprint must match v4 production formula");
+        assert_ne!(fp, v3_fp, "recollect rows without model IDs");
+        assert_ne!(fp, v2_fp, "fingerprint must invalidate cached v2 rows");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

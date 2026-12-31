@@ -79,6 +79,9 @@ Anything else works too — add a rule, as described in
   local session viewer reads the same task files. When overriding
   `features.trajectory_collection.scan_dirs`, include either the `saoudrizwan.claude-dev` directory
   or its `tasks` child.
+  The collector reads `modelInfo.modelId` from assistant replies. The trajectory list shows the
+  first recorded model. Each agent step uses the first model ID in that step, so switching models
+  between steps is visible. A step without a model ID stays unlabeled.
 - **Gemini CLI** trajectories are collected from the session files under
   `~/.gemini/tmp/<project>/chats/session-*.jsonl`, no configuration needed. Project names come from
   each project directory's `.project_root` marker. The collector replays the CLI's correction records
