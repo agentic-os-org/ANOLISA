@@ -126,11 +126,36 @@ swe-runner analyze-traces \
 
 ```text
 swe-runner
+├── sample-cases    Select a small suite across repositories
 ├── run             Run instances and generate patches
 ├── evaluate        Run the official SWE-bench evaluator
 ├── analyze-traces  Collect traces and export CSV reports
 └── matched-usage   Compare model usage on shared cases
 ```
+
+## `swe-runner sample-cases`
+
+To exercise several projects on a small budget, create a reusable list
+before launching the agent. Use the same dataset revision and split for
+both commands.
+
+```bash
+swe-runner sample-cases --subset lite --split test --count 6 --seed 42 --output smoke.txt
+swe-runner run --agent cosh --subset lite --split test --instances-file smoke.txt
+```
+
+Each round takes one case from each repository that still has cases.
+The last round stops at `--count`. The seed (default `0`) orders both
+repositories and cases. With the same seed and split contents, changing
+row order leaves the list unchanged and increasing the count extends it.
+Grouping uses the exact `repo` field. This favors project coverage, so
+the sample's solve rate need not reflect the full split.
+
+The command reads the split without starting an agent. It requires a
+positive count within the split size, unique IDs that round-trip through
+`--instances-file`, and nonblank repositories. Choose a new file in an
+existing directory. The UTF-8 list records selection order. As usual,
+`run` selects those IDs in dataset order.
 
 ## `swe-runner run`
 
