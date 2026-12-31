@@ -15,7 +15,7 @@ import pytest
 SINGLE_RUN = Path(__file__).parents[1] / "single_run"
 sys.path.insert(0, str(SINGLE_RUN))
 import check_resource_limits
-from test_resource_report import artifacts, resource_report
+from test_resource_report import artifacts, resource_report, row
 
 
 @pytest.fixture
@@ -172,6 +172,60 @@ def test_generated_resource_report_is_accepted(tmp_path: Path, summary: dict[str
     assert resource_report.report(tmp_path, {"run": {}})
     generated = json.loads((tmp_path / "resource-summary.json").read_text())
     assert check_resource_limits.evaluate(generated)[0]
+
+
+@pytest.mark.parametrize(
+    ("cpu", "rss"),
+    [
+        ((30, 20), (264.996, 265.004)),
+        ((20, 30), (265.004, 264.996)),
+        ((0.294, 49.706), (264.996, 265.004)),
+    ],
+)
+def test_sample_order_cannot_fail_exact_resource_limits(
+    tmp_path: Path,
+    summary: dict[str, Any],
+    cpu: tuple[float, float],
+    rss: tuple[float, float],
+) -> None:
+    directory = artifacts(tmp_path, "run", 0, 0)
+    (directory / "agents/start.json").write_text(json.dumps({"start": 10, "end": 310}))
+    (tmp_path / "settings.json").write_text(json.dumps(summary["settings"]))
+    # RSS is sampled at [10, 310). Each CPU interval is recorded at its end.
+    samples = [row(10, "", "", rss[0])]
+    for second in range(1, 301):
+        usage = cpu[0] if second <= 150 else cpu[1]
+        memory = rss[0] if second < 150 else rss[1]
+        samples.append(row(10 + second, 1, usage, memory))
+    with (directory / "metrics.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(samples[0]))
+        writer.writeheader()
+        writer.writerows(samples)
+
+    assert resource_report.report(tmp_path, {"run": {}})
+    generated = json.loads((tmp_path / "resource-summary.json").read_text())
+    run = generated["runs"]["run"]
+    assert run["cpu_measurement_seconds"] == run["samples"] == 300
+    assert run["cpu_seconds"] == 75
+    assert run["cpu_average_pct"] == 25
+    assert run["rss_average_mib"] == 265
+    assert check_resource_limits.evaluate(generated)[0]
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "metric"),
+    [("cpu_pct", "25.001", "Average CPU"), ("rss_mb", "265.001", "Average RSS")],
+)
+def test_one_collector_increment_above_limit_still_fails(
+    summary: dict[str, Any], column: str, value: str, metric: str
+) -> None:
+    samples = [row(10, "", "", 265)] + [row(t, 1, 25, 265) for t in range(11, 311)]
+    samples[1][column] = value
+    measured = resource_report.resource_stats(samples, 10, 310)
+    summary["runs"]["run"].update(measured)
+    passed, reason = check_resource_limits.evaluate(summary)
+    assert not passed
+    assert f"{metric} exceeds its limit" in reason
 
 
 @pytest.mark.parametrize("rss", ["", "nan", "-1"])
