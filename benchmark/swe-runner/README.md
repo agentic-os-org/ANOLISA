@@ -515,6 +515,12 @@ oversized, or undecodable packed rows (including when `compression.zstd` is
 unavailable on Python <3.14) degrade to `observation_status: "partial"` while
 preserving valid neighboring `exec` and RTK calls.
 
+RTK evidence counts any shell simple-command segment that invokes `rtk` or
+`tokenless rtk`, including segments behind reserved words
+(`if`/`then`/`elif`/`else`/`while`/`until`/`do`/`!`/`{`), `time` options
+(`-p`, `--`), `env` wrappers and assignments, `case` pattern arms, and
+`name()` or `function name { ...; }` function bodies.
+
 Tokenless and Headroom use the session header (`type: session`, `id`) to
 exclude another session's turns until the requested session resumes. A
 conflicting session, agent or instance ID on an individual event excludes
