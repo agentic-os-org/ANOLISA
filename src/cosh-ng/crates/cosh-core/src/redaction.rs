@@ -297,7 +297,9 @@ pub(crate) fn redact_value(value: &mut Value) {
     match value {
         Value::Object(values) => {
             for (key, value) in values {
-                if is_sensitive_key(key) {
+                if is_sensitive_key(key)
+                    || sensitive_assignment_pattern().is_match(&format!("{key}=x"))
+                {
                     *value = Value::String("<redacted>".to_string());
                 } else {
                     redact_value(value);
@@ -568,6 +570,7 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    client[_-]?secret|security[_-]?token|refresh[_-]?token|
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
+                (?:[_-][a-z0-9]+)*
                 ["']?
                 \s*(?:\+?=|:)\s*
             )
@@ -663,6 +666,32 @@ mod tests {
         ] {
             assert!(!redacted.contains(secret), "{redacted}");
         }
+    }
+
+    #[test]
+    fn redacts_suffixed_secret_key_assignments() {
+        for input in [
+            "echo PASSWORD_FILE=marker-value",
+            "TOKEN_PATH=/tmp/token-value",
+            "API_KEY_FILE=api-marker-value",
+            "SECRET_VALUE=secret-marker-value",
+        ] {
+            let redacted = redact_text(input);
+            assert!(redacted.contains("<redacted>"), "{redacted}");
+            assert!(!redacted.contains("marker-value"), "{redacted}");
+            assert!(!redacted.contains("token-value"), "{redacted}");
+        }
+
+        let mut value = json!({
+            "PASSWORD_FILE": "marker-value",
+            "safe": "visible",
+            "command": "echo TOKEN_PATH=token-value"
+        });
+        redact_value(&mut value);
+        assert_eq!(value["PASSWORD_FILE"], "<redacted>");
+        assert_eq!(value["safe"], "visible");
+        assert!(!value.to_string().contains("marker-value"));
+        assert!(!value.to_string().contains("token-value"));
     }
 
     library_tests! {
