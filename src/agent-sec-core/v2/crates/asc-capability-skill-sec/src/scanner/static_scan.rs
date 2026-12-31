@@ -132,7 +132,7 @@ pub(super) fn scan(
             }
         };
         if raw.contains(&0) {
-            findings.extend(nul_byte_finding(&entry.path));
+            findings.extend(nul_byte_findings(&entry.path));
             continue;
         }
         match String::from_utf8(raw) {
@@ -215,23 +215,37 @@ fn load_rules() -> Result<Vec<Rule>, SkillSecError> {
         .collect()
 }
 
-fn nul_byte_finding(path: &str) -> Option<Finding> {
+fn nul_byte_findings(path: &str) -> Vec<Finding> {
     let ext = extension(path);
     if ext.is_empty() {
-        Some(item(
-            "suspicious-binary-asset",
-            "medium",
-            "Extensionless file contains NUL bytes and cannot be statically text-scanned.",
-            Some(path),
-            None,
-            json!({
-                "category": "binary_asset",
-                "title": "Extensionless binary asset",
-                "remediation": "Replace binary assets with reviewable source files."
-            }),
-        ))
+        vec![
+            item(
+                "suspicious-binary-asset",
+                "medium",
+                "Extensionless file contains NUL bytes and cannot be statically text-scanned.",
+                Some(path),
+                None,
+                json!({
+                    "category": "binary_asset",
+                    "title": "Extensionless binary asset",
+                    "remediation": "Replace binary assets with reviewable source files."
+                }),
+            ),
+            item(
+                "file-decode-error",
+                "medium",
+                "Extensionless file contains NUL bytes and could not be statically scanned.",
+                Some(path),
+                None,
+                json!({
+                    "category": "scanner_error",
+                    "title": "File decode error",
+                    "remediation": "Replace binary assets with reviewable UTF-8 text files without NUL bytes."
+                }),
+            ),
+        ]
     } else if CODE_EXTENSIONS.contains(&ext.as_str()) {
-        Some(item(
+        vec![item(
             "file-decode-error",
             "medium",
             "Code file contains NUL bytes and could not be statically scanned.",
@@ -242,9 +256,20 @@ fn nul_byte_finding(path: &str) -> Option<Finding> {
                 "title": "File decode error",
                 "remediation": "Store code Skill files as plain UTF-8 text without NUL bytes."
             }),
-        ))
+        )]
     } else {
-        None
+        vec![item(
+            "file-decode-error",
+            "medium",
+            "File contains NUL bytes and could not be statically scanned.",
+            Some(path),
+            None,
+            json!({
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store text-like Skill files as plain UTF-8 text without NUL bytes."
+            }),
+        )]
     }
 }
 
