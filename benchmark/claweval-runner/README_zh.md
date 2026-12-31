@@ -1329,8 +1329,9 @@ ce-runner 汇总中填写的每个求和标记（`trial_score_sum` 或 `task_mea
 
 当 `trial_score_sum` 为 `fsum` 时，即使汇总没有批次均分，第二阶段也会逐项核对所选
 ce-runner 任务中已有的 `avg_score` 和 `avg_passed`。先排除出错的试验，将均分舍入到
-小数点后四位，再按 `0.75` 的阈值判定是否通过。全部试验出错时均分为零，缺少有效试验的
-分数时只跳过该任务的成绩核对。
+小数点后四位，再按 `0.75` 的阈值判定是否通过。全部试验出错时均分为零。试验记录
+缺少单次分数时，已记录的 `avg_passed` 仍须与 `avg_score` 是否达到 `0.75` 一致；
+冲突诊断会指出这两个字段和对应任务。缺少分数只会跳过原始均分重算。
 
 每个任务必须有唯一且非空白的 ID，包括原生模式额外匹配的任务。若汇总包含 `tasks` 或 `total_tasks`，其值须等于全部结果行数；`trials_per_task` 若存在，须与 `--trials` 一致。
 
@@ -1648,7 +1649,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 汇总标有 `"trial_score_sum": "fsum"` 时，分析脚本还会根据每个任务自身的
 有效试验核对已记录的 `avg_score` 和 `avg_passed`。如果任务有试验记录且所有试验都报错，
 运行器会将 `avg_score` 记为 `0.0`，将 `avg_passed` 记为 `false`。
-其中任一值不符时，分析脚本会在导出前报错。
+其中任一值不符时，分析脚本会在导出前报错。任务缺少试验记录或单次分数缺失时，
+分析脚本仍会核对 `avg_passed` 是否与 `avg_score` 达到 `0.75` 阈值一致；
+冲突时会在替换任何报告前指出这两个字段和对应任务。
 
 在这类运行器归档中，某次试验超时后重试成功，整批的 `errored` 仍会计入该任务。
 任务自身的 `error` 只有在每次试验都报错时才应有值。只要一次试验的 `error`
@@ -1664,7 +1667,7 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 
 运行器先将有效试验的均分舍入到
 小数点后四位，再按 0.75 的阈值判定是否通过。个别任务缺少分数明细时，
-其他任务仍会接受核对。
+其他任务仍会接受核对，该任务保留的 `avg_score`/`avg_passed` 阈值关系也会继续核对。
 
 同一类汇总中，任务有 N 条试验记录、通过 C 次时，`pass_at_1` 为 C/N，
 `pass_hat_k` 为 C/N 的 N 次方。即使部分试验缺少判定，两项估计也必须
@@ -1674,7 +1677,8 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 如果估计值和试验明细都缺失，任务的通过次数初始范围为 0 到 N。
 汇总中每个出错任务仍须有至少一次未通过的试验。
 
-如果有任务缺少试验明细，分析脚本仍会核对通过指标，但会跳过 `avg_score` 的重算。
+如果有任务缺少试验明细，分析脚本仍会核对通过指标和保留的
+`avg_score`/`avg_passed` 阈值关系，但会跳过 `avg_score` 的重算。
 任务均分经过舍入，无法还原计算整批分数时用的精确均值。
 
 新汇总还会记录 `"task_mean_sum": "fsum"`。运行器和分析脚本使用 `math.fsum`

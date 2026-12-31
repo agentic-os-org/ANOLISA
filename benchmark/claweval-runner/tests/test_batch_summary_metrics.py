@@ -195,8 +195,12 @@ def test_task_verdict_uses_rounded_valid_scores_even_in_a_partial_batch(
     with pytest.raises(ValueError, match="avg_passed"):
         _check(tmp_path, module, data, summary)
 
-    # A missing score leaves the task verdict undecidable.
+    # A missing score leaves the raw mean undecidable, but conflicting
+    # retained fields are still rejected by the cutoff check.
     del task["trials"][0]["task_score"]
+    with pytest.raises(ValueError, match="avg_score.*avg_passed.*task 'A'"):
+        _check(tmp_path, module, data, summary)
+    task["avg_passed"] = True
     _check(tmp_path, module, data, summary)
 
 
@@ -218,8 +222,10 @@ def test_all_errored_trials_rule_out_a_passing_grade(
     with pytest.raises(ValueError, match=f"{field}.*task 'failed'"):
         _check(tmp_path, module, [task], summary)
 
-    # Without trial rows or the runner's scoring convention, the grade is unknown.
-    _check(tmp_path, module, [dict(task, trials=[])], summary)
+    # Without trial rows the retained fields still disagree with the cutoff.
+    with pytest.raises(ValueError, match="avg_score.*avg_passed.*task 'failed'"):
+        _check(tmp_path, module, [dict(task, trials=[])], summary)
+    # Without the runner's scoring convention, the grade is unknown.
     _check(tmp_path, module, [task], {"trials_per_task": 2})
 
 

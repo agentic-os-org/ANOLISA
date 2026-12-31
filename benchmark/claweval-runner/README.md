@@ -1691,8 +1691,10 @@ missing or the results include unrequested tasks.
 With `trial_score_sum` set to `fsum`, Phase 2 also checks each requested
 ce-runner task's `avg_score` and `avg_passed` when present. It rounds the
 mean of the non-error scores to four decimals before applying the `0.75`
-threshold. An all-error task scores zero. A missing score skips only that
-task's grade check, even when the batch omits its average.
+threshold. An all-error task scores zero. When trial rows lack individual
+scores, the recorded `avg_passed` must still match whether `avg_score`
+reaches `0.75`; a conflict names both fields and the task. A missing score
+skips only the raw-mean check, even when the batch omits its average.
 
 Each task needs a distinct, nonblank ID, including extra native matches.
 If present, `tasks` and `total_tasks` must count all result rows, and
@@ -2113,7 +2115,10 @@ With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
 reported `avg_score` and `avg_passed` against its own non-error trials.
 If a task has trial rows and every trial reports an error, the runner
 records `avg_score` as `0.0` and `avg_passed` as `false`. The analyzer
-rejects a conflicting value before export.
+rejects a conflicting value before export. When a task has no trial rows
+or individual scores are missing, it still checks that `avg_passed`
+matches whether `avg_score` reaches the `0.75` cutoff; a conflict names
+both fields and the task before any report is replaced.
 
 In these runner archives, a timeout followed by a successful retry still
 counts toward the batch's `errored` total. The task's own `error` must
@@ -2133,7 +2138,8 @@ imply that every attempt failed.
 
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
-check the other tasks.
+check the other tasks and the retained `avg_score`/`avg_passed` cutoff
+relation.
 
 In the same runner archives, a task with N trial rows and C passes reports
 `pass_at_1` as C/N and `pass_hat_k` as (C/N) raised to the Nth power.
@@ -2146,8 +2152,9 @@ the task starts with zero to N possible passes. Each reported error task
 still needs at least one non-passing attempt.
 
 If a task has no trial rows, the analyzer still checks the pass metrics
-but skips recomputing `avg_score`. A task's rounded average cannot recover
-the exact mean used in the batch score.
+and the retained `avg_score`/`avg_passed` cutoff relation, but skips
+recomputing `avg_score`. A task's rounded average cannot recover the
+exact mean used in the batch score.
 
 New summaries also record `"task_mean_sum": "fsum"`. The runner and
 analyzer use `math.fsum` across unrounded task means so grader completion
