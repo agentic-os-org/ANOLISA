@@ -388,3 +388,38 @@ def test_unicode_content_survives_full_transcript_reconstruction(tmp_path, separ
         records[1:3] = ["\u2028".join(records[1:3])]
     path.write_text("\r\n".join(records) + "\r\n", encoding="utf-8")
     assert reconstruct_openclaw_jsonl_session(path) == expected
+
+
+@pytest.mark.parametrize("include_steps", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+def test_unmetered_tool_calls_contribute_to_session_metrics(tmp_path: Path, include_steps: bool, nested: bool) -> None:
+    path = tmp_path / "calls.jsonl"
+    call = {
+        "role": "assistant",
+        "content": [
+            {"type": "toolCall", "name": "read", "id": "r"},
+            {"type": "toolCall", "name": "exec", "id": "t", "arguments": {"command": "pytest -q"}},
+        ],
+    }
+    rows = [
+        {"type": "custom", "message": call},
+        {**call, "role": "user"},
+        {"message": call} if nested else call,
+        {"role": "toolResult", "toolName": "read", "toolCallId": "r"},
+        {"role": "toolResult", "toolName": "exec", "toolCallId": "t"},
+    ]
+    write_events(path, rows)
+    assert reconstruct_openclaw_jsonl_session(path, include_steps=include_steps) is None
+
+    rows.append({"role": "assistant", "usage": {"input": 10, "output": 3}})
+    write_events(path, rows)
+    trace = reconstruct_openclaw_jsonl_session(path, include_steps=include_steps)
+    assert trace is not None
+    assert trace["tool_call_count"] == trace["tool_result_count"] == 2
+    assert trace["tool_call_counts"] == {"read": 1, "exec": 1}
+    assert trace["file_read_tool_count"] == trace["exec_command_count"] == trace["pytest_command_count"] == 1
+    assert trace["llm_turn_count"] == trace["total_steps"] == 1
+    assert (trace["total_input_tokens"], trace["total_output_tokens"]) == (10, 3)
+    if include_steps:
+        assert trace["steps"][0]["tool_call_count"] == 0
+        assert trace["steps"][0]["tool_response_count"] == 2

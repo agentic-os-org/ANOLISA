@@ -1146,6 +1146,29 @@ def reconstruct_openclaw_jsonl_session(
             if role is not None and role != "assistant":
                 continue
 
+            # Tool activity belongs to the session even when the provider
+            # omits usage. Only measured turns contribute steps and tokens.
+            tool_calls = _tool_call_parts(parts) if role == "assistant" else []
+            for tool_call in tool_calls:
+                call_name = _tool_name(tool_call.get("name"))
+                tool_call_counts[call_name] += 1
+                tool_call_count += 1
+                if call_name == "read":
+                    file_read_tool_count += 1
+                if call_name in {"edit", "write"}:
+                    file_edit_tool_count += 1
+                command = _exec_command_from_tool_call(tool_call)
+                if command is None:
+                    continue
+                exec_command_count += 1
+                command = _strip_literal_cat_heredocs(command)
+                if _is_pytest_command(command):
+                    pytest_command_count += 1
+                if _is_git_diff_command(command):
+                    git_diff_command_count += 1
+                if _is_search_command(command):
+                    search_command_count += 1
+
             raw_usage = _entry_usage(entry)
             usage = _normalize_usage(raw_usage)
             if not usage:
@@ -1169,9 +1192,8 @@ def reconstruct_openclaw_jsonl_session(
             if provider:
                 providers.add(provider)
 
-            step: dict[str, Any] | None = None
             if include_steps:
-                step = {
+                step: dict[str, Any] = {
                     "step_index": step_count,
                     "event_id": entry.get("id") or f"{path.stem}:{step_count}",
                     "trace_id": session_id,
@@ -1191,36 +1213,12 @@ def reconstruct_openclaw_jsonl_session(
                     step["cache_write_tokens"] = cache_write_tokens
                 if isinstance(cost, int | float):
                     step["cost"] = float(cost)
-
-            assistant_parts = [_format_assistant_part(part) for part in parts] if role == "assistant" else []
-            tool_calls = _tool_call_parts(assistant_parts)
-            if step is not None:
                 step["tool_call_count"] = len(tool_calls)
-            for tool_call in tool_calls:
-                call_name = _tool_name(tool_call.get("name"))
-                tool_call_counts[call_name] += 1
-                tool_call_count += 1
-                if call_name == "read":
-                    file_read_tool_count += 1
-                if call_name in {"edit", "write"}:
-                    file_edit_tool_count += 1
-                command = _exec_command_from_tool_call(tool_call)
-                if command is None:
-                    continue
-                exec_command_count += 1
-                command = _strip_literal_cat_heredocs(command)
-                if _is_pytest_command(command):
-                    pytest_command_count += 1
-                if _is_git_diff_command(command):
-                    git_diff_command_count += 1
-                if _is_search_command(command):
-                    search_command_count += 1
-            if step is not None:
                 _attach_tool_responses(step, pending_tool_responses, pending_response_metrics)
                 pending_tool_responses = []
                 pending_response_metrics.clear()
-                if assistant_parts:
-                    step["assistant_output"] = assistant_parts
+                if role == "assistant" and parts:
+                    step["assistant_output"] = [_format_assistant_part(part) for part in parts]
                 steps.append(step)
             if timestamp_ns is not None and first_step_ts is None:
                 first_step_ts = timestamp_ns
