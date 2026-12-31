@@ -616,6 +616,9 @@ const DNF_PIN_ERRORLEVEL: &str = "--setopt=errorlevel=2";
 // that never happens. `--downloadonly` and `--setopt=tsflags=test` are
 // deliberately avoided: both fetch every package in the transaction, a far
 // larger side effect than the simulation they would replace.
+//
+// No `--` before the package: dnf5 rejects it as an unknown argument, and
+// `validate_pkg_name` has already refused names that start with `-`.
 
 fn build_dnf_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
@@ -624,11 +627,10 @@ fn build_dnf_install_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
-            "--",
             package,
         ]
     } else {
-        vec!["install", "-y", "--", package]
+        vec!["install", "-y", package]
     }
 }
 
@@ -655,11 +657,10 @@ fn build_dnf_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
-            "--",
             package,
         ]
     } else {
-        vec!["remove", "-y", "--", package]
+        vec!["remove", "-y", package]
     }
 }
 
@@ -1416,7 +1417,7 @@ printf '%s\\n' \
     #[test]
     fn test_build_dnf_install_args() {
         let args = build_dnf_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "nginx"]);
     }
 
     #[test]
@@ -1424,7 +1425,7 @@ printf '%s\\n' \
         let args = build_dnf_install_args("nginx", true);
         assert_eq!(args[0], "install");
         assert_eq!(args[1], "--assumeno");
-        assert_eq!(args[args.len() - 2], "--");
+        assert!(!args.contains(&"--"), "dnf5 rejects the separator");
         assert_eq!(args.last(), Some(&"nginx"));
         assert!(!args.contains(&"-y"), "dry-run must not confirm");
     }
@@ -1456,7 +1457,7 @@ printf '%s\\n' \
     #[test]
     fn test_build_dnf_remove_args() {
         let args = build_dnf_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "nginx"]);
     }
 
     #[test]
@@ -1464,7 +1465,7 @@ printf '%s\\n' \
         let args = build_dnf_remove_args("nginx", true);
         assert_eq!(args[0], "remove");
         assert_eq!(args[1], "--assumeno");
-        assert_eq!(args[args.len() - 2], "--");
+        assert!(!args.contains(&"--"), "dnf5 rejects the separator");
         assert_eq!(args.last(), Some(&"nginx"));
     }
 
