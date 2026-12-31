@@ -249,9 +249,19 @@ echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.d/99-ipforward.conf
 sysctl -p /etc/sysctl.d/99-ipforward.conf
 ```
 
+### 放行转发流量
+
+NAT 规则只改写地址，数据包仍要通过 filter 表的 `FORWARD` 链。本文的配置把它的默认策略设为 `DROP`，iptables-services 自带的规则也会拒绝转发，因此要单独放行。
+
+先放行已建立连接的后续数据包，两个方向都需要。下面各节再放行新连接，插入到第 2 条，排在已有的拒绝规则之前。示例中 `eth0` 接外网。
+
+```bash
+iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+```
+
 ### SNAT（源地址转换）
 
-用于内网主机通过网关访问外网：
+用于内网主机通过网关访问外网。静态和动态两种任选其一：
 
 ```bash
 # 静态 SNAT
@@ -259,6 +269,9 @@ iptables -t nat -A POSTROUTING -s 192.168.1.0/24 -o eth0 -j SNAT --to-source 203
 
 # 动态 SNAT（适用于动态 IP）
 iptables -t nat -A POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE
+
+# 允许内网主机发起到外网的连接
+iptables -I FORWARD 2 -s 192.168.1.0/24 -o eth0 -j ACCEPT
 ```
 
 ### DNAT（目的地址转换）
@@ -267,10 +280,11 @@ iptables -t nat -A POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE
 
 ```bash
 # 将外网 8080 端口转发到内网服务器的 80 端口
-iptables -t nat -A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 192.168.1.100:80
+# 限定入口网卡，否则内网主机访问外网的 8080 端口也会被转走
+iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 8080 -j DNAT --to-destination 192.168.1.100:80
 
 # 同时需要允许转发
-iptables -A FORWARD -p tcp -d 192.168.1.100 --dport 80 -j ACCEPT
+iptables -I FORWARD 2 -i eth0 -p tcp -d 192.168.1.100 --dport 80 -j ACCEPT
 ```
 
 ### 本地端口转发
@@ -318,6 +332,8 @@ sudo systemctl restart iptables
 -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 -A INPUT -p tcp --dport 22 -j ACCEPT
 -A INPUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A FORWARD -s 192.168.1.0/24 -o eth0 -j ACCEPT
 COMMIT
 
 *nat
