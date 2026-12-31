@@ -1064,7 +1064,7 @@ def reconstruct_openclaw_jsonl_session(
     mixed_sessions = False
     first_user_msg: str | None = None
     steps: list[dict[str, Any]] = []
-    models: set[str] = set()
+    models: dict[str, None] = {}
     providers: set[str] = set()
     first_ts: int | None = None
     last_ts: int | None = None
@@ -1165,7 +1165,7 @@ def reconstruct_openclaw_jsonl_session(
             model = _entry_model(entry, raw_usage)
             provider = _entry_provider(entry, raw_usage)
             if model:
-                models.add(model)
+                models[model] = None
             if provider:
                 providers.add(provider)
 
@@ -1317,7 +1317,7 @@ def reconstruct_openclaw_jsonl_session(
         "file_edit_tool_count": file_edit_tool_count,
         # Finite step costs can still overflow when accumulated.
         "total_cost": total_cost if has_cost and math.isfinite(total_cost) else None,
-        "models": sorted(models),
+        "models": list(models),
         "providers": sorted(providers),
         "first_event_at": ns_to_iso(first_ts) if first_ts is not None else None,
         "last_event_at": ns_to_iso(last_ts) if last_ts is not None else None,
