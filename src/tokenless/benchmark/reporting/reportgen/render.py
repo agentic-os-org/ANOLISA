@@ -124,8 +124,9 @@ def limitations(row):
     for note in dict.fromkeys(row.notes):
         if note in allowed:
             visible.append(note)
-        elif isinstance(note, str) and re.fullmatch(
-            r"实例计量可读；不认证完整费用；未选中任务计量已排除：\d+", note
+        elif isinstance(note, str) and (
+            re.fullmatch(r"实例计量可读；不认证完整费用；未选中任务计量已排除：\d+", note)
+            or re.fullmatch(r"已提交补丁缺少评分判定：[^\r\n|]+", note)
         ):
             visible.append(note)
         else:
