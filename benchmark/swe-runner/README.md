@@ -217,6 +217,8 @@ array (`.json`), one object per line (`.jsonl`), or a Parquet table
 For local JSON and JSONL files, `run` checks every row for duplicate keys
 before applying those filters. As in `evaluate`, each field must appear
 only once per object, including in nested metadata.
+If you replace a JSON or JSONL file and preserve its modification time,
+`run` uses the new contents when selecting cases and checking saved results.
 
 For a symbolic link such as `tasks.jsonl` pointing to a cache object without
 an extension, both `run` and `evaluate` use the format named by the link.

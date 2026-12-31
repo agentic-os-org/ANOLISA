@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -233,6 +234,21 @@ class TestLoadDataset:
 
         config = DatasetConfig(subset=str(path), split="test", instance_ids=["flask__flask-4992"])
         assert load_dataset(config) == [_mock_instances()[2]]
+
+    @pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+    def test_load_replaced_json_with_preserved_mtime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+    ) -> None:
+        monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+        path = tmp_path / f"cases{suffix}"
+        config = DatasetConfig(subset=str(path), instance_ids=[MOCK_DATASET_ROWS[1]["instance_id"]])
+        for revision in ("old", "new"):
+            row = dict(MOCK_DATASET_ROWS[1], base_commit=revision)
+            rows = [MOCK_DATASET_ROWS[0], row]
+            text = json.dumps(rows) if suffix == ".json" else "\n".join(map(json.dumps, rows))
+            path.write_text(text, encoding="utf-8")
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            assert load_dataset(config) == [SWEInstance.from_dataset_row(row)]
 
     @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
     def test_load_dataset_directory_with_file_suffix(self, mock_load, tmp_path: Path) -> None:
