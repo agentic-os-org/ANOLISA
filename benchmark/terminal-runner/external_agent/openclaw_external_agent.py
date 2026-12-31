@@ -135,11 +135,12 @@ _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _JSON_STATUS_KEY_RE = re.compile(r'"(TASK_COMPLETE)"(?=[ \t\r\n]*:)', re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
     r"""\bTASK_COMPLETE\b["']?\*{0,3}[ \t\r\n]*"""
-    r"(?:is(?:[ \t]+not|n't)[ \t]+true\b|"
+    r"(?:is(?:[ \t]+not|n't)[ \t]+(?:yet[ \t]+)?true\b|"
     r"""(?:[:=]|is(?:[ \t]+still)?\b)\*{0,3}[ \t\r\n]*\*{0,3}["']?"""
     r"(?P<emphasis>_{0,3})"
     # A period before whitespace or the end of the reply can end a sentence.
-    r"(?:false|null|no|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?!\.\S))"
+    r"(?:false|null|no|pending|incomplete|in[ \t]+progress|"
+    r"-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?!\.\S))"
     # Underscores are word characters. Check the boundary after the closing
     # emphasis to distinguish _false_ from identifiers like _false_positive_.
     r"(?P=emphasis)(?!\w))",
