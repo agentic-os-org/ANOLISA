@@ -1,6 +1,9 @@
 """Bind shipped files and verified build-input inventories to the release archive."""
 
 import json
+import os
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from package import digest
@@ -16,6 +19,8 @@ def namespace(value: object, prefix: str) -> object:
             if key in {"bom-ref", "ref"} and isinstance(item, str):
                 result[key] = prefix + item
             elif key == "dependsOn":
+                if not isinstance(item, list) or not all(isinstance(name, str) for name in item):
+                    raise ValueError("SBOM dependsOn field must be a list of strings")
                 result[key] = [prefix + name for name in item]
             else:
                 result[key] = namespace(item, prefix)
@@ -27,7 +32,9 @@ def cargo_inventory(document: dict, package_name: str) -> tuple[list[dict], list
     """Describe the selected program's resolved normal and build dependencies."""
     packages = {item["id"]: item for item in document["packages"]}
     nodes = {item["id"]: item for item in document["resolve"]["nodes"]}
-    root = next(item["id"] for item in packages.values() if item["name"] == package_name)
+    root = next((item["id"] for item in packages.values() if item["name"] == package_name), None)
+    if root is None:
+        raise ValueError(f"Cargo package not found in metadata: {package_name}")
     seen = set()
     todo = [root]
     edges = {}
@@ -72,6 +79,8 @@ def write_sbom(archive: Path, manifest: dict, upstream: dict, cargo: dict) -> Pa
     Upstream inventories describe verified build inputs, not extra installed
     adapters. The shipped-file entries and bundle manifest define the payload.
     """
+    if archive.is_symlink():
+        raise ValueError(f"Refusing to generate SBOM for symlinked archive: {archive}")
     version = manifest["version"]
     identity = f"omarchy-{version}-linux-x86_64-tar"
     components = []
@@ -134,7 +143,20 @@ def write_sbom(archive: Path, manifest: dict, upstream: dict, cargo: dict) -> Pa
         "dependencies": dependencies,
     }
     target = Path(str(archive) + ".cdx.json")
-    target.write_text(
-        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-    )
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked SBOM file: {target}")
+    payload_text = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload_text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
     return target
