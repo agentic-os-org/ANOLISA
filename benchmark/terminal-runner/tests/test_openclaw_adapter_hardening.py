@@ -423,6 +423,9 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ('{"TASK_COMPLETE": -0.00e-1}\nTASK_COMPLETE', True),
         ('TASK_COMPLETE: "false"', False),
         ("TASK_COMPLETE: true", True),
+        ("TASK_COMPLETE: pending_review", True),
+        ("TASK_COMPLETE is pending. Checked again. TASK_COMPLETE", True),
+        ("TASK_COMPLETE: in progress\nTASK_COMPLETE", True),
         ("**TASK_COMPLETE**: **true**", True),
         ("TASK_COMPLETE: _true_", True),
         ("TASK_COMPLETE: __0.01__", True),
@@ -491,6 +494,11 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
 
 
 @pytest.mark.parametrize("intermediate", [
+    "TASK_COMPLETE: pending",
+    "TASK_COMPLETE is still pending.",
+    "TASK_COMPLETE = INCOMPLETE",
+    "TASK_COMPLETE: **in progress**",
+    "TASK_COMPLETE is not yet true.",
     "TASK_COMPLETE is false. Still verifying.",
     "TASK_COMPLETE is **false**",
     "TASK_COMPLETE is not true.",
