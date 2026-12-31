@@ -433,11 +433,14 @@ def _default_working_dir():
 def _silence_stdout():
     """Point stdout at devnull so the shutdown flush cannot raise again."""
     try:
+        target = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull, sys.stdout.fileno())
+            if devnull != target:
+                os.dup2(devnull, target)
         finally:
-            os.close(devnull)
+            if devnull != target:
+                os.close(devnull)
     except (AttributeError, OSError, ValueError):
         pass
 
