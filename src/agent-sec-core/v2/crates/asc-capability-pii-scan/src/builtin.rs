@@ -52,6 +52,11 @@ const RESERVED: &[&str] = &[
     "test",
 ];
 const EMAIL_SENTENCE_DELIMITERS: &str = "\"')]}>,;:!?，。；：！？、）］｝】〕》〉」』”’";
+// A URL authority (userinfo, host and port) ends before any path, query,
+// fragment or surrounding prose delimiter.
+const URL_AUTHORITY_END: &[char] = &[
+    '/', '?', '#', '"', '\'', '<', '>', '`', '\\', '{', '}', '|', '^', ',', ';', ')',
+];
 
 // Frozen WORD_RANGES intersected with Unicode 16 Han/Hiragana/Katakana/Hangul
 // Script_Extensions from the locked regex-syntax 0.8.11 tables. Keep other
@@ -287,6 +292,7 @@ impl BuiltinDetector {
                 "_CN_ID_RE",
                 "_PHONE_CN_RE",
                 "_EMAIL_RE",
+                "_URL_USERINFO_RE",
             ]
             .map(|id| Cursor {
                 id,
@@ -297,6 +303,7 @@ impl BuiltinDetector {
                 card_fragments: None,
                 done: false,
             }),
+            last_userinfo_at: None,
         }
     }
 }
@@ -306,9 +313,11 @@ impl BuiltinDetector {
 pub(crate) struct Matches<'a> {
     detector: &'a BuiltinDetector,
     text: Text<'a>,
-    cursors: [Cursor<'a>; 10],
+    cursors: [Cursor<'a>; 11],
     deadline: Option<Instant>,
     failed: bool,
+    /// Byte offset of the delimiter `@` of the most recent URL userinfo finding.
+    last_userinfo_at: Option<usize>,
 }
 
 struct Cursor<'a> {
@@ -358,6 +367,19 @@ impl<'a> Iterator for Matches<'a> {
                 .min_by(|(_, a), (_, b)| a.compare(b))?
                 .0;
             let next = self.cursors[index].next.take()?;
+            if self.cursors[index].id == "_URL_USERINFO_RE" {
+                // A URL userinfo finding covers only the password, so its end
+                // offset is the `@` that closes the userinfo. The email cursor
+                // must not also report `password@host` as an address.
+                self.last_userinfo_at = Some(next.bytes.end);
+            } else if self.cursors[index].id == "_EMAIL_RE"
+                && next
+                    .value
+                    .find('@')
+                    .is_some_and(|at| self.last_userinfo_at == Some(next.bytes.start + at))
+            {
+                continue;
+            }
             // Token-prefix matching can stop before punctuation in the same
             // DashScope value. The complete assignment supplies its only finding.
             if self.cursors[index].id == "_API_KEY_RE"
@@ -399,6 +421,7 @@ impl<'a> Cursor<'a> {
             .ok_or(ScanError::InvalidBuiltin)?;
         let result = match self.id {
             "_API_KEY_RE" => api_key(text, pattern, &mut self.position, deadline),
+            "_URL_USERINFO_RE" => next_url_userinfo(text, pattern, &mut self.position, deadline),
             "_CREDIT_CARD_RE" => next_card(text, pattern, self, deadline),
             "_EMAIL_RE" => {
                 let remote = detector
@@ -782,6 +805,93 @@ fn api_key<'a>(
                 check_deadline(deadline)?;
             }
         }
+    }
+    Ok(None)
+}
+
+fn url_scheme_start(input: &str, start: usize) -> bool {
+    !start
+        .checked_sub(1)
+        .and_then(|index| input.as_bytes().get(index))
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn url_host(host: &str) -> bool {
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some((literal, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+            && (tail.is_empty() || tail.starts_with(':'));
+    }
+    !host.is_empty() && !host.starts_with(':') && !host.contains(['[', ']'])
+}
+
+// Returns the userinfo password byte range when the authority starting at
+// `start` carries `user:password@host` credentials. Empty usernames, passwords
+// and hosts, and bracketed non-IPv6 hosts, are not credentials worth a finding.
+fn url_userinfo(
+    input: &str,
+    start: usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Range<usize>>, ScanError> {
+    let mut end = start;
+    for (offset, character) in input[start..].char_indices() {
+        if offset % 4096 == 0 {
+            check_deadline(deadline)?;
+        }
+        if space(character) || URL_AUTHORITY_END.contains(&character) {
+            break;
+        }
+        end = start + offset + character.len_utf8();
+    }
+    let authority = &input[start..end];
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return Ok(None);
+    };
+    if !url_host(host) || userinfo.contains(['[', ']', '@']) {
+        return Ok(None);
+    }
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return Ok(None);
+    };
+    if user.is_empty() || password.is_empty() {
+        return Ok(None);
+    }
+    let password_start = start + userinfo.len() - password.len();
+    Ok(Some(password_start..password_start + password.len()))
+}
+
+fn next_url_userinfo<'a>(
+    text: &Text<'a>,
+    pattern: &Regex,
+    position: &mut usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Candidate<'a>>, ScanError> {
+    while let Some(scheme) = pattern
+        .find_from_pos(text.input, *position)
+        .map_err(|_| ScanError::Matching)?
+    {
+        check_deadline(deadline)?;
+        // Resume one byte later so a scheme inside another URL's authority or
+        // target is never skipped, while every scheme position is visited once.
+        *position = scheme.start() + 1;
+        if !url_scheme_start(text.input, scheme.start()) {
+            continue;
+        }
+        let Some(password) = url_userinfo(text.input, scheme.end(), deadline)? else {
+            continue;
+        };
+        return Ok(Some(candidate(
+            text,
+            password,
+            "api_key",
+            0.86,
+            BTreeMap::from([("pattern".into(), json!("url_userinfo"))]),
+        )));
     }
     Ok(None)
 }
