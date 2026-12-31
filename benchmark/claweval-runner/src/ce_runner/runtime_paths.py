@@ -21,6 +21,8 @@ import stat
 import unicodedata
 from pathlib import Path
 
+from .path_safety import validate_windows_path_component
+
 
 def _has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
@@ -122,6 +124,7 @@ def normalize_runtime_file_path(raw_path: str | os.PathLike[str], *, label: str)
     seps = _platform_separators()
     if raw.endswith(seps) or raw in (".", "..") or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps):
         raise ValueError(f"{label} must be a file path, not a directory: {raw}")
+    validate_windows_path_component(raw, label=label)
     if raw.startswith("~"):
         is_current = _is_current_user_tilde(raw)
         if is_current or (os.name != "nt" and not raw.startswith("~\\")):
