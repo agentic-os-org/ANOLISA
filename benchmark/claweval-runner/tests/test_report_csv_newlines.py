@@ -174,6 +174,53 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertIn(b"existing reports, skipping generation", result.stderr)
         return result
 
+    def test_one_saved_diagnosis_cannot_explain_two_runs(self) -> None:
+        batch = json.loads(self.input_file.read_bytes())
+        trials = [
+            {"trial": i, "trace": path, "passed": False, "task_score": 0.0}
+            for i, path in enumerate(
+                ("run1/T001_a.jsonl", r"C:\run2\T001_a.jsonl", "run2/T001_b.jsonl"), 1
+            )
+        ]
+        reports = self.run_output / "reports"
+        reports.mkdir(parents=True)
+        for suffix, reason in (("a", "timeout"), ("b", "bad argument")):
+            report = {
+                "trace_file": f"T001_{suffix}.jsonl", "task_id": "T001",
+                "trial_id": suffix, "status": "fail", "task_score": 0.0,
+                "failure_classification": {"category": "tool_error", "key_reason_zh": reason},
+            }
+            (reports / f"T001_{suffix}.json").write_text(json.dumps(report), encoding="utf-8")
+
+        for selected, reasons in (
+            (trials, [None, None, "bad argument"]),
+            (trials[::2], ["timeout", "bad argument"]),
+        ):
+            with self.subTest(reasons=reasons):
+                batch[0] = {"task_id": "T001", "trials": selected}
+                expected = sum(reason is not None for reason in reasons)
+                source = json.dumps(batch).encode()
+                self.input_file.write_bytes(source)
+                summary = self.run_cli(
+                    "summarize_results.py", "--input", str(self.input_file),
+                    "--format", "csv", "--report-dir", str(reports),
+                )
+                self.run_cli(
+                    "analyze.py", "--trace-dir", str(self.trace_dir),
+                    "--output-dir", str(self.output_base),
+                )
+                result = json.loads((self.run_output / "report.json").read_bytes())
+                self.assertEqual(result["failure_distribution"], {"tool_error": expected})
+                self.assertEqual(result["summary"]["total_trials"], len(selected))
+                self.assertEqual(result["summary"]["passed_trials"], 0)
+                rows = result["tasks"][0]["trials"]
+                self.assertEqual([t.get("failure_reason") for t in rows], reasons)
+                self.assertEqual([t["task_score"] for t in rows], [0.0] * len(selected))
+                self.assertEqual(summary.stdout, (self.run_output / "summary.csv").read_bytes())
+                self.assertEqual(summary.stdout.count(b"timeout"), expected - 1)
+                self.assertEqual(summary.stdout.count(b"bad argument"), 1)
+                self.assertEqual(self.input_file.read_bytes(), source)
+
     def test_invalid_trace_leaves_previous_trial_report_intact(self) -> None:
         data = json.loads(self.input_file.read_bytes())
         data[0]["trials"][1]["trace"] = {}

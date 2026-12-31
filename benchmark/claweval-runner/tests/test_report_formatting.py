@@ -1165,3 +1165,27 @@ def test_fmt_handles_nonfinite_floats(entrypoint: ModuleType) -> None:
     assert rows[0]["Wall Time(s)"] == "inf"
     assert rows[1]["Task Score"] == "-inf"
     assert rows[1]["Wall Time(s)"] == "10000000.00"
+
+
+@pytest.mark.parametrize("identified", [False, True])
+def test_same_filename_across_tasks_needs_an_explicit_task_id(
+    entrypoint: ModuleType, identified: bool
+) -> None:
+    batch = [
+        {"task_id": task, "trials": [{"trace": f"{task}/trial_a.jsonl", "passed": False}]}
+        for task in ("T001", "T002")
+    ]
+    report = {
+        "status": "fail",
+        "failure_classification": {"category": "tool_error", "key_reason_zh": "timeout"},
+    }
+    if identified:
+        report["task_id"] = "T002"
+    reports = {"trial_a.jsonl": report}
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = build(batch, reports)
+    assert "timeout" not in rows[1][-1]
+    assert ("timeout" in rows[2][-1]) is identified
+    if hasattr(entrypoint, "build_structured_data"):
+        result = entrypoint.build_structured_data(batch, reports, "archive")
+        assert result["failure_distribution"] == ({"tool_error": 1} if identified else {})

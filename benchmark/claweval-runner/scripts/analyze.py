@@ -72,6 +72,7 @@ from report_formatting import (
     trace_filename as archived_trace_filename,
     trial_numbers,
     trial_totals as _trial_totals,
+    unambiguous_reports,
     unique_batch_fields,
     validate_batch_average,
     validate_batch_wall_time,
@@ -708,6 +709,7 @@ def build_structured_data(
     # Build task list
     tasks = []
     failure_dist = {}
+    reports = unambiguous_reports(data, reports)
 
     for task in sorted_data:
         task_entry = {
