@@ -496,9 +496,24 @@ sudo dnf clean all
 ```
 
 **临时文件:**
+
+不要只按访问时间（atime）删除。持续写入但没有被读取的文件，atime 不会更新，使用 `noatime` 挂载时读取也不更新，正在使用的文件会被误删。
+systemd 主机通常已有每日运行的清理任务。它同时参考访问、修改和状态变更时间，并保护运行中服务的私有临时目录。先核对规则和计划：
+
 ```bash
-sudo find /tmp -type f -atime +7 -delete
-sudo find /var/tmp -type f -atime +30 -delete
+# 最后一列是保留时间，没有该列则不会按时间清理
+systemd-tmpfiles --cat-config | grep -E '^[^#[:space:]]+[[:space:]]+/(var/)?tmp([/[:space:]]|$)'
+systemctl list-timers systemd-tmpfiles-clean.timer
+
+# 只列出三个时间都已过期的文件，天数按上面的规则调整
+sudo find /tmp -xdev -type f -atime +10 -mtime +10 -ctime +10 -print
+sudo find /var/tmp -xdev -type f -atime +30 -mtime +30 -ctime +30 -print
+```
+
+列表只供估算，可能与实际清理范围不同。向用户说明规则和影响并征得同意后，再按现有规则提前清理一次：
+
+```bash
+sudo systemd-tmpfiles --clean --prefix=/tmp --prefix=/var/tmp
 ```
 
 **已删除但仍打开的文件:**
