@@ -160,7 +160,9 @@ Provider 覆盖会从 `--agent-env`（或宿主机环境）读取 `<PROVIDER>_BA
 `openclaw.json` 未定义该内置 provider，则不会合成缺少 `baseUrl` 的配置，直接由
 试验环境变量传入密钥。复制宿主机 `models.json` 时，运行器会将被覆盖的 provider
 与试验 `openclaw.json` 保持同步，或移除不再对应的陈旧缓存条目，防止宿主机旧配置
-覆盖本次试验设置。
+覆盖本次试验设置。当试验提供 `<PROVIDER>_BASE_URL` 和/或 `<PROVIDER>_API_KEY`
+时，即使所选模型已存在且自身没有 `api` 字段，宿主机 provider 级别的 `api` 协议
+仍会保留在试验 provider（及同步后的 `models.json` 条目）中。
 
 External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 设置
 下一次调用的 `--session-id`，并按该会话统计每轮 token 用量。如果后续回复更换

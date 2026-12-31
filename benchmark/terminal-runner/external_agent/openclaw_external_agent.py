@@ -1296,14 +1296,27 @@ class OpenClawExternalAgent(BaseAgent):
             # (e.g. ``custom``) require this; bundled providers (e.g.
             # ``openai``) tolerate it and benefit from the explicit
             # ``api`` field for OpenAI-compatible endpoints.
+            host_declaration = _dict_or_empty(_dict_or_empty(raw_providers).get(provider_name))
             declaration = prov
             if provider_api_key and provider_name not in providers:
                 # Filtering removed a provider without a host key. The trial
                 # supplies its own credentials, so recover model declarations
                 # without importing the discarded endpoint or provider headers.
-                declaration = _dict_or_empty(_dict_or_empty(raw_providers).get(provider_name))
+                declaration = host_declaration
+            provider_api = declaration.get("api")
+            if not (isinstance(provider_api, str) and provider_api.strip()):
+                provider_api = host_declaration.get("api")
+            existing_api = prov.get("api")
+            if (
+                not (isinstance(existing_api, str) and existing_api.strip())
+                and isinstance(provider_api, str)
+                and provider_api.strip()
+            ):
+                # Keep the provider protocol when an existing model relies on
+                # the host provider's api instead of a model-level field.
+                prov["api"] = provider_api.strip()
             prov["models"] = _ensure_provider_models(
-                declaration.get("models"), model_id, declaration.get("api")
+                declaration.get("models"), model_id, provider_api
             )
 
             providers[provider_name] = prov
