@@ -130,3 +130,7 @@ def test_number_projector_requires_nonnegative_finite_number() -> None:
     assert nonnegative_number_value(float("inf")) is None
     assert nonnegative_number_value(float("nan")) is None
     assert nonnegative_number_value(False) is None
+    # Integers beyond float range cannot be represented as finite telemetry
+    # numbers and must be reported as missing instead of raising OverflowError.
+    assert nonnegative_number_value(10**400) is None
+    assert nonnegative_number_value(-(10**400)) is None
