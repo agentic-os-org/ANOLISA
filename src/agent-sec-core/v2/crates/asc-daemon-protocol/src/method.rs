@@ -1,9 +1,10 @@
 //! Closed daemon method inventory and access metadata.
 //!
 //! PAP administration requires a Policy administrator. Action capabilities,
-//! observability ingestion, and read-only queries accept any authenticated
+//! observability ingestion, and owner-scoped queries accept any authenticated
 //! local peer; the query family is additionally row-scoped to the caller's
-//! owner by the handler. Secret-gateway administration retains Policy
+//! owner by the handler. Process diagnostics require a separate grant.
+//! Secret-gateway administration retains Policy
 //! administrator metadata and additionally requires authenticated UID 0 in the
 //! gateway handler. Status and CA queries accept local peers; the runtime
 //! scopes non-root status to domains owned by the peer's UID. The closed
@@ -63,6 +64,9 @@ pub enum AuthorizationMethod {
 
 /// Append one observability record using `OTel` attribution.
 pub const OBS_RECORD: &str = "obs.record";
+
+/// Query recent file denials for a live process tree.
+pub const VIOLATIONS_QUERY: &str = "violations.query";
 
 /// Check daemon responsiveness and process uptime.
 pub const DAEMON_HEALTH: &str = "daemon.health";
@@ -313,6 +317,8 @@ pub enum MethodId {
     GuardianReview,
     /// Runtime authorization and owner-bound execution reporting.
     Authorization(AuthorizationMethod),
+    /// Cross-UID file denial diagnostics.
+    ViolationsQuery,
     /// Process health for any authenticated local peer.
     Health,
     /// Read-only owner-authorized observability query.
@@ -332,6 +338,8 @@ pub enum MethodId {
 /// Server-owned access policy for a method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessPolicy {
+    /// Requires an explicit diagnostic grant for the authenticated peer UID.
+    ProcessDiagnostics,
     /// Requires a server-assigned Policy administrator principal.
     PolicyAdministrator,
     /// Requires only a kernel-authenticated local peer, of any role.
@@ -354,6 +362,9 @@ impl MethodId {
     /// Returns authorization metadata for this exact method.
     pub const fn metadata(self) -> Metadata {
         match self {
+            Self::ViolationsQuery => Metadata {
+                access: AccessPolicy::ProcessDiagnostics,
+            },
             Self::Pap(_)
             | Self::IntentSnapshot
             | Self::Gateway(
@@ -396,6 +407,7 @@ impl MethodId {
 /// Resolves an exact wire method without inspecting its parameters.
 pub fn resolve(method: &str) -> Option<MethodId> {
     match method {
+        VIOLATIONS_QUERY => Some(MethodId::ViolationsQuery),
         DAEMON_HEALTH => Some(MethodId::Health),
         INTENT_EXTRACT => Some(MethodId::IntentExtract),
         INTENT_SNAPSHOT => Some(MethodId::IntentSnapshot),

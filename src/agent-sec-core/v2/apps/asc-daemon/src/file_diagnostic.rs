@@ -1,61 +1,75 @@
-//! Optional read-only socket for process file denials, independent of management.
+//! Opt-in process file denial lookup for the daemon RPC dispatcher.
 
 use asc_agentsight_client::{
     AgentSightClient, AgentSightTransport, DEFAULT_AGENTSIGHT_BASE_URL, DEFAULT_AGENTSIGHT_ROUTE,
     DEFAULT_ENFORCER_SOCKET, FileDenial, ProcessFileQuery, ProcessIdentityResolver,
 };
-use asc_daemon_core::query::ViolationQuery;
-use asc_daemon_service::ShutdownToken;
+use asc_daemon_core::query::{QueryError, ViolationQuery};
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
 use rustix::time::{ClockId, clock_gettime};
+use serde_json::{Value, json};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::task::JoinHandle;
-
-const BUDGET: Duration = Duration::from_millis(250);
 
 #[cfg(test)]
 mod tests;
 
-/// This opt-in endpoint exposes summaries to all socket users. Management
-/// authorization stays on its own socket. Failure never gates enforcement.
-#[must_use]
-pub(super) fn start(
+pub(super) fn lookup(
     db: Arc<SqlitePolicyRepository>,
-    management: &Path,
-    shutdown: ShutdownToken,
-) -> Option<JoinHandle<()>> {
-    let directory = PathBuf::from(std::env::var_os("AGENT_SEC_PROCESS_DIAGNOSTIC_DIR")?);
+) -> impl Fn(Value, Instant) -> Result<Value, QueryError> {
     let public_file = std::env::var("AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE").ok();
     let socket = std::env::var_os("AGENTSIGHT_ENFORCER_SOCKET")
         .map_or_else(|| PathBuf::from(DEFAULT_ENFORCER_SOCKET), PathBuf::from);
-    let listener = bind(&directory, management, &socket)
-        .map_err(|error| {
-            tracing::warn!(%error, "file diagnostic socket unavailable");
-        })
-        .ok()?;
-    Some(tokio::spawn(serve(
-        listener,
-        shutdown,
-        move |request, deadline| {
-            let client =
-                AgentSightClient::new_local_diagnostics(DEFAULT_AGENTSIGHT_BASE_URL).ok()?;
-            lookup_process(
-                &db,
-                &client,
-                &socket,
-                &request,
-                public_file.as_deref(),
-                deadline,
-            )
-        },
-    )))
+    bounded_lookup(move |request, deadline| {
+        let client = AgentSightClient::new_local_diagnostics(DEFAULT_AGENTSIGHT_BASE_URL).ok()?;
+        lookup_process(
+            &db,
+            &client,
+            &socket,
+            &request,
+            public_file.as_deref(),
+            deadline,
+        )
+    })
+}
+
+fn bounded_lookup(
+    query: impl Fn(ViolationQuery, Instant) -> Option<Vec<FileDenial>>,
+) -> impl Fn(Value, Instant) -> Result<Value, QueryError> {
+    // A dispatch timeout cannot interrupt blocking backend I/O. Keep at most
+    // one such lookup in flight, without queuing other RPC workers behind it.
+    let next = Mutex::new(Instant::now());
+    move |params, deadline| {
+        let request = ViolationQuery::parse(params, monotonic_ns().ok_or(QueryError::Unavailable)?)
+            .ok_or(QueryError::InvalidArgument)?;
+        let stat = match fs::File::open(format!("/proc/{}/stat", request.pid)) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"violations": []})),
+            Err(_) => return Err(QueryError::Unavailable),
+        };
+        let mut allowed = next.try_lock().map_err(|_| QueryError::ResourceExhausted)?;
+        if *allowed >= deadline {
+            return Err(QueryError::DeadlineExceeded);
+        }
+        std::thread::sleep(allowed.saturating_duration_since(Instant::now()));
+        if Instant::now() >= deadline {
+            return Err(QueryError::DeadlineExceeded);
+        }
+        let hits = pinned_lookup(&stat, || query(request, deadline));
+        *allowed = Instant::now() + Duration::from_millis(25);
+        let mut hits = hits.ok_or(QueryError::Unavailable)?;
+        let truncated = hits.len() > ViolationQuery::LIMIT;
+        hits.truncate(ViolationQuery::LIMIT);
+        let mut summary = json!({"violations": hits});
+        if truncated {
+            summary["truncated"] = json!(true);
+        }
+        Ok(summary)
+    }
 }
 
 fn lookup_process<T: AgentSightTransport, R: ProcessIdentityResolver>(
@@ -69,7 +83,10 @@ fn lookup_process<T: AgentSightTransport, R: ProcessIdentityResolver>(
     let agent = client.current_process(request.pid)?;
     let lineage = client.process_lineage(&agent)?;
     let candidates = db.process_diagnostic_candidates(&lineage).ok()?;
-    if candidates.is_empty() || Instant::now() >= deadline {
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+    if Instant::now() >= deadline {
         return None;
     }
     let deployments = candidates.iter().flat_map(|snapshot| {
@@ -99,34 +116,6 @@ fn lookup_process<T: AgentSightTransport, R: ProcessIdentityResolver>(
         && client.process_lineage(&agent)? == lineage
         && Instant::now() < deadline)
         .then_some(hits)
-}
-
-struct Endpoint {
-    listener: UnixListener,
-    path: PathBuf,
-}
-
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn bind(directory: &Path, management: &Path, enforcer: &Path) -> io::Result<Endpoint> {
-    let path = directory.join("file-denial.sock");
-    crate::runtime_path::RuntimeLease::socket_directory(&path).map_err(io::Error::other)?;
-    if directory.canonicalize()? != directory
-        || management.starts_with(directory)
-        || enforcer.starts_with(directory)
-        || fs::read_dir(directory)?.next().is_some()
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let listener = UnixListener::bind(&path)?;
-    let endpoint = Endpoint { listener, path };
-    // Directory access controls who can read raw Sight reasons across UIDs.
-    fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o622))?;
-    Ok(endpoint)
 }
 
 fn monotonic_ns() -> Option<u64> {
@@ -177,15 +166,6 @@ fn monotonic_ns_from(procfs: &Path) -> Option<u64> {
     u64::try_from(now.as_nanos()).ok()
 }
 
-async fn request(stream: &mut UnixStream) -> Option<ViolationQuery> {
-    let mut frame = Vec::new();
-    BufReader::new(stream.take(513))
-        .read_until(b'\n', &mut frame)
-        .await
-        .ok()?;
-    ViolationQuery::parse(frame.strip_suffix(b"\n")?, monotonic_ns()?)
-}
-
 // An open procfs record stays bound to this process even if its PID is
 // recycled within the same stat clock tick while the lookup is queued.
 fn pinned_lookup(
@@ -195,52 +175,4 @@ fn pinned_lookup(
     let hits = lookup()?;
     stat.read_exact_at(&mut [0], 0).ok()?;
     Some(hits)
-}
-
-async fn serve(
-    endpoint: Endpoint,
-    shutdown: ShutdownToken,
-    lookup: impl Fn(ViolationQuery, Instant) -> Option<Vec<FileDenial>> + Send + Sync + 'static,
-) {
-    let lookup = Arc::new(lookup);
-    let run = async {
-        while let Ok((mut stream, _)) = endpoint.listener.accept().await {
-            let deadline = Instant::now() + BUDGET;
-            let frame = tokio::time::timeout(Duration::from_millis(20), request(&mut stream)).await;
-            if let Ok(Some(request)) = frame {
-                let stat = fs::File::open(format!("/proc/{}/stat", request.pid));
-                let query = lookup.clone();
-                let mut job = tokio::task::spawn_blocking(move || {
-                    pinned_lookup(&stat.ok()?, || query(request, deadline))
-                });
-                let delivered = tokio::time::timeout_at(deadline.into(), async {
-                    let mut hits = (&mut job).await.ok().flatten().unwrap_or_default();
-                    let truncated = hits.len() > ViolationQuery::LIMIT;
-                    hits.truncate(ViolationQuery::LIMIT);
-                    let mut summary = serde_json::json!({"violations": hits});
-                    // A partial list cannot establish a unique match.
-                    if truncated {
-                        summary["truncated"] = serde_json::json!(true);
-                    }
-                    if Instant::now() < deadline
-                        && let Ok(mut bytes) = serde_json::to_vec(&summary)
-                    {
-                        bytes.push(b'\n');
-                        let _ = stream.write_all(&bytes).await;
-                    }
-                })
-                .await;
-                drop(stream);
-                // Never queue additional blocking queries while one is stalled.
-                if delivered.is_err() && !job.is_finished() {
-                    let _ = job.await;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    tokio::select! {
-        () = shutdown.cancelled() => {},
-        () = run => tracing::warn!("private file diagnostic listener stopped"),
-    }
 }

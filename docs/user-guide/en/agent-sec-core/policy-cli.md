@@ -1227,31 +1227,34 @@ Cleanup retains uncertain deployment outcomes until absence is confirmed. The da
 
 ## Query process file denials (unreleased V2)
 
-With the AgentSight file backend, set `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR` on
-the daemon to a dedicated empty directory and restart. This endpoint is off
-by default. Use a canonical absolute path owned by the daemon. Prefer
-`0700` or `0750` for a trusted group. The usual runtime checks apply to
-the directory and its ancestors. **Anyone who can connect to
-`file-denial.sock` there can query across UIDs and read raw `reason` text,
-including sensitive paths.** Restrict directory access and keep the
-management socket separate.
+With the AgentSight file backend, add `--diagnostic-uid 1001` to the
+daemon arguments and restart. Replace `1001` with the trusted caller's
+effective UID. Repeat for additional callers. No UID is enabled by default,
+including root and Policy administrators. This grant does not confer Policy
+administration. **Every process with that UID and socket access can query
+across UIDs and read raw `reason` text, including sensitive paths.**
+
+Use the existing `daemon.sock`. Remove `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR`
+and switch clients from `file-denial.sock` to the RPC below. The old
+setting alone grants no access. To disable, remove all `--diagnostic-uid`
+arguments and restart.
 
 Enable diagnostics only if you trust the local AgentSight listener at
 `127.0.0.1:7396`. The daemon fetches events directly from
 `GET /api/enforcement/violations` without reading or sending the dashboard
-token. If the listener requires authentication, the query returns no matches.
+token. If the listener requires authentication, the query returns `unavailable`.
 Deployment requests still use the dashboard token.
 
 Send one newline-terminated JSON object on this Unix socket. Replace the
 sample PID with a live process ID in the daemon's PID view.
 
 ```json
-{"method":"violations.query","pid":30}
+{"method":"violations.query","params":{"pid":30}}
 ```
 
 The default window covers the last five seconds. To select an interval,
-supply both `start_ns` and `end_ns` in host `CLOCK_MONOTONIC` nanoseconds.
-The end must be within the last ten seconds. The reply contains up to
+supply both `params.start_ns` and `params.end_ns` in host `CLOCK_MONOTONIC` nanoseconds.
+The end must be within the last ten seconds. The `result.violations` array contains up to
 three verified exact-file denials, newest first, with `"truncated":true`
 when more matched. The daemon returns Sight's `reason` verbatim or `null`
 when absent. Optional `AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE` controls only
@@ -1270,8 +1273,9 @@ If the PID was already reused, the daemon cannot identify the earlier owner.
 It discards the result if the selected process changes during lookup.
 If only a descendant exits, the daemon skips its unverifiable events
 and counts the remaining matches when deciding whether to set `truncated`.
-An empty list means no verified match was available. The event process or
-worker thread may have exited, or Sight may have been unavailable.
+An empty array means no verifiable match. The worker may have exited.
+Check `error.code` for `permission_denied`, `unavailable` (including backend
+failures), `resource_exhausted` (busy), or `deadline_exceeded`.
 Timing alone cannot establish causation.
 
 ## Common options

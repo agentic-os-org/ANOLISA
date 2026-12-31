@@ -983,25 +983,28 @@ Binding 进入 `APPLY_FAILED` 时，本修订已成功安装的目标可能仍�
 
 ## 查询进程文件拒绝事件（未发布的 V2 功能）
 
-使用 AgentSight 文件后端时，管理员可将 daemon 的 `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR`
-设为单独的空目录并重启。默认关闭。使用 daemon 所有的规范绝对路径，权限建议为
-`0700` 或仅允许受信组访问的 `0750`。目录及其祖先遵循 daemon 的运行目录检查。
-**任何能连接此目录下 `file-denial.sock` 的用户均可跨 UID 查询，原始 `reason`
-可能包含完整路径或敏感信息。** 请限制目录访问权限，并分开管理 socket 和诊断 socket。
+使用 AgentSight 文件后端时，给 daemon 添加启动参数 `--diagnostic-uid 1001` 并重启。
+将 `1001` 换为受信调用方的有效 UID，可重复指定。默认不授权任何 UID，包括 root
+和策略管理员。此权限不授予策略管理能力。**具有该 UID 和 socket 访问权限的所有
+进程均可跨 UID 查询，原始 `reason` 可能包含完整路径或敏感信息。**
+
+复用现有 `daemon.sock`。移除 `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR`，将客户端从
+`file-denial.sock` 切换到下方 RPC。旧设置本身不授予访问权限。
+移除全部 `--diagnostic-uid` 参数并重启即可停用。
 
 仅在信任本机 `127.0.0.1:7396` 上的 AgentSight 服务时启用诊断。
 daemon 通过 `GET /api/enforcement/violations` 直连读取事件，不读取或发送管理令牌。
-若该接口要求鉴权，查询返回空结果。部署请求仍使用管理令牌。
+若该接口要求鉴权，查询返回 `unavailable`。部署请求仍使用管理令牌。
 
 在此 Unix socket 上发送一行 JSON，末尾加换行。将示例中的 PID 换为与 daemon
 处于同一 PID 视图的存活进程号。
 
 ```json
-{"method":"violations.query","pid":30}
+{"method":"violations.query","params":{"pid":30}}
 ```
 
-默认查询最近 5 秒，也可同时指定 `start_ns` 和 `end_ns`，使用同一主机
-`CLOCK_MONOTONIC` 的纳秒值，结束时间须在最近 10 秒内。每次最多返回 3 条
+默认查询最近 5 秒，也可同时指定 `params.start_ns` 和 `params.end_ns`，使用同一主机
+`CLOCK_MONOTONIC` 的纳秒值，结束时间须在最近 10 秒内。`result.violations` 最多返回 3 条
 可核实的精确文件拒绝，按发生时间倒序排列，超出时附加 `"truncated":true`。
 `reason` 直接来自 Sight，缺失时为 `null`。可选的 `AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE`
 仅控制单文件只读拒绝策略的 `resource` 文件名和路径摘要，不能隐藏 `reason` 中的路径。
@@ -1014,7 +1017,9 @@ daemon 通过 `GET /api/enforcement/violations` 直连读取事件，不读取�
 PID 指向 daemon 打开其 procfs 记录时的存活进程。若 PID 在此之前已复用，daemon 无法识别原进程。
 查询期间目标进程发生变化时，daemon 丢弃结果。若只有后代进程退出，daemon 跳过无法核实的事件，
 按剩余匹配数量判断是否返回 `truncated`。空数组表示没有可核实的匹配，
-事件进程或工作线程已退出、Sight 不可用都可能导致空结果。时间重叠不能证明因果关系。
+例如工作线程已退出。失败时查看 `error.code`，包括 `permission_denied`（未授权）、
+`unavailable`（含后端故障）、`resource_exhausted`（繁忙）或 `deadline_exceeded`（超时）。
+时间重叠不能证明因果关系。
 
 ## 公共参数
 

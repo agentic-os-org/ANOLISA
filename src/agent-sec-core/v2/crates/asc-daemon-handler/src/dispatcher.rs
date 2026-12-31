@@ -2,7 +2,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use asc_daemon_core::{
-    ActionService, PeerCredentials, PolicyAdministration, Principal, PrincipalPolicy, PrincipalRole,
+    ActionService, PeerCredentials, PolicyAdministration, Principal, PrincipalPolicy,
+    PrincipalRole, query::ViolationQuery,
 };
 use asc_daemon_protocol::method::{self, AccessPolicy, MethodId};
 use asc_daemon_protocol::{DaemonRequest, DaemonResponse, RequestId, error_code};
@@ -225,12 +226,12 @@ impl DaemonDispatcher {
 
         let role = self.principal_policy.role_for(peer);
         let principal = Principal::from_authenticated_peer(peer, role);
-        if !is_authorized(&principal, method_id.metadata().access) {
-            return DaemonResponse::error(
-                request_id,
-                error_code::PERMISSION_DENIED,
-                "principal is not authorized to administer policy",
-            );
+        if let Err(message) = authorize(
+            &principal,
+            method_id.metadata().access,
+            self.principal_policy.as_ref(),
+        ) {
+            return DaemonResponse::error(request_id, error_code::PERMISSION_DENIED, message);
         }
         match method_id {
             MethodId::GuardianBind | MethodId::GuardianEnd | MethodId::GuardianReview => {
@@ -255,6 +256,10 @@ impl DaemonDispatcher {
                 method,
                 request.params,
             ),
+            MethodId::ViolationsQuery => {
+                self.queries
+                    .handle_violations(request_id, control, request.params)
+            }
             MethodId::Health => DaemonResponse::success(
                 request_id,
                 serde_json::json!({
@@ -311,19 +316,32 @@ impl DaemonDispatcher {
     }
 }
 
-fn is_authorized(principal: &Principal, access: AccessPolicy) -> bool {
-    match access {
+fn authorize(
+    principal: &Principal,
+    access: AccessPolicy,
+    policy: &dyn PrincipalPolicy,
+) -> Result<(), &'static str> {
+    let allowed = match access {
+        AccessPolicy::ProcessDiagnostics => policy.can_query_violations(principal.peer()),
         AccessPolicy::PolicyAdministrator => principal.role() == PrincipalRole::PolicyAdministrator,
-        // Any kernel-authenticated peer is a local user; the transport rejects
-        // unauthenticated peers before dispatch, so reaching here already means
-        // the peer is authenticated.
+        // The transport rejects unauthenticated peers before dispatch.
         AccessPolicy::LocalUser => true,
+    };
+    if allowed {
+        Ok(())
+    } else if access == AccessPolicy::ProcessDiagnostics {
+        Err("caller is not authorized to query process violations")
+    } else {
+        Err("principal is not authorized to administer policy")
     }
 }
 
 impl DaemonDispatcher {
     fn v2_dispatch_timeout(payload: &[u8]) -> Option<std::time::Duration> {
         let request: DaemonRequest = serde_json::from_slice(payload).ok()?;
+        if request.method == method::VIOLATIONS_QUERY {
+            return Some(ViolationQuery::BUDGET);
+        }
         if request.method == method::GUARDIAN_REVIEW {
             return Some(std::time::Duration::from_secs(20));
         }
@@ -433,7 +451,13 @@ impl RequestDispatcher for DaemonDispatcher {
                 ),
             );
         }
-        let Some(decoded) = decoded.filter(|_| {
+        let Some(decoded) = decoded.filter(|request_body| {
+            // Diagnostics retain their small object-only frame including the
+            // RPC envelope. Serde also accepts arrays for named structs.
+            if request_body.method == method::VIOLATIONS_QUERY {
+                return request.payload.len() <= 512
+                    && request.payload.trim_ascii_start().starts_with(b"{");
+            }
             // After strict decoding, a small frame fits both independent budgets.
             // Transport strips LF, so reserve one byte even on this fast path.
             request.payload.len() < asc_daemon_protocol::CONTEXT_FRAME_BYTES
