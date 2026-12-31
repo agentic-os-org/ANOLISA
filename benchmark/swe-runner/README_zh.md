@@ -465,6 +465,10 @@ swe-runner run \
 会将 `observation_status` 降级标记为 `"partial"`，同时继续统计同库中其他有效的
 `exec` 与 RTK 调用。
 
+RTK 证据按 shell 简单命令段统计：段内调用 `rtk` 或 `tokenless rtk` 即计入，包括位于保留字
+（`if`/`then`/`elif`/`else`/`while`/`until`/`do`/`!`/`{`）、`time` 选项（`-p`、`--`）、
+`env` 包装与赋值、`case` 分支以及 `name()` 或 `function name { ...; }` 函数体之后的调用。
+
 Tokenless 和 Headroom 根据会话头（`type: session` 中的 `id`）跳过其他会话的记录，
 直到再次读到目标会话头。单条事件的会话、代理或实例 ID 与本次运行不符时，只跳过该事件。
 若有记录被排除，JSONL 证据标记为 `partial`，保留匹配的调用，不叠加 SQLite 计数。

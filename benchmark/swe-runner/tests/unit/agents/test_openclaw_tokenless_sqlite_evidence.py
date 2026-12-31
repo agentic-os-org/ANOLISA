@@ -742,3 +742,31 @@ def test_sqlite_missing_compression_zstd_degrades_to_partial_without_crashing(
         only_evidence["session"]["observation_status"],
         only_evidence["session"]["exists"],
     ) == ("sqlite", "partial", True)
+
+
+def test_sqlite_compound_command_rtk_call_marks_strong_evidence(tmp_path: Path) -> None:
+    metadata, store = _make_profile(tmp_path / "compound")
+    loop_cmd = "while rtk git status; do sleep 1; done"
+    function_cmd = "function run { tokenless rtk pytest -q; }"
+    _write_sqlite_events(
+        store,
+        [
+            ("session-1", json.dumps(_exec_event(loop_cmd)), 1),
+            ("session-1", json.dumps(_tool_result_event()), 2),
+            ("session-1", json.dumps(_exec_event(function_cmd)), 3),
+            ("session-1", json.dumps(_exec_event('while read -r rtk; do echo "$rtk"; done')), 4),
+        ],
+    )
+
+    updates = write_tokenless_evidence(
+        output_dir=tmp_path / "run-compound", instance_id="case-1", metadata=metadata, raw_output=""
+    )
+
+    assert (
+        updates["openclaw_tokenless_exec_tool_calls"],
+        updates["openclaw_tokenless_hook_seen"],
+        updates["openclaw_tokenless_evidence_strong"],
+    ) == ("3", "true", "true")
+    evidence = json.loads(Path(updates["openclaw_tokenless_evidence_path"]).read_text(encoding="utf-8"))
+    assert (evidence["session"]["source"], evidence["session"]["rtk_command_count"]) == ("sqlite", 2)
+    assert evidence["session"]["observation_status"] == "observed"

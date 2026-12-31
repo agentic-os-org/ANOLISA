@@ -73,7 +73,7 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|
 _MAX_SAMPLE_LINE_CHARS = 500
 # OpenClaw bounds both the stored frame and its original UTF-8 payload.
 _MAX_EVENT_BYTES = 4 * 1024 * 1024
-_SHELL_PREFIX_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do"})
+_SHELL_PREFIX_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do", "while", "until"})
 _ENV_VALUE_SHORT_OPTIONS = frozenset({"u", "C", "S", "a"})
 _ENV_VALUE_LONG_OPTIONS = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
 _HEREDOC_DELIMITER_BREAK_CHARS = frozenset({" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"})
@@ -637,9 +637,13 @@ def _scan_shell_segments(
             at_word_start = True
             i += 1
             continue
-        if ch == ")" and stop_on_rparen:
+        if ch == ")":
             _flush()
-            return i + 1, True
+            at_word_start = True
+            i += 1
+            if stop_on_rparen:
+                return i, True
+            continue
         if ch == "(":
             if current and current[-1] == "=":
                 i = _consume_array_literal(command, i, segments=segments, depth=depth)
@@ -720,15 +724,40 @@ def _split_shell_segments(command: str) -> list[str]:
     return segments
 
 
+def _skip_time_options(tokens: list[str], idx: int) -> int:
+    """Skip the single ``-p`` and optional ``--`` accepted by the ``time`` keyword."""
+    if idx < len(tokens) and tokens[idx] == "-p":
+        idx += 1
+    if idx < len(tokens) and tokens[idx] == "--":
+        idx += 1
+    return idx
+
+
+def _skip_command_prefix(tokens: list[str], idx: int) -> int:
+    """Advance past shell reserved words that can precede a simple command."""
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "time":
+            idx = _skip_time_options(tokens, idx + 1)
+            continue
+        if token == "function":
+            # ``function name [()] compound-command``: the body follows the name.
+            idx += 2
+            continue
+        if token in _SHELL_PREFIX_KEYWORDS:
+            idx += 1
+            continue
+        break
+    return idx
+
+
 def _segment_invokes_rtk(segment: str) -> bool:
     try:
         tokens = shlex.split(segment)
     except ValueError:
         tokens = segment.split()
 
-    idx = 0
-    while idx < len(tokens) and tokens[idx] in _SHELL_PREFIX_KEYWORDS:
-        idx += 1
+    idx = _skip_command_prefix(tokens, 0)
 
     while idx < len(tokens):
         token = tokens[idx]

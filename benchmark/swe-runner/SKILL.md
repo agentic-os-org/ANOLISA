@@ -88,6 +88,16 @@ subdirectory is a symbolic link or a Windows NTFS directory junction they log
 a warning and return `None` instead of writing into the link target. Regular
 directories keep their current behavior.
 
+# SWE-bench Runner RTK Evidence Counting
+
+`rtk_command_count` counts every shell simple-command segment that invokes
+`rtk` or `tokenless rtk`, including segments behind reserved words
+(`if`/`then`/`elif`/`else`/`while`/`until`/`do`/`!`/`{`), `time` options
+(`-p`, `--`), `env` wrappers and assignments, `case` pattern arms, and
+`name()` or `function name { ...; }` function bodies. Quoted text, heredoc
+bodies with quoted delimiters, arrays, and arithmetic expressions are not
+counted.
+
 # SWE-bench Runner Home Expansion
 
 Leading `~` paths in run settings, dataset resolution, CLI path options, and
