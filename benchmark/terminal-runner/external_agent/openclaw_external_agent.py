@@ -1496,13 +1496,15 @@ class OpenClawExternalAgent(BaseAgent):
             # Error payloads may quote commands or completion markers. Keep
             # the original envelope for diagnostics and session accounting.
             routing = _routing_reply(parsed)
-            commands = self._extract_commands(routing)
-            extracted_text = self._extract_final_text(routing) or ""
+            # Count the same candidates we route. Display text can lose
+            # indentation and blank lines that matter inside shell fences.
             tool_cmds = self._extract_toolcall_commands(routing)
+            command_text = self._extract_final_text(routing, for_commands=True)
             bash_cmds = (
-                self._extract_commands_from_text(extracted_text)
-                if extracted_text else []
+                self._extract_commands_from_text(command_text) if command_text else []
             )
+            commands = tool_cmds or bash_cmds
+            extracted_text = self._extract_final_text(routing) or ""
             self.logger.info(
                 "%s: iteration %d | commands=%d text=%d [toolCall=%d bash=%d]",
                 _LOG_PREFIX, iteration, len(commands), len(extracted_text),
@@ -2705,16 +2707,6 @@ class OpenClawExternalAgent(BaseAgent):
     # ==================================================================
     # OpenClaw output parsing
     # ==================================================================
-
-    def _extract_commands(self, parsed: dict[str, Any] | None) -> list[str]:
-        if not parsed:
-            return []
-        # Prefer toolCall commands; fall back to ```bash``` blocks in text.
-        tool_commands = self._extract_toolcall_commands(parsed)
-        if tool_commands:
-            return tool_commands
-        text = self._extract_final_text(parsed, for_commands=True) or ""
-        return self._extract_commands_from_text(text)
 
     @staticmethod
     def _extract_toolcall_commands(parsed: dict[str, Any]) -> list[str]:
