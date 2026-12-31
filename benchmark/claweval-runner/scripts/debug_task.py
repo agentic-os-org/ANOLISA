@@ -68,6 +68,33 @@ _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 _MCP_VERIFY_TIMEOUT = 30.0
 
 
+def _configure_stdio_safe() -> None:
+    """Keep Unicode status lines printable under legacy console encodings.
+
+    When the active stream encoding cannot represent arbitrary Unicode (for
+    example ascii, cp936 or cp1252), switch the stream to UTF-8. Otherwise
+    keep the caller-selected encoding and only relax encode errors.
+    """
+    probe = "邮件€😀"
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = getattr(stream, "encoding", None)
+        try:
+            if encoding:
+                try:
+                    probe.encode(encoding)
+                except (UnicodeEncodeError, LookupError):
+                    reconfigure(encoding="utf-8", errors="replace")
+                else:
+                    reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def _validate_mcp_verify_timeout(timeout: object) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise ValueError("timeout must be a positive finite number")
@@ -470,6 +497,7 @@ def _run_debug_session(
 
 
 def main():
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Debug mode: setup task environment without running agent",
         allow_abbrev=False,

@@ -1307,14 +1307,16 @@ def _run_batch(
             try:
                 pgrep = subprocess.run(
                     ["pgrep", "-a", "openclaw"],
-                    capture_output=True, timeout=5, text=True)
+                    capture_output=True, timeout=5, text=True,
+                    encoding="utf-8", errors="replace")
                 log(f"[DIAG] pgrep -a openclaw:\n{pgrep.stdout.strip()}")
             except Exception as _e:
                 log(f"[DIAG] pgrep failed: {_e}")
             try:
                 ss = subprocess.run(
                     ["ss", "-tlnp", f"sport = :{gateway_port}"],
-                    capture_output=True, timeout=5, text=True)
+                    capture_output=True, timeout=5, text=True,
+                    encoding="utf-8", errors="replace")
                 log(f"[DIAG] ss port {gateway_port}:\n{ss.stdout.strip()}")
             except Exception as _e:
                 log(f"[DIAG] ss failed: {_e}")

@@ -56,6 +56,13 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 `setup_env.py` 在 verbose 或失败输出中打印命令时，会遮蔽网址内嵌的用户信息以及能按名称识别的查询参数/片段凭据（例如 `https://***@api.example.com/v1?token=***`）。子进程仍会收到原始参数。
 
+在 cp936、cp1252 或 ASCII 等旧版控制台编码下，若当前编码无法表示 Unicode，
+`scripts/setup_env.py`、`scripts/generate_trial_reports.py` 和
+`scripts/debug_task.py` 会将标准输出/标准错误切换为 UTF-8，使状态行和报告路径
+不会因 `UnicodeEncodeError` 崩溃。捕获的 `uv`、`docker`、`openclaw` 等子进程
+输出会按 UTF-8 解码并替换无法解码的字节，避免非本地编码字节导致安装或 MCP 注册
+因 `UnicodeDecodeError` 中止。
+
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
 
 如果 `openclaw.json` 含有 `NaN`、`Infinity`，或重写后数值会改变的数字（例如 `1e400`

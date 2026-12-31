@@ -97,14 +97,17 @@ def ensure_user_session_persistent() -> None:
     """Enable loginctl linger so /run/user/{uid} survives detached sessions."""
     try:
         user = (os.environ.get("USER")
-                or subprocess.check_output(["id", "-un"], text=True).strip())
+                or subprocess.check_output(
+                    ["id", "-un"], text=True, encoding="utf-8", errors="replace"
+                ).strip())
     except Exception:
         return
 
     try:
         result = subprocess.run(
             ["loginctl", "show-user", user, "--property=Linger"],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5)
         if result.returncode == 0 and "Linger=yes" in result.stdout:
             return
     except Exception as e:
