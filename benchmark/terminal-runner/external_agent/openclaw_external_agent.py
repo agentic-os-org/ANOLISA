@@ -154,6 +154,12 @@ _INLINE_LINK_RE = re.compile(
     r"(?:<[^<>\n]*>|(?:\\.|[^\s()<>\\]|\([^\s()]*\))+)"
     r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)"""
 )
+# A standalone Markdown reference definition has no visible status text.
+_LINK_DEFINITION_RE = re.compile(
+    r"^[ ]{0,3}\[[^\[\]\n]+\]:[ \t]*(?:<[^<>\n]*>|[^\s<>]+)"
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$""",
+    re.MULTILINE,
+)
 _STRIKETHROUGH_RE = re.compile(
     # Inline-code blanking can introduce whitespace just inside the markers;
     # accept it so a withdrawn marker remains recognized as strikethrough.
@@ -486,6 +492,7 @@ def _has_affirmative_task_complete(text: str) -> bool:
         content = _JSON_STATUS_KEY_RE.sub(_mask_negative_json_key, segment.content)
         # Code spans may wrap within prose. Blank lines and quoted examples
         # end the paragraph so unmatched backticks cannot hide a later signal.
+        content = _LINK_DEFINITION_RE.sub("", content)
         for paragraph in _PARAGRAPH_BREAK_RE.split(content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
