@@ -278,7 +278,8 @@ fn check_search_status(
 pub fn pkg_list(distro: &Distro) -> Result<PkgListResult, CoshError> {
     let mgr = distro.pkg_manager();
     let (cmd, args): (&str, Vec<&str>) = match mgr {
-        PkgManager::Dnf => ("dnf", vec!["list", "installed", "-q"]),
+        // dnf5 reads a bare `installed` as a package name; dnf4 accepts both.
+        PkgManager::Dnf => ("dnf", vec!["list", "--installed", "-q"]),
         PkgManager::Apt => (
             "dpkg-query",
             vec!["-W", "-f", "${Package}\t${Version}\t${db:Status-Abbrev}\n"],
@@ -393,9 +394,10 @@ fn classify_remove_output(
     output: &Output,
 ) -> Result<PkgRemoveResult, CoshError> {
     if output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         // apt and dnf can exit successfully when there is nothing to remove.
-        if is_remove_not_found(&stdout) {
+        if is_remove_not_found(&stderr, &stdout) {
             if dry_run {
                 // Dry-run pre-check: package is not installed, report PkgNotFound
                 Err(CoshError::new(
@@ -428,7 +430,7 @@ fn classify_remove_output(
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if is_remove_not_found(&stdout) || is_pkg_not_found(&stderr, &stdout, mgr) {
+        if is_remove_not_found(&stderr, &stdout) || is_pkg_not_found(&stderr, &stdout, mgr) {
             if dry_run {
                 Err(CoshError::new(
                     ErrorCode::PkgNotFound,
@@ -564,10 +566,13 @@ fn is_already_installed(stdout: &str) -> bool {
 }
 
 /// Detect whether remove output indicates the package was not found.
-fn is_remove_not_found(stdout: &str) -> bool {
+///
+/// dnf4 and apt say so on stdout, dnf5 on stderr.
+fn is_remove_not_found(stderr: &str, stdout: &str) -> bool {
     stdout.contains("No match for argument")
         || stdout.contains("No packages marked for removal")
         || stdout.contains("is not installed, so not removed")
+        || stderr.contains("No packages to remove for argument")
 }
 
 /// Detect dnf declining the resolved transaction at the confirmation prompt,
@@ -808,9 +813,11 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
 
     match mgr {
         PkgManager::Dnf => {
-            // dnf search output: "name.arch : summary"
+            // dnf4 prints "name.arch : summary", dnf5 " name.arch\tsummary".
+            // A dnf5 summary can contain " : ", so look for the tab first.
             for line in stdout.lines() {
-                if let Some((name_part, summary)) = line.split_once(" : ") {
+                let fields = line.split_once('\t').or_else(|| line.split_once(" : "));
+                if let Some((name_part, summary)) = fields {
                     let name = name_part
                         .rsplit_once('.')
                         .map_or(name_part, |(name, _)| name)
@@ -890,7 +897,7 @@ fn zypper_table_rows(output: &str) -> impl Iterator<Item = &str> {
         .skip(1)
 }
 
-/// Parse `dnf list installed -q` output.
+/// Parse `dnf list --installed -q` output.
 ///
 /// Each line has the format: `package-name.arch  version  repo`
 /// Skip header lines like "Installed Packages" or "Available Packages".
@@ -1716,13 +1723,13 @@ printf '%s\\n' \
     #[test]
     fn test_detect_remove_not_found_dnf_no_match() {
         let stdout = "No match for argument: nonexist-pkg\nNo packages marked for removal.\nDependencies resolved.\nNothing to do.\nComplete!";
-        assert!(is_remove_not_found(stdout));
+        assert!(is_remove_not_found("", stdout));
     }
 
     #[test]
     fn test_detect_remove_not_found_dnf_no_packages_marked() {
         let stdout = "No packages marked for removal.\nDependencies resolved.\nNothing to do.";
-        assert!(is_remove_not_found(stdout));
+        assert!(is_remove_not_found("", stdout));
     }
 
     const APT_NOT_INSTALLED: &str = "Reading package lists...\n\
@@ -1733,7 +1740,7 @@ printf '%s\\n' \
 
     #[test]
     fn test_detect_remove_not_found_apt() {
-        assert!(is_remove_not_found(APT_NOT_INSTALLED));
+        assert!(is_remove_not_found("", APT_NOT_INSTALLED));
     }
 
     #[test]
