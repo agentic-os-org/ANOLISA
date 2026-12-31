@@ -87,3 +87,16 @@ def test_reconfigure_keeps_new_handler_and_detaches_external_when_close_fails(
             for handler in root.handlers:
                 handler.close()
             previous.close()
+
+
+def test_setup_logging_rejects_hard_linked_log_without_modifying_original(tmp_path: Path) -> None:
+    original = tmp_path / "older.log"
+    original.write_bytes(b"older log\n")
+    log = tmp_path / "swe-runner.evaluate.log"
+    log.hardlink_to(original)
+
+    with pytest.raises(ValueError, match="hard link"):
+        setup_logging(tmp_path, suffix="evaluate")
+
+    assert original.read_bytes() == b"older log\n"
+    assert log.read_bytes() == b"older log\n"

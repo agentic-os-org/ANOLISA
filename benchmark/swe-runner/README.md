@@ -880,6 +880,8 @@ fields before writing prediction files.
 Choose a different `--output` if `evaluate/swe-runner.evaluate.log` points to
 `--predictions` or a local `--subset` file. The runner checks this before
 opening the log, including when two paths are hard links to the same file.
+The runner also refuses an existing log that is a hard link to any other file,
+even when that file is not an input to the current invocation.
 
 Before checking a previous run, `run` verifies that `--instances-file`,
 `--base-config` and local `--subset` files are separate from the run log,
@@ -904,7 +906,9 @@ SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
 `/` in the model name with `__`. Choose a different `--run-id` or `--output` if
 the report would overwrite the predictions or a local dataset. The runner
 reserves `predictions.normalized.json` regardless of case. You can refresh an
-existing report if it is a separate regular file. Report symlinks are refused.
+existing report if it is a separate regular file. Report symlinks and hard-linked
+report files are refused, even when the other name is not an input to the
+current invocation.
 
 Before grading, the runner records the original model name and run ID under
 `.report-owners/` in the evaluation directory. Keep this directory with the

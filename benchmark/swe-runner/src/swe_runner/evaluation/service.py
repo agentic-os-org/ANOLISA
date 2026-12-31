@@ -247,6 +247,10 @@ def _verify_report_destination(report: Path, predictions: Path) -> None:
     # Do not follow a symlink to a file that has yet to be published.
     if not stat.S_ISREG(info.st_mode):
         raise PredictionInputError(f"The report destination must be a regular file. {remedy}")
+    if info.st_nlink != 1:
+        raise PredictionInputError(
+            f"The report destination must not be a hard link to another file. {remedy}"
+        )
     try:
         if os.path.samestat(info, predictions.stat()):
             raise PredictionInputError(f"The report would overwrite an evaluation input. {remedy}")
