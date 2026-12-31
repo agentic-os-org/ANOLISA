@@ -1158,6 +1158,7 @@ swe-runner analyze-traces \
 `--redo` 后，若带归属标记的 profile 与旧目录归一化后同名，报告会跳过
 未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
 其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
+`token-report` 会保留旧标记中 ID 末尾的 `/` 或 `\`。新运行仍会拒绝这两种结尾。
 
 如果两个实例 ID 指向同一个需要保留的旧 profile，或元数据为同一实例指定了两个已安装的
 profile，`token-report` 会在替换报告前停止。请检查 `run_metadata.json` 中的

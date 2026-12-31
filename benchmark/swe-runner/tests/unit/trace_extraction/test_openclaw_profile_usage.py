@@ -246,12 +246,32 @@ def test_duplicate_owner_prefers_recorded_path_then_redo_order(tmp_path: Path, r
     assert usages["a/b"].input_tokens == (10 if recorded == "primary" else 20)
 
 
+@pytest.mark.parametrize("owner", ["case\\", "case/"])
+def test_report_retains_historical_owner_without_allowing_a_new_profile(tmp_path: Path, owner: str) -> None:
+    root = tmp_path / "openclaw-profiles"
+    for name, marker, tokens in (("older", owner, 29), ("current", "case", 11)):
+        _store(root / name, tokens)
+        (root / name / ".swe-runner-instance-id").write_text(marker, encoding="utf-8")
+    with pytest.raises(ValueError, match="instance_id"):
+        _manager(tmp_path).prepare(owner)
+    usages = read_profiles_usage(root)
+    assert {key: usage.input_tokens for key, usage in usages.items()} == {owner: 29, "case": 11}
+
+    # A recorded replacement still belongs to the original, untrimmed ID.
+    replacement = root / "replacement"
+    _store(replacement, 37)
+    (replacement / ".swe-runner-instance-id").write_text(owner, encoding="utf-8")
+    metadata = {"openclaw_profile_dirs": {owner: str(replacement)}}
+    (tmp_path / "run_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    assert read_profiles_usage(root)[owner].input_tokens == 37
+
+
 def test_hidden_directories_and_invalid_markers_are_not_legacy_profiles(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     _store(root / "legacy", 1)
     for name in (".staged-case", ".backup-case", ".other"):
         _store(root / name, 100)
-    for index, value in enumerate([b"", b"\xff", b"../a", b"bad\n", b"---"]):
+    for index, value in enumerate([b"", b"\xff", b"../a", b"bad\n", b"---", b"/case/", b"\\case\\", b"case/../"]):
         path = root / f"corrupt-{index}"
         _store(path, 200)
         (path / ".swe-runner-instance-id").write_bytes(value)
