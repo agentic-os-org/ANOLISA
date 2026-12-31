@@ -191,6 +191,71 @@ fn check_composition(
     assert_eq!(reply["status"], "ok", "{config}");
 }
 
+fn prepare_guard(
+    policy: &[u8],
+    adapter: &str,
+    effects: Vec<String>,
+) -> Result<Host, aw_host::Error> {
+    Host::prepare(
+        policy,
+        "target",
+        AdapterCapabilities {
+            adapter: adapter.into(),
+            version: "catalog".into(),
+            entrypoint: "default-profile".into(),
+            events: BTreeMap::from([("tool.before".into(), effects)]),
+            post_permission: false,
+            failure_actions: Default::default(),
+        },
+        ProcessContext {
+            cwd: std::env::current_dir().unwrap(),
+            environment: BTreeMap::new(),
+            stderr_bytes: 4096,
+        },
+        Instant::now() + Duration::from_secs(5),
+        &AtomicBool::new(false),
+    )
+}
+
+#[test]
+fn guard_with_daemon_needs_room_for_the_full_provider_description() {
+    let manifest = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
+    let binding = deployment(
+        &manifest,
+        "qoder",
+        json!([
+            env!("CARGO_BIN_EXE_aw-provider-sec-core"),
+            "--transport",
+            "daemon",
+            "--socket",
+            "/run/agent-sec-core/daemon.sock"
+        ]),
+    );
+    let policy = expand(&binding, json!({"session_dir_isolation":"enforce"})).unwrap();
+    // The normal example budget is exercised across all profiles below.
+    // Reproduce a tight legacy limit without pinning a serialized reply length.
+    let mut document = policy.configuration().as_value().clone();
+    document["spec"]["providers"]["security"]["max_output_bytes"] = json!(256);
+    let Err(aw_host::Error::Preparation(preparation)) = prepare_guard(
+        &serde_json::to_vec(&document).unwrap(),
+        "qoder",
+        vec!["observe".into(), "block".into()],
+    ) else {
+        panic!("expected preparation to fail before invocation");
+    };
+    let aw_host::Error::Call(call) = preparation.cause else {
+        panic!("expected a Provider call failure");
+    };
+    assert_eq!(call.record.method, aw_host::Method::Describe);
+    assert!(matches!(
+        call.failure,
+        aw_host::Failure::Transport(aw_exec::Error::OutputLimit {
+            stream: aw_exec::Stream::Stdout,
+            limit: 256
+        })
+    ));
+}
+
 #[test]
 fn every_default_profile_admits_the_offline_guard_and_applies_failure_policy() {
     let manifest = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
@@ -215,27 +280,8 @@ fn every_default_profile_admits_the_offline_guard_and_applies_failure_policy() {
             assert_eq!(events.as_object().unwrap().len(), 1);
             assert_eq!(events["tool.before"]["steps"].as_array().unwrap().len(), 1);
             let cancelled = AtomicBool::new(false);
-            let cwd = std::env::current_dir().unwrap();
-            let host = Host::prepare(
-                policy.as_bytes(),
-                "target",
-                AdapterCapabilities {
-                    adapter: adapter.into(),
-                    version: "catalog".into(),
-                    entrypoint: "default-profile".into(),
-                    events: BTreeMap::from([("tool.before".into(), effects.clone())]),
-                    post_permission: false,
-                    failure_actions: Default::default(),
-                },
-                ProcessContext {
-                    cwd: cwd.clone(),
-                    environment: BTreeMap::new(),
-                    stderr_bytes: 4096,
-                },
-                Instant::now() + Duration::from_secs(5),
-                &cancelled,
-            )
-            .unwrap_or_else(|e| panic!("{adapter} {mode}: {e}"));
+            let host = prepare_guard(policy.as_bytes(), adapter, effects.clone())
+                .unwrap_or_else(|e| panic!("{adapter} {mode}: {e}"));
             let invoke = |event| {
                 host.event(event, Instant::now() + Duration::from_secs(5), &cancelled)
                     .unwrap()

@@ -19,6 +19,8 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) prompt: Option<Prompt>,
     pub(super) pii: Option<Pii>,
+    #[serde(default)]
+    pub(super) violation_diagnostic: bool,
     pub(super) bash_sandbox: Option<Vec<String>>,
     #[serde(default)]
     pub(super) bash_sandbox_approval: bool,
@@ -133,6 +135,7 @@ impl Config {
                 && !config.skill
                 && config.prompt.is_none()
                 && config.pii.is_none()
+                && !config.violation_diagnostic
                 && config.bash_sandbox.is_none()
                 && config.session.is_none()
                 && config.session_dir.is_none()
@@ -143,6 +146,7 @@ impl Config {
                     || s.registry_path.as_os_str().as_encoded_bytes().contains(&0)
             })
             || config.tools.len() > 128
+            || (config.violation_diagnostic && !cfg!(target_os = "linux"))
             || config.pii.as_ref().is_some_and(|pii| {
                 pii.output_exempt_tools.len() > 128
                     || pii.output_exempt_url_hosts.len() > 128

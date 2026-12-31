@@ -2,12 +2,13 @@
 
 [English](../../../en/aw/providers/sec-core.md)
 
-本页说明如何构建、配置、调优和诊断 `aw-provider-sec-core`（支持 `--transport cli` 与 `--transport daemon`），覆盖代码扫描、用户提交检查、工具 PII 脱敏、Skill 校验、会话目录检查与 Linux 会话线程归属。
+本页说明如何配置 `aw-provider-sec-core`，覆盖代码扫描、用户提交检查、工具 PII 脱敏、失败诊断、Skill 校验、会话目录检查与 Linux 会话线程归属。
 快速安装与日常使用请先看[使用 sec-core](../../../../user-guide/zh/aw/security.md)。
 
 ## 前置条件与构建
 
-使用后端的操作需要以下组件。
+使用[工具失败诊断](#工具失败诊断)时，须为 Provider 的 UID 授予诊断方法的调用权限。
+
 - 已按 [sec-core 指南](../../../../user-guide/zh/agent-sec-core/index.md)启动可访问的 Rust V2 `agent-sec-core` 守护进程（`--socket`）。
 - 使用 `--transport cli`（默认）、`check_skill` 或 `sandbox_bash` 时，需具备支持 `--socket`、`--timeout-ms` 和 `scan-code --code --language --mode` 的 Rust V2 `agent-sec-cli`（不支持旧 Python CLI）。
 
@@ -29,9 +30,13 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 | 参数 | 要求 | 说明 |
 | --- | --- | --- |
 | `--transport cli\|daemon` | 可选（默认 `cli`） | `daemon` 直连 `--socket`（校验 `SO_PEERCRED` UID 0、`DaemonRequest` 与 `TraceCarrierV1`），不拉起 `agent-sec-cli`；切回 `cli` 即可回退。 |
-| `--socket ABSOLUTE_PATH` | 后端操作必填 | V2 daemon Unix socket 的绝对路径。 |
-| `--cli ABSOLUTE_PATH` | `cli` 模式的后端调用、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
+| `--socket ABSOLUTE_PATH` | 调用 daemon 时必填 | V2 daemon Unix socket 的绝对路径。 |
+| `--cli ABSOLUTE_PATH` | `cli` 模式的管理通道调用、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
 | `--wait-for-backend` | 可选 | 并行启动阶段在调用预算内等待缺失的 socket 就绪。 |
+
+**升级前**，请为 `describe`、`validate_config` 和 `invoke` 的每个完整响应预留足够的
+`max_output_bytes`。Linux 上指定 `--socket` 后，未启用诊断时也会列出 `inject_violation_reason`，
+上限过小可能在发现阶段触发 `OutputLimit`，导致检查无法执行。
 
 ## 在工具调用前检查会话目录
 
@@ -196,7 +201,7 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-- 仅在 `--socket` 尚未出现时等待（共享调用预算；`describe`、`validate_config`、`observe_tool`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待）。
+- 仅在 `--socket` 尚未出现时等待，共享调用预算。`describe`、`validate_config`、`observe_tool`、`inject_violation_reason`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待该 socket。
 - 使用 `--transport daemon` 时，只有守护进程返回 `scan_busy`，明确在扫描准入前拒绝请求，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）才会重试。
   重试沿用原截止时间，跳过 socket 等待。
   连接失败、响应丢失或执行状态未知时，Provider 不会重发请求。
@@ -234,7 +239,7 @@ printf 'AW startup readiness\n' | \
 
 ## 配置 Provider
 
-复制 [examples/aw.yaml](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/agent-sec-core/examples/aw.yaml) 为 `aw.sec-core.yaml` 并替换可执行文件与 socket 路径。
+配置代码扫描时，复制 [examples/aw.yaml](../../../../../providers/agent-sec-core/examples/aw.yaml) 为 `aw.sec-core.yaml` 并替换可执行文件与 socket 路径。
 Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`，而 Provider `config.tools` 键匹配规范化的 `event.tool.name`：
 
 | 模板 | 原生选择器 | Provider 映射键（`config.tools`） |
@@ -253,6 +258,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `version` | 必填：`1` |
 | `mode` | 必填：`observe` 或 `block`（控制 `scan_code` 与 `check_skill`） |
 | `session_dir.mode` | 可选。用 `observe` 或 `block` 单独控制 `check_session_dir`，与 `mode` 和 `pii` 相互独立。 |
+| `violation_diagnostic` | 可选。设为 `true` 启用[工具失败诊断](#工具失败诊断)。 |
 | `unmapped_tool` | 可选：`error`（默认 -> `tool_unmapped`）或 `observe`（-> `observe/tool_unmapped`） |
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
@@ -261,7 +267,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
-| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` 时可省略） |
+| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`session_dir`/`violation_diagnostic`/`bash_sandbox` 时可省略） |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 中字符串的 JSON Pointer（`""` 表示根、`/command`、`/items/0`） |
 
@@ -272,6 +278,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时返回 `ask`（命令、目录与权限摘要；超出范围且准入 `block` 时返回 `block`），否则返回空效果以继续链 |
 | `sandbox_bash` | `tool.before` | 默认单步模式：只求值一次并固定一个决定，`allow`/`modify` 返回 `replace_input`，`step_up` 安全失败。配置 `bash_sandbox_approval: true` 时消费 confirm 步骤的一次性批准并返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
 | `check_session_dir` | `tool.before` | 通过时观察并返回 `session_directory_pass`。越界时返回 `session_directory_escape`，按 `session_dir.mode` 观察或阻断。 |
+| `inject_violation_reason` | `tool.after` | 工具明确失败且有近期拒绝证据时，通过 `replace_result` 追加提示。无法安全改写时返回 `observe`。 |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`；`warn`/`deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk`（使用 `--mode regex`，不执行代码） |
 | `check_skill` | `tool.before`、`input.submit` | `pass` -> `observe/skill_pass`；不可信状态按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`（不访问后端） |
@@ -408,6 +415,53 @@ Provider 先检查 `event.tool.name`，再检查主机列表。工具名区分�
 - `replace_result` 替换为 `Sensitive data detected by AW; content withheld.`；`mask` 在确认整段 JSON 脱敏局限于槽内且重建结果通过复扫后采纳局部脱敏文本（仅槽内有风险但脱敏不可用时回退到固定扣留提示）。
 - JSON 转义或字段上下文可能改变匹配边界。只要整段 JSON 的脱敏结果（包括由解码槽 `deny` 触发、但整段 JSON 仅命中 `warn` 的脱敏结果）与槽位脱敏不一致，Provider 就会核对其中 V2 命中的类型和字符范围是否均由解码槽覆盖。命中记录不完整或存在解码槽未覆盖的命中时，Provider 会扣留整个槽，并在解码后的字段上下文中复扫脱敏文本。
 - 按预期脱敏大小调大 `max_output_bytes`（如 `65536`–`524288`）。AW 接管工具阶段后，移除原生重复的 PreToolUse/PostToolUse PII 注册。
+
+## 工具失败诊断
+
+Linux 上的 [aw.violations.yaml 示例](../../../../../providers/agent-sec-core/examples/aw.violations.yaml)
+只启用 `inject_violation_reason`，无需 `agent-sec-cli`、策略管理权限或 PII 配置。
+
+1. 按[尚未发布的 V2 进程诊断 RPC 说明](../../../../user-guide/zh/agent-sec-core/policy-cli.md#查询进程文件拒绝事件未发布的-v2-功能)
+   用 `--diagnostic-uid` 授权 Provider 的有效 UID。共享该 UID 和 socket 访问权限的
+   Agent 或工具也可以跨 UID 直查原始原因。
+2. 将 `aw.violations.yaml` 复制到工作目录，在 `transport.argv` 中填写 Provider
+   绝对路径及与扫描共用的 daemon `--socket`。原先的诊断 socket 配置改为
+   `violation_diagnostic: true`。仅向受信 Provider 授予 `include_process_identity: true`，
+   此选项只传递进程引用，不授予 socket 访问权限。
+   AW、Agent 和 SecCore 需要相同的 PID 视图，Agent 和 Provider 还要共享挂载和根目录视图。
+3. 在 `tool.after` 步骤中保留 `observe` 和 `replace_result`。省略 `match.tools`
+   可覆盖所有工具，无需配置 `config.tools` 映射。确认 `PATH` 中有 `qwenpaw`，
+   并[初始化 QwenPaw 和配置模型](../agents/qwenpaw.md#启动-qwenpaw)。
+   将下方示例路径替换为该已初始化目录的绝对路径。配置校验不会检查这项启动条件。
+
+   ```bash
+   aw config validate --config aw.violations.yaml
+   export QWENPAW_WORKING_DIR=/absolute/qwenpaw-home
+   aw run --config aw.violations.yaml --agent app -- --host 127.0.0.1 --port 8096
+   ```
+
+**查询条件**取决于 AW 上报的状态。只有 `event.tool.result_projection.status` 为
+`error` 时，Provider 才会核验托管进程代际和 root 服务端，发送
+`violations.query` 与 Agent PID，最多等待 250 毫秒。缺少可信身份或投影，
+或投影为 `denied`、`interrupted`、`success` 时不查询。
+OpenClaw 可将原生 `denied`、`cancelled` 或单独的非零退出码投影为 `error`。
+QwenPaw 在工具执行前拒绝调用也可能上报 `error`。
+
+**证据范围**限于当前 SecCore 返回的最近 5 秒内同一进程树的精确文件读取、写入、
+删除拒绝，允许 `resource: null`。其他类型的工具也可触发查询，诊断端点不返回
+网络拦截。查询没有调用 ID，也不匹配目标路径或工具动作，并发或先前调用均可能
+产生这些事件，无法据此认定本次失败原因。
+
+**启用前请确认结果的可见范围。** 即使 `resource: null`，模型和用户也可能看到
+SecCore 返回的 `reason` 中的原始路径或内部信息。按响应顺序最多列出三条不同的
+非空原因（每条最多 160 个 UTF-8 字节），均不可用时只提示近期发生过拒绝。
+
+**改写条件**在查询后单独检查。Provider 仅向可核对的非空投影正文（最多 16 KiB）追加 `[AgentSecCore]` 提示。
+若有两个 `text_paths`，两处内容均须与投影一致。Provider 只返回一次文本替换，
+由 AW 和适配器保留其支持的状态、调用 ID 与退出信息。无访问权限、证据缺失或
+异常、响应截断或超时时保留原结果。
+
+注入操作不扫描或脱敏。要扫描合并结果，可在注入之后单独配置 `scan_tool_output`。
 
 ## 加载前校验 Skill
 

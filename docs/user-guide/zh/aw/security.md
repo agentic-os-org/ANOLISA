@@ -3,8 +3,9 @@
 [English](../../en/aw/security.md)
 
 `sec-core` Provider 通过 Linux 上的 AW Hook 执行命令安全扫描、用户提示词检查、工具 PII 脱敏与本地 Skill 校验。
-发现风险或必需检查失败时，AW 在执行前阻断调用。
-随附模板匹配 Qoder `Bash`（`native:qoder:Bash`）和 OpenClaw `exec`（`native:openclaw:exec`）；扫描其他工具需显式添加选择器与输入映射。
+如需在调用失败后显示可能原因，参见[为工具失败追加提示](#为工具失败追加提示)。
+使用随附的扫描模板时，发现风险或必需检查失败会在执行前阻断调用。
+模板匹配 Qoder `Bash`（`native:qoder:Bash`）和 OpenClaw `exec`（`native:openclaw:exec`）。对其他工具执行代码扫描需显式添加选择器与输入映射。
 AW Hook 在原生 Hook 层执行策略，不能替代 OS 沙箱隔离。
 
 未列出的工具、MCP 调用和新增工具保持原生行为，步骤记录为 `skipped`（不授予任何权限），原生拒绝保持优先。对选中工具，映射缺失、无效输入、超时或后端故障均会阻断执行。
@@ -123,6 +124,19 @@ AW 接管工具阶段 PII 检查后，移除原生重复的 PreToolUse/PostToolU
 其他 Agent：
 - **[OpenClaw](../../../developer-guide/zh/aw/agents/openclaw.md#工具结果替换)**：替换成功时同步更新 `exec` 的两份输出副本；配置 `on_error: report` 时，故障保留原始结果。
 - **[DeepSeek Harness](../../../developer-guide/zh/aw/agents/deepseek-harness.md)**：严格输出路径在无法安全替换或后端失败时返回通用工具错误。
+
+## 为工具失败追加提示
+
+使用支持该操作的 Provider 和尚未发布的 V2 诊断 RPC时，可用
+[aw.violations.yaml](../../../../providers/agent-sec-core/examples/aw.violations.yaml)
+单独启用 `inject_violation_reason`。按[配置指南](../../../developer-guide/zh/aw/providers/sec-core.md#工具失败诊断)
+配置进程身份和诊断权限。
+
+当 AW 将工具结果投影为 `error` 时，原始错误后可能出现 `[AgentSecCore]` 提示。
+提示中的近期文件拒绝事件也可能来自同一进程树中的其他调用。
+
+模型和用户可能看到 SecCore 原因中的原始路径或内部信息。PII 扫描可选。
+恢复之前的配置即可停止查询。
 
 ## 加载前校验 Skill
 

@@ -2,12 +2,13 @@
 
 [中文版](../../../zh/aw/providers/sec-core.md)
 
-Use this reference to build, wire, tune, and diagnose `aw-provider-sec-core` (`--transport cli` or `--transport daemon`) across code scanning, user submission checks, tool PII masking, Skill verification, session directory checks, and Linux session binding.
+Use this reference to configure `aw-provider-sec-core` for code scanning, user submission checks, tool PII masking, failure diagnostics, Skill verification, session directory checks and Linux session binding.
 For quick setup and daily usage, see [Use sec-core](../../../../user-guide/en/aw/security.md).
 
 ## Prerequisites and build
 
-For operations that use a backend, prepare the following components.
+For [tool failure diagnostics](#tool-failure-diagnostics), grant the Provider UID access to the diagnostic method.
+
 - Running Rust V2 `agent-sec-core` daemon reachable at `--socket` (see [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md)).
 - For `--transport cli` (default), `check_skill`, or `sandbox_bash`: Rust V2 `agent-sec-cli` (`--cli`) supporting `--socket`, `--timeout-ms`, and `scan-code --code --language --mode` (legacy Python CLI is unsupported).
 
@@ -29,9 +30,14 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 | Flag | Requirement | Behavior |
 | --- | --- | --- |
 | `--transport cli\|daemon` | Optional (default `cli`) | `daemon` talks directly to `--socket` (checking `SO_PEERCRED` UID 0, `DaemonRequest`, `TraceCarrierV1`) without spawning `agent-sec-cli`. Switch back to `cli` to roll back. |
-| `--socket ABSOLUTE_PATH` | Required for backend operations | Absolute path to the V2 daemon Unix socket. |
-| `--cli ABSOLUTE_PATH` | Required for backend calls in `cli` mode, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
+| `--socket ABSOLUTE_PATH` | Required for daemon operations | Absolute path to the V2 daemon Unix socket. |
+| `--cli ABSOLUTE_PATH` | Required for management calls in `cli` mode, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
 | `--wait-for-backend` | Optional | Waits for absent socket within the invoke budget during parallel startup. |
+
+**Before upgrading**, allow enough `max_output_bytes` for each complete
+`describe`, `validate_config` and `invoke` reply. With `--socket`, Linux discovery lists
+`inject_violation_reason` even when disabled. A low limit can cause
+`OutputLimit` before any check runs.
 
 ## Check session directories before tool calls
 
@@ -224,7 +230,7 @@ Append `--wait-for-backend` to `transport.argv` to start `agent-sec-core` in par
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-- Waits only while `--socket` is absent (sharing the invoke budget; `describe`, `validate_config`, `observe_tool`, unmapped `observe` tools, plain Pi input, and empty prompts never wait).
+- Waits only while `--socket` is absent and shares the invoke budget. `describe`, `validate_config`, `observe_tool`, `inject_violation_reason`, unmapped `observe` tools, plain Pi input and empty prompts never wait for that socket.
 - With `--transport daemon`, the four PII operations (`scan_user_input`, `scan_tool_input`, `scan_tool_output`, `check_final_tool_output`) retry only if `scan_busy` confirms that the daemon rejected the request before scan admission.
   The retry uses the original deadline and skips the socket wait.
   The Provider does not retry after a connection failure, a lost reply or an unknown outcome.
@@ -262,7 +268,7 @@ Confirm that warmup exits `0` and the PII probe returns `"verdict": "pass"`. See
 
 ## Configure a Provider
 
-Copy [examples/aw.yaml](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/agent-sec-core/examples/aw.yaml) to `aw.sec-core.yaml` and update executable and socket paths.
+For code scanning, copy [examples/aw.yaml](../../../../../providers/agent-sec-core/examples/aw.yaml) to `aw.sec-core.yaml` and update executable and socket paths.
 Host `match.tools` matches `event.tool.native_name` (for `native:<adapter>:<name>`), while Provider `config.tools` keys match normalized `event.tool.name`:
 
 | Template | Native selector | Provider mapping key (`config.tools`) |
@@ -281,6 +287,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `version` | Required: `1` |
 | `mode` | Required: `observe` or `block` (controls `scan_code` and `check_skill`) |
 | `session_dir.mode` | Optional. Set `observe` or `block` for `check_session_dir` independently of `mode` and `pii`. |
+| `violation_diagnostic` | Optional. Set to `true` for [tool failure diagnostics](#tool-failure-diagnostics). |
 | `unmapped_tool` | Optional: `error` (default -> `tool_unmapped`) or `observe` (-> `observe/tool_unmapped`) |
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
@@ -289,7 +296,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
 | `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
 | `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
-| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` set) |
+| `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`session_dir`/`violation_diagnostic`/`bash_sandbox` set) |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input` resolving to a string (`""` = root, `/command`, `/items/0`) |
 
@@ -300,6 +307,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `sandbox_bash_approval` | `tool.before` | Requires `bash_sandbox_approval: true`; `ask` when the PDP requires approval (command, directory and permission summary; returns `block` when out of scope and `block` admitted), otherwise empty effects to continue the chain |
 | `sandbox_bash` | `tool.before` | Single-step by default: evaluates once, pins one decision and returns `replace_input` for `allow`/`modify` while `step_up` fails closed. With `bash_sandbox_approval: true`, consumes the one-time approval from the confirm step and returns `replace_input` (returns `block` when out of scope and `block` admitted) |
 | `check_session_dir` | `tool.before` | Observe `session_directory_pass`. Observe or block `session_directory_escape` per `session_dir.mode`. |
+| `inject_violation_reason` | `tool.after` | Append a hint with `replace_result` on a reported tool error with recent denial evidence. Otherwise return `observe`. |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`; `warn`/`deny` -> `observe/code_risk` or `block/code_risk` (runs `--mode regex`; never executes code) |
 | `check_skill` | `tool.before`, `input.submit` | `pass` -> `observe/skill_pass`; untrusted states observe or block per `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed` (no backend call) |
@@ -441,6 +449,64 @@ Start from [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/a
 - `replace_result` writes `Sensitive data detected by AW; content withheld.`; `mask` adopts the backend's masked text only after verifying the full-JSON redaction is confined to the slot and the reconstructed result passes rescanning (otherwise falls back to the withheld message when risk is slot-only).
 - JSON escapes or field context can change a match boundary. Whenever a full-JSON redaction differs from the masked slot, including warning-only full-JSON redactions triggered by a decoded `deny`, the Provider checks the V2 finding types and character ranges against the decoded slot. If the findings are incomplete or a match has no decoded counterpart, the Provider withholds the slot. It also rescans the masked text in its decoded field context.
 - Size `max_output_bytes` for expected masked output (e.g. `65536`–`524288`). Remove duplicate native PreToolUse/PostToolUse PII hooks when AW owns those phases.
+
+## Tool failure diagnostics
+
+The [aw.violations.yaml example](../../../../../providers/agent-sec-core/examples/aw.violations.yaml)
+enables only `inject_violation_reason` on Linux. It needs no `agent-sec-cli`, Policy administrator rights or PII configuration.
+
+1. Enable the [unreleased V2 process diagnostic RPC](../../../../user-guide/en/agent-sec-core/policy-cli.md#query-process-file-denials-unreleased-v2)
+   with `--diagnostic-uid` for the Provider's effective UID. Any Agent or tool
+   sharing this UID and socket access can also read raw reasons across UIDs.
+2. Copy `aw.violations.yaml` to your working directory. Set the absolute
+   Provider path and `--socket` in `transport.argv`. Use the same daemon
+   socket as scans. Replace any earlier socket mapping under
+   `violation_diagnostic` with `violation_diagnostic: true`.
+   Grant `include_process_identity: true` only to a trusted Provider.
+   It shares the process reference without granting socket access.
+   AW, the Agent and SecCore need the same PID view. The Agent and
+   Provider must share a mount namespace and filesystem root.
+3. Keep `observe` and `replace_result` on the `tool.after` step. Leave
+   `match.tools` unset to cover all tools. No `config.tools` mapping is
+   needed. With `qwenpaw` on `PATH`, [initialize QwenPaw and configure its
+   model](../agents/qwenpaw.md#start-qwenpaw). Use its absolute working
+   directory below. Configuration validation does not check it.
+
+   ```bash
+   aw config validate --config aw.violations.yaml
+   export QWENPAW_WORKING_DIR=/absolute/qwenpaw-home
+   aw run --config aw.violations.yaml --agent app -- --host 127.0.0.1 --port 8096
+   ```
+
+**When a query runs.** AW must explicitly report `error` in
+`event.tool.result_projection.status`. The Provider verifies the managed
+process generation and root socket peer, then sends only `violations.query`
+and the Agent PID, waiting up to 250 ms. The Provider skips the query
+without a trusted identity or projection, or for `denied`, `interrupted` or `success`.
+OpenClaw can project native `denied`, `cancelled` or a nonzero exit code
+alone as `error`. QwenPaw can report `error` for a refusal before execution.
+
+**What a match means.** SecCore currently reports read, write and delete
+denials for exact file targets in the same process tree over the last five seconds.
+`resource: null` is valid. Other tools can trigger a lookup, but this
+endpoint cannot report network denials. The query carries no call ID and
+does not match paths or tool actions. Earlier or concurrent calls may
+account for the events, so they cannot establish causation.
+
+**Check visibility before enabling.** The model and user may see raw paths
+or internal details in SecCore's `reason` even with `resource: null`.
+The Provider lists up to three distinct nonblank reasons in response order
+(up to 160 UTF-8 bytes each). If none are available, it reports only a recent denial.
+
+**When text changes.** After lookup, the Provider appends an `[AgentSecCore]`
+hint only to verifiable, nonblank projected text up to 16 KiB. Both declared `text_paths`
+must agree with the projection. A single text replacement leaves status,
+call ID and exit information to AW and the Adapter's native contract.
+No access, missing or invalid evidence, truncated responses and timeouts
+leave the original result unchanged.
+
+Injection does not scan or redact text. To scan the combined result,
+configure `scan_tool_output` separately after injection.
 
 ## Validate Skills before loading
 

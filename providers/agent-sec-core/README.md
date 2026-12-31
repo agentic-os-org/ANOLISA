@@ -2,14 +2,16 @@
 
 [中文版](README_zh.md)
 
-The `sec-core` Provider bridges AgentSecCore code scanning, PII redaction, Skill verification, session binding, and per-call Bash sandboxing into AW on Linux.
-This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/agent-sec-core` supplies the backend CLI and daemon.
+The `sec-core` Provider brings AgentSecCore checks and tool failure diagnostics to AW on Linux.
+Choose operations for code scanning, PII redaction, Skill verification, session binding, per-call Bash sandboxing or optional failure hints.
+This directory maintains the AW bridge binary (`aw-provider-sec-core`). `src/agent-sec-core` supplies the backend CLI and daemon.
 
 ## Supported operations
 
 | Operation | Hook phase | Purpose | Guide |
 | --- | --- | --- | --- |
 | `check_session_dir` | `tool.before` | Check explicit paths against the session root without a backend | [Session directory checks](../../docs/developer-guide/en/aw/providers/sec-core.md#check-session-directories-before-tool-calls) |
+| `inject_violation_reason` | `tool.after` | On AW status `error`, check recent file denials in the Agent's process tree and append a possible cause to supported text results | [Access and limits](../../docs/developer-guide/en/aw/providers/sec-core.md#tool-failure-diagnostics) |
 | `scan_code` | `tool.before` | Scan code or shell arguments before execution | [Configuration](../../docs/developer-guide/en/aw/providers/sec-core.md#configure-a-provider) |
 | `scan_prompt`, `scan_user_input` | `input.submit` | Block prompt injection and sensitive user text before model calls | [Submission checks](../../docs/developer-guide/en/aw/providers/sec-core.md#user-submission-checks) |
 | `scan_tool_input`, `scan_tool_output`, `check_final_tool_output` | `tool.before`, `tool.after` | Block sensitive tool arguments and mask or replace PII in tool results | [Tool PII example](examples/aw.tool-pii.yaml) |
@@ -24,11 +26,11 @@ This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/age
 | --- | --- | --- |
 | `--transport` | `cli` (default) \| `daemon` | `daemon` executes scan operations over `--socket` without spawning `agent-sec-cli`. Pass `--cli` if you also use `check_skill` or `sandbox_bash`. Switch back to `--transport cli` to roll back. |
 | `pii.output_mode` | `mask` \| `replace_result` \| `observe` | `mask` preserves surrounding text (requires a V2 backend returning `summary.ruleset_id`). `replace_result` replaces the text slot with a safety message. `observe` reports findings only. |
-| `unmapped_tool` | error (default) \| `observe` | A selected tool missing from `config.tools` fails by default. Set `unmapped_tool: observe` to observe without scanning. |
-| `on_error` | `block` \| `withhold_result` | Use `mode: block` and `on_error: block` for required pre-execution checks. Use `on_error: withhold_result` for required output checks. |
+| `unmapped_tool` | error (default) \| `observe` | `scan_code` fails by default if a selected tool is missing from `config.tools`. Set `unmapped_tool: observe` to observe without scanning. |
+| `on_error` | `report` \| `block` \| `withhold_result` | The optional diagnostic example uses `report`. Use `mode: block` and `on_error: block` for required pre-execution checks. Use `on_error: withhold_result` for required output checks. |
 | `bash_sandbox_approval` | `false` (default) \| `true` | `false` runs one-step `sandbox_bash` for entrypoints supporting only `replace_input`; `true` enables `sandbox_bash_approval` plus `sandbox_bash` wrap for interactive entrypoints supporting both `ask` and `replace_input`. Requires `bash_sandbox`. |
 
-Match tools in each Hook step with `match.tools` using standard names (`bash`) or exact selectors (`native:<adapter>:<name>`), and map normalized `event.tool.name` values in `config.tools`.
+For `scan_code`, select tools with `match.tools` using standard names (`bash`) or exact selectors (`native:<adapter>:<name>`), and map normalized `event.tool.name` values in `config.tools`.
 In the bundled [Qoder example](examples/aw.yaml), native `Bash` runs in both phases and unlisted tools remain native.
 For Skill checks, set `config.skill: true` and bind `check_skill` on `tool.before` (or `input.submit` on Pi).
 
@@ -59,7 +61,7 @@ Run these commands from the repository root on Linux:
 
    Confirm that both `cargo test` commands report `0 failed`.
 
-Configure `providers.sec-core.transport.argv` with the installed absolute path of `aw-provider-sec-core`.
+Set the first entry in `spec.providers.<id>.transport.argv` to the installed absolute path of `aw-provider-sec-core`. The diagnostic example uses `security` as the Provider ID.
 To build independent distribution archives, follow the [build guide](../../contribute/en/aw/building.md).
 
 ## Ownership and references
@@ -68,4 +70,4 @@ To build independent distribution archives, follow the [build guide](../../contr
 - License: [Apache-2.0](../../LICENSE)
 - Backend source: [agent-sec-core](../../src/agent-sec-core/README.md)
 - Full configuration and operations: [sec-core Provider guide](../../docs/developer-guide/en/aw/providers/sec-core.md)
-- Examples: [aw.yaml](examples/aw.yaml) · [aw.tool-pii.yaml](examples/aw.tool-pii.yaml) · [Contribution and distribution](../README.md)
+- Examples: [aw.yaml](examples/aw.yaml) · [aw.tool-pii.yaml](examples/aw.tool-pii.yaml) · [aw.violations.yaml](examples/aw.violations.yaml) · [Contribution and distribution](../README.md)

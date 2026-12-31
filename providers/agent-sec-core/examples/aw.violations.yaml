@@ -1,0 +1,43 @@
+# Linux. Grant the Provider UID --diagnostic-uid on the SecCore V2 daemon.
+# Initialize QwenPaw and its model first (docs/developer-guide/en/aw/agents/qwenpaw.md).
+# export QWENPAW_WORKING_DIR=/absolute/qwenpaw-home
+# aw run --config aw.violations.yaml --agent app -- --host 127.0.0.1 --port 8096
+apiVersion: aw/v1alpha1
+kind: AWConfiguration
+metadata:
+  name: tool-failure-hints
+spec:
+  daemon: {startup: on_demand, endpoint: auto, state_dir: auto}
+  execution: {guarantee: native_hook, default_event_budget_ms: 5000}
+  audit: {enabled: true, payload: metadata_only}
+  agents:
+    app:
+      adapter: qwenpaw
+      argv: [qwenpaw, app]
+  providers:
+    security:
+      protocol: aw-provider/v1alpha2
+      # Shares the managed process reference only. OS socket access is separate.
+      include_process_identity: true
+      transport:
+        type: stdio
+        location: agent
+        argv: [/absolute/path/to/aw-provider-sec-core, --transport, daemon, --socket, /run/agent-sec-core/daemon.sock]
+      timeout_ms: 1000
+      max_output_bytes: 131072
+      config:
+        version: 1
+        mode: observe
+        # The model and user may see raw paths or internal details in SecCore reasons.
+        violation_diagnostic: true
+  events:
+    tool.after:
+      enabled: true
+      required: true
+      steps:
+        - id: explain-failure
+          provider: security
+          operation: inject_violation_reason
+          effects: [observe, replace_result]
+          assurance: best_effort
+          on_error: report
