@@ -121,12 +121,16 @@ def test_l2_aggregate_warning_follows_table_order_and_deduplicates_labels(tmp_pa
     ]
     source = save(tmp_path / "report.json", {"categories": categories})
     rows = combine(l2(source))
+    prefix = f"| {dataset_name(rows[0])} |"
     for comparison in (False, True):
-        lines = report(rows, comparison=comparison).splitlines()
-        table = [line for line in lines if line.startswith("| 样本-")]
+        text = report(rows, comparison=comparison)
+        assert "private-reason" not in text
+        lines = text.splitlines()
+        table = [line for line in lines if line.startswith(prefix)]
         labels = ("结构化文本", "搜索结果", "搜索结果", "普通文本")
         assert all(label in line for label, line in zip(labels, table, strict=True))
         assert "| 90.0% |" in table[1]
+        assert "| 40.0% |" in table[2]
         assert ("两侧输入不同" in table[1]) == (clean_alias is None)
         assert all("两侧输入不同" in line for line in (table[0], table[2], table[3]))
         (finding,) = (line for line in lines if line.startswith("- ") and "两侧输入不同" in line)
