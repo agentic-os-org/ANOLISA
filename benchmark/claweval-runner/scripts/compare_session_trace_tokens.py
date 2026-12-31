@@ -186,6 +186,10 @@ def session_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
             return None
         msg = rec.get("message")
         if not isinstance(msg, dict):
+            # The converter rejects explicit non-object payloads. Only the
+            # selected branch can invalidate this pair, not a discarded retry.
+            if rec.get("type") == "message" and "message" in rec:
+                return {"invalid_payload": True}
             return None
         if msg.get("role") == "assistant":
             entry = {"usage": msg.get("usage")}
@@ -203,8 +207,13 @@ def session_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
         nonlocal readable
         try:
             for msg in active_entries(records(), usage):
-                if msg is not None:
-                    yield msg
+                if msg is None:
+                    continue
+                if msg.get("invalid_payload"):
+                    readable = False
+                    print(f"{path}: expected message payload to be an object", file=sys.stderr)
+                    continue
+                yield msg
         except InvalidBranch as exc:
             print(f"{path}: {exc}", file=sys.stderr)
             readable = False
@@ -316,7 +325,12 @@ def trace_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                 print(f"{path}: second trace_start", file=sys.stderr)
         elif t == "message":
             msg = rec.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
+            if not isinstance(msg, dict):
+                if "message" in rec:
+                    readable = False
+                    print(f"{path}: expected message payload to be an object", file=sys.stderr)
+                continue
+            if msg.get("role") == "assistant":
                 n_assist += 1
                 u = rec.get("usage")
                 if not isinstance(u, dict):

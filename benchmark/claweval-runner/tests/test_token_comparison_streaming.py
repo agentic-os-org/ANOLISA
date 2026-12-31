@@ -940,3 +940,51 @@ def test_execution_after_end_invalidates_matching_counts(
 
     _, restored = _turn_report(tmp_path, session, [*before, late, end, grade, grade], *flags)
     assert restored["status"] == "ok"
+
+
+@pytest.mark.parametrize("per_turn", [False, True])
+def test_audit_does_not_match_a_damaged_message_to_an_older_trace(
+    tmp_path: Path, per_turn: bool
+) -> None:
+    run = tmp_path / "run"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True)
+    for stem in ("session", "trace", "discarded"):
+        reply = dict(_record("session_totals"), type="message")
+        reply["message"]["usage"].update(cacheRead=0, cacheWrite=0)
+        reply["message"]["content"] = None
+        session = [reply]
+        trace = [_record("trace_totals")]
+        if stem == "session":
+            session.append({"type": "message", "message": None})
+        elif stem == "trace":
+            trace.append({"type": "message", "message": [], "usage": {"input_tokens": 39}})
+        else:
+            session = [
+                {"type": "message", "id": "old", "parentId": None, "message": False},
+                dict(reply, id="retry", parentId=None),
+                {"type": "custom", "id": "meta", "parentId": "retry", "message": None},
+            ]
+        for path, records in (
+            (sessions / f"{stem}.session.jsonl", session),
+            (run / f"{stem}.jsonl", trace),
+        ):
+            path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+
+    output = tmp_path / "audit.csv"
+    args = [sys.executable, str(SCRIPT), "--root", str(tmp_path), "--detail", "--csv", str(output)]
+    if per_turn:
+        args.append("--per-turn")
+    result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+    assert "  matched: 1\n" in result.stdout
+    assert "  insufficient_evidence: 2\n" in result.stdout
+    with output.open(encoding="utf-8", newline="") as source:
+        rows = {row["trial"]: row for row in csv.DictReader(source)}
+    assert rows["discarded"]["status"] == "ok"
+    for stem in ("session", "trace"):
+        row = rows[stem]
+        assert row["status"] == "insufficient_evidence"
+        assert row["session_input"] == row["trace_input"] == "3"
+        assert row["session_output"] == row["trace_output"] == "2"
+        if per_turn:
+            assert row["mismatched_turns"] == ""

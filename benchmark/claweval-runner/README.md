@@ -1872,6 +1872,10 @@ cannot hide an invalid count or a mismatch with the message totals.
 The token comparison counts assistant replies in `message` events and
 in older session records without a `type` field. If a header or custom
 event includes a copy of a reply, that copy adds no turns or tokens.
+If a message event in the active session branch or saved trace explicitly
+sets `message` to null, an array or a scalar, the audit reports
+`insufficient_evidence` and keeps the readable counts. A null `content`
+inside a message object does not invalidate its usage.
 
 To catch usage assigned to the wrong assistant reply even when totals
 match, run `python scripts/compare_session_trace_tokens.py --per-turn --detail`
