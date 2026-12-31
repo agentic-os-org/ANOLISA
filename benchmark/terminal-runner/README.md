@@ -353,7 +353,9 @@ remaining space for feedback. This leaves room for a longer next reply.
 Larger increases can still hit the limit.
 If a diagnostic on the other stream repeats the same prompt, the runner
 uses the selected reply's stream limit and JSON escaping to size the next
-message.
+message. When a log and the reply both echo the prompt on that stream,
+the runner shares the budget across the copies and allows for Unicode
+escapes if either copy uses them.
 
 For each command the next turn receives up to 2,000 characters of stdout
 and 500 of stderr, including any omission marker. The runner takes both

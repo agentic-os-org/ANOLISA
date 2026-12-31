@@ -1759,7 +1759,11 @@ class OpenClawExternalAgent(BaseAgent):
             else:
                 stdout = ""
         decoder = json.JSONDecoder(strict=False)
+        literal = json.dumps(prompt, ensure_ascii=False)
         for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
+            copies = 0
+            prompt_bytes = 0
+            escape_unicode = prompt.isascii()
             # Match the field and its value together. Equivalent JSON
             # strings can differ in escape spelling and encoded length.
             for match in re.finditer(r'"finalPromptText"\s*:\s*(?=")', data):
@@ -1769,22 +1773,22 @@ class OpenClawExternalAgent(BaseAgent):
                     continue
                 if value != prompt:
                     continue
-                encoded = data[match.end():end]
-                # ASCII alone cannot distinguish the two encoders. Reserve
-                # space for escapes until literal Unicode is observed.
-                escape_unicode = prompt.isascii() or encoded != json.dumps(
-                    prompt, ensure_ascii=False
-                )
+                encoded = data[match.end() : end]
+                copies += 1
+                prompt_bytes += len(encoded.encode()) - 2
+                # A wrapper may escape Unicode even when OpenClaw does not.
+                escape_unicode = escape_unicode or encoded != literal
+            if copies:
                 cap = _parse_env_int(
                     f"OPENCLAW_MAX_{stream}_BYTES",
                     self._DEFAULT_MAX_STDOUT_BYTES,
                     extra_env=self._extra_env,
                 )
-                overhead = len(data.encode()) - len(encoded.encode()) + 2
-                # A longer command batch and its metadata can grow together.
-                # Keep an eighth of the remaining space for that growth.
+                # The debug log and reply can each echo the next message.
+                # Share the budget after reserving an eighth for reply growth.
+                overhead = len(data.encode()) - prompt_bytes
                 available = max(0, cap - overhead)
-                return available * 7 // 8, escape_unicode
+                return available * 7 // (8 * copies), escape_unicode
         return None
 
     @classmethod
