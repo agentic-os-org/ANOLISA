@@ -1311,6 +1311,45 @@ def main():
     sys.exit(1)
 
 
+def _report_stdout_failure(what, error):
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write %s: %s\n" % (what, error))
+    # Python flushes sys.stdout at shutdown; point it at devnull so a closed
+    # pipe cannot raise again and change the exit status.
+    try:
+        target = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1
+
+
+def _run_cli():
+    """Run main() and report closed or failed stdout writes with status 1."""
+    code = 0
+    try:
+        main()
+    except BrokenPipeError as error:
+        return _report_stdout_failure("MCP validation result", error)
+    except SystemExit as error:
+        if isinstance(error.code, str):
+            sys.stderr.write(error.code + "\n")
+            code = 1
+        elif error.code not in (None, 0):
+            code = error.code if isinstance(error.code, int) else 1
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except OSError as error:
+            return _report_stdout_failure("MCP validation result", error)
+    return code
+
+
 def _utf8_stream(stream):
     """Return a UTF-8 view of *stream* on Python 3.6, which lacks reconfigure()."""
     reconfigure = getattr(stream, "reconfigure", None)
@@ -1335,4 +1374,6 @@ if __name__ == "__main__":
         stream = getattr(sys, name)
         if stream is not None:
             setattr(sys, name, _utf8_stream(stream))
-    main()
+    _exit_code = _run_cli()
+    if _exit_code:
+        sys.exit(_exit_code)
