@@ -77,6 +77,7 @@ if __package__:
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .mcporter_output import bridge_error_status
     from .runtime_paths import validate_output_file_path, validate_runtime_file_path
+    from .user_agent_config import load_user_agent_settings
     from .session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
@@ -97,6 +98,7 @@ else:  # Also support running session_trace_converter.py directly.
         validate_output_file_path,
         validate_runtime_file_path,
     )
+    from user_agent_config import load_user_agent_settings  # type: ignore[no-redef]
     from session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
@@ -1432,10 +1434,9 @@ def convert_session_to_trace(
     total_turns = 0
     last_assistant_key = None
     last_stop_reason = None
-    dialogue = task.get("user_agent") or {}
-    enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
-    raw_max_rounds = dialogue.get("max_rounds") if enabled else 0
-    max_rounds = (8 if raw_max_rounds is None else raw_max_rounds) if enabled else 0
+    ua_settings = load_user_agent_settings(task)
+    enabled = ua_settings.enabled
+    max_rounds = ua_settings.max_rounds if enabled else 0
     if user_agent_rounds is not None and not 0 <= user_agent_rounds <= max_rounds:
         raise ValueError("UserAgent reply count outside the task's round limit")
     observed_replies = 0

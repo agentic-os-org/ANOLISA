@@ -36,6 +36,10 @@ from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task
 from .json_validation import loads_for_rewrite
 from .sandbox_helpers import resolve_sandbox_image
 from .snapshot_images import sandbox_reference_paths
+from .user_agent_config import (
+    load_user_agent_settings,
+    user_agent_dialogue_enabled,
+)
 from .worker_paths import has_control_chars, validate_dir_path, validate_file_path
 
 if TYPE_CHECKING:
@@ -555,12 +559,8 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             session_id = f"claweval-{task_id}-{int(time.time())}-{os.getpid()}"
 
             # Use multi-round dialogue for user_agent tasks
-            ua_section = task_data.get("user_agent")
-            ua_enabled = bool(
-                isinstance(ua_config, dict)
-                and ua_config.get("api_key")
-                and isinstance(ua_section, dict)
-                and ua_section.get("enabled", False)
+            ua_enabled = user_agent_dialogue_enabled(
+                load_user_agent_settings(task_data), ua_config
             )
             dialogue = DialogueProgress() if ua_enabled else None
             if dialogue is not None:

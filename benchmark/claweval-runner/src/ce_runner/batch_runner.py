@@ -90,6 +90,10 @@ from .sandbox import (
 )
 from .sandbox_helpers import resolve_sandbox_image
 from .session_trace_converter import fetch_audit_data
+from .user_agent_config import (
+    load_user_agent_settings,
+    user_agent_dialogue_enabled,
+)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -354,8 +358,7 @@ def _collect_task_inputs(
             "task_name": task_name if isinstance(task_name, str) else "",
             "difficulty": difficulty if isinstance(difficulty, str) else "",
         }
-        dialogue = task.get("user_agent")
-        if isinstance(dialogue, dict) and dialogue.get("enabled"):
+        if load_user_agent_settings(task).enabled:
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
             order = _tool_order_digest(task)
@@ -1111,11 +1114,8 @@ def _run_batch(
 
             session_id = f"claweval-{task_id}-t{trial}-{int(time.time())}-{os.getpid()}"
 
-            raw_user_agent = task.get("user_agent")
-            ua_enabled = bool(
-                ua_config and ua_config.get("api_key")
-                and isinstance(raw_user_agent, dict)
-                and raw_user_agent.get("enabled", False)
+            ua_enabled = user_agent_dialogue_enabled(
+                load_user_agent_settings(task), ua_config
             )
 
             # Always-sandbox: per-trial container lifecycle for every task.
