@@ -1146,6 +1146,9 @@ contains only metadata such as `model` or `provider`, the reader uses
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
 to zero if none is usable. An explicit zero still takes precedence.
+Per-turn costs stay available even when finite values add up to an
+unrepresentable sum; the session `total_cost` is then null so strict JSON
+serialization remains valid.
 
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window

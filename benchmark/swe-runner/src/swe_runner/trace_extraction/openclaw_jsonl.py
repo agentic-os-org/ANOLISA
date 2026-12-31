@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from swe_runner.common.dataset_registry import expand_home_path
-from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_recorded_time
+from swe_runner.trace_extraction.helpers import (
+    ExtractionError,
+    add_finite_float,
+    extract_issue_id,
+    ns_to_iso,
+    parse_recorded_time,
+)
 from swe_runner.trace_extraction.token_counting import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -1046,7 +1052,7 @@ def reconstruct_openclaw_jsonl_session(
     total_reported = 0
     max_step_input = 0
     max_step_output = 0
-    total_cost = 0.0
+    total_cost: float | None = 0.0
     has_cost = False
     tool_call_count = 0
     tool_result_count = 0
@@ -1127,7 +1133,9 @@ def reconstruct_openclaw_jsonl_session(
             reported_tokens = int(usage.get("total_tokens", 0))
             cost = usage.get("cost")
             if isinstance(cost, int | float):
-                total_cost += float(cost)
+                # Finite per-step costs can still overflow the aggregate. Keep
+                # steps intact and leave only the unrepresentable total null.
+                total_cost = add_finite_float(total_cost, float(cost))
                 has_cost = True
 
             model = _entry_model(entry, raw_usage)

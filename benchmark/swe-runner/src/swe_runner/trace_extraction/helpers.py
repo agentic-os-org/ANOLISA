@@ -296,6 +296,14 @@ def _safe_int(value: object) -> int | None:
     return None
 
 
+def add_finite_float(total: float | None, value: float) -> float | None:
+    """Add a finite float, keeping an unrepresentable sum as ``None``."""
+    if total is None:
+        return None
+    candidate = total + value
+    return candidate if isfinite(candidate) else None
+
+
 def _mean(values: list[int]) -> Fraction:
     """Keep integer counts exact until the CSV precision is known."""
     return Fraction(sum(values), len(values)) if values else Fraction(0)
