@@ -34,7 +34,7 @@ import httpx
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
 from .json_validation import loads_for_rewrite
-from .sandbox_helpers import resolve_sandbox_image
+from .sandbox_helpers import resolve_sandbox_image, sandbox_run_id
 from .snapshot_images import sandbox_reference_paths
 from .worker_paths import has_control_chars, validate_dir_path, validate_file_path
 
@@ -510,7 +510,9 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         )
         runner = SandboxRunner(sandbox_cfg)
 
-        run_id = f"{task_id}-{int(time.time())}-{os.getpid()}"
+        run_id = sandbox_run_id(
+            task_id, suffix=f"-{int(time.time())}-{os.getpid()}"
+        )
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
         injector = None

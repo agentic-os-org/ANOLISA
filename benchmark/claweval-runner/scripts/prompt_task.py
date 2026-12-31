@@ -55,7 +55,10 @@ from ce_runner.infra import (configure_tools, cleanup_mock_services,
                               kill_mcp_bridges, reset_services,
                               start_mock_services, restart_gateway,
                               cleanup_config, check_gateway)
-from ce_runner.sandbox_helpers import validate_sandbox_image  # noqa: E402
+from ce_runner.sandbox_helpers import (  # noqa: E402
+    sandbox_run_id,
+    validate_sandbox_image,
+)
 from ce_runner.skill_generator import (  # noqa: E402
     _expand_openclaw_path as _expand_path,
     _has_available_home,
@@ -417,7 +420,9 @@ def main():
 
         image = sandbox_image or "claw-eval-agent:latest"
         runner = SandboxRunner(SandboxConfig(image=image))
-        run_id = f"prompt-{task_id}-{int(time.time())}-{os.getpid()}"
+        run_id = sandbox_run_id(
+            task_id, prefix="prompt-", suffix=f"-{int(time.time())}-{os.getpid()}"
+        )
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
         sandbox_url = handle.sandbox_url

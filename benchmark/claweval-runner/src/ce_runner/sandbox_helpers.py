@@ -29,6 +29,7 @@ Usage (inside _execute_one):
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
@@ -53,6 +54,32 @@ def _validate_run_id(run_id: object) -> str:
     if not _RUN_ID_RE.fullmatch(run_id):
         raise ValueError(f"Invalid run_id {run_id!r}: only [A-Za-z0-9_.-] characters are allowed")
     return run_id
+
+
+def sandbox_run_id(task_id: object, *, prefix: str = "", suffix: str = "") -> str:
+    """Return a Docker-safe run_id derived from a task ID.
+
+    Docker rejects container names outside ``[A-Za-z0-9_.-]`` while task IDs
+    may contain spaces, punctuation, or non-ASCII text. Safe task IDs keep
+    their existing readable run_id; other task IDs are folded to an ASCII
+    fragment plus a stable hash so distinct IDs stay distinct.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id must be a non-empty string")
+    if any(unicodedata.category(ch) == "Cc" for ch in task_id):
+        raise ValueError(f"Invalid task_id {task_id!r}: control characters are not allowed")
+    if not isinstance(prefix, str) or not isinstance(suffix, str):
+        raise ValueError("run_id prefix and suffix must be strings")
+    if _RUN_ID_RE.fullmatch(task_id):
+        task_part = task_id
+    else:
+        readable = re.sub(r"[^A-Za-z0-9_.-]+", "-", task_id).strip("-._")
+        readable = readable[:48].rstrip("-._") or "task"
+        digest = hashlib.sha256(
+            task_id.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()[:16]
+        task_part = f"{readable}-{digest}"
+    return _validate_run_id(f"{prefix}{task_part}{suffix}")
 
 
 def _validate_port(port: object, *, label: str) -> int:
