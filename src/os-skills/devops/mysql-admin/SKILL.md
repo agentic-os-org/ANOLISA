@@ -424,7 +424,7 @@ the directory containing this `SKILL.md`. If you used a defaults file, pass
 dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir" && df -h .
 ```
 
-The helper disables `vertical` and `auto-vertical-output` client defaults so `SELECT @@datadir` stays one tab-separated path, prints one absolute path only if the query succeeds, and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed).
+The helper disables `vertical` and `auto-vertical-output` client defaults so `SELECT @@datadir` stays one tab-separated path, prints one absolute path only if the query succeeds, and rejects C0/C1 control characters (including NUL), DEL, and invalid UTF-8 in the path (tab is allowed; valid multibyte UTF-8 paths are preserved even on Bash 3.2).
 Stop the preflight if the lookup or either disk check fails. For a remote
 dump, check the data directory on the database host and the destination
 on the host writing the dump. A local `df` cannot verify a remote path.
