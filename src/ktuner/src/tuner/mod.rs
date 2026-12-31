@@ -3694,11 +3694,10 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
 
         let change = (a.value - b.value) / b.value * 100.0;
 
-        // Compare the ratio directly instead of the percentage change:
-        // `(a - b) / b * 100` rounds just below/above the boundary for exact
-        // 10% ties (e.g. 110.02 -> 121.022 yields 10.000000000000009), which
-        // could spuriously satisfy the strict threshold. The ratio comparison
-        // keeps the strict > and < checks without erasing a real overshoot.
+        // At the 10% cutoff the ratio is close to one. Rounding the two
+        // measurements and dividing can put a decimal tie just across it
+        // (90.225 / 100.25 is 0.8999999999999999). Allow one epsilon at
+        // unity, without rounding the measurements to display precision.
         let ratio = a.value / b.value;
         let threshold_ratio = DEGRADATION_THRESHOLD / 100.0;
 
@@ -3712,9 +3711,9 @@ pub fn verify_and_report(before: &[BenchResult], after: &[BenchResult]) -> Verif
         let is_degraded = if unverifiable {
             true
         } else if is_latency {
-            ratio > 1.0 + threshold_ratio
+            ratio > 1.0 + threshold_ratio + f64::EPSILON
         } else {
-            ratio < 1.0 - threshold_ratio
+            ratio < 1.0 - threshold_ratio - f64::EPSILON
         };
 
         if is_degraded {

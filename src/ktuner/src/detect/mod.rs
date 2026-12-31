@@ -1718,7 +1718,8 @@ where
             // prefixes above cannot be the whole guard. Skip on the marker,
             // like the tun marker above.
             let speed_mbps = read_speed_mbps(&entry.path());
-            let is_veth_end = is_veth_end_with_driver_query(&entry.path(), speed_mbps, &mut driver_query);
+            let is_veth_end =
+                is_veth_end_with_driver_query(&entry.path(), speed_mbps, &mut driver_query);
             // The link shapes that derive a reading from another device (a VLAN
             // its parent, a bridge port its bridge, an attached tunnel the
             // device it runs over) are told apart by `iflink`: one that names
@@ -4898,8 +4899,7 @@ mod tests {
         // Control: when driver query fails (returns None), keep the device conservatively.
         let conservative = read_network_info_from_with_driver_query(&dir, |_| None)
             .expect("read fake sysfs tree without driver info");
-        let conservative_names: Vec<&str> =
-            conservative.iter().map(|n| n.name.as_str()).collect();
+        let conservative_names: Vec<&str> = conservative.iter().map(|n| n.name.as_str()).collect();
         assert!(conservative_names.contains(&"team0"));
 
         fs::remove_dir_all(&dir).ok();
