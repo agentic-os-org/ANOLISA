@@ -88,17 +88,19 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
     let matches_token = |token: &str| matches_pair(token, "");
 
     let matches_attached = |token: &str| {
-        let mut current = token;
-        for _ in 0..4 {
-            let Some((_, val)) = split_attached_option(current) else {
-                break;
-            };
-            if matches_token(val) {
-                return true;
+        // Peel long `--opt=value` values and every split point of a GNU-style
+        // short-option cluster (`-nf/etc/shadow` can attach the value to `-f`
+        // after the leading `-n` flag), recursing through nested structured
+        // arg-key spellings such as `--arg-key=--file=/etc/shadow`.
+        fn inspect(token: &str, depth: usize, matches_token: &impl Fn(&str) -> bool) -> bool {
+            if depth == 0 {
+                return false;
             }
-            current = val;
+            attached_option_values(token)
+                .into_iter()
+                .any(|value| matches_token(value) || inspect(value, depth - 1, matches_token))
         }
-        false
+        inspect(token, 4, &matches_token)
     };
 
     if action.args.iter().any(|(k, v)| {
@@ -127,25 +129,32 @@ fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
             .is_some_and(|target| matches_token(target) || matches_attached(target))
 }
 
-/// Split an option token that carries its value without whitespace, e.g.
-/// `--file=/etc/shadow` or `-f/etc/shadow`, into `(option, value)`.
-fn split_attached_option(token: &str) -> Option<(&str, &str)> {
+/// Candidate values attached to an option token without whitespace.
+///
+/// Long options have a single split (`--file=/etc/shadow` -> `/etc/shadow`).
+/// Short options may be clustered (`-nf/etc/shadow`): the value may begin after
+/// any option character, so every valid suffix after the leading `-` and one
+/// option byte is a candidate. Callers recurse through these candidates to
+/// handle values that themselves look like options.
+fn attached_option_values(token: &str) -> Vec<&str> {
+    let mut values = Vec::new();
     if let Some(rest) = token.strip_prefix("--") {
-        let eq = rest.find('=')?;
-        let split = 2 + eq;
-        if split + 1 >= token.len() {
-            return None;
+        if let Some(eq) = rest.find('=') {
+            let split = 2 + eq;
+            if split + 1 < token.len() {
+                values.push(&token[split + 1..]);
+            }
         }
-        return Some((&token[..split], &token[split + 1..]));
+        return values;
     }
-    if token.starts_with('-')
-        && !token.starts_with("--")
-        && token.len() > 2
-        && token.is_char_boundary(2)
-    {
-        return Some((&token[..2], &token[2..]));
+    if token.starts_with('-') && !token.starts_with("--") {
+        for split in 2..token.len() {
+            if token.is_char_boundary(split) && split < token.len() {
+                values.push(&token[split..]);
+            }
+        }
     }
-    None
+    values
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -1492,6 +1501,8 @@ mod tests {
         for cmd in [
             "grep --file=/etc/shadow term",
             "grep -f/etc/shadow term",
+            "grep -nf/etc/shadow term",
+            "grep -rnf/etc/./shadow term",
             "cat --file=/etc/./passwd",
         ] {
             let action = parse_action_string(cmd).expect("test input must parse");
@@ -1531,6 +1542,11 @@ mod tests {
             (
                 "grep",
                 vec![("--arg-key=--file=/etc/shadow", "")],
+                "shell-sensitive-system-files",
+            ),
+            (
+                "grep",
+                vec![("-nf/etc/shadow", "")],
                 "shell-sensitive-system-files",
             ),
         ] {

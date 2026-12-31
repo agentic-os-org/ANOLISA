@@ -84,20 +84,26 @@ pub(crate) fn is_sensitive_target(token: &str) -> bool {
     if is_sensitive_spelling(trimmed) {
         return true;
     }
-    // A token such as `--file=/etc/shadow` or `-f/etc/shadow` carries its
-    // path as an attached option value. Check each peeled value segment so
+    // A token such as `--file=/etc/shadow`, `-f/etc/shadow`, or the clustered
+    // GNU spelling `-nf/etc/shadow` carries its path as an attached option
+    // value. Check every peeled value segment (including nested options) so
     // the sensitive-target guard sees the same path as a separately-spaced
     // argument does.
-    let mut current = trimmed;
-    for _ in 0..4 {
-        let Some((_, value)) = split_attached_option(current) else {
-            break;
-        };
-        let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
-        if is_sensitive_spelling(value) {
-            return true;
+    let mut pending: Vec<(&str, usize)> = vec![(trimmed, 0)];
+    while let Some((current, depth)) = pending.pop() {
+        if depth >= 4 {
+            continue;
         }
-        current = value;
+        for value in attached_option_values(current) {
+            let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+            if value.is_empty() {
+                continue;
+            }
+            if is_sensitive_spelling(value) {
+                return true;
+            }
+            pending.push((value, depth + 1));
+        }
     }
     false
 }
@@ -109,23 +115,32 @@ fn is_sensitive_spelling(token: &str) -> bool {
         || (normalized != lower && matches_sensitive_spelling(&normalized))
 }
 
-fn split_attached_option(token: &str) -> Option<(&str, &str)> {
+/// Candidate values attached to an option token without whitespace.
+///
+/// Long options have a single split (`--file=/etc/shadow` -> `/etc/shadow`).
+/// Short options may be clustered (`-nf/etc/shadow`): the value may begin after
+/// any option character, so every valid suffix after the leading `-` and one
+/// option byte is a candidate. Callers recurse through these candidates to
+/// handle values that themselves look like options.
+fn attached_option_values(token: &str) -> Vec<&str> {
+    let mut values = Vec::new();
     if let Some(rest) = token.strip_prefix("--") {
-        let eq = rest.find('=')?;
-        let split = 2 + eq;
-        if split + 1 >= token.len() {
-            return None;
+        if let Some(eq) = rest.find('=') {
+            let split = 2 + eq;
+            if split + 1 < token.len() {
+                values.push(&token[split + 1..]);
+            }
         }
-        return Some((&token[..split], &token[split + 1..]));
+        return values;
     }
-    if token.starts_with('-')
-        && !token.starts_with("--")
-        && token.len() > 2
-        && token.is_char_boundary(2)
-    {
-        return Some((&token[..2], &token[2..]));
+    if token.starts_with('-') && !token.starts_with("--") {
+        for split in 2..token.len() {
+            if token.is_char_boundary(split) {
+                values.push(&token[split..]);
+            }
+        }
     }
-    None
+    values
 }
 
 /// `/proc/<pid>/...` entries exposing a process's environment, command line,
