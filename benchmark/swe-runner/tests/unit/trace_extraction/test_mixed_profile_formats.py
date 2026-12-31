@@ -17,6 +17,7 @@
 import json
 import os
 import shutil
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,70 @@ def test_profile_aliases_do_not_repeat_traces(
         (first / session).resolve(),
         (second / session).resolve(),
     ]
+
+
+def test_case_variant_profile_paths_follow_the_filesystem(tmp_path: Path) -> None:
+    first = _jsonl_profile(tmp_path, "case-a")
+    variant = tmp_path / "CASE-A"
+    if not variant.exists():
+        shutil.copytree(first, variant)
+
+    traces = iter_openclaw_jsonl_traces(
+        profiles_root=None, profile_dirs=[variant, first], start_ns=0, end_ns=2
+    )
+
+    profiles = [Path(trace["session_file"]).parents[3] for trace in traces]
+    if first.samefile(variant):
+        assert profiles == [variant]
+    else:
+        assert sorted(profiles) == sorted([first, variant])
+
+
+@pytest.mark.parametrize("shared_directory", [True, False])
+def test_shared_transcript_does_not_determine_profile_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_directory: bool
+) -> None:
+    first = _jsonl_profile(tmp_path, "case-a")
+    second = tmp_path / "second"
+    try:
+        shutil.copytree(first, second, copy_function=os.link)
+    except OSError as error:
+        pytest.skip(f"hardlinks unavailable: {error}")
+    if shared_directory:
+        # Model a second mount of the directory without mounting a filesystem.
+        original_stat = Path.stat
+
+        def mounted_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            return original_stat(first if path == second else path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", mounted_stat)
+
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
+
+    assert [Path(trace["session_file"]).parents[3] for trace in traces] == (
+        [first] if shared_directory else [first, second]
+    )
+
+
+def test_missing_inode_keeps_distinct_profile_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = _jsonl_profile(tmp_path, "case-a")
+    second = _jsonl_profile(tmp_path, "case-b")
+    original_stat = Path.stat
+
+    def without_inode(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = original_stat(path, follow_symlinks=follow_symlinks)
+        if path in (first, second):
+            fields = list(info)
+            fields[stat.ST_INO] = 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", without_inode)
+    traces = iter_openclaw_jsonl_traces(
+        profiles_root=None, profile_dirs=[first, first, second], start_ns=0, end_ns=2
+    )
+
+    assert sorted(trace["session_id"] for trace in traces) == ["case-a", "case-b"]
 
 
 @pytest.mark.parametrize("sqlite_first", [False, True])

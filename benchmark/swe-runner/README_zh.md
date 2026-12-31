@@ -956,6 +956,8 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 agents 或 sessions 目录，补录会报告出错路径并停止，不会覆盖原有 trace 和 CSV。
 
 如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
+补录会使用目录的设备号和 inode 识别大小写或 Unicode 写法不同的别名。
+若无法获取 inode，则比较解析后的路径。轨迹保留首次选中的路径。
 不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
 
 对于带有父子关系的 OpenClaw JSONL 会话，`analyze-traces` 从最后一条记录沿
