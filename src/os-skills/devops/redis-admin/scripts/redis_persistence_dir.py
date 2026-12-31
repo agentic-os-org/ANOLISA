@@ -23,6 +23,7 @@ import sys
 from typing import Optional, Sequence, Tuple, Union
 
 TIMEOUT_SECONDS = 10
+_IS_WINDOWS = os.name == "nt"
 EXIT_OK = 0
 EXIT_STDOUT = 1
 EXIT_RELATIVE = 2
@@ -390,10 +391,15 @@ def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
         return EXIT_CLI, b"", "could not run redis-cli: %s" % error
     stdout = proc.stdout
     # redis-cli --raw separates a RESP3 map key from its value with one
-    # space. Normalize only that separator, preserving every path byte
-    # and the reply terminator for the same checks as a RESP2 array.
+    # space. Normalize only that separator: on Windows a CR before the LF
+    # is that client's line terminator, elsewhere it belongs to the path
+    # just like a CR before LF in an LF-key RESP2 reply.
     if stdout[:4].lower() == b"dir " and _uses_resp3(args):
-        stdout = b"dir\n" + stdout[4:]
+        line = stdout[4:].split(b"\n", 1)[0]
+        if _IS_WINDOWS and line.endswith(b"\r"):
+            stdout = b"dir\r\n" + stdout[4:]
+        else:
+            stdout = b"dir\n" + stdout[4:]
     return _decode_cli_reply(stdout, proc.stderr, proc.returncode, for_df)
 
 

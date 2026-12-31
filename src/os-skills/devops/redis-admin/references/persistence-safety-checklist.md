@@ -52,6 +52,10 @@ and return to read-only diagnostics.
 - [ ] Confirm the target of `CONFIG GET dir`. Pass the instance's connection
       options in their original order after `--for-df` when calling
       `scripts/redis_persistence_dir.py`.
+      - With `-3` (RESP3) the helper rewrites the single-line `dir <path>`
+        reply into the RESP2 key/value shape; on Windows a trailing CR
+        before LF is that client's CRLF terminator and is stripped, while
+        elsewhere it stays part of the path as for an LF-key RESP2 reply.
       - For TCP, check the last explicit host in `-h` or `-u`. A later
         `-u redis:///2` selects database 2 on that same host. Use `-p` or
         a URI with an explicit host to change the port: a port-only URI
