@@ -31,6 +31,8 @@ selects `main`. Setting `DATASET_REF=""` is an error.
 All five variables reject empty values, leading dashes, whitespace and
 control characters. Invalid values cause setup to exit with status 2 before
 creating a virtual environment, cloning a repository or selecting a ref.
+Conda environment names are matched literally, so numeric names such as
+`01` and `1` (or `3.10` and `3.1`) are treated as distinct environments.
 
 When Python < 3.12 and `.venv` does not yet exist, `setup.sh` initializes the
 conda bash hook from an existing `conda` shell function, `conda` on `PATH` or

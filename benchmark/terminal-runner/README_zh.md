@@ -102,7 +102,7 @@ cd anolisa/benchmark/terminal-runner
 未知参数（包括 `--help --bogus` 这类混合形式）会以状态码 2 退出。
 
 `setup.sh` 做了什么：
-1. 检查 Python 版本 — 若 < 3.12，自动检测并初始化 conda（优先使用已加载的 `conda` shell 函数、`PATH` 中的 `conda` 或 `CONDA_EXE`，通过 `conda info --base` / `conda shell.bash hook` 加载，回退探测 Miniconda/Anaconda/Miniforge/Mambaforge 及 `/opt/conda` 等常见安装目录），按需创建 3.12 环境（环境名可通过 `CONDA_ENV_NAME` 配置，默认 `terminal-runner-py312`）
+1. 检查 Python 版本 — 若 < 3.12，自动检测并初始化 conda（优先使用已加载的 `conda` shell 函数、`PATH` 中的 `conda` 或 `CONDA_EXE`，通过 `conda info --base` / `conda shell.bash hook` 加载，回退探测 Miniconda/Anaconda/Miniforge/Mambaforge 及 `/opt/conda` 等常见安装目录），按需创建 3.12 环境（环境名可通过 `CONDA_ENV_NAME` 配置，默认 `terminal-runner-py312`；按字符串精确匹配，`01` 与 `1` 视为不同环境）
 2. 创建 Python 虚拟环境 `.venv/`
 3. 按需克隆 harbor 上游 → `harbor/`，并选择 `HARBOR_REF`（默认 `v0.15.0`）
 4. 按需通过 Git LFS 从 HuggingFace 克隆数据集 → `dataset/`，并选择 `DATASET_REF`（默认 `main`）
