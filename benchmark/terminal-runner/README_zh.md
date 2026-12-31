@@ -229,6 +229,7 @@ harbor run \
 对于 Markdown 行内链接，运行器会根据可见的链接文字判断任务是否完成。
 例如，`[report](logs/TASK_COMPLETE.md)` 会让试验继续。链接目标或标题中的
 `TASK_COMPLETE` 仅作为引用。
+单行引用定义（例如 `[log]: logs/TASK_COMPLETE.md`）也不会结束任务。
 
 如果用双波浪线划掉完成标记（`~~TASK_COMPLETE~~`），试验会继续。
 后续未划掉的 `TASK_COMPLETE` 仍可结束试验。

@@ -214,6 +214,9 @@ def test_task_complete_ignores_nested_tilde_and_unclosed_fences(
     [
         "[report](https://example.org/status#TASK_COMPLETE)",
         "[notes](../docs/TASK_COMPLETE.md)",
+        "[notes][log]\n\n[log]: ../TASK_COMPLETE.md\n\nMore",
+        '[notes][log]\n\n[log]: report.md "TASK_COMPLETE"\n\nMore',
+        "[notes][log]\n\n  [log]: <logs/TASK_COMPLETE flag.txt>\n\nMore",
         '[results](report.md "TASK_COMPLETE")',
         "[log](results(2)/TASK_COMPLETE.txt)",
         "[trace](<reports/TASK_COMPLETE flag.txt>)",
@@ -248,6 +251,9 @@ def test_link_target_does_not_complete_a_trial(
     ("text", "done"),
     [
         ("[TASK_COMPLETE](report.md)", True),
+        ("[log]: report.md\n\nTASK_COMPLETE", True),
+        ("[TASK_COMPLETE][log]\n\n[log]: report.md", True),
+        ("[log]: report.md TASK_COMPLETE", True),
         ("[log](TASK_COMPLETE.md) Done. TASK_COMPLETE", True),
         ("[log](not-ready) TASK_COMPLETE", True),
         ("TASK_[COMPLETE](report.md)", False),
