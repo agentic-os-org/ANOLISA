@@ -999,10 +999,15 @@ def l4_snapshot(tmp_path, run_id=None):
     return root
 
 
-def score_l4_snapshot(root, resolved):
+def score_l4_snapshot(root, resolved, unresolved=None, empty_patch=None):
     arm = root / "out/repeat-1/arm-b"
     evaluation = root / "eval/repeat-1-arm-b"
-    save(evaluation / "evaluate/model.run.json", {"resolved_ids": resolved})
+    doc = {"resolved_ids": resolved}
+    if unresolved is not None:
+        doc["unresolved_ids"] = unresolved
+    if empty_patch is not None:
+        doc["empty_patch_ids"] = empty_patch
+    save(evaluation / "evaluate/model.run.json", doc)
     (evaluation / ".eval-complete").write_text(
         digest((arm / "run/preds.json").read_text()) + " run\n"
     )
@@ -1150,7 +1155,7 @@ def test_conflicting_l4_scores_are_not_order_dependent(tmp_path):
     second = tmp_path / "second"
     shutil.copytree(first, second)
     score_l4_snapshot(first, ["fixture"])
-    score_l4_snapshot(second, [])
+    score_l4_snapshot(second, [], unresolved=["fixture"])
     for paths in ((first, second), (second, first)):
         with pytest.raises(ReportError, match="评分.*不一致"):
             combine(load(paths[0]) + load(paths[1]))
@@ -2120,8 +2125,11 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
         unscored = tmp_path / "unscored"
         shutil.copytree(first, unscored)
         inputs = ["--l4", str(unscored)]
-    score_l4_snapshot(first, ids[:2])
-    score_l4_snapshot(second, ids[1:] if conflict else list(reversed(ids[:2])))
+    score_l4_snapshot(first, ids[:2], unresolved=[ids[2]])
+    if conflict:
+        score_l4_snapshot(second, ids[1:], unresolved=[ids[0]])
+    else:
+        score_l4_snapshot(second, list(reversed(ids[:2])), unresolved=[ids[2]])
 
     for left, right in ((first, second), (second, first)):
         options = parser().parse_args(
@@ -2403,7 +2411,7 @@ def test_l4_object_prediction_uses_nested_instance_id_for_error_ids(tmp_path):
 
     save(
         evaluation / "evaluate/model.run.json",
-        {"resolved_ids": ["task-b"], "error_ids": []},
+        {"resolved_ids": ["task-b"], "unresolved_ids": ["task-a"], "error_ids": []},
     )
     rows = load(root)
     assert rows[0].task["resolved"] == 1
@@ -2452,7 +2460,7 @@ def test_l4_list_prediction_error_ids_and_null_error_ids(tmp_path):
 
     save(
         evaluation / "evaluate/model.run.json",
-        {"resolved_ids": ["task-a"], "error_ids": None},
+        {"resolved_ids": ["task-a"], "unresolved_ids": ["task-b"], "error_ids": None},
     )
     rows = load(root)
     assert rows[0].task["resolved"] == 1
@@ -2495,3 +2503,247 @@ def test_l4_conflicting_resolved_and_error_ids_raise(tmp_path):
 
     with pytest.raises(ReportError, match="error_ids 冲突"):
         load(root)
+
+
+def test_l4_submitted_patch_omitted_from_verdicts_is_unscored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    score_l4_snapshot(root, ["task-one"], unresolved=["task-two"])
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["selected"] == 3
+    assert rows[0].task["submitted"] == 3
+    assert rows[0].task["resolved"] is None
+    assert rows[0].task["status"] == "unscored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "33.3%" not in text
+    assert "官方已评分" not in text
+    assert "未评分" in text
+    assert "未完成评分不发布解决率" in text
+    assert "已提交补丁缺少评分判定：task-three" in text
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"unresolved_ids": ["task-two", "task-three"]},
+        {"unresolved_ids": ["task-two"], "empty_patch_ids": ["task-three"]},
+        {"unresolved_ids": ["task-two"], "empty_patch_ids": ["task-three"], "error_ids": []},
+    ],
+)
+def test_l4_submitted_patches_covered_by_unresolved_and_empty_patch_are_scored(tmp_path, extra):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(evaluation / "evaluate/model.run.json", {"resolved_ids": ["task-one"], **extra})
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["status"] == "scored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "33.3%" in text
+    assert "官方已评分" in text
+
+
+def test_l4_unsubmitted_missing_task_does_not_block_submitted_verdicts(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two", "task-timeout"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(
+        arm / "run/preds.json",
+        {iid: {"model_patch": "patch"} for iid in ["task-one", "task-two"]},
+    )
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    score_l4_snapshot(root, ["task-one"], unresolved=["task-two"])
+    rows = load(root)
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["status"] == "scored"
+
+
+@pytest.mark.parametrize(
+    ("doc", "match"),
+    [
+        ({"resolved_ids": ["fixture"], "unresolved_ids": "fixture"}, "unresolved_ids"),
+        ({"resolved_ids": ["fixture"], "unresolved_ids": [1]}, "unresolved_ids"),
+        ({"resolved_ids": ["fixture"], "unresolved_ids": ["fixture", "fixture"]}, "unresolved_ids"),
+        ({"resolved_ids": ["fixture"], "unresolved_ids": ["outside"]}, "unresolved_ids"),
+        ({"resolved_ids": ["fixture"], "empty_patch_ids": "fixture"}, "empty_patch_ids"),
+        ({"resolved_ids": ["fixture"], "empty_patch_ids": ["outside"]}, "empty_patch_ids"),
+        ({"resolved_ids": ["fixture"], "unresolved_ids": ["fixture"]}, "unresolved_ids 冲突"),
+        ({"resolved_ids": ["fixture"], "empty_patch_ids": ["fixture"]}, "empty_patch_ids 冲突"),
+        (
+            {
+                "resolved_ids": [],
+                "unresolved_ids": ["fixture"],
+                "empty_patch_ids": ["fixture"],
+            },
+            "empty_patch_ids 冲突",
+        ),
+    ],
+)
+def test_l4_validates_unresolved_and_empty_patch_verdict_fields(tmp_path, doc, match):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    evaluation = root / "eval/repeat-1-arm-b"
+    save(evaluation / "evaluate/model.run.json", doc)
+    (evaluation / ".eval-complete").write_text(
+        digest((arm / "run/preds.json").read_text()) + " run\n"
+    )
+    with pytest.raises(ReportError, match=match):
+        load(root)
+
+
+def test_l4_out_of_selection_prediction_does_not_invalidate_complete_selected_verdicts(
+    tmp_path,
+):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    save(
+        arm / "selection.json",
+        {"instance_ids": ["task-a", "task-b"], "attempt_complete": True},
+    )
+    save(
+        arm / "run/preds.json",
+        {
+            "task-a": {"model_patch": "patch-a"},
+            "task-b": {"model_patch": "patch-b"},
+            "task-extra": {"model_patch": "patch-extra"},
+        },
+    )
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ["task-a", "task-b"]
+            }
+        },
+    )
+    score_l4_snapshot(root, ["task-a"], unresolved=["task-b"])
+    rows = load(root)
+    assert len(rows) == 1
+    assert rows[0].task["status"] == "scored"
+    assert rows[0].task["resolved"] == 1
+    assert rows[0].task["selected"] == 2
+    assert rows[0].task["submitted"] == 3
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "50.0%" in text
+    assert "官方已评分" in text
+
+
+@pytest.mark.parametrize("reverse_order", [False, True], ids=["unscored-first", "scored-first"])
+def test_l4_combine_clears_missing_verdict_detail_note_when_scored(
+    tmp_path, reverse_order
+):
+    from reportgen.l4 import load
+    from reportgen.model import combine
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["task-one", "task-two"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    save(
+        arm / "report.json",
+        {
+            "instances": {
+                iid: {
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 1,
+                    "requests": 1,
+                }
+                for iid in ids
+            }
+        },
+    )
+    score_l4_snapshot(root, ["task-one"])
+    unscored_row = load(root)[0]
+    assert unscored_row.task["status"] == "unscored"
+    assert "已提交补丁缺少评分判定：task-two" in unscored_row.notes
+
+    score_l4_snapshot(root, ["task-one"], unresolved=["task-two"])
+    scored_row = load(root)[0]
+    assert scored_row.task["status"] == "scored"
+
+    pair = [scored_row, unscored_row] if reverse_order else [unscored_row, scored_row]
+    merged = combine(pair)
+    assert len(merged) == 1
+    assert merged[0].task["status"] == "scored"
+    assert "选定任务保留在分母清单中；未完成评分不发布解决率" not in merged[0].notes
+    assert all(
+        not (isinstance(n, str) and n.startswith("已提交补丁缺少评分判定："))
+        for n in merged[0].notes
+    )

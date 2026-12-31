@@ -171,6 +171,10 @@ def combine(rows):
                         note
                         for note in existing.notes
                         if note != "选定任务保留在分母清单中；未完成评分不发布解决率"
+                        and not (
+                            isinstance(note, str)
+                            and note.startswith("已提交补丁缺少评分判定：")
+                        )
                     ]
     windows = {}
     for row in grouped.values():

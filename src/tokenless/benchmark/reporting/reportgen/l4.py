@@ -78,49 +78,90 @@ def read_predictions(path):
     return submitted, hashlib.sha256(raw).hexdigest()
 
 
-def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
+def _validated_id_list(report, key):
+    values = report.get(key)
+    if values is None:
+        return []
+    if (
+        not isinstance(values, list)
+        or not all(isinstance(iid, str) and iid for iid in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ReportError(f"L4 评分报告 {key} 格式错误")
+    return values
+
+
+def _verified_score_with_note(root, repeat, arm, selected, submitted, predictions_hash):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
     if not marker.is_file() or predictions_hash is None:
-        return None
+        return None, None
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
         or completed[0] != predictions_hash
     ):
-        return None
+        return None, None
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
     report = read_json(matches[0])
+    if selected is None:
+        raise ReportError("L4 选定任务集缺失")
     resolved = report.get("resolved_ids")
     if (
         not isinstance(resolved, list)
         or not all(isinstance(iid, str) and iid for iid in resolved)
         or len(set(resolved)) != len(resolved)
-        or selected is None
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
     if not set(resolved) <= submitted:
-        if selected is not None and not submitted <= selected:
+        if not submitted <= selected:
             raise ReportError("L4 predictions 包含选定任务集之外的任务")
         raise ReportError("L4 评分将未提交预测的任务标记为已解决")
-    error_ids = report.get("error_ids") or []
-    if (
-        not isinstance(error_ids, list)
-        or not all(isinstance(iid, str) and iid for iid in error_ids)
-        or len(set(error_ids)) != len(error_ids)
-    ):
-        raise ReportError("L4 评分报告 error_ids 格式错误")
-    if not set(error_ids) <= selected:
+    unresolved_ids = _validated_id_list(report, "unresolved_ids")
+    unresolved_set = set(unresolved_ids)
+    if not unresolved_set <= selected:
+        raise ReportError("L4 评分报告 unresolved_ids 与选定任务集不一致")
+    empty_patch_ids = _validated_id_list(report, "empty_patch_ids")
+    empty_patch_set = set(empty_patch_ids)
+    if not empty_patch_set <= selected:
+        raise ReportError("L4 评分报告 empty_patch_ids 与选定任务集不一致")
+    error_ids = _validated_id_list(report, "error_ids")
+    error_set = set(error_ids)
+    if not error_set <= selected:
         raise ReportError("L4 评分报告 error_ids 与选定任务集不一致")
-    if set(error_ids) & set(resolved):
+    resolved_set = set(resolved)
+    if error_set & resolved_set:
         raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突")
-    if set(error_ids) & submitted:
-        return None
-    return sorted(resolved)
+    if resolved_set & unresolved_set:
+        raise ReportError("L4 评分报告 resolved_ids 与 unresolved_ids 冲突")
+    if resolved_set & empty_patch_set:
+        raise ReportError("L4 评分报告 resolved_ids 与 empty_patch_ids 冲突")
+    if unresolved_set & empty_patch_set:
+        raise ReportError("L4 评分报告 unresolved_ids 与 empty_patch_ids 冲突")
+    submitted_selected = submitted & selected
+    if error_set & submitted_selected:
+        return None, None
+    verdicted = resolved_set | unresolved_set | empty_patch_set
+    missing_verdict_ids = sorted(submitted_selected - verdicted)
+    if missing_verdict_ids:
+        return None, f"已提交补丁缺少评分判定：{', '.join(missing_verdict_ids)}"
+    return sorted(resolved), None
+
+
+_LAST_UNSCORED_DETAIL: str | None = None
+
+
+def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
+    global _LAST_UNSCORED_DETAIL
+    resolved, detail = _verified_score_with_note(
+        root, repeat, arm, selected, submitted, predictions_hash
+    )
+    _LAST_UNSCORED_DETAIL = detail
+    return resolved
 
 
 def usage(arm, selected=None):
@@ -240,9 +281,12 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 submitted_ids, predictions_hash = read_predictions(preds)
+                global _LAST_UNSCORED_DETAIL
+                _LAST_UNSCORED_DETAIL = None
                 resolved_ids = verified_score(
                     root, repeat, arm, selected, submitted_ids, predictions_hash
                 )
+                unscored_detail = _LAST_UNSCORED_DETAIL
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(submitted_ids) if predictions_hash is not None or finished else None
                 no_predictions = finished and submitted == 0
@@ -330,5 +374,7 @@ def load(path, input_index=1):
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":
                     row.notes.append("选定任务保留在分母清单中；未完成评分不发布解决率")
+                    if unscored_detail is not None:
+                        row.notes.append(unscored_detail)
                 rows.append(row)
     return rows
