@@ -275,3 +275,35 @@ def test_escaped_non_bmp_unicode_followup_stays_within_echo_budget(
     asyncio.run(agent2.run("Task: check", SimpleNamespace(exec=execute), context))
     assert len(prompts) == 2
     assert prompts[1].endswith("or say TASK_COMPLETE if done.")
+
+
+@pytest.mark.parametrize("stream", ["STDOUT", "STDERR"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_repeated_prompt_on_one_stream_fits_the_next_turn(
+    runner: Any, stream: str, mixed: bool
+) -> None:
+    cap = 4096
+    agent = runner.OpenClawExternalAgent(
+        extra_env={f"OPENCLAW_MAX_{stream}_BYTES": str(cap)}
+    )
+
+    def output(prompt: str) -> str:
+        meta = {"finalPromptText": prompt}
+        log = json.dumps({"level": "debug", "meta": meta}, ensure_ascii=False)
+        reply = json.dumps(
+            {"payloads": [{"text": "ok"}], "meta": meta}, ensure_ascii=mixed
+        )
+        return log + "\n" + reply
+
+    data = output("collect 页")
+    streams = (data, "") if stream == "STDOUT" else ("", data)
+    reply = agent._parse_openclaw_response(*streams)
+    budget = agent._echo_budget(reply, *streams)
+    results = [
+        {"command": "cat report", "returncode": 0, "stdout": "页" * 2000, "stderr": ""}
+    ]
+    feedback = agent._build_followup_instruction(results, echo_budget=budget)
+
+    assert "Command: cat report" in feedback
+    assert len(output(feedback).encode()) <= cap
+    assert budget == ((cap - len(output("").encode())) * 7 // 16, mixed)
