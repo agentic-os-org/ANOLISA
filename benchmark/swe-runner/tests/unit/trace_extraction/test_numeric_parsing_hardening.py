@@ -16,11 +16,12 @@ import pytest
 
 from swe_runner.run.io.run_metadata import _safe_int as metadata_safe_int
 from swe_runner.run.io.run_metadata import merge_run_metadata
-from swe_runner.trace_extraction.helpers import _safe_int
+from swe_runner.trace_extraction.helpers import _safe_int, add_finite_float
 from swe_runner.trace_extraction.openclaw_jsonl import (
     _normalize_usage,
     _usage_float,
     _usage_int,
+    reconstruct_openclaw_jsonl_session,
 )
 
 
@@ -55,6 +56,40 @@ def test_negative_turn_cannot_reduce_session_usage(tmp_path: Path, invalid: floa
     assert trace["total_cache_read_tokens"] == 4
     assert trace["total_reported_tokens"] == 27
     assert trace["steps"][1]["input_tokens"] == 8
+
+
+def test_add_finite_float_returns_none_after_overflow() -> None:
+    assert add_finite_float(1e308, 1e308) is None
+    assert add_finite_float(None, 1.0) is None
+    assert add_finite_float(0.5, 0.25) == 0.75
+
+
+def test_total_cost_overflow_keeps_steps_and_strict_json(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    lines = [
+        {"type": "message", "usage": {"cost": 1e308}, "message": {"role": "assistant", "usage": {}}},
+        {"type": "message", "usage": {"estimatedCost": 1e308}, "message": {"role": "assistant", "usage": {}}},
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_cost"] is None
+    assert [step["cost"] for step in trace["steps"]] == [1e308, 1e308]
+    json.dumps(trace, allow_nan=False)
+
+
+def test_finite_total_cost_still_accumulates(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    lines = [
+        {"type": "message", "usage": {"cost": 0.25}, "message": {"role": "assistant", "usage": {}}},
+        {"type": "message", "usage": {"estimatedCost": 0.5}, "message": {"role": "assistant", "usage": {}}},
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_cost"] == 0.75
 
 
 def test_usage_int_bool_falls_through_to_next_alias() -> None:
