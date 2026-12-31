@@ -442,15 +442,39 @@ def _silence_stdout():
         pass
 
 
+def _report_stdout_failure(error):
+    """Report a failed stdout write and keep shutdown from raising again."""
+    sys.stderr.write("error: cannot write heartbeat report: %s\n" % error)
+    _silence_stdout()
+    return 1
+
+
 def _write_report(lines):
     """Write the report, turning a closed stdout into a reported failure."""
     try:
         print("\n".join(lines), flush=True)
     except OSError as exc:
-        sys.stderr.write("error: cannot write heartbeat report: %s\n" % exc)
-        _silence_stdout()
+        _report_stdout_failure(exc)
         return False
     return True
+
+
+def _run_cli(argv=None):
+    """Run main() and report closed or failed stdout writes with status 1."""
+    try:
+        code = main(argv)
+    except BrokenPipeError as exc:
+        return _report_stdout_failure(exc)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            raise
+        code = 0
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except OSError as exc:
+            return _report_stdout_failure(exc)
+    return code
 
 
 def main(argv=None):
@@ -508,4 +532,4 @@ if __name__ == "__main__":
     # turn a healthy heartbeat into a failed check or hide the diagnosis.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
-    sys.exit(main())
+    sys.exit(_run_cli())
