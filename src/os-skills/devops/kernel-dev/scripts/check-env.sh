@@ -26,12 +26,57 @@ echo "  Kernel Development Environment Check"
 echo "========================================"
 echo ""
 
-# Detect architecture
-ARCH=$(uname -m)
-
 # shellcheck source-path=SCRIPTDIR source=packages.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
-KERNEL_VER=$(require_kernel_release)
+
+is_valid_host_arch() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+is_valid_kernel_release() {
+    local value="$1"
+    local LC_ALL=C
+    if declare -F is_valid_kernel_ver >/dev/null 2>&1; then
+        is_valid_kernel_ver "$value"
+        return
+    fi
+    [ -n "$value" ] || return 1
+    case "$value" in
+        .|..|-*) return 1 ;;
+    esac
+    [[ "$value" =~ ^[A-Za-z0-9._+-]+$ ]]
+}
+
+# Detect architecture
+if ! ARCH=$(LC_ALL=C uname -m 2>/dev/null && printf '.'); then
+    echo "Error: failed to detect host architecture (uname -m failed)." >&2
+    exit 1
+fi
+ARCH="${ARCH%.}"
+case "$ARCH" in
+    *$'\n') ARCH="${ARCH%$'\n'}" ;;
+esac
+ARCH="${ARCH%$'\r'}"
+if ! is_valid_host_arch "$ARCH"; then
+    printf 'Error: invalid host architecture from uname -m: %q\n' "$ARCH" >&2
+    exit 1
+fi
+
+if ! KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null && printf '.'); then
+    echo "Error: failed to detect running kernel version (uname -r failed)." >&2
+    exit 1
+fi
+KERNEL_VER="${KERNEL_VER%.}"
+case "$KERNEL_VER" in
+    *$'\n') KERNEL_VER="${KERNEL_VER%$'\n'}" ;;
+esac
+KERNEL_VER="${KERNEL_VER%$'\r'}"
+if ! is_valid_kernel_release "$KERNEL_VER"; then
+    printf 'Error: invalid running kernel version from uname -r: %q\n' "$KERNEL_VER" >&2
+    exit 1
+fi
 
 echo "System Information:"
 echo "  Architecture: $ARCH"

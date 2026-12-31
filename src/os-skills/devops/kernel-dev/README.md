@@ -71,6 +71,8 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 | `scripts/build-kernel.sh` | 内核编译自动化（SRPM/Upstream） | 编译/安装内核 |
 | `scripts/test-module.sh` | 自动化测试内核模块（解析示例 `DEVICE_NAME`/`PROC_NAME` 条目） | 加载/卸载示例模块 |
 
+`check-env.sh` 会在查询软件包前校验 `uname -m`/`uname -r` 探测是否成功以及输出是否为合法的单行标记；探测失败或输出含多行/控制字符时立即报错退出，详见 [references/check-env-probes.md](references/check-env-probes.md)。
+
 ## 支持的 Module 类型
 
 - **basic** - 基础模块（Hello World）

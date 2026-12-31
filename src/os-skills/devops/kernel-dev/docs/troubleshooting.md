@@ -262,6 +262,32 @@ sudo ./scripts/build-kernel.sh upstream 6.12.9 4 defconfig
 # or: tinyconfig / current
 ```
 
+### Issue 13: check-env Reports a Failed uname Probe
+
+**Error:**
+```
+Error: failed to detect host architecture (uname -m failed).
+```
+```
+Error: invalid host architecture from uname -m: ...
+```
+```
+Error: failed to detect running kernel version (uname -r failed).
+```
+```
+Error: invalid running kernel version from uname -r: ...
+```
+
+**Cause:** `uname` is missing, exits non-zero, or returns an empty, multi-line, whitespace, or control-character value (for example a wrapper script with extra output). `check-env.sh` validates both probes before querying packages or printing `All dependencies are installed!`.
+
+**Solution:** Make sure the real `uname` binary is available on `PATH` and returns one valid line for `uname -m` and `uname -r`:
+```bash
+uname -m
+uname -r
+```
+
+See [references/check-env-probes.md](../references/check-env-probes.md) for the accepted formats and diagnostics.
+
 ## Performance Comparison
 
 | Method | Time (8 cores) | Time (4 cores) | Disk Usage |
