@@ -20,7 +20,10 @@ import sys
 import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from .path_safety import validate_windows_path_component
+try:
+    from .path_safety import validate_windows_path_component
+except ImportError:  # direct-script execution imports sibling modules top-level
+    from path_safety import validate_windows_path_component
 
 
 def has_control_chars(text: str) -> bool:
