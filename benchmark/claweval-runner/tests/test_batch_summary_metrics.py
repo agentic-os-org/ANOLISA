@@ -453,6 +453,39 @@ def test_omitted_failed_trials_stay_out_of_the_score_denominator(tmp_path, monke
         _check(tmp_path, module, [{"task_id": "A", "error": None}], dict(summary, errored=1))
 
 
+@pytest.mark.parametrize("grade", [{"avg_score": 0.4}, {"avg_passed": True}])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_single_attempt_error_needs_an_ungraded_task(tmp_path, monkeypatch, grade, reverse):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", **grade}, {"task_id": "B", "trials": [], "error": None}]
+    if reverse:
+        data.reverse()
+    summary = {"trials_per_task": 1, "trial_score_sum": "fsum", "errored": 1}
+    with pytest.raises(ValueError, match="errored"):
+        _check(tmp_path, module, data, summary)
+    # A different archived task can account for the error.
+    _check(tmp_path, module, [*data, {"task_id": "C"}], summary)
+    # A retry can produce a grade even if another attempt failed.
+    _check(tmp_path, module, data, dict(summary, trials_per_task=2))
+    _check(tmp_path, module, data, {"trials_per_task": 1, "errored": 1})
+
+
+@pytest.mark.parametrize("grade", [{}, {"avg_score": 0.0, "avg_passed": False}])
+def test_single_attempt_error_excludes_an_archived_score(tmp_path, monkeypatch, grade):
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", **grade},
+        {"task_id": "B", "trials": [{"error": None, "task_score": 0.8}]},
+        {"task_id": "C", "trials": [{"error": "timeout", "task_score": 0}]},
+    ]
+    summary = {"trials_per_task": 1, "trial_score_sum": "fsum", "errored": 2}
+    _check(tmp_path, module, data, dict(summary, avg_score=0.8))
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, dict(summary, avg_score=0.4))
+    # With just the known timeout, A may still have a score of zero.
+    _check(tmp_path, module, data, dict(summary, errored=1, avg_score=0.4))
+
+
 def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     summary = {"trials_per_task": 10**310, "mean_pass_at_1": 0.5}

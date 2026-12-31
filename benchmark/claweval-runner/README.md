@@ -2128,8 +2128,13 @@ omits trial rows or their `error` fields. The task counts once toward
 `errored` and has zero passes. Its attempts stay in the pass rate
 denominator, but the task contributes no score to the batch average.
 If a trial with no `error` field claims a pass, resolve the conflict with
-the task error before exporting. A batch error count alone does not
-imply that every attempt failed.
+the task error before exporting. With retries, a batch error count alone
+does not imply that every attempt failed.
+
+With one attempt per task, each remaining error must belong to an
+archived task without a nonzero grade, a pass or a cleared
+error. If this accounts for all missing rows, the analyzer checks the
+batch average using the remaining non-error scores.
 
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still

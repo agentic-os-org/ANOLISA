@@ -556,14 +556,17 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             _check_task_grades(data)
         observed, archived = [], []
         archived_errors = 0
+        single_attempt = check_estimates and k == 1
         for task in data:
             bounds_for_task = _task_pass_bounds(task, k, check_estimates=check_estimates)
-            # Only tasks whose error status is unknown can absorb additional
-            # errors. For a single attempt even a cleared task error is decisive.
+            # An error on the only attempt gives a zero grade and no pass.
+            # With retries an errored task can still earn a nonzero grade.
             if not task.get("trials") and check_estimates and task.get("error"):
                 archived_errors += 1
                 observed.append(bounds_for_task)
-            elif task.get("trials") or (check_estimates and k == 1 and "error" in task):
+            elif task.get("trials") or (single_attempt and (
+                "error" in task or task.get("avg_passed") or task.get("avg_score") not in (None, 0)
+            )):
                 observed.append(bounds_for_task)
             else:
                 archived.append(bounds_for_task)
@@ -571,6 +574,10 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         check("errored", errors, errors + len(archived))
         extra_errored = reported_errored - errors if reported_errored is not None else 0
         bounds = observed + _missing_trial_bounds(archived, k, extra_errored)
+        if single_attempt:
+            # Each remaining error accounts for one missing, scoreless row.
+            # The average check still requires every other row and score.
+            archived_errors += extra_errored
         minimum = [low for low, _ in bounds]
         maximum = [high for _, high in bounds]
         pass_at_key = f"pass_at_{k}"
