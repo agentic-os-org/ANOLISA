@@ -1,7 +1,7 @@
 //! Sanitized, versioned diagnostic bundle export for production troubleshooting.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -419,74 +419,10 @@ where
 }
 
 #[cfg(unix)]
-struct OpenedSource {
-    name: String,
-    file: File,
-    metadata: fs::Metadata,
-}
+mod truncation;
 
 #[cfg(unix)]
-fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
-    let file_len = source.metadata.len();
-    let truncated = file_len > MAX_SOURCE_BYTES;
-    let bytes = if truncated {
-        let tail_start = file_len - MAX_SOURCE_BYTES;
-        let read_start = tail_start.saturating_sub(TRUNCATION_LINE_LOOKBACK_BYTES);
-        let read_len = file_len - read_start;
-        source.file.seek(SeekFrom::Start(read_start))?;
-        let mut window = Vec::with_capacity(read_len as usize);
-        source.file.take(read_len).read_to_end(&mut window)?;
-        // Metadata can go stale between stat and read (for example on log
-        // rotation), so never slice past the bytes actually read.
-        let cut = (tail_start - read_start) as usize;
-        let cut = cut.min(window.len());
-        // Start at the beginning of the line containing the cut so a marker
-        // whose BEGIN line straddles the truncation boundary is still visible
-        // to the redactor. If read_start is 0 the whole prefix is one line and
-        // is kept; if the lookback starts mid-file without a newline, keep a
-        // straddling BEGIN marker when present and otherwise fall back to the
-        // exact tail.
-        let start = if cut == 0 {
-            0
-        } else {
-            match window[..cut].iter().rposition(|byte| *byte == b'\n') {
-                Some(index) => index + 1,
-                None if read_start == 0 => 0,
-                None => last_begin_marker_before(&window[..cut]).unwrap_or(cut),
-            }
-        };
-        window.split_off(start)
-    } else {
-        source.file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::with_capacity(file_len as usize);
-        source.file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
-        bytes
-    };
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(CollectedFile {
-        path: source.name,
-        modified_at_ms: source.metadata.modified().ok().map(system_time_ms),
-        content: redact(&content),
-        truncated,
-    })
-}
-
-#[cfg(unix)]
-fn last_begin_marker_before(bytes: &[u8]) -> Option<usize> {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    let search_start = bytes.len().saturating_sub(256);
-    (search_start..bytes.len()).find(|&index| {
-        let tail = &bytes[index..];
-        if !tail.starts_with(b"-") {
-            return false;
-        }
-        if tail.len() <= BEGIN.len() {
-            BEGIN.starts_with(tail)
-        } else {
-            tail.starts_with(BEGIN)
-        }
-    })
-}
+use truncation::{read_opened_source, OpenedSource};
 
 fn contains_any(value: &str, needles: &[&str]) -> bool {
     let value = value.to_ascii_lowercase();
