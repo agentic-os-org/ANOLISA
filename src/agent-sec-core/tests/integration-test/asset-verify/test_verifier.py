@@ -32,6 +32,7 @@ from agent_sec_cli.asset_verify.errors import (
     ErrUnexpectedFile,
 )
 from agent_sec_cli.asset_verify.verifier import (
+    collect_signed_file_paths,
     compute_file_hash,
     load_config,
     load_trusted_keys,
@@ -119,6 +120,143 @@ class TestVerifyManifestHashes(unittest.TestCase):
 
         manifest = {"files": [{"path": "main.py", "hash": self.file_hash}]}
         verify_manifest_hashes(self.tmpdir, manifest, "test_skill")
+
+
+class TestSymlinkRejection(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.skill_dir = os.path.join(self.tmpdir, "test_skill")
+        self.outside_dir = os.path.join(self.tmpdir, "outside")
+        os.makedirs(self.skill_dir)
+        os.makedirs(self.outside_dir)
+
+        self.main_file = os.path.join(self.skill_dir, "main.py")
+        with open(self.main_file, "w") as f:
+            f.write("print('hello')")
+        self.file_hash = compute_file_hash(self.main_file)
+        self.manifest = {
+            "version": "0.1",
+            "skill_name": "test_skill",
+            "algorithm": "SHA256",
+            "files": [{"path": "main.py", "hash": self.file_hash}],
+        }
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir)
+
+    def test_unlisted_file_symlink_is_rejected(self):
+        outside_file = os.path.join(self.outside_dir, "helper.py")
+        with open(outside_file, "w") as f:
+            f.write("print('outside')")
+        os.symlink(outside_file, os.path.join(self.skill_dir, "helper.py"))
+
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+        self.assertIn("'helper.py'", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, 14)
+
+    def test_dangling_symlink_is_rejected(self):
+        os.symlink("/nonexistent/target", os.path.join(self.skill_dir, "dangling.py"))
+
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+        self.assertIn("'dangling.py'", str(ctx.exception))
+
+    def test_directory_symlink_is_rejected_without_traversal(self):
+        linked_dir = os.path.join(self.outside_dir, "references")
+        os.makedirs(linked_dir)
+        with open(os.path.join(linked_dir, "a.md"), "w") as f:
+            f.write("outside")
+        os.symlink(linked_dir, os.path.join(self.skill_dir, "references"))
+
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+        self.assertIn("'references'", str(ctx.exception))
+
+    def test_empty_linked_directory_reports_link_path(self):
+        linked_dir = os.path.join(self.outside_dir, "empty")
+        os.makedirs(linked_dir)
+        os.symlink(linked_dir, os.path.join(self.skill_dir, "references"))
+
+        with self.assertRaises(ErrUnexpectedFile) as ctx:
+            verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+        self.assertIn("Unsigned file 'references' present", str(ctx.exception))
+
+    def test_signed_file_replaced_by_symlink_is_rejected(self):
+        outside_copy = os.path.join(self.outside_dir, "main.py")
+        with open(outside_copy, "w") as f:
+            f.write("print('hello')")
+        os.unlink(self.main_file)
+        os.symlink(outside_copy, self.main_file)
+
+        with self.assertRaises(ErrHashMismatch) as ctx:
+            verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+        self.assertIn("SYMLINK", str(ctx.exception))
+
+    def test_signed_parent_directory_replaced_by_symlink_is_rejected(self):
+        references = os.path.join(self.skill_dir, "references")
+        os.makedirs(references)
+        with open(os.path.join(references, "a.md"), "w") as f:
+            f.write("reference")
+        manifest = {
+            "version": "0.1",
+            "skill_name": "test_skill",
+            "algorithm": "SHA256",
+            "files": [
+                {"path": "main.py", "hash": self.file_hash},
+                {
+                    "path": "references/a.md",
+                    "hash": compute_file_hash(os.path.join(references, "a.md")),
+                },
+            ],
+        }
+
+        outside_references = os.path.join(self.outside_dir, "references")
+        shutil.move(references, outside_references)
+        os.symlink(outside_references, references)
+
+        with self.assertRaises(ErrHashMismatch) as ctx:
+            verify_manifest_hashes(self.skill_dir, manifest, "test_skill")
+        self.assertIn("SYMLINK", str(ctx.exception))
+
+    def test_hidden_symlinks_are_ignored(self):
+        os.symlink("/nonexistent/hidden", os.path.join(self.skill_dir, ".hidden-link"))
+        os.symlink(self.outside_dir, os.path.join(self.skill_dir, ".hidden-dir"))
+
+        verify_manifest_hashes(self.skill_dir, self.manifest, "test_skill")
+
+    def test_collect_signed_file_paths_includes_visible_links_only(self):
+        outside_file = os.path.join(self.outside_dir, "file.py")
+        with open(outside_file, "w") as f:
+            f.write("outside")
+        linked_dir = os.path.join(self.outside_dir, "dir")
+        os.makedirs(linked_dir)
+        os.symlink(outside_file, os.path.join(self.skill_dir, "link.py"))
+        os.symlink(linked_dir, os.path.join(self.skill_dir, "linkdir"))
+        os.symlink(outside_file, os.path.join(self.skill_dir, ".hidden.py"))
+
+        collected = collect_signed_file_paths(self.skill_dir)
+
+        self.assertEqual(collected, {"main.py", "link.py", "linkdir"})
+
+    def test_collect_signed_file_paths_skips_lstat_errors(self):
+        ghost = os.path.join(self.skill_dir, "ghost.py")
+        with open(ghost, "w") as f:
+            f.write("x")
+        real_lstat = os.lstat
+
+        def failing_lstat(path, *args, **kwargs):
+            if os.path.basename(path) == "ghost.py":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch(
+            "agent_sec_cli.asset_verify.verifier.os.lstat",
+            side_effect=failing_lstat,
+        ):
+            collected = collect_signed_file_paths(self.skill_dir)
+
+        self.assertEqual(collected, {"main.py"})
 
 
 class TestVerifySkill(unittest.TestCase):

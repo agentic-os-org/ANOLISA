@@ -7,7 +7,9 @@
 > [Skill Ledger](skill-ledger.md) 的 Ed25519 签名。
 
 资产验证用于检查 Skill 目录的分发完整性。它会验证 GPG 签名的 manifest，检查每个
-manifest 条目的 SHA-256 摘要，并拒绝 manifest 未覆盖的额外非隐藏普通文件。
+manifest 条目的 SHA-256 摘要，并拒绝 manifest 未覆盖的额外非隐藏普通文件。所提供的
+Skill 根目录下的非隐藏符号链接会作为未签名条目被拒绝；manifest 条目自身或其在所提供
+Skill 根目录下的父目录为符号链接时，会以 `<SYMLINK>` 拒绝。
 
 该命令验证发布或部署签名。它不同于 [Skill Ledger](skill-ledger.md)：后者使用 Ed25519
 签名维护本地运行时历史。
@@ -48,8 +50,14 @@ agent-sec-cli verify --skill /path/to/skill
 | `.skill-meta/.skill.sig` | `Manifest.json` 的 GPG 分离签名 |
 
 verifier 从包内 `agent_sec_cli/asset_verify/trusted-keys/` 目录加载受信 `.asc` 公钥。
-manifest 或签名缺失、签名不受信或无效、manifest 条目缺失或被修改，以及出现额外未签名的
-普通文件，都会使该候选验证失败。
+manifest 或签名缺失、签名不受信或无效、manifest 条目缺失或被修改、所提供 Skill 根目录
+下出现非隐藏的文件、悬空或目录符号链接、manifest 路径本身或其在该根目录下的父目录包含
+符号链接，以及出现额外未签名的非隐藏普通文件，都会使该候选验证失败。
+
+符号链接检查适用于所提供的 Skill 根目录之下、名称不以 `.` 开头的条目。隐藏文件和目录
+（包括 `.skill-meta`）从不参与签名或校验，因此隐藏名称的符号链接会被忽略。使用 `--skill`
+指定一个本身为符号链接的 Skill 目录时，验证会跟随该所提供的根目录而不会拒绝它；批量
+发现会跳过悬空的根条目。验证只读取执行时的文件系统状态，不防护运行期间的并发替换。
 
 ## 默认发现根目录
 
@@ -114,7 +122,10 @@ tools/sign-skill.sh /path/to/skill --force
 - `no_candidates`：检查 Skill 是否安装在两个默认根目录中；自定义位置请传入 `--skill`。
 - `ERR_MANIFEST_MISSING` 或 `ERR_SIG_MISSING`：被发现的目录是候选，但未使用资产验证格式签名。
 - `ERR_SIG_INVALID`：确认签名公钥已安装到包内 `trusted-keys/` 目录；manifest 变化后需重新签名。
-- `ERR_HASH_MISMATCH` 或 `ERR_UNEXPECTED_FILE`：检查 Skill 内容，然后恢复已签名发布版本，
-  或对已审查的内容有意重新签名。
+- `ERR_HASH_MISMATCH` 或 `ERR_UNEXPECTED_FILE`：检查 Skill 中是否有被修改或新增的文件以及
+  符号链接。报告为 `<SYMLINK>` 的 manifest 条目，以及作为未签名文件报告的符号链接，不能
+  只靠重新签名修复，因为 `tools/sign-skill.sh` 不会签名符号链接。请移除符号链接，或替换
+  为已审阅的真实文件或目录内容，再重新生成 manifest 和签名并再次验证。对于其他发现，则
+  恢复已签名发布版本，或对已审查的内容有意重新签名。
 - outcome 产生前的操作错误：检查 `config.conf`、受信密钥目录，以及每个现存发现根路径的
   类型和权限。
