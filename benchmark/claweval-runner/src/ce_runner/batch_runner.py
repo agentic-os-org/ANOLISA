@@ -80,6 +80,7 @@ from .preflight import (
 )
 from .redaction import redact_url
 from .sandbox import (
+    _atomic_write_json,
     _read_local_grader_file,
     attach_local_grader_files,
     collect_env_snapshot,
@@ -96,6 +97,12 @@ from .user_agent_config import (
 )
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _save_audit_snapshot(trace_dir: str, snapshot_stem: str, audit: dict) -> str:
+    audit_path = Path(trace_dir) / "audit_snapshots" / f"{snapshot_stem}.json"
+    _atomic_write_json(audit_path, audit)
+    return str(audit_path)
 
 
 def _resolve_batch_openclaw_config() -> str:
@@ -1210,11 +1217,9 @@ def _run_batch(
                 # An empty capture is still this trial's evidence. Missing a
                 # snapshot path would make the deferred converter fetch again.
                 audit = fetch_audit_data(task_data, port_offset=port_offset)
-                audit_dir = Path(trace_dir) / "audit_snapshots"
-                audit_dir.mkdir(parents=True, exist_ok=True)
-                audit_data_path = str(audit_dir / f"{snapshot_stem}.json")
-                with open(audit_data_path, "w", encoding="utf-8") as audit_file:
-                    json.dump(audit, audit_file, ensure_ascii=False)
+                audit_data_path = _save_audit_snapshot(
+                    trace_dir, snapshot_stem, audit
+                )
                 log(f"  [audit] saved {list(audit)} → {audit_data_path}")
 
                 # Release env_snapshot memory — grader reads from file

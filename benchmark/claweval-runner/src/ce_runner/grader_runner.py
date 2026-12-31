@@ -748,6 +748,12 @@ def _publish_graded_trace(
             for index, event in enumerate(events, 1):
                 try:
                     line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+                    line.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise ValueError(
+                        f"Cannot serialize graded trace event {index}: "
+                        "text cannot be encoded as UTF-8"
+                    ) from None
                 except ValueError as exc:
                     raise ValueError(
                         f"Cannot serialize graded trace event {index}: {exc}"

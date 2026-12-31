@@ -50,11 +50,38 @@ def _reject_repeated_keys(pairs: list[tuple[str, Any]]) -> dict:
     return fields
 
 
+def ensure_utf8_text(value: Any, *, label: str = "value") -> None:
+    """Reject strings or object keys that cannot be written as UTF-8.
+
+    JSON escapes can decode to lone UTF-16 surrogates even in an ASCII file.
+    Valid surrogate pairs were already combined by the JSON decoder and encode
+    normally, so only unpaired surrogates fail here.
+    """
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(
+                    f"{label} contains text that cannot be encoded as UTF-8"
+                ) from None
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                stack.append(key)
+                stack.append(child)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+
+
 def loads_for_rewrite(raw: str | bytes) -> Any:
-    """Refuse duplicate names and numbers that would change on re-encoding."""
-    return json.loads(
+    """Refuse duplicate names, unencodable text and numbers that would change."""
+    value = json.loads(
         raw,
         object_pairs_hook=_reject_repeated_keys,
         parse_float=_parse_exact_float,
         parse_constant=_reject_constant,
     )
+    ensure_utf8_text(value, label="it")
+    return value

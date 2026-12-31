@@ -324,9 +324,11 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                             )
                         }
                     )
-                except (ValueError, RecursionError):
+                except (ValueError, RecursionError) as exc:
                     return json.dumps({
-                        "error": f"Invalid container JSON (HTTP {resp.status_code})"
+                        "error": (
+                            f"Invalid container JSON (HTTP {resp.status_code}): {exc}"
+                        )
                     })
                 if not (200 <= resp.status_code < 300):
                     if isinstance(body, dict) and body.get("error"):
