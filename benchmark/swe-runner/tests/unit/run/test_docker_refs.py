@@ -67,12 +67,37 @@ def test_get_docker_image_name_prefers_explicit_fields() -> None:
     assert get_docker_image_name(instance_with_both_images) == "registry/image:2"
 
 
+@pytest.mark.parametrize("field", ["image_name", "docker_image", "instance_id"])
+def test_get_docker_image_name_rejects_internal_whitespace(field: str) -> None:
+    instance = _instance(**{field: "bad name"})
+    with pytest.raises(ValueError, match="whitespace"):
+        get_docker_image_name(instance)
+
+
+def test_image_has_registry_rejects_internal_whitespace() -> None:
+    assert not image_has_registry("example.com/org/app:bad tag")
+
+
+@pytest.mark.parametrize(
+    ("image", "registry"),
+    [
+        ("example.com/org/app:bad tag", None),
+        ("example.com/org/app:bad tag", "mirror.local"),
+        ("org/app:tag", "mirror.local/bad prefix"),
+    ],
+)
+def test_build_pull_image_name_rejects_internal_whitespace(image: str, registry: str | None) -> None:
+    with pytest.raises(ValueError, match="whitespace"):
+        build_pull_image_name(image, registry)
+
+
 def test_build_pull_image_name_applies_registry_without_duplicating_existing_registry() -> None:
     assert image_has_registry("localhost/repo:tag") is True
     assert image_has_registry("example.com/repo:tag") is True
     assert image_has_registry("swebench/repo:tag") is False
     assert build_pull_image_name("swebench/repo:tag", None) == "swebench/repo:tag"
     assert build_pull_image_name("swebench/repo:tag", "mirror.local") == "mirror.local/swebench/repo:tag"
+    assert build_pull_image_name(" org/app:tag ", " mirror.local/ ") == "mirror.local/org/app:tag"
     assert build_pull_image_name("example.com/swebench/repo:tag", "mirror.local/") == "mirror.local/swebench/repo:tag"
 
 

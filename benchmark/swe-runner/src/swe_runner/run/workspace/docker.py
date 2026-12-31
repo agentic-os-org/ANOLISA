@@ -32,6 +32,7 @@ from swe_runner.common.path_validation import has_control_chars, resolve_replace
 from swe_runner.run.workspace.docker_refs import (
     build_pull_image_name,
     default_work_dir,
+    normalize_image_name,
     safe_docker_name,
 )
 from swe_runner.run.workspace.repo_excludes import install_repo_exclude_rules
@@ -147,12 +148,11 @@ def _force_remove_container(
 
 
 def _validated_image_name(image_name: str) -> str:
-    canonical = image_name.strip()
-    if not canonical:
+    if not image_name.strip():
         raise ValueError("Docker image name must not be empty")
     if has_control_chars(image_name):
         raise ValueError("Docker image name must not contain control characters")
-    return canonical
+    return normalize_image_name(image_name)
 
 
 def _validate_positive_timeout(value: int | float, name: str) -> int | float:

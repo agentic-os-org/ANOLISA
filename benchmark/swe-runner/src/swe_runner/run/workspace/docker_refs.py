@@ -23,6 +23,7 @@ from pathlib import Path
 from swe_runner.common.models import SWEInstance
 
 _DOMAIN_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
+_WHITESPACE_RE = re.compile(r"\s")
 
 
 def safe_docker_name(name: str) -> str:
@@ -46,14 +47,21 @@ def default_workspace_root(instance_id: str) -> Path:
     return default_work_dir(instance_id)
 
 
+def normalize_image_name(image_name: str) -> str:
+    """Trim surrounding padding without accepting whitespace inside a Docker reference."""
+    image = image_name.strip()
+    if _WHITESPACE_RE.search(image):
+        raise ValueError("Docker image name must not contain internal whitespace")
+    return image
+
+
 def get_docker_image_name(instance: SWEInstance) -> str:
     """Derive the Docker image name for a SWE-bench instance."""
-    if instance.image_name and instance.image_name.strip():
-        return instance.image_name.strip()
-    if instance.docker_image and instance.docker_image.strip():
-        return instance.docker_image.strip()
+    for value in (instance.image_name, instance.docker_image):
+        if image := normalize_image_name(value or ""):
+            return image
     docker_compatible_id = instance.instance_id.replace("__", "_1776_")
-    return f"swebench/sweb.eval.x86_64.{docker_compatible_id}:latest".lower()
+    return normalize_image_name(f"swebench/sweb.eval.x86_64.{docker_compatible_id}:latest".lower())
 
 
 def _is_valid_port(port_part: str) -> bool:
@@ -125,7 +133,7 @@ def _is_explicit_registry_component(first_component: str) -> bool:
 def image_has_registry(image_name: str) -> bool:
     """Return whether an image name starts with a valid explicit registry component."""
     stripped = image_name.strip()
-    if "/" not in stripped:
+    if "/" not in stripped or _WHITESPACE_RE.search(stripped):
         return False
     first_component, remainder = stripped.split("/", 1)
     if not remainder.strip("/"):
@@ -135,13 +143,15 @@ def image_has_registry(image_name: str) -> bool:
 
 def build_pull_image_name(image_name: str, pull_registry: str | None) -> str:
     """Return the image reference used for docker pull."""
-    image = image_name.strip()
+    image = normalize_image_name(image_name)
     if not image or not pull_registry:
         return image
 
     normalized_registry = pull_registry.strip().strip("/")
     if not normalized_registry:
         return image
+    if _WHITESPACE_RE.search(normalized_registry):
+        raise ValueError("Docker pull registry must not contain whitespace")
 
     if image.startswith(f"{normalized_registry}/"):
         return image
