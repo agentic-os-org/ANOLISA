@@ -107,3 +107,19 @@ or `HOMEDRIVE`/`HOMEPATH` value is treated as an unavailable home and raises
 `ValueError` ("home directory is unavailable") instead of resolving the path
 against the working directory. `./~/...` stays anchored to the working
 directory.
+
+# SWE-bench Runner Local Dataset and Prediction JSON
+
+`iter_dataset_json()` streams local JSON arrays and JSONL files, and
+`iter_json_entries()` streams prediction JSON. Both ignore empty chunks,
+stop at a definite syntax error without reading the rest of the file, and
+decode only to the current member boundary. JSONL errors report original
+line and character coordinates, non-object JSONL rows report the source
+row number, and top-level prediction scalars such as `null`, `false`, `0`
+or `""` are rejected instead of becoming an empty map. A valid number whose
+integer prefix exceeds the decoder limit still parses when its fraction or
+exponent continues in the next chunk. Repeated keys are still rejected
+before a row or prediction is used.
+
+See the [run I/O contract](references/run-io-contract.md) for the
+`local-dataset.sha256` byte digest rules.

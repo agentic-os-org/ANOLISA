@@ -110,9 +110,8 @@ def _load_split(path: str, split: str) -> hf_datasets.Dataset:
             if path.endswith(".parquet"):
                 return hf_datasets.Dataset.from_parquet(glob.escape(path), split=split)
             # Check the original objects before Arrow or a cached table can hide duplicate keys.
-            for number, row in enumerate(iter_dataset_json(source), start=1):
-                if not isinstance(row, dict):
-                    raise ValueError(f"Expected an object in {source} at row {number}")
+            for _ in iter_dataset_json(source):
+                pass
             return hf_datasets.Dataset.from_json(glob.escape(path), split=split)
         if not source_file.exists():
             require_local_dataset_path(source_file)
