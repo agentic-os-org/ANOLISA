@@ -119,6 +119,7 @@ fn truncated_sources_keep_the_recent_tail() {
 }
 
 #[cfg(unix)]
+library_tests! {
 #[test]
 fn truncated_source_keeps_pem_begin_line_at_the_cut_boundary() {
     let directory = test_directory("pem-boundary");
@@ -127,7 +128,8 @@ fn truncated_source_keeps_pem_begin_line_at_the_cut_boundary() {
     let header = b"-----BEGIN RSA PRIVATE KEY-----";
     let body_prefix = b"\nSUPERSECRETKEYBODYmaterial0123456789ABCDEF";
     let trailer = b"\n-----END RSA PRIVATE KEY-----\n";
-    // The 1 MiB + 1 tail window starts 6 bytes inside the BEGIN header.
+    // The 1 MiB tail window starts 6 bytes inside the BEGIN header, and the
+    // whole fixture fits in the 64 KiB lookback window.
     let prefix_len = 100usize;
     let total_len = MAX_SOURCE_BYTES as usize + prefix_len + 6;
     let fixed = prefix_len + header.len() + body_prefix.len() + trailer.len();
@@ -151,6 +153,103 @@ fn truncated_source_keeps_pem_begin_line_at_the_cut_boundary() {
     );
     assert!(collected.content.contains("<redacted private key block>"));
     cleanup(&directory);
+}
+
+#[test]
+fn truncated_source_backtracks_to_newline_within_lookback() {
+    let directory = test_directory("pem-lookback");
+    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+    let path = directory.join("large-pem.log");
+    let header = b"-----BEGIN RSA PRIVATE KEY-----";
+    let body_prefix = b"\nSUPERSECRETKEYBODYmaterial0123456789ABCDEF";
+    let trailer = b"\n-----END RSA PRIVATE KEY-----\n";
+    // Force read_start > 0 while the newline preceding the BEGIN header still
+    // falls inside the lookback window.
+    let line_len = TRUNCATION_LINE_LOOKBACK_BYTES as usize + 4096;
+    let total_len = MAX_SOURCE_BYTES as usize + line_len + 6;
+    let fixed = line_len + header.len() + body_prefix.len() + trailer.len();
+    let padding_len = total_len - fixed;
+    let mut content = vec![b'q'; line_len - 1];
+    content.push(b'\n');
+    content.extend_from_slice(header);
+    content.extend_from_slice(body_prefix);
+    content.extend(std::iter::repeat_n(b'A', padding_len));
+    content.extend_from_slice(trailer);
+    fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+    let (files, errors) =
+        collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+    assert!(errors.is_empty(), "{errors:?}");
+    let collected = files.into_iter().next().expect("collect large source");
+    assert!(collected.truncated);
+    assert!(
+        !collected.content.contains("SUPERSECRETKEYBODYmaterial"),
+        "private key body leaked: {}",
+        collected.content
+    );
+    assert!(collected.content.contains("<redacted private key block>"));
+    assert!(collected.content.len() <= MAX_SOURCE_BYTES as usize + 1024);
+    cleanup(&directory);
+}
+
+#[test]
+fn truncated_source_keeps_begin_marker_on_single_long_line() {
+    let directory = test_directory("pem-single-line");
+    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+    let path = directory.join("large-pem.log");
+    let header = b"-----BEGIN RSA PRIVATE KEY-----";
+    let body_prefix = b"\nSUPERSECRETKEYBODYmaterial0123456789ABCDEF";
+    let trailer = b"\n-----END RSA PRIVATE KEY-----\n";
+    // read_start > 0, and there is no newline anywhere in the 64 KiB prefix
+    // before the cut; the cut still falls six bytes into the BEGIN header.
+    let line_len = TRUNCATION_LINE_LOOKBACK_BYTES as usize + 4096;
+    let total_len = MAX_SOURCE_BYTES as usize + line_len + 6;
+    let fixed = line_len + header.len() + body_prefix.len() + trailer.len();
+    let padding_len = total_len - fixed;
+    let mut content = vec![b'q'; line_len];
+    content.extend_from_slice(header);
+    content.extend_from_slice(body_prefix);
+    content.extend(std::iter::repeat_n(b'A', padding_len));
+    content.extend_from_slice(trailer);
+    fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+    let (files, errors) =
+        collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+    assert!(errors.is_empty(), "{errors:?}");
+    let collected = files.into_iter().next().expect("collect large source");
+    assert!(collected.truncated);
+    assert!(
+        !collected.content.contains("SUPERSECRETKEYBODYmaterial"),
+        "private key body leaked: {}",
+        collected.content
+    );
+    assert!(collected.content.contains("<redacted private key block>"));
+    cleanup(&directory);
+}
+
+#[test]
+fn truncated_source_short_read_after_metadata_shrinks_does_not_panic() {
+    let directory = test_directory("pem-short-read");
+    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+    let path = directory.join("large.log");
+    let mut content = vec![b'q'; MAX_SOURCE_BYTES as usize + TRUNCATION_LINE_LOOKBACK_BYTES as usize + 100];
+    content.extend_from_slice(b"\ntail\n");
+    fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+    let file = File::open(&path).unwrap_or_else(|error| panic!("open failed: {error}"));
+    let metadata = file.metadata().unwrap_or_else(|error| panic!("metadata failed: {error}"));
+    // Shrink the same inode after the metadata snapshot; read_opened_source
+    // must clamp its cut instead of slicing past the short read.
+    fs::write(&path, b"short after rotation").unwrap_or_else(|error| panic!("truncate failed: {error}"));
+    let collected = read_opened_source(OpenedSource {
+        name: "large.log".to_string(),
+        file,
+        metadata,
+    })
+    .unwrap_or_else(|error| panic!("read failed: {error}"));
+    assert!(collected.truncated);
+    cleanup(&directory);
+}
 }
 
 #[cfg(unix)]

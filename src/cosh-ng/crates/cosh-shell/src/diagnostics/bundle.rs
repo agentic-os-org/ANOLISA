@@ -436,21 +436,30 @@ fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
         source.file.seek(SeekFrom::Start(read_start))?;
         let mut window = Vec::with_capacity(read_len as usize);
         source.file.take(read_len).read_to_end(&mut window)?;
+        // Metadata can go stale between stat and read (for example on log
+        // rotation), so never slice past the bytes actually read.
         let cut = (tail_start - read_start) as usize;
+        let cut = cut.min(window.len());
         // Start at the beginning of the line containing the cut so a marker
         // whose BEGIN line straddles the truncation boundary is still visible
-        // to the redactor. If there is no newline in the lookback window
-        // before the cut, fall back to the exact tail.
-        let start = match window[..cut].iter().rposition(|byte| *byte == b'\n') {
-            Some(index) => index + 1,
-            None if read_start == 0 => 0,
-            None => cut,
+        // to the redactor. If read_start is 0 the whole prefix is one line and
+        // is kept; if the lookback starts mid-file without a newline, keep a
+        // straddling BEGIN marker when present and otherwise fall back to the
+        // exact tail.
+        let start = if cut == 0 {
+            0
+        } else {
+            match window[..cut].iter().rposition(|byte| *byte == b'\n') {
+                Some(index) => index + 1,
+                None if read_start == 0 => 0,
+                None => last_begin_marker_before(&window[..cut]).unwrap_or(cut),
+            }
         };
         window.split_off(start)
     } else {
         source.file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::with_capacity(file_len as usize);
-        source.file.read_to_end(&mut bytes)?;
+        source.file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
         bytes
     };
     let content = String::from_utf8_lossy(&bytes).into_owned();
@@ -459,6 +468,23 @@ fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
         modified_at_ms: source.metadata.modified().ok().map(system_time_ms),
         content: redact(&content),
         truncated,
+    })
+}
+
+#[cfg(unix)]
+fn last_begin_marker_before(bytes: &[u8]) -> Option<usize> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    let search_start = bytes.len().saturating_sub(256);
+    (search_start..bytes.len()).find(|&index| {
+        let tail = &bytes[index..];
+        if !tail.starts_with(b"-") {
+            return false;
+        }
+        if tail.len() <= BEGIN.len() {
+            BEGIN.starts_with(tail)
+        } else {
+            tail.starts_with(BEGIN)
+        }
     })
 }
 
