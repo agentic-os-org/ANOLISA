@@ -165,7 +165,7 @@ cleanup_snapshot() {
         TMP_BACKUP=""
     fi
     if [ "$MOUNTED" -eq 1 ]; then
-        $SUDO umount "$MOUNT_POINT"
+        $SUDO umount -- "$MOUNT_POINT"
         umount_rc=$?
         if [ "$umount_rc" -ne 0 ]; then
             echo "umount failed; keeping snapshot $SNAPSHOT_LV" >&2
@@ -198,9 +198,9 @@ run_backup() {
     SNAPSHOT_CREATED=1
     finish_setup_step
     mount_opts="$(snapshot_mount_opts)"
-    $SUDO mkdir -p "$MOUNT_POINT"
+    $SUDO mkdir -p -- "$MOUNT_POINT"
     SETUP_IN_PROGRESS=1
-    $SUDO mount -o "$mount_opts" "$SNAPSHOT_LV" "$MOUNT_POINT"
+    $SUDO mount -o "$mount_opts" -- "$SNAPSHOT_LV" "$MOUNT_POINT"
     MOUNTED=1
     finish_setup_step
     # Stage into a private temporary file so a failed tar never publishes a

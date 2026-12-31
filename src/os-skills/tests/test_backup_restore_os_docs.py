@@ -356,9 +356,9 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                 self.assertEqual(
                     lines,
                     [
-                        f"mount -o {options} /dev/aliyun_vg/root_snap {self.mount_point}",
+                        f"mount -o {options} -- /dev/aliyun_vg/root_snap {self.mount_point}",
                         "tar",
-                        f"umount {self.mount_point}",
+                        f"umount -- {self.mount_point}",
                         "lvremove -f /dev/aliyun_vg/root_snap",
                     ],
                 )
@@ -372,13 +372,13 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
     def test_snapshot_tar_failure_keeps_exit_code_and_cleans_up(self) -> None:
         proc, lines = self._snapshot_backup("ext4", tar_status=7)
         self.assertEqual(proc.returncode, 7, proc.stderr)
-        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertIn(f"umount -- {self.mount_point}", lines)
         self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
 
     def test_snapshot_umount_failure_keeps_snapshot_and_reports_path(self) -> None:
         proc, lines = self._snapshot_backup("ext4", umount_status=32)
         self.assertEqual(proc.returncode, 32, proc.stderr)
-        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertIn(f"umount -- {self.mount_point}", lines)
         self.assertNotIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
         self.assertIn("/dev/aliyun_vg/root_snap", proc.stdout + proc.stderr)
 
@@ -423,7 +423,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                 proc.wait(timeout=5)
         self.assertEqual(proc.returncode, 143, stdout + stderr)
         lines = self.log.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertIn(f"umount -- {self.mount_point}", lines)
         self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
         self.assertEqual(list((self.root / "backups/system").iterdir()), [])
 
