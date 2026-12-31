@@ -856,22 +856,44 @@ def _peel_wrapper_step(tokens: list[str], index: int) -> int | None:
     return index
 
 
-def _unwrap_shell_script(current: str) -> str | None:
-    """Extract the script operand from a direct or transparently wrapped shell ``-c`` command."""
+_QUOTED = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+
+
+def _unwrap_command(current: str) -> tuple[str, str | None]:
+    """Return the command after transparent wrappers and any shell -c script."""
     try:
         tokens = shlex.split(current)
     except ValueError:
-        return None
+        return current, None
 
     index = 0
     while index < len(tokens):
         next_index = _peel_wrapper_step(tokens, index)
-        if next_index is None:
-            return None
-        if next_index <= index:
+        if next_index is None or next_index <= index:
             break
         index = next_index
 
+    script = _shell_script(tokens, index)
+    if script is not None:
+        return current, script
+    # env -S can supply the command itself. Preserve the original scan
+    # when there is no explicit shell script to inspect.
+    if any(re.match(r"-(?:[i0v]*S|-split-string(?:=|$))", arg) for arg in tokens[:index]):
+        return current, None
+    if index == len(tokens):
+        return "", None
+    if index:
+        # Keep quotes in the suffix so a single argument like 'git diff'
+        # cannot turn into two command words.
+        words = re.finditer(rf"""(?:{_QUOTED}|[^ \t\r\n'"\\])+""", current, flags=re.DOTALL)
+        for position, word in enumerate(words):
+            if position == index:
+                current = current[word.start():]
+                break
+    return current, None
+
+
+def _shell_script(tokens: list[str], index: int) -> str | None:
     if index >= len(tokens) or os.path.basename(tokens[index]) not in _SHELL_NAMES:
         return None
 
@@ -918,7 +940,7 @@ def _unwrap_shell_script(current: str) -> str | None:
 def _matches_command(command: str, pattern: str, *, _depth: int = 0) -> bool:
     # A comment starts at a word boundary. Consume quotes and escapes
     # first so a literal hash cannot hide a later command on the line.
-    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+    quoted = _QUOTED
     if "#" in command:
         parameter = r"\$\{[^{}]*\}"
         words = rf"""(?:{quoted}|{parameter}|[^ \t\n;&|()<>'"\\])+"""
@@ -952,6 +974,7 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
     current = ""
 
     def matches(current: str) -> bool:
+        current, script = _unwrap_command(current)
         current = _strip_executable_dir(current, quoted)
         if re.match(r"\s*(?:echo|printf)(?:\s|$)", current):
             return False
@@ -959,7 +982,6 @@ def _matches_scope(command: str, pattern: str, quoted: str, *, _depth: int = 0) 
             return False
         if re.match(r"\s*command\s+(?:-\S+\s+)*-[a-zA-Z]*[vV][a-zA-Z]*(?:\s|$)", current):
             return False
-        script = _unwrap_shell_script(current)
         if script is not None:
             # Only the first operand after -c is a script. The rest is data.
             if _depth >= _MAX_SHELL_UNWRAP_DEPTH or not script:

@@ -996,6 +996,8 @@ JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容�
 `cat .venv/bin/pytest` 只读取文件，不计入测试次数。
 直接执行工具时，参数中的工具名不会被重复计为命令。例如，`rg pytest tests`
 只计入搜索，`pytest -k rg` 只计入测试，`git diff -- pytest` 只计入差异检查。
+对于能识别的包装命令，统计规则相同。例如，`env -u pytest /usr/bin/grep pytest README.md`
+中的两个 `pytest` 分别是变量名和搜索词，因此只计入一次搜索。
 管道另一端或 `$(...)` 中的独立命令仍会计入统计。
 
 差异检查计数支持 `-C`、`-c` 和 `--no-pager` 等 Git 全局选项。
