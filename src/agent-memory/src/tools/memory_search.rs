@@ -1,9 +1,25 @@
+use std::os::fd::AsFd;
+use std::path::Path;
+
 use crate::audit::{AuditEntry, fallback_query_mode, sanitized_query_path};
 use crate::error::{MemoryError, Result};
 use crate::index::SearchHit;
 use crate::service::MemoryService;
 
 const TOOL: &str = "memory_search";
+
+fn annotate_suspicious_from_disk(svc: &MemoryService, hits: &mut [SearchHit]) {
+    for hit in hits {
+        if hit.suspicious {
+            continue;
+        }
+        if let Ok(body) =
+            crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&hit.path))
+        {
+            hit.suspicious = crate::safety::looks_like_prompt_injection(&body);
+        }
+    }
+}
 
 fn audit_index_error(
     svc: &MemoryService,
@@ -125,9 +141,10 @@ pub fn memory_search(
     match mode {
         "bm25" => {
             // Category is filtered in SQL before LIMIT.
-            let hits = index
+            let mut hits = index
                 .search_scoped(query, top_k.max(1), scope_ref, category)
                 .map_err(|e| audit_index_error(svc, "bm25", query, e))?;
+            annotate_suspicious_from_disk(svc, &mut hits);
             index
                 .check_search_health()
                 .map_err(|e| audit_index_error(svc, mode, query, e))?;
@@ -172,11 +189,12 @@ pub fn memory_search(
                     tracing::debug!(
                         "{mode} requested but no embedding provider — falling back to bm25"
                     );
-                    let hits = index
+                    let mut hits = index
                         .search_scoped(query, top_k.max(1), scope_ref, category)
                         .map_err(|e| {
                             audit_index_error(svc, &fallback_query_mode(mode), query, e)
                         })?;
+                    annotate_suspicious_from_disk(svc, &mut hits);
                     index
                         .check_search_health()
                         .map_err(|e| audit_index_error(svc, mode, query, e))?;
@@ -225,7 +243,8 @@ pub fn memory_search(
             index
                 .check_search_health()
                 .map_err(|e| audit_index_error(svc, mode, query, e))?;
-            let hits = filter_by_category(hits, category);
+            let mut hits = filter_by_category(hits, category);
+            annotate_suspicious_from_disk(svc, &mut hits);
             let tokens = hits
                 .iter()
                 .map(|h| h.snippet.len() as u64 / 4 + h.path.len() as u64 / 4)

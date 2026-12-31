@@ -76,9 +76,10 @@ pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<Stri
             Err(_) => continue,
         };
         let preview = take_chars(&body, PER_FILE_PREVIEW_BYTES);
+        let suspicious = crate::safety::looks_like_prompt_injection(&body);
 
         let section = format!(
-            "## {rel}\n\n{preview}{ellipsis}\n\n",
+            "## {rel}\n\nsuspicious: {suspicious}\n\n{preview}{ellipsis}\n\n",
             ellipsis = if body.len() > preview.len() {
                 "…"
             } else {
