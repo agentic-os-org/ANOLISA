@@ -120,6 +120,41 @@ fn truncated_sources_keep_the_recent_tail() {
 
 #[cfg(unix)]
 #[test]
+fn truncated_source_keeps_pem_begin_line_at_the_cut_boundary() {
+    let directory = test_directory("pem-boundary");
+    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+    let path = directory.join("large-pem.log");
+    let header = b"-----BEGIN RSA PRIVATE KEY-----";
+    let body_prefix = b"\nSUPERSECRETKEYBODYmaterial0123456789ABCDEF";
+    let trailer = b"\n-----END RSA PRIVATE KEY-----\n";
+    // The 1 MiB + 1 tail window starts 6 bytes inside the BEGIN header.
+    let prefix_len = 100usize;
+    let total_len = MAX_SOURCE_BYTES as usize + prefix_len + 6;
+    let fixed = prefix_len + header.len() + body_prefix.len() + trailer.len();
+    let padding_len = total_len - fixed;
+    let mut content = vec![b'q'; prefix_len];
+    content.extend_from_slice(header);
+    content.extend_from_slice(body_prefix);
+    content.extend(std::iter::repeat_n(b'A', padding_len));
+    content.extend_from_slice(trailer);
+    fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+    let (files, errors) =
+        collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+    assert!(errors.is_empty(), "{errors:?}");
+    let collected = files.into_iter().next().expect("collect large source");
+    assert!(collected.truncated);
+    assert!(
+        !collected.content.contains("SUPERSECRETKEYBODYmaterial"),
+        "private key body leaked: {}",
+        collected.content
+    );
+    assert!(collected.content.contains("<redacted private key block>"));
+    cleanup(&directory);
+}
+
+#[cfg(unix)]
+#[test]
 fn writes_bundle_with_private_permissions_and_refuses_overwrite() {
     use std::os::unix::fs::PermissionsExt;
 
