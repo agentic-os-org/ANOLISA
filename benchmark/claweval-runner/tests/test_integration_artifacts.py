@@ -663,6 +663,30 @@ def test_integration_weights_unrounded_task_means_equally(
 
 
 @pytest.mark.parametrize(
+    ("trial", "expected"),
+    [
+        ({"task_score": False}, 1),
+        ({"task_score": "0.0"}, 1),
+        ({"task_score": []}, 1),
+        ({"task_score": None}, 0),
+        ({"task_score": 0.9}, 0),
+        ({"error": "timeout", "task_score": False}, 0),
+    ],
+)
+def test_missing_trial_grade_cannot_hide_an_invalid_sibling(
+    tmp_path, monkeypatch, capsys, trial, expected
+):
+    def produce(command):
+        row = {"task_id": "T001", "trials": [{}, trial], "avg_score": 0.9, "avg_passed": True}
+        summary = {"trial_score_sum": "fsum", "pass_hat_2": 0, "avg_score": 0.9}
+        _write_batch(tmp_path / "traces" / command, [row], summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2) == expected
+    if expected:
+        assert "invalid task_score for task 'T001'" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     ("mode", "marked", "trial"),
     [
         ("native", True, {"task_score": 0.8}),

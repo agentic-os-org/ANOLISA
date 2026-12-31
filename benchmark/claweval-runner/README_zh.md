@@ -1714,7 +1714,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 的通过判定。对于没有该字段的旧汇总，分析脚本沿用内置的 `sum`。
 
 汇总标有 `"trial_score_sum": "fsum"` 时，分析脚本还会根据每个任务自身的
-有效试验核对已记录的 `avg_score` 和 `avg_passed`。如果任务有试验记录且所有试验都报错，
+有效试验核对已记录的 `avg_score` 和 `avg_passed`。分析脚本和集成测试第二阶段都将
+缺失或为 `null` 的 `task_score` 视为未知。即使同一任务有其他试验缺分，未报错试验
+填写的分数也必须是有限的 JSON 数字。例如，零分应写为 `0.0`，字符串 `"0.0"` 会导致检查失败。
+
+如果任务有试验记录且所有试验都报错，
 运行器会将 `avg_score` 记为 `0.0`，将 `avg_passed` 记为 `false`。
 其中任一值不符时，分析脚本会在导出前报错。
 

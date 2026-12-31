@@ -2200,6 +2200,11 @@ built-in `sum` for summaries without this field.
 
 With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
 reported `avg_score` and `avg_passed` against its own non-error trials.
+Both the analyzer and integration Phase 2 accept a missing or null
+`task_score` as unknown. A supplied score on a non-error trial must be
+a finite JSON number, even if another trial has no score. For example,
+use `0.0` for a zero grade. The string `"0.0"` fails validation.
+
 If a task has trial rows and every trial reports an error, the runner
 records `avg_score` as `0.0` and `avg_passed` as `false`. The analyzer
 rejects a conflicting value before export.
